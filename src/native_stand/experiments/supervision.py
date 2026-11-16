@@ -64,8 +64,13 @@ class SupervisionConfig:
     initial_student: dict | None = None
     rehearsal: tuple[dict, ...] = ()
     loss: dict | None = None
+    iteration: dict | None = None
 
     def __post_init__(self):
+        if self.iteration is not None:
+            from .iterative_supervision import validate_recipe
+
+            validate_recipe(self)
         if self.loss is not None:
             if (
                 set(self.loss) != {"kind", "leg_scale_rad", "wheel_scale_rad_s"}
@@ -128,14 +133,21 @@ class SupervisionConfig:
         )
 
     def record(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.iteration is None:
+            result.pop("iteration")
+        return result
 
     @property
     def rounds(self):
-        return self.repetitions * sum(p.rounds for p in self.phases)
+        count = self.repetitions * sum(p.rounds for p in self.phases)
+        if self.iteration is not None:
+            blocks = self.iteration["max_blocks"]
+            return None if blocks is None else blocks * count
+        return count
 
     def plan(self):
-        return dict(
+        result = dict(
             phases=[asdict(p) for p in self.phases],
             repetitions=self.repetitions,
             supervised_rounds=self.rounds,
@@ -144,6 +156,12 @@ class SupervisionConfig:
             starts_engine=False,
             writes=False,
         )
+        if self.iteration is not None:
+            from .iterative_supervision import plan
+
+            result["iteration"] = plan(self)
+            result["collection_policy_steps"] = None
+        return result
 
 
 def preflight(job):
@@ -177,6 +195,10 @@ def preflight(job):
         ActionLabels(**teacher.labels)
     ActionLabels(**recipe.student_labels)
     InferenceSpec.from_record(recipe.student)
+    if recipe.iteration is not None:
+        from .iterative_supervision import preflight as iteration_preflight
+
+        iteration_preflight(job)
     return dict(status="CPU_SUPERVISION_PREFLIGHT", physical_preflight=False)
 
 

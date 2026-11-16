@@ -22,6 +22,7 @@ def execute(
     collector=None,
     index=None,
     logical_run_id=None,
+    round_base=0,
 ):
     import json
 
@@ -44,7 +45,7 @@ def execute(
         identity=semantic_identity(recipe),
         phase_cursor=0,
         committed=[],
-        rounds=0,
+        rounds=round_base,
         latest=None,
         dataset=recipe.dataset,
         collections=[recipe.dataset],
@@ -332,6 +333,7 @@ def execute(
                 identity=state["identity"],
                 logical_run_id=state["logical_run_id"],
                 loss=recipe.loss,
+                round_base=base,
             )
             # Across phase boundaries retain Adam/RNG while a new aggregate supplies new data/split.
             if resume is None and state.get("latest"):

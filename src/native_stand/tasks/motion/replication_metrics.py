@@ -63,6 +63,9 @@ def summarize(trace, case, termination, gates):
         roll_abs_peak_rad=float(np.abs(take("roll")).max()),
         pitch_abs_peak_rad=float(np.abs(take("pitch")).max()),
         dual_support_fraction=float(support.mean()),
+        full_episode_dual_support_fraction=float(
+            (np.asarray(trace["normal_force_N"]) > gates["support_force_N"]).all(1).mean()
+        ),
         longest_support_loss_s=longest(~support),
         q_band10_40_RMS_rad=band_rms(q),
         dq_band10_40_RMS_rad_s=hf,

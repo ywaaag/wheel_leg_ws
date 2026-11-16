@@ -253,7 +253,7 @@ def run_distillation(
         start_round = int(resume_state.get("round") or 0)
     elif prepared is not None and "split" in prepared:
         split = prepared["split"]
-        start_round = 0
+        start_round = int(prepared.get("round_base", 0))
     else:
         split = split_by_episode(
             data["episodes"],

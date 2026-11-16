@@ -181,7 +181,7 @@ def prepare(cfg):
     return prepared, model
 
 
-def from_file(path, *, dry_run=False):
+def from_file(path, *, dry_run=False, stop_requested=None):
     from native_stand.simulation.control_core import ControlCore, build
     from native_stand.simulation.mujoco_playback import MotionPlayer
 
@@ -208,7 +208,10 @@ def from_file(path, *, dry_run=False):
     started = time.monotonic()
     results = []
     total_steps = 0
+    write_json(root / "progress.json", dict(physics_steps=0, completed=False))
     for case in cfg["cases"]:
+        if stop_requested is not None and stop_requested():
+            break
         if time.monotonic() - started >= cfg["wall_s"] or total_steps >= cfg["max_physics_steps"]:
             break
         output = root / case["name"]
@@ -242,6 +245,9 @@ def from_file(path, *, dry_run=False):
             if abs(float(plant.model.opt.timestep) - 0.001) > 1e-12:
                 raise ValueError("Actual physical clock is not 1ms")
             for tick in range(round(case["duration_s"] * 1000)):
+                if tick % 100 == 0 and stop_requested is not None and stop_requested():
+                    termination = "stop_requested"
+                    break
                 if time.monotonic() - started >= cfg["wall_s"]:
                     termination = "wall_limit"
                     break
@@ -269,6 +275,10 @@ def from_file(path, *, dry_run=False):
                 finally:
                     physics += plant.actual_physics_steps - before
                     total_steps += plant.actual_physics_steps - before
+                if tick % 1000 == 999:
+                    write_json(
+                        root / "progress.json", dict(physics_steps=total_steps, completed=False)
+                    )
                 s = plant.telemetry()
                 r = plant.last_record
                 e = plant.execution
@@ -323,6 +333,7 @@ def from_file(path, *, dry_run=False):
         finally:
             if plant is not None:
                 plant.close()
+            write_json(root / "progress.json", dict(physics_steps=total_steps, completed=False))
         if rows:
             trace = {k: np.asarray([r[k] for r in rows]) for k in rows[0]}
             trace = {
@@ -376,4 +387,5 @@ def from_file(path, *, dry_run=False):
         actual_output_bytes=sum(p.stat().st_size for p in root.rglob("*") if p.is_file()),
     )
     write_json(root / "result.json", final)
+    write_json(root / "progress.json", dict(physics_steps=total_steps, completed=True))
     return final

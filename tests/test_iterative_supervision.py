@@ -1,0 +1,510 @@
+"""Managed iteration: actual BC/Adam, scripted engine IO, no physical integration."""
+
+import copy
+import dataclasses
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+import torch
+from test_motion_wide_distillation import contracts
+
+from native_stand.artifacts.dataset import create_view
+from native_stand.artifacts.io import file_sha256, read_json, write_json, write_npz
+from native_stand.artifacts.model_refs import ModelIndex
+from native_stand.experiments.budget import Budget, BudgetError
+from native_stand.experiments.config import load_job_config
+from native_stand.experiments.diagnostic_batch import plan_attempt
+from native_stand.experiments.iterative_supervision import execute, resume_preflight
+from native_stand.experiments.owner import create_run
+from native_stand.experiments.state import RunStateStore
+from native_stand.experiments.supervision import SupervisionConfig, semantic_identity
+from native_stand.learning.inference import InferenceSpec, build_actor
+from native_stand.tasks.motion.replication_selection import choose, compare
+
+FROZEN_TEST_SCOPE = "PORTABLE"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def ref(path, **extra):
+    return dict(path=str(path), sha256=file_sha256(path), **extra)
+
+
+def fixture_job(tmp_path, *, max_blocks=None, rounds=2, width=8):
+    _, contract = contracts(tmp_path)
+    hidden = (256, 128, 64) if width == 256 else (8,)
+    contract["actor_dimensions"] = [31, *hidden, 6]
+    spec = InferenceSpec("tanh", 31, hidden, 6, {"version": "multiskill_mcu_v2"}, contract)
+    torch.manual_seed(11)
+    actor = build_actor(spec)
+    teacher = tmp_path / "teacher.pt"
+    torch.save(
+        dict(actor=actor.state_dict(), inference_spec=spec.record(), output_contract=contract),
+        teacher,
+    )
+    initial = tmp_path / "initial.pt"
+    with torch.no_grad():
+        [m for m in actor.modules() if isinstance(m, torch.nn.Linear)][-1].bias.add_(0.2)
+    torch.save(
+        dict(actor=actor.state_dict(), inference_spec=spec.record(), output_contract=contract),
+        initial,
+    )
+    states = np.zeros((60, 31), np.float32)
+    states[:, 4] = -1
+    states[:, 22] = 0.25 / 4
+    states[:, 24] = 0.68
+    states[:, [25, 28]] = 1
+    data = tmp_path / "teacher_states.npz"
+    write_npz(
+        data,
+        dict(
+            states=states,
+            episodes=np.repeat(np.arange(12), 5),
+            roles=np.repeat(["train", "development", "holdout"], 20),
+        ),
+    )
+    dataset = tmp_path / "anchors.json"
+    create_view(dataset, [ref(data, collection_id="anchors")])
+    cases = [
+        dict(
+            name=name,
+            scenario=name,
+            duration_s=6,
+            score_window_s=[4, 6],
+            commands=[[0, 0.25, 0, 0.34]],
+            events=[],
+        )
+        for name in ("one", "two")
+    ]
+    case_path = tmp_path / "cases.json"
+    write_json(
+        case_path, dict(cases=cases, teacher_by_scenario={"one": "teacher", "two": "teacher"})
+    )
+    converter = tmp_path / "converter_identity.py"
+    converter.write_text("# provenance fixture, never imported\n")
+    template = tmp_path / "template.c"
+    template.write_text("const ai_u64 s_tjb_network_weights_array_u64[24867] = {\n};\n")
+    relative = dict(
+        vx_MAE_additive_mps=0.08,
+        yaw_MAE_additive_rad_s=0.15,
+        dq_hf_factor=1.25,
+        dq_hf_additive_rad_s=0.005,
+        dq_full_factor=1.25,
+        dq_full_additive_rad_s=0.05,
+        recovery_delay_additive_s=0.5,
+    )
+    domain = dict(
+        version="motion_observable_teacher_domain_v1",
+        role="core_vm1",
+        reference_height_m=0.34,
+        command_tolerance=1e-6,
+        core_max_vx_mps=1,
+        quiet_gyro_rad_s=0.25,
+        quiet_leg_dq_rad_s=0.25,
+        quiet_wheel_dq_rad_s=5,
+        quiet_tilt_rad=0.04,
+    )
+    iteration = dict(
+        version="motion_iterative_distillation_v1",
+        cases=ref(case_path),
+        core_teachers=["teacher"],
+        plant=dict(motion_vm1_contract=dict(path="unused", sha256="a" * 64)),
+        gates=dict(support_force_N=2, dual_support_fraction=0.6, support_fraction_comparison="gt"),
+        relative_gates=relative,
+        max_blocks=max_blocks,
+        patience=2,
+        resources=dict(
+            workers=2,
+            cases_per_probe=1,
+            diagnostic_wall_s=60,
+            diagnostic_output_bytes=8 * 2**20,
+            fit_wall_s=120,
+            fit_output_bytes=64 * 2**20,
+            minimum_free_bytes=1,
+        ),
+        seeds=dict(
+            train_start=101,
+            fit_start=201,
+            development=301,
+            final=[401, 402],
+            stress=dict(seed=403, ages_ms=[0, 30], scenarios=["one"]),
+            sealed=[501],
+        ),
+        sampling={c["scenario"]: [[0, 6, 60]] for c in cases},
+        observation_envelopes=dict(
+            teacher=dict(version="teacher_observation_box_v1", lower=[-10] * 31, upper=[10] * 31)
+        ),
+        export=dict(
+            onnx=True, golden_per_scenario=3, converter=ref(converter), C_template=ref(template)
+        ),
+    )
+    supervision = SupervisionConfig.from_record(
+        dict(
+            teachers=[
+                dict(
+                    name="teacher",
+                    path=str(teacher),
+                    sha256=file_sha256(teacher),
+                    inference=spec.record(),
+                    labels=dict(kind="motion_contract", contract=contract),
+                    observation_domain=domain,
+                )
+            ],
+            student=spec.record(),
+            student_labels=dict(kind="motion_contract", contract=contract),
+            dataset=ref(dataset, kind="episode_dataset_view_v1"),
+            initial_student=ref(initial),
+            phases=[
+                dict(operation="label"),
+                dict(operation="fit", rounds=rounds),
+                dict(operation="compare"),
+            ],
+            batch_size=32,
+            iteration=iteration,
+        )
+    )
+    job = load_job_config(ROOT / "configs/jobs/motion_supported015_dqgain.json")
+    return dataclasses.replace(
+        job,
+        algorithm="distillation",
+        assets={},
+        backend="cpu",
+        runtime=dataclasses.replace(job.runtime, device="cpu"),
+        action=dataclasses.replace(
+            job.action, version=contract["action_version"], leg_scale_rad=0.5, wheel_scale_rad_s=80
+        ),
+        model=dataclasses.replace(
+            job.model, actor_hidden_dims=hidden, action_version=contract["action_version"]
+        ),
+        limits=dataclasses.replace(
+            job.limits, chain_wall_s=None, smoke_updates=0, formal_updates=0
+        ),
+        supervision=supervision,
+    )
+
+
+def context(job, tmp_path):
+    directory = create_run(job, runs_root=tmp_path / "runs", run_id="managed")
+    budget = Budget.create(
+        directory / "budget.json",
+        smoke_updates=0,
+        formal_updates=0,
+        distillation=True,
+        distill_rounds=job.supervision.rounds,
+    )
+    output = directory / "attempt"
+    output.mkdir()
+    budget.reserve("attempt", "distill", output)
+    store = RunStateStore(directory)
+    store.create(run_id=directory.name, owner=dict(pid=os.getpid()), stage="distill")
+    store.claim(pid=os.getpid(), attempt_id="attempt", stage="distill")
+    ctx = NS(
+        run_dir=directory,
+        output=output,
+        budget=budget,
+        attempt_id="attempt",
+        store=store,
+        refs=ModelIndex(directory.parent / "models.json"),
+    )
+
+    def complete(progress):
+        budget.charge_rounds("attempt", output, rounds=1)
+        budget.charge_resources("attempt", output, supervised_updates=progress["optimizer_steps"])
+        store.update(rounds_used=progress["round"])
+
+    def saved(progress):
+        store.update(
+            latest_model=dict(checkpoint=progress["latest_path"], sha256=progress["latest_sha256"])
+        )
+
+    return ctx, complete, saved
+
+
+class ScriptedDiagnostics:
+    def __init__(self, *, latest_passes=False):
+        self.paths = []
+        self.latest_passes = latest_passes
+
+    def run(self, paths, *, stop_requested, stop_file, on_result):
+        for path in paths:
+            if stop_requested():
+                return
+            self.paths.append(str(path))
+            cfg = read_json(path)
+            output = Path(cfg["output"])
+            output.mkdir()
+            teacher = Path(cfg["actor"]["path"]).name == "teacher.pt"
+            passed = (
+                teacher or self.latest_passes and "distillation_latest.pt" in cfg["actor"]["path"]
+            )
+            results = []
+            for case in cfg["cases"]:
+                folder = output / case["name"]
+                folder.mkdir()
+                x = np.zeros((60, 31), np.float32)
+                x[:, 4] = -1
+                x[:, 22] = 0.25 / 4
+                x[:, 24] = 0.68
+                x[:, [25, 28]] = 1
+                # One out-of-domain state proves that UNKNOWN stays out of BC.
+                if case["role"] == "train":
+                    x[0, 0] = 50
+                trace = dict(
+                    time=np.arange(60, dtype=np.float32) * 0.01 + 0.001,
+                    observation=x,
+                    policy_sample=np.ones(60, bool),
+                    q=np.zeros((60, 6), np.float32),
+                    dq=np.zeros((60, 6), np.float32),
+                )
+                write_npz(folder / "trace.npz", trace)
+                results.append(
+                    dict(
+                        case=case,
+                        teacher_eligible=passed,
+                        full_episode_dual_support_fraction=1.0,
+                        termination=None,
+                        completed=True,
+                        initial_state=dict(seed=case["seed"], fixed_plant="fixture"),
+                        vx_MAE_mps=0.1 if passed else 0.5,
+                        yaw_MAE_rad_s=0,
+                        dq_band10_40_RMS_rad_s=[0] * 4,
+                        dq_full_RMS_rad_s=[0] * 4,
+                        events=[],
+                        trace_sha256=file_sha256(folder / "trace.npz"),
+                    )
+                )
+            value = dict(
+                results=results,
+                physics_steps=7,
+                all_cases_executed=True,
+                protocol_sha256=file_sha256(path),
+            )
+            write_json(output / "result.json", value)
+            on_result(path, value)
+
+
+def test_unlimited_BC_and_absolute_physical_receipts_are_not_refunded_or_recharged(tmp_path):
+    budget = Budget.create(
+        tmp_path / "budget.json", smoke_updates=0, formal_updates=0, distillation=True
+    )
+    budget.reserve("one", "distill", tmp_path / "one")
+    budget.charge_rounds("one", tmp_path / "one", rounds=100)
+    budget.account_resources("one", tmp_path / "one", "episode", physical_steps=20)
+    budget.account_resources("one", tmp_path / "one", "episode", physical_steps=20)
+    budget.finalize("one", tmp_path / "one", "STOPPED_BOUNDED")
+    budget.reserve("two", "distill", tmp_path / "two")
+    budget.account_resources("two", tmp_path / "two", "episode", physical_steps=25)
+    assert budget.used()["distill"] == 100 and budget.limits()["distill"] is None
+    assert read_json(budget.path)["resources_used"]["physical_steps"] == 25
+    with pytest.raises(BudgetError, match="backwards"):
+        budget.account_resources("two", tmp_path / "two", "episode", physical_steps=24)
+
+
+def test_core_task_loss_rejected_and_ties_keep_incumbent():
+    def row(name, passed=True, error=0.1):
+        return dict(
+            case=dict(
+                scenario=name,
+                seed=1,
+                role="development",
+                duration_s=6,
+                score_window_s=[4, 6],
+                commands=[],
+                events=[],
+            ),
+            teacher_eligible=passed,
+            full_episode_dual_support_fraction=1.0,
+            initial_state={"same": True},
+            vx_MAE_mps=error,
+            yaw_MAE_rad_s=0,
+            dq_band10_40_RMS_rad_s=[0] * 4,
+            dq_full_RMS_rad_s=[0] * 4,
+        )
+
+    groups = dict(core="core", new="new")
+    teachers = {s: row(s) for s in groups}
+    relative = dict(
+        vx_MAE_additive_mps=0.08,
+        yaw_MAE_additive_rad_s=0.15,
+        dq_hf_factor=1.25,
+        dq_hf_additive_rad_s=0.005,
+        dq_full_factor=1.25,
+        dq_full_additive_rad_s=0.05,
+        recovery_delay_additive_s=0.5,
+    )
+    old = compare(dict(core=row("core"), new=row("new", False)), teachers, groups, relative)
+    bad = compare(dict(core=row("core", False), new=row("new")), teachers, groups, relative)
+    assert choose(old, bad)["core_task_loss"] and not choose(old, bad)["replaced"]
+    assert not choose(old, old)["replaced"]
+
+
+def test_recipe_preserves_old_identity_and_rejects_split_or_gate_changes(tmp_path):
+    job = fixture_job(tmp_path)
+    old = dataclasses.replace(job.supervision, iteration=None)
+    assert "iteration" not in old.record()
+    assert SupervisionConfig.from_record(old.record()) == old
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["seeds"]["final"][0] = cfg["seeds"]["development"]
+    with pytest.raises(ValueError, match="Distinct"):
+        dataclasses.replace(job.supervision, iteration=cfg)
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["gates"]["support_fraction_comparison"] = "ge"
+    with pytest.raises(ValueError, match="60 percent"):
+        dataclasses.replace(job.supervision, iteration=cfg)
+    assert job.supervision.rounds is None
+    assert job.supervision.plan()["iteration"]["scenarios"] == 2
+
+
+def test_CLI_iteration_dry_run_neither_submits_nor_loads_a_model(tmp_path, monkeypatch, capsys):
+    from native_stand import cli
+    from native_stand.experiments import owner
+
+    job = fixture_job(tmp_path)
+    monkeypatch.setattr(cli, "load_job_config", lambda path: job)
+    monkeypatch.setattr(owner, "submit", lambda *a, **k: pytest.fail("dry-run submitted a worker"))
+    monkeypatch.setattr(
+        owner, "DiagnosticPool", lambda *a: pytest.fail("dry-run created diagnostics")
+    )
+    monkeypatch.setattr(torch, "load", lambda *a, **k: pytest.fail("dry-run loaded weights"))
+    assert (
+        cli.main(["distill", "--config", str(tmp_path / "recipe.json"), "--dry-run", "--json"]) == 0
+    )
+    import json
+
+    result = json.loads(capsys.readouterr().out)
+    assert (
+        result["supervised_rounds"] is None and not result["writes"] and not result["starts_engine"]
+    )
+    assert result["iteration"]["scenarios"] == 2
+
+
+def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path):
+    job = fixture_job(tmp_path)
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics()
+    done = execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    assert done
+    state = read_json(ctx.run_dir / "iteration/state.json")
+    assert state["status"] == "PLATEAU_REVIEW" and state["completed_blocks"] == 2
+    assert state["best"]["sha256"] == job.supervision.initial_student["sha256"]
+    assert ctx.budget.used()["distill"] == 4
+    assert ctx.store.read()["updates_used"] == 0 and ctx.store.read()["rounds_used"] == 4
+    latest = torch.load(ctx.store.read()["latest_model"]["checkpoint"], weights_only=False)
+    assert latest["round"] == 4 and latest["optimizer"]["state"]
+    assert latest["supervision_identity"] != semantic_identity(job.supervision)
+    assert not (ctx.run_dir / "iteration/candidate_freeze.json").exists()
+    assert all(
+        c["case"]["role"] != "holdout"
+        for path in runner.paths
+        for c in read_json(Path(read_json(path)["output"]) / "result.json")["results"]
+    )
+    admission = read_json(ctx.run_dir / "iteration/block_001/admission.json")
+    assert all(r["UNKNOWN"] == 1 for r in admission["episodes"])
+    with np.load(
+        ctx.run_dir / "iteration/block_001/supervision/phase_000_label/labels.npz"
+    ) as data:
+        assert (data["teacher_owner"][~data["valid"]] == -1).all()
+        assert np.isnan(data["teacher_actions"][~data["valid"]]).all()
+
+
+def test_stop_resume_preserves_Adam_split_and_does_not_repeat_collected_physics(tmp_path):
+    job = fixture_job(tmp_path)
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics()
+    assert not execute(
+        job,
+        ctx,
+        stop_requested=lambda: ctx.budget.used()["distill"] >= 1,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    first_paths = list(runner.paths)
+    logical = read_json(ctx.run_dir / "run.json")["logical_run_id"]
+    recovery = resume_preflight(job, ctx.run_dir, 1, logical)
+    assert recovery["checkpoint"] == ctx.store.read()["latest_model"]["checkpoint"]
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    assert len(set(runner.paths)) == len(runner.paths)
+    assert set(first_paths) <= set(runner.paths)
+    assert read_json(ctx.budget.path)["resources_used"]["physical_steps"] == 7 * len(runner.paths)
+    assert ctx.budget.used()["distill"] == 4
+    with pytest.raises(ValueError, match="terminal"):
+        resume_preflight(job, ctx.run_dir, 4, logical)
+
+
+def test_frozen_final_and_real_export_choose_latest_not_offline_loss(tmp_path):
+    pytest.importorskip("onnx")
+    job = fixture_job(tmp_path, max_blocks=2, rounds=1, width=256)
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics(latest_passes=True)
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    state = read_json(ctx.run_dir / "iteration/state.json")
+    assert state["status"] == "ACCEPTED_LIMITED_MUJOCO"
+    assert "distillation_latest.pt" in state["best"]["path"]
+    assert state["completed_blocks"] == 1 and ctx.budget.used()["distill"] == 1
+    freeze = read_json(ctx.run_dir / "iteration/candidate_freeze.json")
+    assert freeze["actor"] == state["best"] and freeze["final_feedback_for_selection"] is False
+    final = read_json(ctx.run_dir / "iteration/independent_final.json")
+    assert final["accepted"] and not final["feedback_used_for_training_or_selection"]
+    assert (ctx.run_dir / "deployment/actor.onnx").exists()
+    review = read_json(ctx.run_dir / "iteration/deployment_review/report.json")
+    assert review["weight_bytes"] == 198936 and review["max_abs_errors"]["header"] == 0
+    assert review["hardware"] == "NOT_RUN" and not review["firmware_modified"]
+    assert review["samples"] == 6
+    before = len(runner.paths)
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    assert len(runner.paths) == before and ctx.budget.used()["distill"] == 1
+
+
+def test_partial_diagnostic_is_preserved_then_retried_with_new_identity(tmp_path):
+    charged = []
+    protocol = dict(cases=[1])
+    path, result = plan_attempt(
+        tmp_path, "episode", protocol, account=lambda key, n: charged.append((key, n))
+    )
+    assert result is None
+    output = Path(read_json(path)["output"])
+    output.mkdir()
+    write_json(output / "progress.json", dict(physics_steps=3, completed=False))
+    second, _ = plan_attempt(
+        tmp_path, "episode", protocol, account=lambda key, n: charged.append((key, n))
+    )
+    assert second != path and output.exists() and charged[-1][1] == 3
+    write_json(
+        second.with_suffix(".process.json"), dict(pid=1, start_ticks="not-current", finished=False)
+    )
+    partial = Path(read_json(second)["output"])
+    partial.mkdir()
+    write_json(partial / "progress.json", dict(physics_steps=4, completed=False))
+    with pytest.raises(ValueError, match="exact final physical counter"):
+        plan_attempt(tmp_path, "episode", protocol, account=lambda key, n: None)

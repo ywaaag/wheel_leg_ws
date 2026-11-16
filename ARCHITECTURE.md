@@ -259,3 +259,12 @@ v1诊断与USD生成模型保留供既有冻结消费者和明确标注的诊断
 DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_box_v1`、完整输入的有限lower/upper）。`artifacts.dataset.read_source`在采样前合并原transition_valid和范围准入；`supervision_flow`把准入mask传给既有`routing.label`。不合格行保留样本/回合身份，owner=-1、标签NaN，不查询Teacher、不做物理逆变换、不训练。观测box是已声明的保守适用域，不能当作Teacher在所有box内状态成功的证明；来源轨迹与固定余量由配方/证据绑定。该机制不增加Student输入、部署路由或控制器。
 
 监督新增可选`loss=motion_physical_huber`，仍由同一BC循环优化/开发比较；mean差乘Student自身腿/轮包络后按显式rad/rad/s标尺归一化，不重复解码。默认MSE配方不变。公共dataset引用可声明有时间列与eligible列的互不重叠窗口配额，按每个物理episode取原样本、保留角色/原sample_id；静态condition_values仅为有来源的场景标签，不能覆盖实测condition列。采样和损失进入原监督身份，不新建训练或数据生命周期。
+## 自动迭代蒸馏
+
+`supervision.iteration=motion_iterative_distillation_v1` 由 `wheel-leg distill` 接入现有owner/worker与 `distillation_job`。`experiments/iterative_supervision.py` 仅组织跨块采集、原 `supervision_flow`、配对开发选优、停滞停止及冻结最终；不实现另一套BC或生命周期。每块fresh Adam与同块完整恢复明确分开，累计global rounds写原Budget，null蒸馏额度只用于显式迭代作业。
+
+有界MuJoCo并行池只在 `experiments/owner.py` 创建，由同一worker持有；通过future完成事件推进，无run状态watcher。`diagnostic_batch.py` 保存诊断attempt、部分结果及绝对物理计数回执，Budget原锁内幂等结算，停止恢复不重跑完整回合。硬杀计数不确定时拒绝静默重算。
+
+配对判定在纯计算 `tasks/motion/replication_selection.py`，同时核对初态/实际执行读回、核心任务不丢、固定核心优先rank及严格>60%评分窗/整回合承重；最终集只在候选冻结后消费。最终结果写公共evaluation索引、report及唯一ModelIndex，不新增registry。
+
+导出沿 `artifacts.deployment.export_package`；`artifacts/c_weights.py` 仅序列化明确256网络并生成C模板副本，`simulation/deployment_golden.py` 复用共享C和任务decoder做真实状态PT/ONNX/C/PD/配置头数值核对。正式模块不依赖日期脚本或电控工具脚本，源模板及电控代码不改。新工具脚本为0。用户入口和能力边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。

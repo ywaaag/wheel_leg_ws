@@ -49,6 +49,7 @@ class Budget:
         sample_limit: int | None = None,
         evaluation_wall_s: float | None = None,
         distill_rounds: int | None = None,
+        distillation: bool = False,
     ) -> Budget:
         """创建新预算文件；已存在则失败，避免重复使用旧额度。"""
         target = Path(path)
@@ -62,12 +63,16 @@ class Budget:
                 "limits": {
                     "smoke": int(smoke_updates),
                     "formal": int(formal_updates),
-                    **({"distill": int(distill_rounds)} if distill_rounds is not None else {}),
+                    **(
+                        {"distill": None if distill_rounds is None else int(distill_rounds)}
+                        if distillation or distill_rounds is not None
+                        else {}
+                    ),
                 },
                 "used": {
                     "smoke": 0,
                     "formal": 0,
-                    **({"distill": 0} if distill_rounds is not None else {}),
+                    **({"distill": 0} if distillation or distill_rounds is not None else {}),
                 },
                 "sample_limit": sample_limit,
                 "evaluation_wall_s": evaluation_wall_s,
@@ -99,6 +104,7 @@ class Budget:
             if (
                 stage != "evaluate"
                 and not finalize_only
+                and book["limits"][stage] is not None
                 and book["used"][stage] >= book["limits"][stage]
             ):
                 raise BudgetError("阶段预算已耗尽")
@@ -126,7 +132,8 @@ class Budget:
                 raise BudgetError("attempt身份或状态不符")
             if row["stage"] != "distill":
                 raise BudgetError("只有distill阶段使用轮次计费")
-            if book["used"]["distill"] + rounds > book["limits"]["distill"]:
+            limit = book["limits"]["distill"]
+            if limit is not None and book["used"]["distill"] + rounds > limit:
                 raise BudgetError("蒸馏轮次预算已耗尽")
             row["rounds"] = row.get("rounds", 0) + rounds
             book["used"]["distill"] += rounds
@@ -178,6 +185,37 @@ class Budget:
 
         return self._change(change)
 
+    def account_resources(self, attempt_id, output_dir, receipt, **amounts):
+        """Reconcile durable absolute counters once, even across a stopped attempt."""
+        if (
+            not receipt
+            or set(amounts) - {"physical_steps"}
+            or any(type(v) is not int or v < 0 for v in amounts.values())
+        ):
+            raise BudgetError("Invalid absolute resource receipt")
+
+        def change(book):
+            row = book["attempts"].get(attempt_id)
+            if (
+                row is None
+                or row["status"] != "RUNNING"
+                or row["output_dir"] != str(Path(output_dir).resolve())
+            ):
+                raise BudgetError("attempt identity differs")
+            receipts = book.setdefault("resource_receipts", {})
+            previous = receipts.get(receipt, {})
+            for key, value in amounts.items():
+                delta = value - previous.get(key, 0)
+                if delta < 0:
+                    raise BudgetError("Absolute resource counter moved backwards")
+                row[key] = row.get(key, 0) + delta
+                book.setdefault("resources_used", {})[key] = (
+                    book.get("resources_used", {}).get(key, 0) + delta
+                )
+            receipts[receipt] = {**previous, **amounts}
+
+        return self._change(change)
+
     def finalize(
         self,
         attempt_id: str,
@@ -213,7 +251,7 @@ class Budget:
     def used(self) -> dict[str, int]:
         return dict(read_json(self.path)["used"])
 
-    def limits(self) -> dict[str, int]:
+    def limits(self) -> dict[str, int | None]:
         return dict(read_json(self.path)["limits"])
 
     def rows(self) -> dict[str, dict[str, Any]]:
