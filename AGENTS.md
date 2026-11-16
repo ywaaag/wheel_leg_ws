@@ -16,6 +16,7 @@
 | 模块职责、扩展位置与集成门槛 | `ARCHITECTURE.md` |
 | Motion目标、场景约束、课程解锁与能力证据 | `docs/MOTION_CAPABILITY_MATRIX.md` |
 | Motion的Isaac／MuJoCo／实机执行、V4与弹簧补偿口径 | `docs/MOTION_EXECUTION_ALIGNMENT.md` |
+| Motion自动迭代蒸馏、最佳学生选优、停止恢复与部署候选 | `docs/MOTION_DISTILLATION_WORKFLOW.md` |
 | 已结项重构范围与冻结证据 | `docs/MIGRATION_20261105.md` |
 
 原始历史报告与数据根证据按需读取；未提交或缺失材料不能成为干净检出的必需入口。迁移已结项，模型能力、提速和新后端按普通领域任务推进。
@@ -86,7 +87,7 @@
 
 - `README`：用途、环境与统一CLI；`AGENTS`：稳定规则与契约；`STATUS`：当前任务卡；`ARCHITECTURE`：模块与依赖；命令参数由 `--help` 维护。
 - 普通内部bug不必改全部文档；公开用法、配置、职责或支持范围变化时原地更新对应说明和必要help/示例。判断文档影响，不以随便改一行文档代替审阅。
-- 完成时说明正式入口/调用链、复用与新增、测试和实际验证边界、文档变更（无需时说明原因）、替代路径及保留理由；合入main前按PR模板检查。当前无remote，不宣称required checks已强制生效。
+- 完成时说明正式入口/调用链、复用与新增、测试和实际验证边界、文档变更（无需时说明原因）、替代路径及保留理由；合入main前按PR模板检查。remote以当前Git配置为准；未核验托管设置时，不宣称required checks已强制生效。
 - 逐次实验进度写进对应run/artifacts，不追加回AGENTS；新功能和普通修复不再续写已结项迁移报告，不要求每bug新增REPORT或每模块新增AGENTS。
 - 迁移前未跟踪历史原文归档到数据根`history/docs_pre_refactor/`，按manifest中的原路径/SHA查阅；Git已收录的历史说明保持原身份。不因归档或清理导航宣称旧证据重新可复核，也不忽略整个docs。
 

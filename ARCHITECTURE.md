@@ -21,6 +21,21 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
   → integrations/hapi.py                   可选通知
 ```
 
+自动迭代蒸馏从同一worker分派，具体调用链为：
+
+```text
+wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
+  → experiments/owner.py → experiments/worker.py → experiments/distillation_job.py
+  → experiments/iterative_supervision.py
+      → owner.DiagnosticPool → simulation/motion_replication_probe.py → 公共MotionPlayer
+      → experiments/supervision_flow.py → learning/distillation/{routing,loop}.py
+      → tasks/motion/replication_selection.py
+      → 冻结候选 → 独立最终验收 → artifacts/deployment.py、c_weights.py
+      → simulation/deployment_golden.py → 公共评估索引、报告和ModelIndex
+```
+
+`supervision.iteration`选择自动跨块编排；普通监督仍使用原有有序phase流程。两者共用BC数学循环、预算、停止恢复和产物协议。用法与能力边界见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
+
 ## 模块职责
 
 | 模块 | 职责 | 不做什么 |
@@ -28,11 +43,16 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 | `cli.py` | 参数、帮助、展示、退出码 | 不实现训练、不写状态文件 |
 | `experiments/config.py` | preset 加显式覆盖、严格校验、路径解析 | 不读运行状态 |
 | `experiments/plan.py` | 只读估算与计划 | 不创建文件 |
-| `experiments/owner.py` | run 生命周期、进程身份、停止请求 | 不训练 |
+| `experiments/owner.py` | run 生命周期、进程身份、停止请求、唯一worker及有界诊断池创建 | 不训练 |
 | `experiments/worker.py` | 阶段执行、计费、终态、报告 | 不解析CLI |
+| `experiments/distillation_job.py` | 在公共worker中分派普通监督或自动迭代，并接预算与保存回调 | 不另建生命周期 |
+| `experiments/supervision_flow.py` | 有序collect/label/fit/compare/export及同块完整恢复 | 不复制BC数学循环 |
+| `experiments/iterative_supervision.py` | 最佳学生补教、开发选优、停滞停止、冻结最终与自动导出 | 不用最终集选模、不实现PPO |
+| `experiments/diagnostic_batch.py` | 有界诊断attempt、部分证据与可恢复回执 | 不创建进程、不退款或重造物理状态 |
 | `experiments/budget.py` | 单文件预算账本，attempt 级记账 | 不存配置副本 |
 | `experiments/state.py` | `state.json` 单写入者协议 | 不从曲线反推消耗 |
 | `tasks/motion` | 31D 输入编码、6D 解码、支撑中心、语义记录 | 不做项目健康检查 |
+| `tasks/motion/replication_selection.py` | 配对条件校验、核心能力保护与固定优先级选优的纯计算 | 不读写文件、不创建任务 |
 | `tasks/recovery` | 起身门槛、保持时间、进入条件 | 不复用 Motion 动作版本 |
 | `learning/ppo` | 显式隐层构造、受控PPO装配、warmup 语义 | 不读状态文件 |
 | `learning/distillation` | Teacher路由、单位转换、确定性BC数学循环 | 不创建worker、不消费holdout补教 |
@@ -95,7 +115,7 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 | 新技能、奖励、课程、终止 | `tasks`；任务声明在`tasks/registry.py`，任务内课程/统计 | 接任务定义、观测/奖励/结束摘要及实际adapter |
 | 网络、损失、算法 | `learning`；`learning/policies/factory.py`与PPO装配 | PPO/BC数学循环不同，复用owner/worker/driver/预算与恢复 |
 | 后端、场景/地形、时序/执行 | `simulation`；`dispatch.py`能力选择、backend factory、`scenes.py` | 当前任务环境实际消费并读回，不只注册名称 |
-| 多Teacher、聚合、补教 | `experiments/supervision_flow.py`、`learning/distillation/routing.py`、`artifacts/dataset.py` | 原collect/label/fit流程、数据/episode/split身份，不另建监督worker |
+| 多Teacher、聚合、补教 | `experiments/supervision_flow.py`、`iterative_supervision.py`、`learning/distillation/routing.py`、`artifacts/dataset.py` | 原collect/label/fit流程、数据/episode/split身份；配置选择自动跨块编排，不另建监督worker |
 | 播放、sim2sim、部署 | `learning/inference.py`公共推理factory，`simulation/playback.py`与`simulation/sim2sim.py` | 任务合同/执行适配，复用唯一GUI/headless循环与部署golden |
 | 模型/数据、恢复与保留 | `artifacts`；`ModelIndex`、`RuntimePaths`、LoadedSource/checkpoint/handoff | 唯一引用权威与加载边界；预算不随路径搬迁重置 |
 
@@ -113,7 +133,7 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 
 ## 集成门槛
 
-按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；当前没有remote或required checks，CI文件存在不代表合并已被平台阻止。未来配置远端后再设置required checks，本次不新增远端或push。
+按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；remote以当前Git配置为准，required checks须核验托管设置。CI文件及本地检查通过不代表平台已强制阻止不合规合并；推送须在用户授权范围内执行。
 
 迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。新工作从当前main建独立分支/worktree，活动领域worktree及训练冻结版本不被rebase或热改。
 
@@ -259,6 +279,7 @@ v1诊断与USD生成模型保留供既有冻结消费者和明确标注的诊断
 DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_box_v1`、完整输入的有限lower/upper）。`artifacts.dataset.read_source`在采样前合并原transition_valid和范围准入；`supervision_flow`把准入mask传给既有`routing.label`。不合格行保留样本/回合身份，owner=-1、标签NaN，不查询Teacher、不做物理逆变换、不训练。观测box是已声明的保守适用域，不能当作Teacher在所有box内状态成功的证明；来源轨迹与固定余量由配方/证据绑定。该机制不增加Student输入、部署路由或控制器。
 
 监督新增可选`loss=motion_physical_huber`，仍由同一BC循环优化/开发比较；mean差乘Student自身腿/轮包络后按显式rad/rad/s标尺归一化，不重复解码。默认MSE配方不变。公共dataset引用可声明有时间列与eligible列的互不重叠窗口配额，按每个物理episode取原样本、保留角色/原sample_id；静态condition_values仅为有来源的场景标签，不能覆盖实测condition列。采样和损失进入原监督身份，不新建训练或数据生命周期。
+
 ## 自动迭代蒸馏
 
 `supervision.iteration=motion_iterative_distillation_v1` 由 `wheel-leg distill` 接入现有owner/worker与 `distillation_job`。`experiments/iterative_supervision.py` 仅组织跨块采集、原 `supervision_flow`、配对开发选优、停滞停止及冻结最终；不实现另一套BC或生命周期。每块fresh Adam与同块完整恢复明确分开，累计global rounds写原Budget，null蒸馏额度只用于显式迭代作业。
@@ -267,4 +288,4 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 
 配对判定在纯计算 `tasks/motion/replication_selection.py`，同时核对初态/实际执行读回、核心任务不丢、固定核心优先rank及严格>60%评分窗/整回合承重；最终集只在候选冻结后消费。最终结果写公共evaluation索引、report及唯一ModelIndex，不新增registry。
 
-导出沿 `artifacts.deployment.export_package`；`artifacts/c_weights.py` 仅序列化明确256网络并生成C模板副本，`simulation/deployment_golden.py` 复用共享C和任务decoder做真实状态PT/ONNX/C/PD/配置头数值核对。正式模块不依赖日期脚本或电控工具脚本，源模板及电控代码不改。新工具脚本为0。用户入口和能力边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。
+导出沿 `artifacts.deployment.export_package`；`artifacts/c_weights.py` 仅序列化明确256网络并生成C模板副本，`simulation/deployment_golden.py` 复用共享C和任务decoder做真实状态PT/ONNX/C/PD/配置头数值核对。正式模块不依赖日期脚本或电控工具脚本，源模板及电控代码不改。新工具脚本为0。用户入口和能力边界见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。

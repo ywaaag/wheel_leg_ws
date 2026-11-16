@@ -9,7 +9,7 @@
 本机完整配方为 `configs/jobs/motion050_iterative_auto.json`。它从已经验收的Actor `c21d66a2…546c87d` 初始化，保留原合法训练数据和Teacher锚，使用新的开发/最终seed。启动新版本不会回灌原最终验收集。该配方是新任务模板，本次自动化实现不等于已重新执行56场景全量长任务。
 
 ```bash
-cd /home/kellen/wheel_leg_motion_workflow_ws
+cd /home/kellen/wheel_leg_refactor_ws
 export PYTHONPATH=src
 PY=/home/kellen/anaconda3/envs/issaclab/bin/python
 "$PY" -B -m native_stand distill \

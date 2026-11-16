@@ -290,7 +290,8 @@ PYTHONPATH=src python -m native_stand dashboard --root /path/to/local/runs \
 
 诊断协议可显式指定`actor_packet_age_ms`为0、20或30；只同时改变Actor物理包与腿包年龄，目标5ms、轮7/11ms和V4保持。缺省使用冻结名义值；结果与每回合initial_state记录实际时序。应力条件分别评分，不能当作全DR或实机人为延迟授权。
 
-历史MuJoCo接触对照可显式选择`motion_vm1_contact_20261109_v1`：implicitfast/Newton、100/50迭代、接触solref .008/1、2mm margin、闭链solref .008/1，恢复vM1来源MJCF及播放摩擦覆盖。只对当前绑定机械模型恢复这些接触/引擎参数，不能称整份旧MJCF等价。Teacher与Student必须使用同一配置。门槛`support_fraction_comparison=gt`表示严格大于指定比例；本轮用户修订为双轮法向力各>2N的1kHz比例>0.60，旧0.90协议保持原身份。
+历史探索对照`motion_vm1_contact_20261109_v1`仅保留给已冻结的v1消费者：implicitfast/Newton、100/50迭代、接触solref .008/1、2mm margin、闭链solref .008/1。它只复制原XML局部参数，未复现完整vM1运行时配置；新蒸馏配方必须使用上面的v2固定参考，不能继续选它。门槛`support_fraction_comparison=gt`表示严格大于指定比例，当前双轮法向力各>2N的1kHz比例须>0.60；旧0.90协议保持原身份。
+
 ## Motion050 自动迭代蒸馏
 
-`wheel-leg distill --config configs/jobs/motion050_iterative_auto.json --dry-run --json` 可审阅完整计划。正式提交一次后，原owner/worker自动采集最佳学生状态、补教、比较offline best/latest、保留最佳、停滞审查、冻结最终验收和部署候选导出，无需外部轮询。支持范围、资源约束及停止恢复见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
+本仓库main已接入自动工作流，正式入口为 `wheel-leg distill --config configs/jobs/motion050_iterative_auto.json --dry-run --json`。正式提交一次后，原owner/worker自动采集最佳学生状态、补教、比较offline best/latest、保留最佳、停滞审查、冻结最终验收和部署候选导出，无需外部轮询。支持范围、资源约束及停止恢复见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)，模块职责与调用链见[架构](ARCHITECTURE.md#自动迭代蒸馏)。

@@ -1,4 +1,4 @@
-## Motion050自动蒸馏工作流（2026-11-16，本轮结项）
+## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
 独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。
 
@@ -8,7 +8,11 @@
 
 真实8状态PT/ONNX最大误差1.79e-7，C权重回读1.19e-7、C解码7.45e-8、PD3.82e-6Nm，编码/配置头误差0；既有256转换工具dry-run确认49734参数/198936B、C数组完全一致。Torch与nvidia-smi UUID前缀差异已修复并用同一4080验证，未切GPU。原c21d66a2 Actor及原审阅包SHA不变；未重新执行56场景全量长任务，无本任务活动worker。
 
-证据位于数据根 `motion_workflow_automation_20261116/REPORT.md`、`cuda_resumed_verification.json`及三条CLI启动回执；用户入口、状态/日志/停止恢复及支持边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。主仓原dirty保持，正式源码无日期脚本依赖，当前未合入main或推送。
+证据位于数据根 `motion_workflow_automation_20261116/REPORT.md`、`cuda_resumed_verification.json`及三条CLI启动回执；用户入口、状态/日志/停止恢复及支持边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。
+
+按用户要求，经 `integration/motion-distillation-workflow` 从main集成 `motion/automated-distillation`（122e329）。正式调用链、模块职责与扩展位置已纳入ARCHITECTURE，README及AGENTS接入工作流导航，启动示例使用主仓路径。普通监督、有界手动诊断及冻结历史配置保留供原消费者，自动迭代由显式配置选择，不新增launcher、watcher或模型索引。本次只合并代码与文档，不重训或改写原Actor、run、预算及验收材料；原主仓dirty保持，不推送。
+
+本次集成复核：portable CPU 2076 passed/31 skipped/13 warnings（139.67s），文档导航专项1 passed；架构229/0、Ruff0.8.4 check及228文件format通过。正式配方dry-run明确`writes=false`、`starts_engine=false`、PPO更新0；相对122e329只改5份当前文档，源码、测试与配方一致。核验清单及日志位于数据根 `motion_workflow_automation_20261116/integration_main_v1/`。
 
 ## Motion050最佳学生反复蒸馏（2026-11-16，本轮结项）
 
