@@ -1,4 +1,4 @@
-## Jump GPU终态提速接续（2026-11-16，提交长训）
+## Jump GPU终态提速接续（2026-11-16，长训RUNNING）
 
 用户授权把终态／传输留在GPU并允许重启，随后要求尽快进入长训、不继续测速。旧run `2026_11_16__jump_first_takeoff_local4096_10000` 已正常STOPPED_BOUNDED／failure=null于u19，完整SHA `441d77b773e0beb8094987896672747273f6fe5ccc760fd8bf2644a36f24ba1f`；本轮19次已耗保留、9981余额只转移一次。历史3790、累计3809／上限13790分别记录，不刷新额度。
 
@@ -6,7 +6,9 @@
 
 CPU联合67项通过，引用登记／终态追加15项通过，portable2196 passed／31历史skip／10warning（152.24s），固定Ruff0.8.4与架构235／0通过。两环境1280tick正常结束、fresh-reset通过；物理、奖励和V4逐策略步与旧版一致，8次同世界GPU／Row终态Critic对照精确一致。跨进程C逆模型小量浮点差也出现在旧版自重复，不宣称全字段bitwise。4096×64同动作／同8306个结束回合，旧采样72.845秒、新28.100秒，约2.59倍；原1mm／2mm门未触发，不外推固定模型能力。
 
-正式配置 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，从完整u19初始化Actor／Critic／双Adam／std／RNG／课程，物理fresh-reset；4096×64、save100、墙钟null，余9981次。新run计划为数据根 `2026_11_16__jump_first_takeoff_device4096_remaining9981`，以统一CLI真实提交与更新收据为准；其全部更新均从9981扣除。证据根为 `jump_device_terminal_20261116/`。不再追加独立测速，后续直接以真实PPO指标验更新和吞吐。
+正式配置 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，从完整u19初始化Actor／Critic／双Adam／std／RNG／课程，物理fresh-reset；4096×64、save100、墙钟null，分配剩余9981次。新run为数据根 `2026_11_16__jump_first_takeoff_device4096_remaining9981`，唯一worker1543410，已经真实RUNNING／failure=null。首两次正式更新29.957／31.220秒，首次含完整保存边界59.164秒；未重复预热，Actor Adam2304→2560、Critic4864→5120，固定std及4096课程保留。新u1完整SHA `cadb522523acfa8d041da6080c69bff0e74e3df9e3bdc9318008749c307d596b`。首两次结束回合仍全部故障，尚无稳定完整Jump能力，不用提速或优化器更新冒充能力提升。
+
+全部新run更新均从9981扣除，当前消耗取state/budget；首更核验快照新run已用2、原新10000已用21、剩9979、历史累计3811／13790。证据根为 `jump_device_terminal_20261116/`，正式收据 `first_update_verified.json`。CLI看板复用artifact_root=`/home/kellen/wheel_leg_training_data`、该run、identity_record=`startup_handshake.json`。不再追加独立测速或停止训练，后续直接查看真实PPO指标。代码冻结于b1bbc88，之后仅更新运行文档；未操作其他owner。
 
 ## Jump 本机4096环境新10000次授权（2026-11-16，长训已接续）
 

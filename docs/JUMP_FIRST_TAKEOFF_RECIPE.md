@@ -115,3 +115,5 @@ CPU验证覆盖奖励排序与实际折扣、无效离地来源、同帧失败�
 旧本机run在u19正常保存退出，failure=null；新授权已耗19、余额9981转移给 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，不刷新10000。新配置以u19完整学习状态初始化，Actor、Critic、双Adam、固定std、训练RNG及课程恢复，物理仍fresh-reset；网络、PPO、奖励、控制、物理和并行规模与前版一致。旧run及原失败证据保持，新版证据在数据根 `jump_device_terminal_20261116/`。
 
 4096环境×64步的同动作有界对照，两版均8306个结束回合，采样墙钟72.845→28.100秒，约2.59倍；该数字不含PPO优化及保存，也不是固定模型能力成绩。验证后按用户要求停止追加测速，直接进入剩余额度的正式长训。
+
+新run `2026_11_16__jump_first_takeoff_device4096_remaining9981` 已在本机GPU长训RUNNING／failure=null，无attempt更新上限。首两次真实PPO更新为29.957／31.220秒，首次含完整保存等边界59.164秒；完整u1核验Actor／Critic双Adam连续、std及4096课程保留、warmup仍10。工程接续通过，首两次回合仍全部故障、完整Jump能力尚未建立。后续按每100更新保存，并保留原物理门与空间边界；不反复启动测速。

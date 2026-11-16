@@ -90,7 +90,7 @@ Jump设计阶段保留零额度的 `configs/jobs/jump_first_takeoff_isaac_prepar
 
 用户后续已新授本机10000次／不限时并要求大并行；本机配置 `configs/jobs/jump_first_takeoff_local4096_10000.json` 采用4096×64＝262144样本/更新。真实GPU物理门、partial reset、前12次PPO／完整保存及同run恢复后u13真实更新均通过，原1mm／2mm门禁保留；沿 `wheel-leg resume --run RUN` 接续且没有重复预热。u13快照已用13／剩9987；不重复train、不改原远端冻结run。当前run为数据根 `2026_11_16__jump_first_takeoff_local4096_10000/`，物理、保存恢复和启动收据在 `jump_first_takeoff_local4096_20261116/`。首12次的509次训练窗口主动离地不代表落稳或完整Jump能力通过；恢复后u13没有离地，技能仍待学习。
 
-后续GPU终态性能版本接 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，前版已正常u19保存退出，19次消耗保留、9981余额转移一次；从完整u19学习状态初始化，物理fresh-reset，不重做Actor-only初始化或预热。热路径终态Critic／Actor留设备、元数据合并回读；GPU、物理／学习语义和save100不变。4096同负载采样72.845→28.100秒为有界对照，长训本身的真实更新耗时见数据根 `jump_device_terminal_20261116/` 及STATUS；不重复提交旧配方。
+当前GPU终态性能版本为 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，前版已正常u19保存退出，19次消耗保留、9981余额转移一次；从完整u19学习状态初始化，物理fresh-reset，不重做Actor-only初始化或预热。热路径终态Critic／Actor留设备、元数据合并回读；GPU、物理／学习语义和save100不变。新run `2026_11_16__jump_first_takeoff_device4096_remaining9981` 已长训RUNNING；首两次真实更新29.957／31.220秒，首个完整保存及双Adam连续性通过。4096同负载采样72.845→28.100秒为有界对照，当前消耗与运行收据见数据根 `jump_device_terminal_20261116/` 及STATUS；不重复提交旧配方。
 
 最新完整恢复点、各目标候选、selected/pin及真实来源依赖取并集保护。项目级ModelIndex为唯一权威，多消费者分别登记；本轮不清理真实文件。BC latest与selected用途不同。数据域变化时重新计算incumbent开发损失基线，旧best作为历史保留。
 
