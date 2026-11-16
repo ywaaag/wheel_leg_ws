@@ -380,6 +380,29 @@ def test_CLI_iteration_dry_run_neither_submits_nor_loads_a_model(tmp_path, monke
     assert result["iteration"]["scenarios"] == 2
 
 
+def test_CUDA_identity_accepts_torch_UUID_without_prefix_but_refuses_a_different_GPU(
+    tmp_path, monkeypatch
+):
+    from native_stand.experiments.iterative_supervision import preflight
+    from native_stand.simulation import motion_vm1_plant
+
+    job = fixture_job(tmp_path)
+    identifier = "e704e7d4-2965-4712-9759-ba6b9910bd72"
+    job = dataclasses.replace(
+        job,
+        runtime=dataclasses.replace(job.runtime, device="cuda:0"),
+        assets=dict(physical_gpu_uuid="GPU-" + identifier),
+    )
+    monkeypatch.setattr(motion_vm1_plant, "load_contract", lambda ref: {})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: NS(uuid=identifier))
+    preflight(job)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda index: NS(uuid="another-physical-device")
+    )
+    with pytest.raises(ValueError, match="CUDA mapping differs"):
+        preflight(job)
+
+
 def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path):
     job = fixture_job(tmp_path)
     ctx, completed, saved = context(job, tmp_path)

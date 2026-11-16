@@ -214,7 +214,7 @@ def preflight(job):
                 "Iterative CUDA BC requires logical cuda:0 and an explicit physical_gpu_uuid"
             )
         actual = str(torch.cuda.get_device_properties(0).uuid)
-        if actual != expected:
+        if actual.removeprefix("GPU-").lower() != expected.removeprefix("GPU-").lower():
             raise ValueError("CUDA mapping differs from the explicitly bound GPU UUID")
     cases, _ = _manifest(recipe)
     load_contract(cfg["plant"]["motion_vm1_contract"])
@@ -274,7 +274,8 @@ def resume_preflight(job, directory, used, logical_run_id):
         # Resume reuses the same explicit device; no resource discovery or fallback.
         import torch
 
-        if str(torch.cuda.get_device_properties(0).uuid) != job.assets["physical_gpu_uuid"]:
+        actual = str(torch.cuda.get_device_properties(0).uuid).removeprefix("GPU-").lower()
+        if actual != job.assets["physical_gpu_uuid"].removeprefix("GPU-").lower():
             raise ValueError("CUDA mapping differs on workflow resume")
     if used == 0:
         return None
