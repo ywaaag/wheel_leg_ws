@@ -521,7 +521,11 @@ def cmd_distill(args) -> int:
     job = _config(args)
     require_supported(job, "distill")
     if job.supervision is not None:
-        if args.max_rounds is not None and not 0 < args.max_rounds <= job.supervision.rounds:
+        if args.max_rounds is not None and (
+            args.max_rounds <= 0
+            or job.supervision.rounds is not None
+            and args.max_rounds > job.supervision.rounds
+        ):
             raise CommandError("--max-rounds必须在本配方监督额度内", EXIT_INVALID)
         if args.dry_run:
             _emit(
@@ -541,6 +545,11 @@ def cmd_distill(args) -> int:
             purpose="distillation",
             distill_rounds=job.supervision.rounds,
             stop_request=dict(after_round=args.max_rounds) if args.max_rounds is not None else None,
+        )
+        result["dashboard"] = dict(
+            artifact_root=str(Path(result["run"]).parent),
+            run=result["run"],
+            identity_record="startup_handshake.json",
         )
         _emit(args, result, text="监督流程已提交")
         return EXIT_OK
@@ -602,6 +611,15 @@ def cmd_diagnose(args) -> int:
             {"action": "diagnose", "state": state, "metrics_tail": payload["metrics_tail"]},
             text=f"诊断: 状态 {state.get('status')} 失败 {state.get('failure')}",
         )
+        return EXIT_OK
+    if args.config and read_json(args.config).get("version") in (
+        "motion_replication_probe_v1",
+        "motion_replication_probe_v2",
+    ):
+        from native_stand.simulation.motion_replication_probe import from_file
+
+        result = from_file(args.config, dry_run=args.dry_run)
+        _emit(args, result, text="Motion有界复刻诊断；逐条件结果与真实1ms证据")
         return EXIT_OK
     if args.config and read_json(args.config).get("version") == "motion_support_probe_v1":
         from native_stand.simulation.motion_support_probe import from_file
@@ -804,8 +822,13 @@ def build_parser() -> argparse.ArgumentParser:
     sim2sim.add_argument("--dry-run", action="store_true")
     sim2sim.set_defaults(func=cmd_sim2sim)
 
-    distill = sub.add_parser("distill", help="同接口策略蒸馏", parents=[json_flag])
-    distill.add_argument("--config", type=Path, required=True)
+    distill = sub.add_parser("distill", help="策略蒸馏与最佳学生自动迭代", parents=[json_flag])
+    distill.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="监督配方；supervision.iteration启用自动采集/选优/冻结验收/导出",
+    )
     distill.add_argument("--dataset", default=None, help="状态数据集npz：states、episodes")
     distill.add_argument("--teacher", default=None, help="固定Teacher的完整checkpoint")
     distill.add_argument("--rounds", type=int, default=200)

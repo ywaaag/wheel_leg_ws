@@ -1,3 +1,41 @@
+## Motion050自动蒸馏工作流（2026-11-16，本轮结项）
+
+独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。
+
+正式配方 `configs/jobs/motion050_iterative_auto.json` 从原已验收c21d66a2 Actor初始化，固定vM1 MuJoCo、050原中心、31D和腿40/轮4.8Nm，使用新的开发/最终seed。任务额度null、每块固定8轮和有限墙钟/物理/空间，连续两块无改善自动形成诊断终态；最终反馈不回流。原run、Actor、完整BC及112回合最终证据保持只读。
+
+最终portable2076 passed/31 skipped/13 warnings（142.47s），架构229/0、Ruff0.8.4通过，公开CLI help/dry-run通过。三条真实MuJoCo工程smoke均完成，共120000物理步、3轮/3次真实BC优化：identity以同一冻结Actor配对，自动冻结/两新seed/0及30ms/导出全部走通（60000步、0BC）；CPU扰动Actor采集并优化1轮，候选未改善，正确以BLOCK_LIMIT结项（30000步）；CUDA在1轮/18000步正常停止后经正式resume至2轮/30000步，Adam step=2、split和CUDA RNG保存/加载，旧诊断未重复计费。后两条故意工程扰动Actor不作为部署能力候选。
+
+真实8状态PT/ONNX最大误差1.79e-7，C权重回读1.19e-7、C解码7.45e-8、PD3.82e-6Nm，编码/配置头误差0；既有256转换工具dry-run确认49734参数/198936B、C数组完全一致。Torch与nvidia-smi UUID前缀差异已修复并用同一4080验证，未切GPU。原c21d66a2 Actor及原审阅包SHA不变；未重新执行56场景全量长任务，无本任务活动worker。
+
+证据位于数据根 `motion_workflow_automation_20261116/REPORT.md`、`cuda_resumed_verification.json`及三条CLI启动回执；用户入口、状态/日志/停止恢复及支持边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。主仓原dirty保持，正式源码无日期脚本依赖，当前未合入main或推送。
+
+## Motion050最佳学生反复蒸馏（2026-11-16，本轮结项）
+
+固定vM1 MuJoCo、050原u2200中心和31D，小模型31→256→128→64→6。用户授权CPU/GPU不限额，正式CLI复用既有owner/worker/BC/ModelIndex，新增仅六个configs/jobs配方；src与前交付逐文件一致。新阶段6块48轮/158752监督步，连旧78轮/185794步；新实际22933117物理步，连旧43889720，失败不退款。所有6训练run与260诊断块终态，无本任务活动worker。
+
+从原最佳8890532c…e8f9e7逐轮采自身真实状态/DAgger并复习原Teacher锚，按固定新开发6112701核心优先保留最佳。两块无改善后没有重复同样BC，先检查已存在完整latest8：第六块round8开发56/56任务与保真，通过同一排名选中；原离线最佳loss round7保留原身份。冻结后新seed6113901/6113902均56/56任务、56/56保真（核心33/33、新能力23/23），0/30ms年龄应力各3/3。有限同条件MuJoCo复刻accepted，不代表全DR/Isaac/实机；Teacher不合格的急停/自转等仍缺口。
+
+全部112个名义回合评分窗双轮各>2N承重最低76.2571%、整回合最低84.4100%，严格>60%；核心评分窗100%，整回合最低95.2875%。60秒站立学生漂移约-.208m/s，Teacher约-.203，绝对.15目标只报告。完整证据数据根motion_multiteacher050_iterative_20261116/REPORT.md、independent_final_comparison.json、terminal_accounting.json；旧final55份SHA复核不变，不回灌。
+
+冻结完整BC e6b452e2b936e0688063cb17249a3c31b78b8904af03b9efe4ce86ba7e0bed15（motion050_iterative_06_bc8/supervision/phase_001_fit/distillation_latest.pt，Adam/RNG保留）；正式导出Actor c21d66a2cd9af0b6d7452bc8dc4c32c3f13cc83d50173cfb14bfdab79546c87d（export_candidate_v1/actor.pt），权重完全相同。完整源未裁剪。C权重/050原中心配置头/共享C/96+128真实状态单条golden完成，PT/ONNX最大误差3.28e-7、C解码1.49e-7、PD7.63e-6，头编译解码误差0。
+
+portable2067 passed/31 skipped/10 warnings，消费者32通过；架构224/0、Ruff0.8.4规定范围与dry-run通过。PPO0、Isaac0、远端0、电控改写0、刷板0、外部通知0；实机最新信息/015补偿一次的适配边界保持，ARM时延/内存与实机NOT_RUN。当前分支motion/multiteacher050-iterative，无remote/推送；主main原dirty与其他owner任务保持。
+
+## Motion050多Teacher蒸馏（2026-11-16，本轮结项）
+
+本轮执行完成，候选NOT_ACCEPTED，不替换原vM1或现用部署模型。最终源码执行版本e21fe60，分支motion/multiteacher050-final；数据根motion_multiteacher050_20261116的REPORT.md/CONTINUE.md、independent_final_comparison.json、terminal_accounting.json是完整交付入口。没有活动本任务worker；PPO0、Isaac0、远端0、电控改写0、刷板0、外部通知0。
+
+冻结Actor SHA8890532c241d63e5caa17696e6329b8de285fbfbe20ec96b23ddd3a540e8f9e7，31→256→128→64→6、050原u2200中心。两个新seed各56条件，任务均50/56、保真均43/56；vM1核心任务均33/33，保真30/33、31/33；新能力保真13/23、12/23。核心评分窗承重均100%，整回合最低95.2%，严格超过60%。主要差距是-.5m/s跟踪、后向速度推扰恢复时间，以及±3.6m/s、.20m与部分转弯/高度质量。0/30ms Actor物理观测年龄各3个应力均通过，不称全DR。
+
+正式BC三块6/12/12轮、27042优化步；静态整回合Teacher隐藏未来冲突已在第三块修复，仅按当前31D互斥选择Teacher；未知适用域68309行拒绝标签，未继承成功。52个最终块全部终态，实际4549565步；连同旧探索共176块、20956603步，失败消耗全部保留。最终证据不回灌本候选、不调门或换选中点，后续新版本须另设新开发/留出。
+
+固定vM1 MuJoCo参考motion_vm1_mujoco_v1已写入AGENTS/ARCHITECTURE/README，合同SHA9ae012adbeb675aa3c44930f830aa12ef05279486a00be013cfe95f1c173c6c0。原MJCF/网格加历史closure_contact_tight_v1，不是裸XML柔顺；当前轮4.8Nm与历史2.44695Nm差异另列。CPU独立MuJoCo回合并行、CUDA批量Teacher/BC，仍走统一CLI/owner/worker/ModelIndex。
+
+官方export_candidate_v1保留PT/ONNX/全部依赖/共享C源码；数据根另有256 C权重副本、050中心配置头、96+128条真实状态单条golden，最大PT/ONNX误差2.24e-7、C解码1.49e-7、PD6.68e-6，头文件编译解码误差0。板端050适配、ARM时延/内存与补偿后实机验收NOT_RUN；原015不能只换权重运行。完整BC恢复点与部署Actor分开，原Teacher/旧失败/账本只读。
+
+最终portable2067 passed/31 skipped/10 warnings，导出消费者49 passed、路由81 passed、真实CUDA保存恢复数值核验通过；架构224/0、Ruff0.8.4规定范围与dry-run通过。仓库无remote，未推送。主仓原dirty STATUS与未跟踪文档未修改。
+
 ## 实机反馈文档登记（2026-11-15）
 
 按用户提供记录整理Motion vM0（1106/e8658ce）、vM1（1110/4ba73bc）、vM2（1112/786a2c5）及Recovery vR0（1115/烧录哈希未提供），统一入口docs/HARDWARE_FEEDBACK.md，README与ARCHITECTURE已接导航及职责边界。三份Motion提交身份已核对；视频仅飞书占位、CSV未提供。vM1的11月15日震荡／LQR不震荡复测、vR0断电与新满电电池对照、交接未知及两项用户候选办法均保留，欠压未确诊。不更改模型／电控、训练或原始证据。
