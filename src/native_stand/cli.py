@@ -646,7 +646,7 @@ def cmd_play(args):
     from native_stand.simulation.playback import plan, run
 
     prepared = plan(
-        _run_dir(args.run),
+        _run_dir(args.run) if args.run else None,
         args.checkpoint,
         path_mapping=args.path_mapping,
         checkpoint_sha256=args.checkpoint_sha256,
@@ -919,7 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     play = sub.add_parser(
         "play", help="统一MuJoCo播放（GUI/headless同一控制循环）", parents=[json_flag]
     )
-    play.add_argument("--run", required=True)
+    play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
     play.add_argument("--checkpoint", required=True)
     play.add_argument("--headless", action="store_true")
     play.add_argument("--steps", type=int, default=None)
