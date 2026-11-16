@@ -1,10 +1,18 @@
-## Jump 本机4096环境新10000次授权（2026-11-16，启动验收）
+## Jump 本机4096环境新10000次授权（2026-11-16，长训已接续）
 
 用户明确要求本机开启长训、GPU资源自由使用，随后新授10000次不限时PPO并要求大并行。新配方 `configs/jobs/jump_first_takeoff_local4096_10000.json` 选择4096×64＝262144样本/更新，主Actor LR6e-5、Critic9e-5、10次Critic-only预热、固定std腿0.06rad／轮1rad/s，save100；物理仍原Cylinder＋native Plane与原1mm／2mm门。旧已耗3790保留、旧余额6210退役，新额度独立10000，累计消耗上限13790；所有本轮有界PPO计入10000，不退款、不双分配。
 
-本机GPU0 RTX4080 UUID `GPU-e704e7d4-2965-4712-9759-ba6b9910bd72`，SDK目录VERSION3.0.0／IsaacSim6.0.1，当前环境包isaaclab6.1.14；均按实际读回，不外推远端6.2。21项针对性CPU通过；两环境GPU3200tick、partial reset、20次Critic逐位对照及16次GPU/CPU逆模型读回通过，5593D/228字段一致。正在验证4096随机探索、正常结束/reset，之后只经统一CLI拉起有界PPO、验保存恢复，再接续同run长训。授权、物理及运行收据位于数据根 `jump_first_takeoff_local4096_20261116/`。该条不是已启动成功收据，真实运行状态取run/state/budget；未启动远端或操作其他任务。
+本机GPU0 RTX4080 UUID `GPU-e704e7d4-2965-4712-9759-ba6b9910bd72`，SDK目录VERSION3.0.0／IsaacSim6.0.1，当前环境包isaaclab6.1.14；均按实际读回，不外推远端6.2。21项针对性CPU通过；两环境GPU3200tick、partial reset、20次Critic逐位对照及16次GPU/CPU逆模型读回通过，5593D/228字段一致。4096随机探索3200tick、4297个正常结束回合、partial reset未reset行全部测量及C字节隔离、fresh-reset恢复通过，零PPO；原物理门禁未触发。这些是接线验收，诊断课程数据未送入训练。
+
+正式run为数据根 `2026_11_16__jump_first_takeoff_local4096_10000/`，仅提交一次train，前12次全部计费。10次Critic-only后有2次Actor更新，双Adam累计512／3072步，Actor相对BC60最大权重变化0.00372368；u12完整checkpoint SHA `10cde2558c6f9357b89b575bae32b9ba9235487966ab946cb45cb20504fb26a1`，固定std、训练RNG、4096课程及5593D／228字段检查通过。首attempt正常STOPPED_BOUNDED／failure=null，完整快照已保全；同run完整恢复后u13已真实更新及保存，双Adam768／3328步、warmup仍10、4096课程保留，u13 SHA `b0d51eaf0235d3c1d7091f5096ea93fecb39f135f3404fb2ae9a5d0f62fe7bdf`。13次已耗／9987剩余、累计3803，均不刷新；物理fresh-reset与隐藏PhysX求解器未恢复分开记录。
+
+前12次15001个正常PPO结束回合中509次符合新主动离地判据，全部出现在u12；落稳／完整成功均0，4096行仍第一档。更新中位数37.619秒，两个Actor更新38.386／49.195秒，约6968样本/秒为前12次中位数换算，不含启动与保存。恢复后u13耗时67.902秒、含首更保存等边界97.700秒，5189回合全部故障、无请求接受或离地；不能用先前509次推断当前Actor稳定能力。公共约306MiB模型索引逐项重写造成数分钟启动成本，不是PPO更新耗时。
+
+续训worker1515512／start_ticks183937749，u13验收时RUNNING／failure=null、无attempt更新上限、墙钟null、save100。CLI看板引用复用artifact_root=`/home/kellen/wheel_leg_training_data`、上述run与`startup_handshake.json`。授权、原物理门、完整学习状态、终态与启动收据位于数据根 `jump_first_takeoff_local4096_20261116/`，关键验收为 `resume_verified_u13.json`。真实持续状态取run/state/budget，不以本页快照作为能力认证；未启动远端或操作其他任务。只补配置和运行文档，训练Python源码SHA保持 `972449b1409e82eb551fbe7f9fa3dbfd18ee5f5f49ceb385a046d873c9411768`。
 
 ## Jump 新首次离地配方（2026-11-16，工程准备完成）
+
+以下为当日较早配方准备阶段的历史快照，后续新授权与本机开训见顶部。
 
 用户已重新开启配方设计，本轮完成工程准备，不启动训练。独立worktree `/home/kellen/wheel_leg_jump_first_takeoff_ws` / `jump/first-takeoff-course` 接续WIP cbdaedf；从main31aaeb9建立并合并原Jump实现的基线为b34d974。新课程按真实主动离地→起跳落稳→完整2/5/10cm推进；不强制下蹲、无被动下落复习。新增5593D/228字段Critic，固定物理std腿0.06rad／轮1rad/s；主Actor LR6e-5及3e-5对照，2048×64、save100、BC60 Actor-only＋fresh Critic/双Adam。全部复用统一CLI、owner/worker、公共driver与JumpAdapter。
 
