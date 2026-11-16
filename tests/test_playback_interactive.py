@@ -159,3 +159,30 @@ def test_keyboard_focus_guard_excludes_editors_but_not_action_buttons():
     guard = script.split("function editable(element) {", 1)[1].split("function positive", 1)[0]
     assert "'INPUT','SELECT','TEXTAREA'" in guard
     assert "BUTTON" not in guard
+
+
+def test_model_only_resolution_checks_deployment_identity(tmp_path):
+    import json
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation.playback import resolve_model_run
+
+    run = tmp_path / "run"
+    (run / "checkpoints").mkdir(parents=True)
+    (run / "run.json").write_text("{}")
+    source = run / "checkpoints/source.pt"
+    source.write_bytes(b"source")
+    assert resolve_model_run(source)[:2] == (run, source)
+    export = tmp_path / "export"
+    export.mkdir()
+    actor = export / "actor.pt"
+    actor.write_bytes(b"actor")
+    manifest = {
+        "version": "wheel_leg_deployment_v1",
+        "files": {"actor.pt": file_sha256(actor)},
+        "source": {"path": str(source), "sha256": file_sha256(source)},
+    }
+    (export / "manifest.json").write_text(json.dumps(manifest))
+    assert resolve_model_run(actor)[:2] == (run, actor)
+    actor.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SHA"):
+        resolve_model_run(actor)

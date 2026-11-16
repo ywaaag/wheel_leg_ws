@@ -295,3 +295,13 @@ PYTHONPATH=src python -m native_stand dashboard --root /path/to/local/runs \
 ## Motion050 自动迭代蒸馏
 
 本仓库main已接入自动工作流，正式入口为 `wheel-leg distill --config configs/jobs/motion050_iterative_auto.json --dry-run --json`。正式提交一次后，原owner/worker自动采集最佳学生状态、补教、比较offline best/latest、保留最佳、停滞审查、冻结最终验收和部署候选导出，无需外部轮询。支持范围、资源约束及停止恢复见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)，模块职责与调用链见[架构](ARCHITECTURE.md#自动迭代蒸馏)。
+
+播放可省略`--run`与`--checkpoint-sha256`：
+
+```bash
+wheel-leg play --checkpoint /absolute/path/export/actor.pt --panel-port 8765 --no-save
+```
+
+普通checkpoint从祖先`run.json`解析配置；部署Actor从相邻`manifest.json`自动核验Actor和来源SHA、解析来源run。
+实际加载再次核验文件身份，并核对输入/输出、PD及执行时序合同；不修改模型文件，不将Actor-only作为完整恢复。
+来源缺失或合同不一致明确拒绝，可用显式`--run`补充来源；不按网络维数猜测物理合同。

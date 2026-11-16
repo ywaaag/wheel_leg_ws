@@ -43,6 +43,27 @@ class PlaybackPlan:
         )
 
 
+def resolve_model_run(checkpoint):
+    """Resolve a real ancestor run or SHA-bound deployment provenance, never guess by width."""
+    path = Path(checkpoint).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    manifest = read_json(path.parent / "manifest.json")
+    provenance = path
+    if manifest is not None and manifest.get("version") == "wheel_leg_deployment_v1":
+        expected = manifest.get("files", {}).get(path.name)
+        if not isinstance(expected, str) or file_sha256(path) != expected:
+            raise ValueError("部署Actor SHA与manifest不一致")
+        source = manifest["source"]
+        provenance = Path(source["path"]).resolve()
+        if not provenance.is_file() or file_sha256(provenance) != source["sha256"]:
+            raise ValueError("部署来源缺失或SHA不一致；请显式指定--run")
+    for parent in provenance.parents:
+        if (parent / "run.json").is_file():
+            return parent, path, manifest
+    raise ValueError("模型没有可验证的run来源；请提供--run或完整部署manifest")
+
+
 def plan(
     run,
     checkpoint,
@@ -52,6 +73,9 @@ def plan(
     terrain_map=False,
     solver_profile="legacy_xml_v1",
 ):
+    deployment = None
+    if run is None:
+        run, checkpoint, deployment = resolve_model_run(checkpoint)
     run = Path(run).resolve()
     record = read_json(run / "run.json")
     if record is None:
@@ -179,7 +203,15 @@ def plan(
         raise ValueError("未知MuJoCo求解器profile")
     assets["solver_profile"] = solver_profile
     assets["terrain_map"] = terrain_map
-    assets["checkpoint_sha256"] = checkpoint_sha256
+    assets["checkpoint_sha256"] = checkpoint_sha256 or file_sha256(path)
+    if deployment is None:
+        candidate = read_json(path.parent / "manifest.json")
+        if candidate is not None and candidate.get("version") == "wheel_leg_deployment_v1":
+            deployment = candidate
+    if deployment is not None:
+        if deployment.get("files", {}).get(path.name) != file_sha256(path):
+            raise ValueError("部署Actor SHA与manifest不一致")
+        assets["deployment_manifest"] = deployment
     if job.assets.get("motion_vm1_contract"):
         from .motion_vm1_plant import load_contract
 
@@ -273,6 +305,25 @@ def create_player(prepared, *, directory=None, diagnostic_target_transform=None)
     if expected_sha is not None and source.sha256 != expected_sha:
         raise ValueError("打开的实际模型SHA不同")
     output = source.payload.get("output_contract", source.payload.get("contract"))
+    deployment = prepared.assets.get("deployment_manifest")
+    if deployment is not None:
+        from native_stand.artifacts.io import json_digest
+        from native_stand.learning.inference import spec_for_job
+
+        expected_spec = spec_for_job(prepared.job, prepared.output_contract).record()
+        if json_digest(deployment["inference_spec"]) != json_digest(expected_spec):
+            raise ValueError("部署推理合同与来源run不同")
+        execution = deployment["execution"]
+        if (
+            execution["control"] != prepared.job.as_run_record()["control"]
+            or execution["timing"] != prepared.timing
+        ):
+            raise ValueError("部署执行合同与来源run不同")
+        # A read-only inference view, never rewrite/crop the original checkpoint.
+        source.payload.setdefault(
+            "interface_version", deployment["inference_spec"]["input_contract"]["version"]
+        )
+        source.payload.setdefault("execution_timing", execution["timing"])
     if (
         source.payload.get(
             "action_version", (output or {}).get("action_version", (output or {}).get("version"))
