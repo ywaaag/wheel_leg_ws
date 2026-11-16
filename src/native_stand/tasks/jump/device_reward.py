@@ -520,9 +520,26 @@ class DeviceReward:
 
     def export(self, ids, rows):
         # Serialization/normal completed episodes only, never a per-tick path.
+        if not len(ids):
+            return
         columns = [*self.state.values(), *self.best.values()]
-        values = torch.stack(columns, -1)[ids].cpu().numpy()
-        packets = {k: v[ids].cpu().numpy() for k, v in self.previous.items()}
+        widths = [v[0].numel() for v in self.previous.values()]
+        packed = (
+            torch.cat(
+                (
+                    torch.stack(columns, -1)[ids],
+                    *[v[ids].reshape(len(ids), -1) for v in self.previous.values()],
+                ),
+                -1,
+            )
+            .cpu()
+            .numpy()
+        )
+        values = packed[:, : len(columns)]
+        packets, offset = {}, len(columns)
+        for (k, v), width in zip(self.previous.items(), widths, strict=True):
+            packets[k] = packed[:, offset : offset + width].reshape(len(ids), *v.shape[1:])
+            offset += width
         for j, i in enumerate(ids):
             for k, value in zip((*MEMORY, *BEST), values[j], strict=True):
                 if k in self.best:

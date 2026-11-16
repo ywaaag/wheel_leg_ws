@@ -108,6 +108,10 @@ def test_batch_device_fields_match_scalar_full_contract_at_ring_wrap_and_reset(b
         )
         actual = packer.pack(env, actor)
         np.testing.assert_array_equal(actual.numpy(), expected)
+        selected = torch.tensor([2, 0])
+        np.testing.assert_array_equal(
+            packer.pack(env, actor, ids=selected).numpy(), expected[selected]
+        )
         assert actual.shape == (3, 5593 if skill else 5591)
         # Every row view must die with the temporary terminal snapshot.
         # Otherwise asynchronous terminal rows pin full-batch CPU allocations.

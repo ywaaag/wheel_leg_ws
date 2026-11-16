@@ -1,7 +1,8 @@
 """ABI4 PhysX consumer with the common owner/driver/PPO and existing task math.
 
-The first version deliberately uses an explicit CPU C/inverse-model bridge.
-It measures its synchronization cost and never claims that C is a CUDA kernel.
+The declared compute contract selects CPU reference or CUDA firmware/Warp
+inverse feedback. First-terminal-tick Critic rows stay on the tensor device;
+episode metadata, curriculum objects and durable serialization use the host.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from native_stand.artifacts.io import json_digest, read_json, write_json
 from native_stand.learning.ppo.performance import Measurement
 from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_isaac_bridge import InverseFeedback, critic_execution
-from native_stand.simulation.jump_isaac_critic import BatchCritic, RowCritic
+from native_stand.simulation.jump_isaac_critic import BatchCritic, RowCritic, TerminalBatch
 from native_stand.simulation.jump_response import Response
 from native_stand.simulation.jump_unified import UnifiedV4Execution
 from native_stand.tasks.jump.adaptive_course import AdaptiveCourse
@@ -330,8 +331,15 @@ class IsaacJump:
                 status="CONSTRUCTED",
                 resource_readback=readback,
                 backend="Isaac PhysX GPU",
-                C_execution="batched CPU C bridge",
-                support="PhysX state->CPU inverse model; simulation hypothesis, no contact observation",
+                C_execution="same firmware on CUDA"
+                if hasattr(self.execution, "gpu")
+                else "batched CPU C bridge",
+                support=(
+                    "PhysX tensors->Warp inverse feedback"
+                    if hasattr(self, "device_inverse")
+                    else "PhysX state->CPU inverse model"
+                )
+                + "; simulation hypothesis, no contact observation",
                 actual_runtime_schema=self.critics[0].schema.contract(),
                 physics_restore="fresh_reset",
                 startup_engine_ticks=self.scene.actual_ticks,
@@ -688,12 +696,13 @@ class IsaacJump:
             q = self.scene.robot.data.joint_pos.torch[:, self.scene.ids][indices]
             dq = self.scene.robot.data.joint_vel.torch[:, self.scene.ids][indices]
             self.execution.reset(indices, q, dq)
-            for i in ids:
+            adopted = self.execution.v4.adopted[indices].detach().cpu().numpy()
+            for row, i in enumerate(ids):
                 state = self.execution.c.states[i]
                 state.adopted_valid = 1
                 state.adopted_sequence = 1
                 state.adopted_tick = state.phase_tick = self.execution.tick
-                state.adopted[:] = self.execution.v4.adopted[i].detach().cpu().numpy()
+                state.adopted[:] = adopted[row]
                 state.first_hold = 1
                 self.starts[i] = self.execution.tick
                 self.balance_s[i] = self.balance_good[i] = 0
@@ -754,15 +763,29 @@ class IsaacJump:
 
     def step(self, raw):
         start = self.observations()
+        gpu = hasattr(self.execution, "gpu")
         valid = start["recovery_actor_valid"][:, 0]
-        if not hasattr(self.execution, "gpu"):
+        if not gpu:
             valid = valid.detach().cpu().numpy()
         if (self.execution.publish_raw(raw, valid) < 0).any():
             raise RuntimeError("Actual C rejected raw publication")
-        done = np.zeros(self.num_envs, dtype=bool)
-        valid_steps = np.zeros(self.num_envs, dtype=np.int32)
+        done = (
+            torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            if gpu
+            else np.zeros(self.num_envs, dtype=bool)
+        )
+        valid_steps = (
+            torch.zeros(self.num_envs, dtype=torch.int32, device=self.device)
+            if gpu
+            else np.zeros(self.num_envs, dtype=np.int32)
+        )
         reward = torch.zeros(self.num_envs, dtype=torch.float64, device=self.device)
         terminal = {}
+        terminal_batch = (
+            TerminalBatch(self.num_envs, start["student_critic"].shape[-1], self.device)
+            if gpu
+            else None
+        )
         outcomes = [None] * self.num_envs
         for substep in range(10):
             if self.execution.tick % 5 == 0:
@@ -782,7 +805,7 @@ class IsaacJump:
                 1, values["phase"].long()[:, None], enabled.double()[:, None] * 0.001
             )
             result = self.device_reward.run(values, enabled)
-            new_done = result["terminated"].cpu().numpy()
+            new_done = result["terminated"] if gpu else result["terminated"].cpu().numpy()
             if self.outcome_objective:
                 reward += policy_substep_reward(
                     result["total"],
@@ -794,7 +817,8 @@ class IsaacJump:
             else:
                 reward += result["total"]
             valid_steps += ~done
-            self.measurement.count("jump_reward_packets", int((~done).sum()))
+            if not gpu:
+                self.measurement.count("jump_reward_packets", int((~done).sum()))
             balance = enabled & (values["phase"] == BALANCE) & (values["owner"] == 2)
             cfg = self.device_reward.c
             good = (
@@ -812,6 +836,15 @@ class IsaacJump:
             )
             self.device_balance_s += balance.double() * 0.001
             self.device_balance_good += (balance & good).double() * 0.001
+            if gpu:
+                # Only selected rows need a first-tick snapshot. The dynamic
+                # index-size boundary remains; no full C/V4 readback occurs.
+                ids = new_done.nonzero().flatten()
+                if len(ids):
+                    with self.measurement.section("jump_terminal_device_pack", synchronize=False):
+                        terminal_batch.capture(self, ids, result)
+                done |= new_done
+                continue
             ended = np.flatnonzero(new_done).tolist()
             if ended:
                 self.device_reward.export(ended, self.rewards)
@@ -846,6 +879,22 @@ class IsaacJump:
                             wheel_normal_N=h["normal"][i].tolist(),
                         ),
                     )
+        if gpu:
+            device_done = done
+            ids = device_done.nonzero().flatten()
+            done = device_done.cpu().numpy()
+            self.measurement.count("jump_reward_packets", int(valid_steps.sum()))
+            valid_steps = valid_steps.cpu().numpy()
+            if len(ids):
+                ended = ids.cpu().tolist()
+                with self.measurement.section("jump_terminal_metadata", synchronize=False):
+                    self.device_reward.export(ended, self.rewards)
+                    self.measurement.count("jump_reward_export_batches")
+                    terminal = terminal_batch.metadata(self, ids)
+                for i in ended:
+                    outcomes[i] = terminal[i]["outcome"]
+                    self.balance_s[i] = terminal[i]["balance_s"]
+                    self.balance_good[i] = terminal[i]["balance_good"]
         self._obs = None
         terminal_next = self.observations()
         phases = terminal_next["jump_C_phase"].clone()
@@ -899,8 +948,12 @@ class IsaacJump:
                     else None,
                     balance_seconds=float(self.balance_s[i]),
                     balance_good_seconds=float(self.balance_good[i]),
-                    C_requests=int(self.execution.c.states[i].request_id),
-                    C_accepted_jumps=int(self.execution.c.states[i].epoch),
+                    C_requests=terminal[i]["requests"]
+                    if gpu
+                    else int(self.execution.c.states[i].request_id),
+                    C_accepted_jumps=terminal[i]["accepted"]
+                    if gpu
+                    else int(self.execution.c.states[i].epoch),
                     C_final_phase=int(terminal[i]["phase"]),
                     actual_takeoff=bool(rew.has_taken_off),
                     push_seen=bool(rew.push_seen),
@@ -910,10 +963,16 @@ class IsaacJump:
                     peak_tire_clearance_m=float(rew.peak_tire_clearance_m),
                 )
             )
-            phases[i] = terminal[i]["phase"]
-            owners[i] = terminal[i]["owner"]
-            term_actor[i] = torch.from_numpy(terminal[i]["actor"]).to(self.device)
-            term_critic[i] = torch.from_numpy(terminal[i]["critic"]).to(self.device)
+            if not gpu:
+                phases[i] = terminal[i]["phase"]
+                owners[i] = terminal[i]["owner"]
+                term_actor[i] = torch.from_numpy(terminal[i]["actor"]).to(self.device)
+                term_critic[i] = torch.from_numpy(terminal[i]["critic"]).to(self.device)
+        if gpu and len(ids):
+            phases[ids] = terminal_batch.status[ids, 0:1]
+            owners[ids] = terminal_batch.status[ids, 1:2]
+            term_actor[ids] = terminal_batch.actor[ids]
+            term_critic[ids] = terminal_batch.critic[ids]
         terminal_obs = TensorDict(
             dict(
                 student_actor=term_actor,

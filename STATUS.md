@@ -1,4 +1,16 @@
+## Jump GPU终态提速接续（2026-11-16，提交长训）
+
+用户授权把终态／传输留在GPU并允许重启，随后要求尽快进入长训、不继续测速。旧run `2026_11_16__jump_first_takeoff_local4096_10000` 已正常STOPPED_BOUNDED／failure=null于u19，完整SHA `441d77b773e0beb8094987896672747273f6fe5ccc760fd8bf2644a36f24ba1f`；本轮19次已耗保留、9981余额只转移一次。历史3790、累计3809／上限13790分别记录，不刷新额度。
+
+性能版本位于 `/home/kellen/wheel_leg_jump_terminal_ws` / `jump/device-terminal`，从当时main0baa131建立并合并Jump已有实现；原活动源码保持冻结。GPU直接捕获首次结束1ms帧的选中行完整Critic／Actor，奖励记忆及小型元数据在10ms边界批量回读；C状态只传reset行，固定Critic参数缓存。启动引用复用已有register_many批登记；未新建trainer、watcher、异步旧策略采样或修改PPO顺序。CPU课程与文件生命周期、动态结束索引及原每1ms安全门仍有CPU边界，不称整个进程零CPU。
+
+CPU联合67项通过，引用登记／终态追加15项通过，portable2196 passed／31历史skip／10warning（152.24s），固定Ruff0.8.4与架构235／0通过。两环境1280tick正常结束、fresh-reset通过；物理、奖励和V4逐策略步与旧版一致，8次同世界GPU／Row终态Critic对照精确一致。跨进程C逆模型小量浮点差也出现在旧版自重复，不宣称全字段bitwise。4096×64同动作／同8306个结束回合，旧采样72.845秒、新28.100秒，约2.59倍；原1mm／2mm门未触发，不外推固定模型能力。
+
+正式配置 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，从完整u19初始化Actor／Critic／双Adam／std／RNG／课程，物理fresh-reset；4096×64、save100、墙钟null，余9981次。新run计划为数据根 `2026_11_16__jump_first_takeoff_device4096_remaining9981`，以统一CLI真实提交与更新收据为准；其全部更新均从9981扣除。证据根为 `jump_device_terminal_20261116/`。不再追加独立测速，后续直接以真实PPO指标验更新和吞吐。
+
 ## Jump 本机4096环境新10000次授权（2026-11-16，长训已接续）
+
+以下为性能接续前的历史快照，当前入口及结算见顶部。
 
 用户明确要求本机开启长训、GPU资源自由使用，随后新授10000次不限时PPO并要求大并行。新配方 `configs/jobs/jump_first_takeoff_local4096_10000.json` 选择4096×64＝262144样本/更新，主Actor LR6e-5、Critic9e-5、10次Critic-only预热、固定std腿0.06rad／轮1rad/s，save100；物理仍原Cylinder＋native Plane与原1mm／2mm门。旧已耗3790保留、旧余额6210退役，新额度独立10000，累计消耗上限13790；所有本轮有界PPO计入10000，不退款、不双分配。
 

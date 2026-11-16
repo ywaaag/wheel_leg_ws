@@ -127,9 +127,23 @@ def test_public_worker_update_save_publish_and_restore(tmp_path, monkeypatch):
 
     monkeypatch.setattr(jump_backend, "make_env", scripted_physics)
     context = _production_context(tmp_path, j, smoke=100)
+    registered_batches = []
+    register_many = context.refs.register_many
+
+    def retain_dependencies(references):
+        batch = tuple(references)
+        registered_batches.append(batch)
+        return register_many(batch)
+
+    context.refs.register_many = retain_dependencies
     try:
         result = _execute_stage(context, "smoke", None)
         assert result.updates == 100
+        assert len(registered_batches) == 2
+        assert len(registered_batches[0]) == len(j.assets["jump_bindings"])
+        assert {r.kind for r in registered_batches[1]} == {"C_source", "C_library", "C_build"}
+        entries = context.refs.entries()
+        assert all(r.key in entries for batch in registered_batches for r in batch)
         last = context.latest_reference()
         assert last and Path(last["checkpoint"]).is_file()
         saved = load_source(last["checkpoint"])
@@ -147,6 +161,7 @@ def test_public_worker_update_save_publish_and_restore(tmp_path, monkeypatch):
         resumed = JumpAdapter(Backend("mujoco", scripted_physics, {}))
         resumed.build(context, "smoke", saved)
         try:
+            assert len(registered_batches) == 3
             assert resumed.cursor == saved.payload["jump_consumed_episode"]
             assert resumed.pending is None
             assert (

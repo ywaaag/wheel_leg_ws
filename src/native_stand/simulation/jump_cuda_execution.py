@@ -14,9 +14,15 @@ class CudaExecution(UnifiedV4Execution):
         self.gpu = CudaControl(self.c, cuda_output, self.v4.device)
 
     def reset(self, ids, q, dq):
-        self.gpu.sync_to_host()
+        rows = ids.detach().cpu().tolist()
+        self.gpu.sync_to_host(rows)
         super().reset(ids, q, dq)
-        self.gpu.reset_host_rows(ids.detach().cpu().tolist())
+        self.gpu.reset_host_rows(rows)
+
+    def terminal_actor(self):
+        """Encode current C input without advancing delayed V4 observation history."""
+        self.gpu.launch(2, self.tick)
+        return self.gpu.actor
 
     def finalize_reset(self, ids):
         self.gpu.reset_host_rows(ids)

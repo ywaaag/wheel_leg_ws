@@ -85,17 +85,36 @@ class CudaControl:
         if code:
             raise RuntimeError(f"CUDA firmware launch failed {code}")
 
-    def sync_to_host(self):
+    def sync_to_host(self, ids=None):
+        """Read an explicit boundary snapshot, selecting reset/debug rows only."""
         for target, source in (
             (self.host.states, self.states),
             (self.host.inputs, self.inputs),
             (self.host.frames, self.frames),
         ):
-            raw = source.cpu().numpy().tobytes()
-            C.memmove(C.addressof(target), raw, len(raw))
+            if ids is None:
+                selected = source
+                raw = selected.cpu().numpy().tobytes()
+                C.memmove(C.addressof(target), raw, len(raw))
+            else:
+                selected = source[ids]
+                raw = selected.cpu().numpy()
+                for row, i in zip(raw, ids, strict=True):
+                    C.memmove(C.addressof(target[int(i)]), row.ctypes.data, row.nbytes)
+            measurement = getattr(self.host, "measurement", None)
+            if measurement is not None:
+                measurement.count("jump_C_host_snapshot_batches")
+                measurement.count(
+                    "jump_C_host_snapshot_bytes", selected.numel() * selected.element_size()
+                )
 
     def reset_host_rows(self, ids):
         index = torch.as_tensor(ids, device=self.device)
-        self.states[index] = self.words(self.host.states)[index]
-        self.inputs[index] = self.words(self.host.inputs)[index]
+        for target, source in ((self.states, self.host.states), (self.inputs, self.host.inputs)):
+            selected = (type(source)._type_ * len(ids))(*(source[int(i)] for i in ids))
+            target[index] = self.words(selected)
+            measurement = getattr(self.host, "measurement", None)
+            if measurement is not None:
+                measurement.count("jump_C_reset_upload_batches")
+                measurement.count("jump_C_reset_upload_bytes", C.sizeof(selected))
         self.source_inputs[index] = self.inputs[index]

@@ -29,6 +29,7 @@ class JumpAdapter(GenericPPOAdapter):
         from native_stand.artifacts.model_refs import ModelReference
 
         registered = set()
+        references = []
         for env in self.env.envs:
             binding = env.plant.binding
             key = (binding["path"], binding["sha256"])
@@ -36,10 +37,10 @@ class JumpAdapter(GenericPPOAdapter):
                 continue
             registered.add(key)
             for path, sha in binding["sources"].items():
-                context.refs.register(
+                references.append(
                     ModelReference(sha, path, ("control",), context.run_dir.name, kind="C_source")
                 )
-            context.refs.register(
+            references.append(
                 ModelReference(
                     binding["sha256"],
                     binding["path"],
@@ -49,7 +50,7 @@ class JumpAdapter(GenericPPOAdapter):
                 )
             )
             manifest = str(Path(binding["path"]).with_suffix(".json"))
-            context.refs.register(
+            references.append(
                 ModelReference(
                     file_sha256(manifest),
                     manifest,
@@ -58,6 +59,7 @@ class JumpAdapter(GenericPPOAdapter):
                     kind="C_build",
                 )
             )
+        context.refs.register_many(references)
         self.domain = json_digest(
             dict(
                 contract=context.job.assets["jump_contract_data"],
