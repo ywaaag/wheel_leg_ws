@@ -1,3 +1,15 @@
+## Motion050自动蒸馏工作流（2026-11-16，本轮结项）
+
+独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。
+
+正式配方 `configs/jobs/motion050_iterative_auto.json` 从原已验收c21d66a2 Actor初始化，固定vM1 MuJoCo、050原中心、31D和腿40/轮4.8Nm，使用新的开发/最终seed。任务额度null、每块固定8轮和有限墙钟/物理/空间，连续两块无改善自动形成诊断终态；最终反馈不回流。原run、Actor、完整BC及112回合最终证据保持只读。
+
+最终portable2076 passed/31 skipped/13 warnings（142.47s），架构229/0、Ruff0.8.4通过，公开CLI help/dry-run通过。三条真实MuJoCo工程smoke均完成，共120000物理步、3轮/3次真实BC优化：identity以同一冻结Actor配对，自动冻结/两新seed/0及30ms/导出全部走通（60000步、0BC）；CPU扰动Actor采集并优化1轮，候选未改善，正确以BLOCK_LIMIT结项（30000步）；CUDA在1轮/18000步正常停止后经正式resume至2轮/30000步，Adam step=2、split和CUDA RNG保存/加载，旧诊断未重复计费。后两条故意工程扰动Actor不作为部署能力候选。
+
+真实8状态PT/ONNX最大误差1.79e-7，C权重回读1.19e-7、C解码7.45e-8、PD3.82e-6Nm，编码/配置头误差0；既有256转换工具dry-run确认49734参数/198936B、C数组完全一致。Torch与nvidia-smi UUID前缀差异已修复并用同一4080验证，未切GPU。原c21d66a2 Actor及原审阅包SHA不变；未重新执行56场景全量长任务，无本任务活动worker。
+
+证据位于数据根 `motion_workflow_automation_20261116/REPORT.md`、`cuda_resumed_verification.json`及三条CLI启动回执；用户入口、状态/日志/停止恢复及支持边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。主仓原dirty保持，正式源码无日期脚本依赖，当前未合入main或推送。
+
 ## Motion050最佳学生反复蒸馏（2026-11-16，本轮结项）
 
 固定vM1 MuJoCo、050原u2200中心和31D，小模型31→256→128→64→6。用户授权CPU/GPU不限额，正式CLI复用既有owner/worker/BC/ModelIndex，新增仅六个configs/jobs配方；src与前交付逐文件一致。新阶段6块48轮/158752监督步，连旧78轮/185794步；新实际22933117物理步，连旧43889720，失败不退款。所有6训练run与260诊断块终态，无本任务活动worker。
