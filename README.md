@@ -88,6 +88,8 @@ PPO更新、监督round、实际监督优化步和物理子步分别记账。com
 
 Jump新主配方为 `configs/jobs/jump_first_takeoff_isaac_prepared.json`，另备 `jump_first_takeoff_isaac_lr3e5_prepared.json` 作学习率对照。2048×64、固定物理探索、每100更新保存，课程从真实离地推进到落稳和完整2/5/10cm；训练仍暂停。用 `wheel-leg train --config configs/jobs/jump_first_takeoff_isaac_prepared.json --dry-run --json` 检查计划，不能因dry-run通过就去掉零额度或当作目标平台物理验收。
 
+用户后续已新授本机10000次／不限时并要求大并行；本机配置 `configs/jobs/jump_first_takeoff_local4096_10000.json` 采用4096×64。旧已耗3790及退役6210余额写入来源，资源和新授权以配置SHA引用为准。有界启动更新计入同run的10000额度，正常停止后沿 `wheel-leg resume --run RUN` 完整接续；不重复train、不改原远端冻结run。当前物理、保存恢复和启动收据见STATUS及数据根 `jump_first_takeoff_local4096_20261116/`。
+
 最新完整恢复点、各目标候选、selected/pin及真实来源依赖取并集保护。项目级ModelIndex为唯一权威，多消费者分别登记；本轮不清理真实文件。BC latest与selected用途不同。数据域变化时重新计算incumbent开发损失基线，旧best作为历史保留。
 
 `configs/jobs/dual_teacher_offline_import.json`是可审阅配方，真实提交仍因旧142条数据索引中的NPZ缺失而拒绝；dry-run成功不等于数据齐全。换目录必须使用SHA绑定RuntimePaths及显式handoff，不改旧文件。

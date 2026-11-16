@@ -1,4 +1,10 @@
-## Jump 新首次离地配方（2026-11-16，训练暂停）
+## Jump 本机4096环境新10000次授权（2026-11-16，启动验收）
+
+用户明确要求本机开启长训、GPU资源自由使用，随后新授10000次不限时PPO并要求大并行。新配方 `configs/jobs/jump_first_takeoff_local4096_10000.json` 选择4096×64＝262144样本/更新，主Actor LR6e-5、Critic9e-5、10次Critic-only预热、固定std腿0.06rad／轮1rad/s，save100；物理仍原Cylinder＋native Plane与原1mm／2mm门。旧已耗3790保留、旧余额6210退役，新额度独立10000，累计消耗上限13790；所有本轮有界PPO计入10000，不退款、不双分配。
+
+本机GPU0 RTX4080 UUID `GPU-e704e7d4-2965-4712-9759-ba6b9910bd72`，SDK目录VERSION3.0.0／IsaacSim6.0.1，当前环境包isaaclab6.1.14；均按实际读回，不外推远端6.2。21项针对性CPU通过；两环境GPU3200tick、partial reset、20次Critic逐位对照及16次GPU/CPU逆模型读回通过，5593D/228字段一致。正在验证4096随机探索、正常结束/reset，之后只经统一CLI拉起有界PPO、验保存恢复，再接续同run长训。授权、物理及运行收据位于数据根 `jump_first_takeoff_local4096_20261116/`。该条不是已启动成功收据，真实运行状态取run/state/budget；未启动远端或操作其他任务。
+
+## Jump 新首次离地配方（2026-11-16，工程准备完成）
 
 用户已重新开启配方设计，本轮完成工程准备，不启动训练。独立worktree `/home/kellen/wheel_leg_jump_first_takeoff_ws` / `jump/first-takeoff-course` 接续WIP cbdaedf；从main31aaeb9建立并合并原Jump实现的基线为b34d974。新课程按真实主动离地→起跳落稳→完整2/5/10cm推进；不强制下蹲、无被动下落复习。新增5593D/228字段Critic，固定物理std腿0.06rad／轮1rad/s；主Actor LR6e-5及3e-5对照，2048×64、save100、BC60 Actor-only＋fresh Critic/双Adam。全部复用统一CLI、owner/worker、公共driver与JumpAdapter。
 
