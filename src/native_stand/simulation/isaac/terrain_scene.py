@@ -9,6 +9,10 @@ from native_stand.simulation.terrain_surface import TriangleRoads
 def align_reset_height(env, ids):
     """Translate a NEW rough reset to actual floor, without changing joints/velocities."""
     data = env.robot.data
+    if hasattr(env, "motion_stair_rows"):
+        from .stair_scene import reset_position
+
+        reset_position(env, ids)
     selected = ids[~env.motion_flat_terrain[ids]]
     if len(selected):
         xy = data.root_pos_w.torch[:, :2]
@@ -32,7 +36,7 @@ def setup(env, config):
     families = config["families"]
     rows = env.stage_spec["terrain_families"]
     ids = torch.tensor(
-        [0 if x == "flat" else families.index(x) + 1 for x in rows], device=env.device
+        [0 if x in ("flat", "stair020") else families.index(x) + 1 for x in rows], device=env.device
     )[slots]
     arrays = []
     for row in config["assets"]:

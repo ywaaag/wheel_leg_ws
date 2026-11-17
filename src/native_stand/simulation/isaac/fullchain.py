@@ -159,6 +159,10 @@ def subclass(
                 from .terrain_scene import setup as setup_terrain
 
                 setup_terrain(self, info["terrain_scene"])
+            if info.get("stair_scene") is not None:
+                from .stair_scene import setup as setup_stairs
+
+                setup_stairs(self, info["stair_scene"])
 
         def __init__(self, *args, **kwargs):
             self.measurement = measurement

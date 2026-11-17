@@ -95,6 +95,16 @@ def readback(env, obs):
             else tensor_program
         )
         expected, rate = fn(age, env.target_xy, env.maneuver_goal_height)
+        if getattr(env, "stair_runtime", None) is not None:
+            from .stair_runtime import command_program
+
+            expected, rate = command_program(
+                age,
+                env.target_xy,
+                env.maneuver_goal_height,
+                env.motion_stair_rows,
+                env.stair_runtime.wait,
+            )
         if env.maneuver_command_program_version not in (PROGRAM, EXTENDED_VERSION):
             raise RuntimeError("Shared command schedule did not reach actual environment")
         finite = bool(torch.isfinite(expected).all() and torch.isfinite(rate).all())

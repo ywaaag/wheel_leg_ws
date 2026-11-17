@@ -110,6 +110,25 @@ def validate_job(job):
         from native_stand.simulation.terrain_layout import validate as validate_terrain
 
         validate_terrain(job.assets["terrain_scene"])
+    if job.assets.get("stair_scene"):
+        from native_stand.simulation.stair_scene import load_scene
+        from native_stand.tasks.motion.stair_course import configuration as stair_course
+        from native_stand.tasks.motion.stair_learning import configuration as stair_reward
+
+        load_scene(job.assets["stair_scene"])
+        expected = stair_course(job.assets["branch_course"]["confirmation_execution_sha256"])
+        if (
+            job.assets["branch_course"] != expected
+            or job.reward.fields.get("stair") != stair_reward()
+            or job.reward.version != stair_reward()["version"]
+        ):
+            raise ValueError("Stair course/reward differs from the explicit training design")
+        if (
+            job.model.critic_input != 881
+            or job.action.leg_scale_rad != 0.5
+            or not job.assets.get("terrain_scene")
+        ):
+            raise ValueError("Stair requires unchanged881/050 plus existing H1 rehearsal scene")
     if job.assets.get("wheel_contact_dr"):
         from native_stand.tasks.motion.contact_randomization import CRITIC_VERSION, DIM, validate
 
@@ -507,6 +526,9 @@ class MotionProductionAdapter:
         for row in self.job.assets.get("terrain_scene", {}).get("assets", []):
             for key in ("usd", "heights"):
                 references["terrain_" + row["family"] + "_" + key] = row[key]
+        for key in ("usd", "mjcf", "metadata"):
+            if self.job.assets.get("stair_scene"):
+                references["stair_" + key] = self.job.assets["stair_scene"][key]
         extension = self.job.assets.get("output_contract_extension")
         if extension:
             references["height_geometry"] = extension["geometry_evidence"]
@@ -520,9 +542,9 @@ class MotionProductionAdapter:
                 self.job.assets["branch_initialization"]
             )
             from native_stand.artifacts.branch_initialization import (
-                ALLOCATED_COURSE,
                 CONTINUED_COURSE,
                 COURSE_RECORDS,
+                NEW_COURSE_GRANTS,
             )
             from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
 
@@ -538,7 +560,7 @@ class MotionProductionAdapter:
             elif branch["version"] in COURSE_RECORDS:
                 for key in ("source_run", "observed_state", "observed_budget", "output_contract"):
                     references["branch_" + key] = paths.view(branch[key])
-                if branch["version"] in (ALLOCATED_COURSE, CONTINUED_COURSE):
+                if branch["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE):
                     for key in (
                         "allocation",
                         "settlement",
@@ -738,6 +760,10 @@ class MotionProductionAdapter:
             readback["planned_Critic"] = planned_readback(self.env, self.obs)
         if getattr(self.env, "motion_terrain_readback", None) is not None:
             readback["terrain"] = self.env.motion_terrain_readback
+        if getattr(self.env, "motion_stair_readback", None) is not None:
+            readback["stair"] = self.env.motion_stair_readback
+            readback["stair"]["reward_version"] = self.job.reward.fields["stair"]["version"]
+            readback["stair"]["original_Actor31_and_Critic881"] = True
         readback["performance"] = performance_readback(self.env)
         if job.assets.get("delayed_execution") is not None:
             from .delayed_execution import readback as timing_readback
@@ -825,7 +851,7 @@ class MotionProductionAdapter:
         valid_samples = torch.zeros((), device=env.device)
         with torch.inference_mode():
             for _step in range(job.runtime.steps_per_env):
-                if context.stop_requested():
+                if not job.assets.get("stair_scene") and context.stop_requested():
                     self.obs = obs
                     return {"incomplete": True}
                 valid = obs[KEY].squeeze(-1)
@@ -1919,5 +1945,9 @@ def candidate_strategy(job):
     if version in (maneuver_candidates.VERSION, maneuver_candidates.RESPONSE_VERSION):
         return maneuver_candidates
     if version == split_candidates.VERSION:
+        if job.assets.get("stair_scene"):
+            from native_stand.tasks.motion import stair_candidates
+
+            return stair_candidates
         return split_candidates
     return motion_candidates

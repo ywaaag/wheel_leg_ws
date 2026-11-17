@@ -272,9 +272,13 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 新正式协议`motion_replication_probe_v2`强制显式`plant.motion_vm1_contract={path,sha256}`，输出实际model、gear、solver与时序身份。Teacher与Student同一配置，31D输入/previous语义、各自输出decoder及050原u2200中心不受物理参考选择影响。验收目标是保留MuJoCo中Teacher合格能力，无需超越Teacher；双轮各>2N的1kHz承重比例严格>0.60，跟踪、扰后恢复、HF和漂移逐项报告。Isaac和实机证据分别记录，不以该参考宣称跨引擎或硬件等价。
 
-单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`只核验SHA绑定的水平实体盒、构造显式场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`维护课程设计及完整过阶评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考混同。执行口径与边界见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#040m单阶开发验证)。当前仅有界开发诊断和零额度平地foundation准备，Isaac台阶PPO尚未接线，不新增训练器/worker或例行PPO评估。
+单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。
+
+Isaac在线配方`motion040_stair020_cloud10000_prepared.json`经原`train → owner/worker → MotionProductionAdapter → environment/fullchain`装配。`tasks.motion.stair_course`扩展原SplitCourse的正常PPO确认与复习，`stair_learning`只做Torch物理状态到奖励/结束信号的纯计算，`stair_candidates`给原训练候选增加完整20cm门。`simulation.isaac.stair_scene`构造逐环境竖直盒与有限下层地面、真实高度查询和合法reset；`stair_runtime`接唯一1ms物理循环、命令时序、奖励与结束回合统计，不接管动作。31D Actor/881D Critic、解码和完整V4链保持原合同；GPU驻留累积、低频CPU摘要和同run串行smoke/恢复均复用现有机制，无新增训练器、worker或例行独立PPO评估。参数及验证边界见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#同一actor的isaac台阶ppo)。
 
 050完整课程准备通过`tasks.motion.spec`的full来源声明，再由既有`artifacts.branch_initialization.validate_source`严格核验原Actor/Critic/双Adam/std/RNG、物理合同、课程SHA和实际预算；Actor-only仍须原wide准入。准备配置不能直接分配更新，也不能将未保存消耗退还。
+
+`artifacts.branch_initialization.ALLOCATED_STAIR_COURSE`只在上述完整来源边界接受显式新授权及奖励SHA接续，不放宽其余合同。`integrations.cloud_bundle.inventory`用RuntimePaths解析嵌套依赖并拒绝冲突映射；课程记录不依赖旧selection schema。已结算source_run/state/budget保留原SHA证据，不递归复活已清理的历史模型；当前完整来源、Teacher、bank、输出合同等真实执行引用仍须逐文件SHA闭合。原记录不改写，原有活跃run依赖规则不变。
 
 v1诊断与USD生成模型保留供既有冻结消费者和明确标注的诊断对照；`motion_vm1_contact_20261109_v1`是曾仅复制原XML局部参数的探索配置，未复现完整vM1调用链，不能用于后续正式蒸馏。新配方不得继续选它。数据、模型和全部原始证据仍进统一数据根及同一ModelIndex，无第二套索引。
 
