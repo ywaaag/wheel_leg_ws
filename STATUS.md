@@ -1,3 +1,11 @@
+## Jump起跳门禁定位与修复（2026-11-17，接续准备）
+
+旧device-terminal run正常STOPPED_BOUNDED／failure=null于u678，完整SHA `85a360d6be581be791af5d9d98de55857b4481b723704f09c22c4b8d625b050d`，旧worker1543410已退出。新10000已耗697、余9303；历史3790保留，累计4487／13790，不刷新。原源码、run与失败证据只读。
+
+新worktree `/home/kellen/wheel_leg_jump_entry_ws`／`jump/attempt-entry` 从当时main9fa9463建立，并合入既有Jump实现，保留Motion可见输入Teacher域与现有BC device/RNG恢复语义。原始门禁记录确认旧轮速<6rad/s、gyro L1<.3rad/s、100ms连续等待与仅BALANCE请求阻断尝试。新显式C profile supported_attempt_entry_v1／0x4a050403，50ms保留首请求，支持BALANCE/被动FLIGHT/LAND/SETTLE中待请求；双轮C支撑确认、倾角<30°、gyro L1<3rad/s连续10ms才进PUSH，无轮速门槛。限矩、机械/输入保护、原物理门、真实离地与奖励保持。
+
+同一u678 Actor的128环境3200tick对照：旧0／新128行进入PUSH，真实离地均0；只作接线证据。4096环境1280tick检查全4096行获得首个PUSH尝试、85～175ms接受，原1mm／2mm门通过，零PPO。新配置 `configs/jobs/jump_supported_attempt_local4096.json` 完整继承学习状态、物理fresh-reset、新课程generation；PPO仍统一CLI/owner/worker/driver，没有新trainer、watcher或独立能力评估。详细配方及旧门禁证据见docs/JUMP_FIRST_TAKEOFF_RECIPE.md；当前CPU/物理/正式启动收据持续写数据根 `jump_entry_diagnosis_20261117/`，正式是否RUNNING以run状态为准。
+
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
 独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。

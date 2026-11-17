@@ -21,7 +21,7 @@ class PlaybackPlan:
     timing: dict
 
     def record(self):
-        return dict(
+        result = dict(
             run=str(self.run),
             checkpoint=str(self.checkpoint),
             task=self.job.task,
@@ -41,6 +41,12 @@ class PlaybackPlan:
             solver_profile=self.assets.get("solver_profile", "legacy_xml_v1"),
             capability_accepted=False,
         )
+        if self.job.task == "jump":
+            from native_stand.tasks.jump.outcome import controller_record, enabled
+
+            if enabled(self.job):
+                result["jump_controller"] = controller_record(self.job)
+        return result
 
 
 def resolve_model_run(checkpoint):

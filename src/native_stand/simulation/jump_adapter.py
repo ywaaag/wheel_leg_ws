@@ -60,15 +60,18 @@ class JumpAdapter(GenericPPOAdapter):
                 )
             )
         context.refs.register_many(references)
-        self.domain = json_digest(
-            dict(
-                contract=context.job.assets["jump_contract_data"],
-                schema=context.job.assets["jump_critic_schema"],
-                execution=context.job.assets["jump_bindings"],
-                course=context.job.assets["jump_course"],
-                reward=context.job.reward.version,
-            )
+        domain = dict(
+            contract=context.job.assets["jump_contract_data"],
+            schema=context.job.assets["jump_critic_schema"],
+            execution=context.job.assets["jump_bindings"],
+            course=context.job.assets["jump_course"],
+            reward=context.job.reward.version,
         )
+        from native_stand.tasks.jump.outcome import attempt_entry, controller_record
+
+        if attempt_entry(context.job):
+            domain["controller"] = controller_record(context.job)
+        self.domain = json_digest(domain)
         self.candidates = context.refs.candidate_index(context.run_dir.name) or dict(
             version=VERSION,
             comparison_sha256=self.domain,

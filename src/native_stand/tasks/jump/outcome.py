@@ -8,6 +8,24 @@ PROFILE = "jump_unassisted_outcome_v1"
 REWARD = "jump_unassisted_outcome_reward_v3"
 CONFIG_ID = 0x4A050402
 REQUEST_AFTER_MS = 300
+ATTEMPT_PROFILE = "supported_attempt_entry_v1"
+ATTEMPT_CONFIG_ID = 0x4A050403
+
+
+def attempt_entry(job):
+    profile = job.assets.get("jump_entry_profile")
+    if profile not in (None, ATTEMPT_PROFILE):
+        raise ValueError("Unknown explicit Jump entry profile")
+    if profile is not None:
+        from . import skill_course
+
+        if not skill_course.enabled(job):
+            raise ValueError("Supported attempts require the physical Jump skill course")
+    return profile == ATTEMPT_PROFILE
+
+
+def request_phase(phase, *, supported_attempt=False):
+    return (phase == 9) | (supported_attempt & ((phase == 3) | (phase == 4) | (phase == 5)))
 
 
 def enabled(job):
@@ -16,6 +34,7 @@ def enabled(job):
     value = job.assets.get("jump_objective")
     if value not in (None, PROFILE, SKILL_PROFILE):
         raise ValueError("Unknown explicit Jump objective")
+    attempt_entry(job)
     return value is not None
 
 
@@ -54,7 +73,7 @@ def reward_config(job=None):
 def controller_record(job=None):
     from . import skill_course
 
-    return dict(
+    result = dict(
         version=skill_course.PROFILE if job is not None and skill_course.enabled(job) else PROFILE,
         config_id=CONFIG_ID,
         request_after_ms=REQUEST_AFTER_MS,
@@ -64,3 +83,20 @@ def controller_record(job=None):
         no_takeoff_deadline_s=reward_config(job).no_takeoff_deadline_s,
         external_assist=False,
     )
+
+    if job is not None and attempt_entry(job):
+        result.update(
+            entry_profile=ATTEMPT_PROFILE,
+            config_id=ATTEMPT_CONFIG_ID,
+            request_after_ms=50,
+            request="pending_across_balance_flight_land_settle_until_first_acceptance",
+            entry=dict(
+                support="both_C_estimated_contacts_confirmed",
+                gravity_y_below=-0.8660254,
+                gyro_L1_below_rad_s=3.0,
+                wheel_speed_gate_rad_s=None,
+                dwell_ms=10,
+            ),
+            completion="unchanged_legacy_landing_and_settle_gates",
+        )
+    return result

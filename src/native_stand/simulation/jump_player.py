@@ -40,8 +40,16 @@ class JumpPlayer:
             raise ValueError("Jump BALANCE命令超合同")
         p.command[:2] = [controls.vx, controls.yaw]
         if controls.jump_requested:
-            if controls.vx or controls.yaw or e.c.states[0].phase != 9:
-                raise ValueError("主动Jump请求只允许静止BALANCE")
+            from native_stand.tasks.jump.outcome import attempt_entry, request_phase
+
+            if (
+                controls.vx
+                or controls.yaw
+                or not request_phase(
+                    e.c.states[0].phase, supported_attempt=attempt_entry(self.plan.job)
+                )
+            ):
+                raise ValueError("主动Jump请求不符合该控制版本的命令或阶段条件")
             p.jump_request_after_ms = e.tick - p.episode_start_tick
             controls.jump_requested = False
         e.update([p.feedback()])

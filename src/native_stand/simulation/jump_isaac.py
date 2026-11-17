@@ -115,6 +115,7 @@ def validate_job(job):
 
 
 class IsaacJump:
+    supported_attempt = False
     device = "cuda:0"
     infinite_horizon = False
 
@@ -146,22 +147,26 @@ class IsaacJump:
             self.teaching_commands = torch.tensor(collection_commands(job), device=self.device)
         from native_stand.tasks.jump.dense_reward import RewardConfig
         from native_stand.tasks.jump.outcome import (
-            REQUEST_AFTER_MS,
+            attempt_entry,
             controller_record,
             enabled,
             reward_config,
         )
 
         self.outcome_objective = enabled(job)
-        self.request_after_ms = REQUEST_AFTER_MS if self.outcome_objective else 1500
+        self.supported_attempt = attempt_entry(job)
+        controller = controller_record(job) if self.outcome_objective else None
+        self.request_after_ms = controller["request_after_ms"] if controller else 1500
         self.reward_config = reward_config(job) if self.outcome_objective else RewardConfig()
         self.training_semantics = dict(TRAINING_SEMANTICS)
         if self.outcome_objective:
             self.training_semantics.update(
                 reward=job.reward.version,
                 request="pending_request_after_300ms_until_acceptance",
-                controller=controller_record(job),
+                controller=controller,
             )
+        if self.supported_attempt:
+            self.training_semantics["request"] = controller["request"]
         if self.job.assets.get("jump_compute") == "cuda_firmware_warp_inverse_v1":
             self.training_semantics["compute"] = "cuda_firmware_warp_inverse_v1"
         self.identity = json_digest(
@@ -268,21 +273,9 @@ class IsaacJump:
             execution_kwargs["cuda_output"] = self.output / "cuda_firmware"
             self.device_inverse = DeviceInverse(self.inverse, self.num_envs, self.device)
         if self.outcome_objective:
-            from native_stand.simulation.jump_shared_c import Config
-            from native_stand.tasks.jump import unified
-            from native_stand.tasks.jump.outcome import CONFIG_ID
+            from native_stand.simulation.jump_unified import job_controller_config
 
-            execution_kwargs["config"] = Config(
-                unified.ABI,
-                unified.INPUT_ID,
-                unified.OUTPUT_ID,
-                CONFIG_ID,
-                1,
-                1,
-                0x53494D34,
-                unified.INPUT_ID,
-                unified.OUTPUT_ID,
-            )
+            execution_kwargs["config"] = job_controller_config(self.job)
         self.execution = execution_factory(
             self.binding["path"],
             V4,
@@ -407,6 +400,8 @@ class IsaacJump:
         return host
 
     def prepare(self, host, *, reset_ids=None):
+        from native_stand.tasks.jump.outcome import request_phase
+
         e = self.execution
         if hasattr(e, "gpu"):
             if self.prepared_tick == e.tick and reset_ids is None:
@@ -419,7 +414,7 @@ class IsaacJump:
                 request = (
                     self._active_requests
                     & ((e.tick - self._device_starts) >= self.request_after_ms)
-                    & (e.gpu.field("phase") == BALANCE)
+                    & request_phase(e.gpu.field("phase"), supported_attempt=self.supported_attempt)
                     & (e.gpu.field("epoch" if self.outcome_objective else "request_id") == 0)
                 )
                 if self.teaching_commands is not None:
@@ -444,7 +439,9 @@ class IsaacJump:
                     (
                         request["kind"] == "ground_active_jump"
                         and elapsed >= self.request_after_ms
-                        and e.c.states[i].phase == BALANCE
+                        and request_phase(
+                            e.c.states[i].phase, supported_attempt=self.supported_attempt
+                        )
                         and e.c.states[i].epoch == 0
                     )
                     if self.outcome_objective
@@ -1034,6 +1031,11 @@ class IsaacJump:
     def initialize_from_training_state(self, value):
         transition = self.job.assets.get("jump_physics_transition", {})
         if value["identity"] != self.identity or transition.get("force_new_cohort") is True:
+            if self.supported_attempt and (
+                transition.get("source_training_semantics") != value["training_semantics"]
+                or transition.get("target_training_semantics") != self.training_semantics
+            ):
+                raise ValueError("Explicit source and target Jump entry semantics required")
             source_envs = len(value["courses"])
             expansion = transition.get("environment_expansion")
             contraction = transition.get("environment_contraction")

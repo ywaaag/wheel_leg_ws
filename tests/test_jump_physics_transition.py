@@ -175,3 +175,22 @@ def test_contracting_envs_preserves_selected_course_rng_without_mutating_source(
         with pytest.raises(ValueError, match="restore identity"):
             env.load_runtime_state(state)
     assert state == original
+
+
+def test_supported_entry_transition_requires_source_and_target_control_semantics(tmp_path):
+    env, state = transition_env(tmp_path)
+    env.supported_attempt = True
+    env.training_semantics = dict(controller="supported_attempt")
+    state["training_semantics"] = dict(controller="previous")
+    transition = env.job.assets["jump_physics_transition"]
+    with pytest.raises(ValueError, match="entry semantics required"):
+        env.initialize_from_training_state(state)
+    transition.update(
+        source_training_semantics=state["training_semantics"],
+        target_training_semantics=env.training_semantics,
+    )
+    env.initialize_from_training_state(state)
+    assert env.reset_calls == 1
+    transition["target_training_semantics"] = dict(controller="other")
+    with pytest.raises(ValueError, match="entry semantics required"):
+        env.initialize_from_training_state(state)

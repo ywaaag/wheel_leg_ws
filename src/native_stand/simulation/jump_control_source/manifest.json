@@ -238,8 +238,8 @@
   },
   "contract_digest": "06b7e072d6e10000241a54b01d773cf718dea7c17784a3e32d7af225ead61b3b",
   "source_sha": {
-    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.c": "11ff26b7cec8409759080fe39a9fc979b11a44491c67f8c92d93f12a7163ef30",
-    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.h": "03d232e0490f228d88a58eb06b2b7aa21982275b544f3cbefda3642807a018d7",
+    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.c": "0605af9360a136c79e22ec14e24dcfa456dfa89a9cb1dd171116b33cce5512ca",
+    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.h": "c6f12c08c59e66e4294efed4ced182493ca0fcc867aca5b1251b2b8b9451a5ac",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_platform.c": "196b2018158bbbcdfd19de4a650d3dd3a30aaff33b79fff610f4fcdc3d19b067",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_platform.h": "6eb85c1cf787e6769e5398c7c14ba9025d459dc8f84d56b00a2afbd61e0d0c59",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_motion31.c": "4a99e09b7ba87f68244151889dfd0f0caa633e3743f6a1d3cd7ed2dfd3d5082b",
@@ -255,7 +255,7 @@
   "branch": "jump/isaac-training",
   "default_hardware_output": false,
   "hardware_accepted": false,
-  "controller_revision": "explicit_pending_request_direct_push_outcome_v3",
+  "controller_revision": "supported_attempt_entry_v4",
   "previous_source_sha": {
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.c": "4f804058959752a522347b773213662dcbb8ffebd0de6fedc1739c23c94506ca",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.h": "afb7af992440ea0e97b3f6e9e0b241ae222555f992b30c3cc7ea80c5f8b84300",
@@ -273,6 +273,7 @@
   },
   "controller_profiles": {
     "legacy": 1241842689,
-    "jump_unassisted_outcome_v1": 1241842690
+    "jump_unassisted_outcome_v1": 1241842690,
+    "supported_attempt_entry_v1": 1241842691
   }
 }

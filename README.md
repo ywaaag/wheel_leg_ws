@@ -84,6 +84,8 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 | export | 原子发布完整部署目录：Actor、可选ONNX、推理架构、合同、执行参数、共享C身份、golden、来源与依赖。可搬迁读回；完整续训checkpoint另行保留 |
 | Jump | ABI4、37D线性raw；旧MuJoCo CPU Critic6370D、旧Isaac5591D，新首次离地课程Isaac5593D。原远端u1363正常停止，历史3790次保留、6210余额退役；新授10000次已在本机4096环境完成前12次及u13完整续训验收，长训运行中。设计、奖励与验证边界见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
 
+Jump起跳尝试配置为`configs/jobs/jump_supported_attempt_local4096.json`，显式共享C门禁版本允许有支撑的漂移状态尝试PUSH；真实离地和完整成功仍按原物理事件计分，详见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
+
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
 Jump设计阶段保留零额度的 `configs/jobs/jump_first_takeoff_isaac_prepared.json`，另备 `jump_first_takeoff_isaac_lr3e5_prepared.json` 作学习率对照。两份均2048×64、固定物理探索、每100更新保存，课程从真实离地推进到落稳和完整2/5/10cm。用 `wheel-leg train --config configs/jobs/jump_first_takeoff_isaac_prepared.json --dry-run --json` 检查计划，不给这两份配置重复分配额度。

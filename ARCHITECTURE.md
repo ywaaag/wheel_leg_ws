@@ -305,3 +305,5 @@ Jump共享C控制器的controller revision及实际源码SHA由`jump_control_sou
 
 
 Jump闭环补教复用`simulation.collection`与`experiments.supervision_flow`，`simulation.jump_teaching`仅声明监督专用命令/有效域和真实C补偿条件，不创建worker或训练循环。TeacherConfig显式observation_adapter/action_adapter将Jump37共享物理列映射Motion31、Motion无旧C补偿目标映射到Jump既有补偿执行器，转换进入标签来源与恢复identity。学生仍原raw37 direct部署输出，不新增运行时Teacher或补偿控制器。`assets.distillation_device`显式选择BC数学device，缺省CPU保持旧消费者；物理仍job.runtime.device。
+
+Jump共享C新增显式 `supported_attempt_entry_v1` 配置ID0x4a050403；请求阶段判定与控制配置由 `tasks.jump.outcome`、`simulation.jump_unified.job_controller_config` 共用，Isaac与原MuJoCo播放器接同一C实现。旧配置分支保持冻结消费者语义。CLI导出与播放计划记录实际job控制版本，不按Actor形状猜配置。新控制的完整学习初始化沿现有 `jump_physics_transition` 显式绑定来源SHA、执行身份、源／目标控制语义，物理仍fresh-reset；新学习checkpoint将controller写入原learning semantics，默认同run恢复不可越版本。

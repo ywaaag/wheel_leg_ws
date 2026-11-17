@@ -2,6 +2,30 @@
 
 2026-11-16。先完成配方工程准备；随后用户新授本机10000次不限时PPO并要求大并行，采用独立配置4096×64启动。代码在独立worktree `/home/kellen/wheel_leg_jump_first_takeoff_ws`，分支 `jump/first-takeoff-course`。复用已保存的WIP `cbdaedf`，不修改旧run、远端冻结代码、Motion或Recovery。
 
+
+## 起跳尝试门禁（2026-11-17）
+
+新配置为 `configs/jobs/jump_supported_attempt_local4096.json`，显式选择 `jump_entry_profile=supported_attempt_entry_v1`、共享C配置ID `0x4a050403`。旧配方与原控制配置ID保留，旧run和checkpoint不改写；以下BC60初始化及300ms请求描述是前版来源。新版本完整继承本机旧run的u678 Actor、Critic、双Adam、固定std和训练RNG，物理fresh-reset；旧课程累计计数和RNG保留，开始新generation，旧门禁回合不能证明新门禁成功。
+
+旧u678累计505488个回合发出请求而接受0。对同模型128环境、3200tick的有界接线记录显示：BALANCE中11133个5ms采样，严格接地／姿态／轮速条件同时满足0次；WAIT中63个采样均有双轮支撑、60个姿态合格，但轮速71.7～74.4rad/s，均超过旧6rad/s门槛。所有初始环境到300ms时已进入被动FLIGHT或LAND，旧请求仅允许BALANCE，使请求大多根本发不出来。首次BALANCE→FLIGHT主要对应真实失去轮接触，不能据此指控支撑估计普遍错误。
+
+| 起跳前条件 | 旧配置 | 新尝试配置 |
+|---|---|---|
+| 请求开始 | 300ms | 50ms |
+| 可保留首个请求的阶段 | BALANCE | BALANCE、FLIGHT、LAND、SETTLE |
+| 支撑 | C估计双轮接地、滞回及去抖有效 | 保持 |
+| 姿态 | gravity_y<-0.98，gyro绝对值之和<0.3rad/s | gravity_y<-cos(30°)，gyro绝对值之和<3rad/s |
+| 轮速 | 双轮绝对值均<6rad/s | 无起跳前轮速门槛；物理输出及限矩保持 |
+| 连续满足 | 100ms | 请求待处理且连续满足10ms |
+
+这是明确的探索控制版本；零速度命令要求保留，实际漂移允许，不宣称已支持带命令速度跳。空中只有请求被保留，仍须确认双轮支撑才能接受进入PUSH，不在空中凭请求计起跳。每个回合至多接受首个请求。请求、PUSH、C_FLIGHT均不直接领取技能成功奖励；原真实离地5mm／20ms／COM向上速度、apex、落稳与完整成功定义不变。原机械保护、输入有效性、40/4.8Nm限矩、1mm穿入／2mm闭链保护、PUSH1.2s超时和未离地3s期限保持。
+
+同一u678 Actor、相同随机数的128环境对照，新配置128行均得到PUSH尝试，真实离地仍0；这证明门禁接线修复，不是模型能力认证。证据根为数据根 `jump_entry_diagnosis_20261117/`，原始逐行5ms门禁记录为 `old128/gates.npz` 与 `new128/gates.npz`。额外诊断为零PPO，不能推进正式课程或选模。
+
+控制版本同步用于Isaac训练、现有MuJoCo播放器的共享C配置和请求语义，以及CLI部署manifest的 `jump_controller`；MuJoCo/硬件表现不由本机PhysX对照代证。完整恢复严格绑定新控制语义；唯一旧→新迁移必须显式绑定来源checkpoint SHA、执行身份与源／目标语义，完整学习状态继承与物理fresh-reset分别记录。
+
+旧新10000额度已耗19+678=697，余额9303只转移一次；更早3790保留，累计4487／13790，不退款、不刷新。新run仍4096×64、每100保存，正式训练只经统一CLI→owner/worker→公共driver→JumpAdapter。
+
 ## 依据与假设
 
 旧远端u1363已正常 `STOPPED_BOUNDED`，failure=null。历史3790次保留，旧余额6210退役；新授权10000次独立分配，累计上限13790，BC轮数、CPU数学测试与真实PPO额度分开。完整终态checkpoint备份在数据根 `jump_first_takeoff_design_20261116/remote_terminal_model_update_1363.pt`，196267265字节，SHA `01d3e9c6ec855abe803603a8b77a28384dcda2fe1689780b8e682d7aa490d83f`。终态以同目录 `pause_terminal_verified.json` 为准，不按历史STATUS中的RUNNING条目继续提交。

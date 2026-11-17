@@ -114,6 +114,10 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
         course=job.assets.get("jump_course"),
         objective=job.assets.get("jump_objective"),
     )
+    from native_stand.tasks.jump.outcome import attempt_entry, controller_record
+
+    if attempt_entry(job):
+        semantics["controller"] = controller_record(job)
     if fixed_std is not None:
         semantics["exploration"] = dict(
             version=skill_course.EXPLORATION, raw_std=fixed_std.tolist()
@@ -145,7 +149,22 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
         if (semantics["objective"] is not None or "jump_learning_semantics" in state) and (
             state.get("jump_learning_semantics") != semantics
         ):
-            raise ValueError("Jump learning reward/course/controller semantics differ")
+            transition = job.assets.get("jump_physics_transition", {})
+            previous = {k: v for k, v in semantics.items() if k != "controller"}
+            execution = state.get("execution_state", {})
+            if not (
+                attempt_entry(job)
+                and state.get("jump_learning_semantics") == previous
+                and job.initialization.mode == "full"
+                and transition.get("source_checkpoint_sha256") == job.initialization.sha256
+                and transition.get("source_execution_identity") == execution.get("identity")
+                and transition.get("source_training_semantics")
+                == execution.get("training_semantics")
+                and transition.get("target_training_semantics", {}).get("controller")
+                == semantics["controller"]
+                and transition.get("force_new_cohort") is True
+            ):
+                raise ValueError("Jump learning reward/course/controller semantics differ")
         if (
             state.get("critic_schema") != job.assets["jump_critic_schema"]
             or state.get("raw_action_semantics") != "raw_Normal_direct_linear_no_Tanh"

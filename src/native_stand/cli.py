@@ -415,7 +415,7 @@ def cmd_export(args) -> int:
         from native_stand.tasks.jump.outcome import controller_record, enabled
 
         if enabled(job):
-            jump_controller = controller_record()
+            jump_controller = controller_record(job)
     result = export_package(
         source,
         spec,

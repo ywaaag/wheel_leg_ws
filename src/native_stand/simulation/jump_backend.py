@@ -56,7 +56,7 @@ def preflight(job):
 def make_plant(job, *, output, charge_step, binding=None, inputs=None):
     from .jump_build import build
     from .jump_response import Response
-    from .jump_unified import UnifiedPlant
+    from .jump_unified import UnifiedPlant, job_controller_config
 
     refs = job.assets["jump_bindings"]
     binding = binding if binding is not None else build(Path(output) / "jump_abi4.so")
@@ -76,9 +76,13 @@ def make_plant(job, *, output, charge_step, binding=None, inputs=None):
         Response,
         unified_library=binding["path"],
         unified_library_sha=binding["sha256"],
+        config=job_controller_config(job),
         charge_step=charge_step,
         solver="closure_contact_tight_v1",
     )
+    from native_stand.tasks.jump.outcome import attempt_entry
+
+    plant.jump_request_persistent = attempt_entry(job)
     plant.binding = binding
     return plant
 

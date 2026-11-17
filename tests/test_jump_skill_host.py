@@ -28,7 +28,9 @@ FROZEN_TEST_SCOPE = "HOST"
 
 
 def test_actual_C_V4_schema_and_all_bound_dependencies_match_recipe(tmp_path):
-    job = load_job_config(RECIPE)
+    job = load_job_config(
+        Path(__file__).resolve().parents[1] / "configs/jobs/jump_supported_attempt_local4096.json"
+    )
     validate_job(job)
     actual = schema(job, tmp_path)
     assert actual["width"] == 5593 and len(actual["fields"]) == 228

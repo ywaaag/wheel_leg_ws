@@ -128,8 +128,8 @@ def test_inactive_zero_actor_is_uncovered_even_if_physical_contact_is_safe():
 
 
 def test_bc_inference_contract_normalizes_default_activation(tmp_path):
-    from native_stand.learning.inference import InferenceSpec, build_actor, load_model
     from native_stand.artifacts.io import file_sha256
+    from native_stand.learning.inference import InferenceSpec, build_actor, load_model
 
     record = dict(
         kind="direct",
