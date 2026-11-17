@@ -104,3 +104,7 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 ```
 
 CLI只做有界启动握手；提交后不需要人或Codex轮询，也不需要手工把普通BC候选送去验收。两块无改善或空间保护触发时，worker自行保存、结算并写明终态；停止后不自动重启。普通非迭代BC配方保留给显式的有界数学诊断，不作为这项持续任务的入口。v8/v9原run及消耗保留，合并任务时只请求它们正常停止，不热改活动源码。
+
+`motion_local_response_gravity_tangent_v2`在原损失中增加姿态反馈监督：前两个方向是当前重力向量球面的正交切向，剩余方向仍只含gyro、q、dq和实际previous。Teacher在实际观测求切向导数；Student的正负微扰重新投影到原重力向量长度，命令和模式位不变。不监督径向的虚假重力缩放，也不执行这些微扰状态。方向、标签和显式版本沿用原provenance与完整BC恢复协议；v1冻结消费者保持原方向与RNG语义。
+
+v10在两块16轮后自动进入`PLATEAU_REVIEW`，保留68/68任务、67/68保真的最佳Actor。停滞审查显示剩余后退缓转弯样本有效，并非UNKNOWN漏标；Teacher的姿态反馈切向导数与Student仍有差异，但该证据不等于已确定闭环波动根因。后续配方`configs/jobs/motion050_turn_reteach_v11.json`从同一闭环最佳初始化，复用v10聚合的1124个来源，改用v2四方向监督、学习率1e-6，并在下一次真实采集中完整覆盖缓转弯的进入、稳态与退出。每块8轮、68条件选优、两块无改善停止、独立最终与导出均复用同一自动流程；门槛、物理配置、Teacher路由与最终seed不变。最终seed尚未使用，不因本次诊断回灌。

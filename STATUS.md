@@ -1,3 +1,13 @@
+## Motion050姿态反馈专项自动补教（2026-11-17）
+
+独立工作树`/home/kellen/wheel_leg_motion_turn_gravity_ws`、分支`motion/turn-gravity-response`从main建立并沿用`d5f9f1d`。v10已自动结项`PLATEAU_REVIEW`：两块16轮、30648次监督优化、11232000物理步、2614.95s；最佳仍为SHA`17aedf9f…b0ef977`，开发68/68任务、67/68保真，剩余`turn_-1_-0.5`全频dq。最终留出未执行，没有部署候选导出。
+
+停滞审查已确认该命令约1.4万有效监督行、新采800/800准入；物理目标误差较小，但姿态切向反馈仍有差异，闭环低频波动根因尚未完全确定。新配方`configs/jobs/motion050_turn_reteach_v11.json`复用1124来源与同一闭环最佳，学习率降至1e-6，原BC物理Huber加入版本化重力切向监督。只扩展已有learning数学模块，不增加worker/launcher/watcher；保持31D/256、050原中心、vM1 MuJoCo、V4、40/4.8Nm和原仿真时序。下一块真实采集完整覆盖缓转弯进入/稳态/退出，68条件门槛不变，两块无改善自行停止；只有全过后才冻结、独立验收与导出。
+
+诊断证据位于数据根`motion050_turn_reteach_20261117/plateau_feedback_audit_v11.json`；新run预定`motion050_turn_reteach_v11`，是否已启动以其`startup_handshake.json`为准。本轮不修改v10及历史run、Actor、电控或主仓原dirty；PPO0、实机NOT_RUN。提交后只做一次有界启动握手，不持续轮询。
+
+提交前portable CPU2106 passed/31 skipped/13 warnings（144.15s），含v2实际自动worker消费者的UNKNOWN、停滞停止及最终不回流测试；局部BC完整Adam恢复与无中断逐值一致。140条真实Student观测的Teacher自响应损失1.25e-8，Student梯度有效且原观测/RNG不变。架构230/0、Ruff0.8.4 check及231文件format、正式CLI dry-run通过；这些是工程与数学证据，不代表新闭环能力已通过。配置不变量和提交接续见数据根`automation_v11_handoff.json`。
+
 ## Motion050局部响应完整自动补教（2026-11-17）
 
 当前接线分支`motion/turn-sensitivity-auto`，工作树`/home/kellen/wheel_leg_motion_turn_auto_ws`，从main建立并沿用已提交的`fae74eb`数学实现。新增配方`configs/jobs/motion050_turn_reteach_v10.json`直接复用原distill→owner/worker→自动BC/DAgger→选优→独立验收→部署导出，不增加launcher或watcher，不要求人或Codex反复查询。专项局部响应损失与原物理Huber在同一BC循环执行。
