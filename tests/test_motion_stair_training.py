@@ -47,6 +47,68 @@ def physical(n=2):
     )
 
 
+def test_formal_stair_scene_authors_closed_exact_triangle_boxes_and_isolated_groups(tmp_path):
+    import numpy as np
+    from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
+    from test_motion_stair_curriculum import scene
+
+    from native_stand.simulation.isaac.stair_scene import setup
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdShade.Material.Define(stage, "/World/material")
+    groups = [
+        UsdPhysics.CollisionGroup.Define(stage, f"/World/collisions/env_{i}") for i in range(2)
+    ]
+    plane = UsdPhysics.CollisionGroup.Define(stage, "/World/collisions/plane_0")
+    for group in groups:
+        plane.CreateFilteredGroupsRel().AddTarget(group.GetPath())
+        group.CreateFilteredGroupsRel().AddTarget(plane.GetPath())
+    origins = torch.tensor([[10.0, -3.0, 0.0], [-10.0, 2.0, 0.0]])
+    e = NS(
+        device="cpu",
+        num_envs=2,
+        sim=NS(stage=stage),
+        cfg=NS(ground_material_path="/World/material"),
+        stage_spec=dict(
+            sampling_slots=[0, 1], terrain_families=["flat", "stair020"], stair_rise_m=0.2
+        ),
+        scene=NS(env_origins=origins),
+        DR_static_ground_angle=torch.zeros(2),
+        DR_static_ground_normal=torch.tensor([[0.0, 0.0, 1.0]] * 2),
+        motion_surface=NS(origins=origins, family_ids=torch.zeros(2, dtype=torch.long)),
+        motion_flat_terrain=torch.ones(2, dtype=torch.bool),
+    )
+    setup(e, scene(tmp_path))
+    for name, low, high in (
+        ("approach", [-12.5, 0.5, -0.1], [-7.5, 11.5, 0.0]),
+        ("step", [-12.5, 6.5, 0.0], [-7.5, 11.5, 0.2]),
+    ):
+        prim = stage.GetPrimAtPath(f"/World/MotionStairs/row_1/{name}")
+        assert prim.IsA(UsdGeom.Mesh) and prim.HasAPI(UsdPhysics.CollisionAPI)
+        assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
+        assert UsdPhysics.MeshCollisionAPI(prim).GetApproximationAttr().Get() == "none"
+        mesh = UsdGeom.Mesh(prim)
+        points = np.array(mesh.GetPointsAttr().Get())
+        faces = np.array(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)
+        assert list(mesh.GetFaceVertexCountsAttr().Get()) == [3] * 12
+        triangles = points[faces]
+        normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        assert ((normals * triangles.mean(1)).sum(-1) > 0).all()
+        shift = np.array(UsdGeom.Xformable(prim).GetLocalTransformation())[3, :3]
+        np.testing.assert_allclose((points + shift).min(0), low, atol=1e-8)
+        np.testing.assert_allclose((points + shift).max(0), high, atol=1e-8)
+        assert (
+            str(UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")[0].GetPath())
+            == "/World/material"
+        )
+    stair_group = UsdPhysics.CollisionGroup.Get(stage, "/World/MotionStairs/row_1/collision_group")
+    assert stair_group.GetFilteredGroupsRel().GetTargets() == [groups[1].GetPath()]
+    assert groups[1].GetFilteredGroupsRel().GetTargets() == [stair_group.GetPath()]
+    assert plane.GetFilteredGroupsRel().GetTargets() == [groups[0].GetPath()]
+    assert groups[0].GetFilteredGroupsRel().GetTargets() == [plane.GetPath()]
+    assert e.motion_stair_readback["version"] == "motion040_isaac_stair_triangle_boxes_v2"
+
+
 def test_same_clock_approach_lift_rocking_does_not_fake_success_and_progress_is_bounded():
     model = StairLearning(2, "cpu", configuration())
     x = physical()

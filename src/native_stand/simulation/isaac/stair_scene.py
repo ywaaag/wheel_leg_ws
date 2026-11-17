@@ -1,8 +1,74 @@
-"""Static per-row stair boxes and lower floors; no physics loop or controller."""
+"""Static per-row triangulated stair boxes and lower floors."""
 
 from __future__ import annotations
 
 import torch
+
+
+def _box(stage, path, center, size):
+    """Exact closed box as triangles; avoid native Cylinder/scaled Cube contacts."""
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    corners = (
+        (-1, -1, -1),
+        (1, -1, -1),
+        (1, 1, -1),
+        (-1, 1, -1),
+        (-1, -1, 1),
+        (1, -1, 1),
+        (1, 1, 1),
+        (-1, 1, 1),
+    )
+    mesh.CreatePointsAttr(
+        [Gf.Vec3f(*(s * d / 2 for s, d in zip(p, size, strict=True))) for p in corners]
+    )
+    mesh.CreateFaceVertexCountsAttr([3] * 12)
+    mesh.CreateFaceVertexIndicesAttr(
+        [
+            0,
+            3,
+            2,
+            0,
+            2,
+            1,
+            4,
+            5,
+            6,
+            4,
+            6,
+            7,
+            0,
+            1,
+            5,
+            0,
+            5,
+            4,
+            3,
+            7,
+            6,
+            3,
+            6,
+            2,
+            0,
+            4,
+            7,
+            0,
+            7,
+            3,
+            1,
+            2,
+            6,
+            1,
+            6,
+            5,
+        ]
+    )
+    mesh.CreateSubdivisionSchemeAttr("none")
+    mesh.AddTranslateOp().Set(Gf.Vec3d(*center))
+    UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
+    UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("none")
+    return mesh
 
 
 class StairSurface:
@@ -44,7 +110,7 @@ class StairSurface:
 
 
 def setup(env, config):
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
     from native_stand.simulation.stair_scene import load_scene
 
@@ -79,12 +145,8 @@ def setup(env, config):
             ("approach", [x, y + 4.0, z - 0.05], [5, 11, 0.1]),
             ("step", [x, y + 7.0, z + h / 2], [5, 5, h]),
         ):
-            cube = UsdGeom.Cube.Define(stage, path + "/" + name)
-            cube.CreateSizeAttr(1.0)
-            cube.AddTranslateOp().Set(Gf.Vec3d(*center))
-            cube.AddScaleOp().Set(Gf.Vec3f(*size))
-            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
-            UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(
+            mesh = _box(stage, path + "/" + name, center, size)
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(
                 UsdShade.Material.Get(stage, env.cfg.ground_material_path),
                 materialPurpose="physics",
             )
@@ -99,13 +161,13 @@ def setup(env, config):
     env.motion_stair_edges = edge
     env.motion_stair_rise = rise
     env.motion_stair_readback = dict(
-        version="motion040_isaac_stair_boxes_v1",
+        version="motion040_isaac_stair_triangle_boxes_v2",
         rows=int(stair.sum()),
         rise_m=env.stage_spec["stair_rise_m"],
         target_rise_m=0.2,
         source=config,
         source_selection="first box; 6/10/14/18cm auxiliary versions, 20cm original dimensions",
-        collision="actual static Cube plus finite approach slab; per-environment inverted groups; not a heightfield",
+        collision="exact static triangle boxes plus finite approach slab; per-environment inverted groups; not a heightfield",
         Actor_terrain_oracle=False,
     )
 
