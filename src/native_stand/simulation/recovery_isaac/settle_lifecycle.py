@@ -2,35 +2,19 @@
 
 import torch
 
-from .lifecycle import huber
-from .preentry_lifecycle import Lifecycle as Preentry
-
-VERSION = "recovery_early_settle48_physical_v9"
-PARAMETERS = dict(
-    height_below_command_begin_m=0.08,
-    height_ramp_m=0.06,
-    tilt_width_rad=0.20,
-    angular_scale_rad_s=1.0,
-    lateral_scale_m_s=0.20,
-    angular_coefficient_per_s=0.025,
-    contact_coefficient_per_s=0.10,
-    lateral_coefficient_per_s=0.025,
-    HF_coefficient_per_s=0.0,
+from native_stand.tasks.recovery.legacy_reward import (
+    EARLY_SETTLE_PARAMETERS as PARAMETERS,
+)
+from native_stand.tasks.recovery.legacy_reward import (
+    EARLY_SETTLE_VERSION as VERSION,
+)
+from native_stand.tasks.recovery.legacy_reward import (
+    early_settle_density as settling_density,
 )
 
+from .preentry_lifecycle import Lifecycle as Preentry
 
-def settling_density(state, angular_velocity, command_height, eligible):
-    """Measured body velocity/contact; gate does not require entry or both contacts."""
-    height = ((state[:, 3] - command_height + 0.08) / 0.06).clamp(0, 1)
-    height = height.square() * (3 - 2 * height)
-    posture = torch.exp(-(state[:, 4:6] / 0.20).square().sum(-1))
-    gate = height * posture * eligible
-    terms = dict(
-        early_settle_angular_cost=-0.025 * huber(angular_velocity / 1.0).mean(-1),
-        early_settle_contact_cost=-0.10 * ((2 - state[:, 9:11]) / 2).clamp(0, 1).square().mean(-1),
-        early_settle_lateral_cost=-0.025 * huber(state[:, 1] / 0.20),
-    )
-    return gate, {name: value * gate for name, value in terms.items()}
+__all__ = ["VERSION", "PARAMETERS", "settling_density", "Lifecycle"]
 
 
 class Lifecycle(Preentry):

@@ -8,6 +8,8 @@ import pytest
 from native_stand.artifacts.io import write_json
 from native_stand.integrations import hapi
 
+FROZEN_TEST_SCOPE = "PORTABLE"
+
 
 def test_default_sender_delivers_one_terminal_json_on_stdin(tmp_path, monkeypatch):
     write_json(

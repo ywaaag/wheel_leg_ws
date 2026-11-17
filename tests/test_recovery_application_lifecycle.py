@@ -8,6 +8,8 @@ import pytest
 from native_stand.artifacts.io import read_json
 from native_stand.simulation.recovery_isaac import backend
 
+FROZEN_TEST_SCOPE = "PORTABLE"
+
 
 def test_owned_kit_cannot_hide_constructor_failure_before_worker_settlement(tmp_path, monkeypatch):
     registrations, configurations, closed = [], [], []

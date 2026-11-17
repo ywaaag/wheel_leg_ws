@@ -17,6 +17,8 @@ from native_stand.simulation.recovery_isaac.settle_lifecycle import (
     settling_density,
 )
 
+FROZEN_TEST_SCOPE = "PORTABLE"
+
 
 def inputs(n=2):
     s = torch.zeros(n, 13)
@@ -66,6 +68,20 @@ def test_continuous_gate_does_not_wait_for_entry_or_require_contact():
     assert all(torch.count_nonzero(v) == 0 for v in masked.values())
 
 
+@pytest.mark.parametrize("column", ["command", "eligible", "angular"])
+def test_settling_rejects_broadcastable_wrong_environment_shapes(column):
+    x = inputs()
+    command, eligible, angular = torch.full((2,), 0.34), x["student"], x["angular_velocity"]
+    if column == "command":
+        command = command[:, None]
+    elif column == "eligible":
+        eligible = eligible[:, None]
+    else:
+        angular = angular[:1]
+    with pytest.raises(ValueError, match="per environment"):
+        settling_density(x["state"], angular, command, eligible)
+
+
 def test_hf_remains_diagnostic_only_and_timeout_not_bootstrapped():
     x = inputs()
     a, b = Lifecycle(2), Lifecycle(2)
@@ -107,6 +123,34 @@ def test_critic_adaptation_formal_build_save_and_resume_does_not_repeat(tmp_path
     save_full(cp, state)
     with pytest.raises(ValueError, match="missing reward"):
         RecoveryAdapter(backend).build(context, "formal", load_source(cp))
+
+
+def test_new_run_full_v9_source_does_not_repeat_completed_adaptation(tmp_path):
+    _, context, io = fixture(tmp_path)
+    context.updates_used = 0
+    context.job = dataclasses.replace(
+        context.job,
+        reward=dataclasses.replace(context.job.reward, version=VERSION),
+        assets=dict(context.job.assets, reward_critic_adaptation=dict(version=VERSION, updates=5)),
+    )
+    adapter = RecoveryAdapter(Backend("CPU-I/O", lambda job: io))
+    adapter.build(context, "formal", None)
+    state = adapter.capture(context, dict(updates=5))
+    assert state["reward_critic_adaptation"]["completed"] == 5
+    path = tmp_path / "v9_source.pt"
+    save_full(path, state)
+    from native_stand.artifacts.io import file_sha256
+
+    context.job = dataclasses.replace(
+        context.job,
+        initialization=dataclasses.replace(
+            context.job.initialization, mode="full", checkpoint=path, sha256=file_sha256(path)
+        ),
+    )
+    initialized = RecoveryAdapter(Backend("CPU-I/O", lambda job: io))
+    initialized.build(context, "formal", None)
+    assert initialized._adaptation_done == 5
+    assert initialized._prior_warmup == 5 and initialized._warmup == 0
 
 
 def test_five_new_critic_updates_preserve_actor_adam_then_sixth_updates_actor(tmp_path):

@@ -21,6 +21,7 @@ from native_stand.simulation.recovery_isaac.backend import SNAPSHOT, IsaacRecove
 from native_stand.tasks.recovery.phase_readback import PhaseReadback
 
 ROOT = Path(__file__).resolve().parents[1]
+FROZEN_TEST_SCOPE = "PORTABLE"
 
 
 def fixture(tmp_path):
@@ -74,6 +75,59 @@ def fixture(tmp_path):
     adapter = RecoveryAdapter(Backend("CPU-I/O", lambda job: io))
     adapter.build(context, "formal", None)
     return adapter, context, io
+
+
+def test_new_run_full_initialization_keeps_learning_but_starts_fresh_evidence(tmp_path):
+    adapter, context, io = fixture(tmp_path)
+    io.step = lambda actions: dict(
+        rewards=torch.tensor([0.1, 0.3]), dones=torch.zeros(2, dtype=torch.bool), extras={}
+    )
+    adapter.update_once(context, 1)
+    adapter.cursor = 37
+    adapter.window = {"old": {"ended": 37}}
+    adapter.pending = dict(end_update=6, rows={}, comparison_sha256=adapter.domain)
+    state = adapter.capture(context, dict(updates=6))
+    source = tmp_path / "source.pt"
+    save_full(source, state)
+    context.job = dataclasses.replace(
+        context.job,
+        initialization=dataclasses.replace(
+            context.job.initialization, mode="full", checkpoint=source, sha256=file_sha256(source)
+        ),
+    )
+    initialized = RecoveryAdapter(Backend("CPU-I/O", lambda job: io))
+    initialized.build(context, "formal", None)
+    assert initialized.cursor == 0 and initialized.window == {} and initialized.pending is None
+    assert initialized.candidates["best_candidate"] is None
+    assert context.refs.candidate_index(context.run_dir.name) is None
+    for name in ("actor", "critic"):
+        for key, value in state[name].items():
+            assert torch.equal(getattr(initialized.ppo, name).state_dict()[key], value)
+        original = state["optimizer"][name]
+        restored = initialized.ppo.optimizer.state_dict()[name]
+        assert original["param_groups"] == restored["param_groups"]
+        assert original["state"].keys() == restored["state"].keys()
+        assert original["state"]
+        for key, values in original["state"].items():
+            for field, value in values.items():
+                assert torch.equal(restored["state"][key][field], value)
+    assert torch.equal(torch.get_rng_state(), state["training_rng"]["torch_cpu"])
+    assert initialized._prior_warmup == 5 and initialized._warmup == 6
+
+
+def test_same_run_resume_preserves_unpublished_window_and_cursor(tmp_path):
+    adapter, context, io = fixture(tmp_path)
+    adapter.cursor = 37
+    adapter.window = {"unpublished": {"ended": 37}}
+    io.env.completed_count = 37
+    state = adapter.capture(context, dict(updates=6))
+    state["run_identity"] = str(context.run_dir)
+    path = context.run_dir / "full.pt"
+    save_full(path, state)
+    resumed = RecoveryAdapter(Backend("CPU-I/O", lambda job: io))
+    resumed.build(context, "formal", load_source(path))
+    resumed.after_update(context, 1, {})
+    assert resumed.cursor == 37 and resumed.window == adapter.window
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -194,7 +248,7 @@ def test_imported_candidate_mapping_restores_into_empty_index(tmp_path):
             owner_terminated=True,
             checkpoint=dict(path=str(cp), sha256=file_sha256(cp)),
             original_run_identity=str(context.run_dir),
-            dependencies=[],
+            dependencies=list(state["required_dependencies"].values()),
             config_contract_sha256="c" * 64,
             budget=dict(updates_used=6, remaining=94, limits={"formal": 100}),
             parent_settlement={},
@@ -203,7 +257,11 @@ def test_imported_candidate_mapping_restores_into_empty_index(tmp_path):
     imported = import_checkpoint(
         manifest,
         destination=target,
-        mapping={str(cp): str(cp), str(original): str(relocated)},
+        mapping={
+            str(cp): str(cp),
+            str(original): str(relocated),
+            **{ref["path"]: ref["path"] for ref in state["required_dependencies"].values()},
+        },
         expected_run_id="fixture",
     )
     context.run_dir = target.parent.parent

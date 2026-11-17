@@ -191,7 +191,7 @@ def available(job):
 
 def preflight(job, *, for_learning=None, resources=False):
     if for_learning is None:
-        for_learning = job.algorithm == "ppo" and job.reward.fields.get("progression") is not None
+        for_learning = job.algorithm == "ppo"
     validate_job(job)
     from native_stand.tasks.recovery.spec import build_task
 
@@ -454,7 +454,7 @@ class IsaacRecovery:
         self.app = None
         self._owns_app = application is None
         if application is None:
-            preflight(job, resources=True)
+            preflight(job, for_learning=False, resources=True)
             from isaaclab.app import AppLauncher
 
             from .runtime_safety import preserve_worker_signals
@@ -469,7 +469,7 @@ class IsaacRecovery:
                     }
                 ).app
         else:
-            preflight(job, resources=False)
+            preflight(job, for_learning=False, resources=False)
             self.app = application
         try:
             self._initialize(job, output)

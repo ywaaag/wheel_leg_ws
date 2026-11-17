@@ -12,6 +12,11 @@ from native_stand.simulation.engine import GenericPPOAdapter
 
 
 class RecoveryAdapter(GenericPPOAdapter):
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.readback = None
+        self.leg_driven = False
+
     def build(self, context, stage, resume_from):
         super().build(context, stage, resume_from)
         adaptation = context.job.assets.get("reward_critic_adaptation")
@@ -25,7 +30,7 @@ class RecoveryAdapter(GenericPPOAdapter):
                 "updates": 5,
             }:
                 raise ValueError("Explicit v9 five-update reward Critic adaptation")
-            prior = resume_from.payload.get("reward_critic_adaptation") if resume_from else None
+            prior = self._loaded_payload.get("reward_critic_adaptation")
             if resume_from is not None and prior is None:
                 raise ValueError("v9 resume missing reward Critic adaptation state")
             if prior is not None:
@@ -98,9 +103,10 @@ class RecoveryAdapter(GenericPPOAdapter):
             ):
                 raise ValueError("Recovery recipe transition does not bind source and target")
             self.recipe_transition = copy.deepcopy(transition)
-            # PPO Actor/Critic/both Adam/RNG/warmup were fully restored above.
-            # Old statistics remain at their source identity; they must not
-            # become a review window or a candidate under changed semantics.
+        if resume_from is None:
+            # A new run initializes learning/course state, but its world starts
+            # with no ended episodes. Source candidates/windows keep their
+            # original run identity even when the recipe did not change.
             payload0 = dict(payload0)
             for key in (
                 "training_candidates",
@@ -317,6 +323,9 @@ class RecoveryAdapter(GenericPPOAdapter):
 
     def capture(self, context, counters):
         result = super().capture(context, counters)
+        from .recovery_isaac.bindings import training_dependencies
+
+        result["required_dependencies"] = training_dependencies(self.job)
         if self.job.assets.get("reward_critic_adaptation"):
             from .recovery_isaac.settle_lifecycle import VERSION
 

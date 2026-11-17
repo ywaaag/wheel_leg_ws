@@ -581,34 +581,12 @@ def _execute_stage(context, stage: str, payload: dict[str, Any] | None):
             )
         if context.job.backend == "isaac_recovery":
             from native_stand.artifacts.model_refs import register_dependencies
+            from native_stand.simulation.recovery_isaac.bindings import training_dependencies
 
-            names = (
-                "recovery_initial_actor",
-                "recovery_training_contract",
-                "recovery_isaac_runtime",
-                "qualified_physical_BC_anchor",
-                "old_Recovery_action_prior",
-                "recovery_legacy_reward",
-                "recovery_leg_driven_geometry",
-                "training_authorization",
-                "training_allocation",
-                "recovery_cubic_preparation",
-                "recovery_recipe_transition",
-            )
             register_dependencies(
                 context.refs,
                 consumer=context.run_dir.name,
-                references={
-                    name: context.job.assets[name] for name in names if name in context.job.assets
-                },
-            )
-            from native_stand.artifacts.runtime_paths import execution_json
-
-            runtime = execution_json(
-                context.job.assets["recovery_isaac_runtime"]["path"], context.job.assets
-            )
-            register_dependencies(
-                context.refs, consumer=context.run_dir.name, references=runtime["bindings"]
+                references=training_dependencies(context.job),
             )
         backend = resolve_backend(context.job)
         if service["module"] == "native_stand.simulation.jump_backend":

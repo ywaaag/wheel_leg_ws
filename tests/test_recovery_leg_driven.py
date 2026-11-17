@@ -19,6 +19,72 @@ GEO = dict(
 )
 
 
+def test_worker_and_full_checkpoint_share_mapped_training_dependency_protection(
+    tmp_path, monkeypatch
+):
+    import dataclasses
+
+    from native_stand.artifacts.checkpoint import load_source
+    from native_stand.artifacts.io import file_sha256, write_json
+    from native_stand.experiments import worker
+    from native_stand.simulation import driver
+
+    context, backend = adapter_fixture(tmp_path)
+
+    def ref(name, content):
+        path = tmp_path / name
+        write_json(path, content)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    frozen = ref("frozen_source.json", {"frozen": True})
+    mapping = ref(
+        "mapping.json",
+        dict(version="runtime_path_mapping_v1", files={"/missing/frozen.json": frozen["path"]}),
+    )
+    runtime = ref(
+        "runtime.json", dict(bindings={"V4_source": dict(frozen, path="/missing/frozen.json")})
+    )
+    proof_state = ref("prior_state.json", dict(status="STOPPED_BOUNDED", updates_used=1))
+    proof_budget = ref("prior_budget.json", dict(used={"formal": 1}))
+    allocation = ref(
+        "allocation.json", dict(prior_attempts=[dict(state=proof_state, budget=proof_budget)])
+    )
+    initial = ref("initial.json", dict(poses={}))
+    settle = ref("settle.json", dict(version="source_reward"))
+    context.job = dataclasses.replace(
+        context.job,
+        assets=dict(
+            context.job.assets,
+            recovery_isaac_runtime=runtime,
+            path_mapping=mapping,
+            training_allocation=allocation,
+            recovery_settle_reward=settle,
+            scene=dict(initial_state=initial),
+        ),
+    )
+    monkeypatch.setattr(worker, "resolve_backend", lambda job: backend)
+
+    def capture(context, adapter, *, stage, resume_from):
+        adapter.build(context, stage, resume_from)
+        return adapter.capture(context, dict(updates=0))
+
+    monkeypatch.setattr(driver, "run_stage", capture)
+    state = worker._execute_stage(context, "formal", None)
+    required = state["required_dependencies"]
+    assert required["V4_source"]["path"] == frozen["path"]
+    assert required["scene_initial_state"] == initial
+    assert required["recovery_settle_reward"] == settle
+    assert required["prior_attempt_0_state"] == proof_state
+    assert required["prior_attempt_0_budget"] == proof_budget
+    paths = {row["path"] for row in required.values()}
+    assert paths <= context.refs.consumer_paths()
+    context.source_identity, context.checkpoints, context.actor_changed = {}, [], False
+    context.samples_used = 0
+    saved = worker.RunContext.save(context, state, update=0, stage="formal")
+    loaded = load_source(saved["checkpoint"])
+    assert loaded.payload["required_dependencies"] == required
+
+
 def life(n=2, phase=0):
     lifecycle = Lifecycle(n, "cpu", GEO, 0.9980019986673331)
     ids = torch.arange(n)
