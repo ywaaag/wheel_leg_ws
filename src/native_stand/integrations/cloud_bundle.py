@@ -384,7 +384,10 @@ def inventory(jobs, source_root, *, runs=(), references=()):
             "image identity",
             "GPU UUID/mapping",
         ],
-        jump="ABI4 MuJoCo CPU only; no Isaac GPU backend",
+        jump=(
+            "ABI4 MuJoCo CPU or explicitly declared Isaac PhysX contract; "
+            "target engine/GPU/restore acceptance remains required"
+        ),
     )
 
 

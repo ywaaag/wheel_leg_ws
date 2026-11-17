@@ -122,6 +122,8 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 显式CUDA compute复用共享固件C、Warp逆模型、device奖励、BatchCritic和首次terminal帧缓存。每环境控制→物理→测量→奖励按因果顺序，PPO仍先同策略采样再优化；没有异步旧策略采样。课程、持久化、动态结束索引和部分安全门仍有CPU边界，不宣称全进程零CPU或零同步。
 
+当前CUDA C构建目标固定为`sm_89`，本机证据来自RTX4080；不能将配置device字符串或CPU编译通过外推到其他GPU架构。改编译目标需新构建身份和对应设备验收。
+
 ## 验证证据与限制
 
 CPU消费者覆盖真实C/V4、schema、scalar/device数学、terminal、partial reset隔离、显式full迁移、双Adam/std/RNG/warmup、课程与三池引用、播放器及导出。CPU fixture不能替代真实PhysX或CUDA运行。
