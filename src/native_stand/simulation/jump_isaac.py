@@ -47,6 +47,23 @@ TRAINING_SEMANTICS = dict(
 )
 
 
+def execution_readback(execution, inverse):
+    """Describe constructed consumers rather than infer them from device=cuda."""
+    device_control = hasattr(execution, "gpu")
+    device_inverse = getattr(inverse, "version", None) == "jump_PhysX_Warp_inverse_float32_v1"
+    return dict(
+        C_execution="CUDA firmware C consumer" if device_control else "batched CPU C bridge",
+        support=(
+            "PhysX state->Warp device inverse model; simulation hypothesis, no contact observation"
+            if device_inverse
+            else "PhysX state->CPU inverse model; simulation hypothesis, no contact observation"
+        ),
+        control_implementation=type(execution).__module__ + "." + type(execution).__qualname__,
+        inverse_implementation=type(inverse).__module__ + "." + type(inverse).__qualname__,
+        contact_generation_device="See collision_readback; independent from C/inverse placement",
+    )
+
+
 def scheduled_request(request, elapsed_ms, state):
     """Delay a single episode request while busy; C retains all entry gates.
 
@@ -330,18 +347,18 @@ class IsaacJump:
         write_json(
             self.output / "construction.json",
             dict(
+                version="jump_construction_readback_v2",
                 status="CONSTRUCTED",
                 resource_readback=readback,
-                backend="Isaac PhysX GPU",
-                C_execution="same firmware on CUDA"
-                if hasattr(self.execution, "gpu")
-                else "batched CPU C bridge",
-                support=(
-                    "PhysX tensors->Warp inverse feedback"
-                    if hasattr(self, "device_inverse")
-                    else "PhysX state->CPU inverse model"
-                )
-                + "; simulation hypothesis, no contact observation",
+                backend=self.scene.collision_readback["physics_execution"]["backend_label"],
+                physics_execution=self.scene.collision_readback["physics_execution"],
+                **execution_readback(self.execution, getattr(self, "device_inverse", self.inverse)),
+                collision_readback=self.scene.collision_readback,
+                initial_geometric_gaps={
+                    name: self.scene.measured()[name].detach().cpu().tolist()
+                    for name in ("clearance", "collision_clearance")
+                    if name in self.scene.measured()
+                },
                 actual_runtime_schema=self.critics[0].schema.contract(),
                 physics_restore="fresh_reset",
                 startup_engine_ticks=self.scene.actual_ticks,
@@ -376,6 +393,7 @@ class IsaacJump:
                 row = packed[:, start : start + width].reshape(tuple(value.shape))
                 host[name] = row.astype(bool) if value.dtype == torch.bool else row
                 start += width
+        from native_stand.simulation.jump_collision_readback import guarded_clearance
         from native_stand.simulation.jump_isaac_scene import validate_physical_measurement
 
         try:
@@ -383,7 +401,7 @@ class IsaacJump:
         except RuntimeError as exc:
             # Keep the actual rejected packet: the optimizer checkpoint cannot
             # reconstruct PhysX's hidden contact state after a fresh reset.
-            row = int(np.argmin(host["clearance"]) // 2)
+            row = int(np.argmin(guarded_clearance(host)) // 2)
             try:
                 write_json(
                     self.output / "physical_failure.json",
@@ -512,6 +530,7 @@ class IsaacJump:
 
     def validate_device_measurement(self):
         """Same physical gate, reducing on device instead of copying all rows."""
+        from native_stand.simulation.jump_collision_readback import guarded_clearance
         from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT
 
         measured = self.scene.measured()
@@ -520,7 +539,7 @@ class IsaacJump:
             torch.stack(
                 (
                     torch.isfinite(packed).all().float(),
-                    measured["clearance"].amin(),
+                    guarded_clearance(measured).amin(),
                     measured["closure"].amax(),
                     torch.isfinite(torch.stack((self.motor, self.NET, self.passive))).all().float(),
                 )
