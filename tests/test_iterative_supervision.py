@@ -531,3 +531,17 @@ def test_partial_diagnostic_is_preserved_then_retried_with_new_identity(tmp_path
     write_json(partial / "progress.json", dict(physics_steps=4, completed=False))
     with pytest.raises(ValueError, match="exact final physical counter"):
         plan_attempt(tmp_path, "episode", protocol, account=lambda key, n: None)
+
+
+def test_preflight_rejects_missing_partition_before_any_physics(tmp_path, monkeypatch):
+    from native_stand.experiments.iterative_supervision import preflight
+
+    job = fixture_job(tmp_path)
+    monkeypatch.setattr("native_stand.simulation.motion_vm1_plant.load_contract", lambda _: {})
+    monkeypatch.setattr("native_stand.artifacts.dataset.expand_sources", lambda _: [{}])
+    monkeypatch.setattr(
+        "native_stand.artifacts.dataset.read_source",
+        lambda _: {"roles": np.array(["train", "development"])},
+    )
+    with pytest.raises(ValueError, match="before physical collection"):
+        preflight(job)
