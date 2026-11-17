@@ -34,7 +34,9 @@ class Atlas:
             self.bounds[family] = (x, x + 3.0, y, y + 6.0)
         self.model = self.data = None
 
-    def author(self, xml, world, scene):
+    def author(self, xml, world, scene, *, flat_approaches=False):
+        if flat_approaches:
+            return self._author_patches(xml, world, scene)
         asset = ET.SubElement(xml, "asset")
         lo, hi = float(self.z.min()), float(self.z.max())
         self.low, self.relief = lo, max(hi - lo, 0.001)
@@ -71,10 +73,78 @@ class Atlas:
             )
         ET.SubElement(world, "light", pos="0 0 8", dir="0 0 -1", directional="true")
 
+    def _author_patches(self, xml, world, scene):
+        """Identical H1 samples; real planar approaches avoid flat hfield cells.
+
+        Split collision geometry is explicit, never a fictitious ray plane.
+        The authored patches and flat rectangles tile the finite atlas.
+        """
+        asset = ET.SubElement(xml, "asset")
+        self.patches = []
+        for index, (_family, (x0, x1, y0, y1)) in enumerate(self.bounds.items()):
+            ix, iy = round((x0 - self.x0) / self.cell), round((y0 - self.y0) / self.cell)
+            grid = self.z[
+                iy : iy + round((y1 - y0) / self.cell) + 1,
+                ix : ix + round((x1 - x0) / self.cell) + 1,
+            ]
+            low = float(grid.min())
+            relief = max(float(grid.max()) - low, 0.001)
+            name = f"H1_patch_{index}"
+            self.patches.append((name, grid.copy(), low, relief))
+            ET.SubElement(
+                asset,
+                "hfield",
+                name=name,
+                nrow=str(grid.shape[0]),
+                ncol=str(grid.shape[1]),
+                size=f"1.5 3 {relief} .1",
+            )
+            ET.SubElement(
+                world,
+                "geom",
+                name="ground" if index == 0 else f"ground_patch_{index}",
+                type="hfield",
+                hfield=name,
+                pos=f"{(x0+x1)/2} {(y0+y1)/2} {low}",
+                contype="2",
+                conaffinity="1",
+                friction=f"{scene.friction} .005 .0001",
+                solref=".008 1",
+                rgba=".36 .44 .36 1",
+            )
+        rectangles = [(-8, 8, -3, 3), (-8, 8, 9, 12)] + [
+            (a, b, 3, 9) for a, b in [(-8, -7.5), (-4.5, -3.5), (-0.5, 0.5), (3.5, 4.5), (7.5, 8)]
+        ]
+        for i, (x0, x1, y0, y1) in enumerate(rectangles):
+            ET.SubElement(
+                world,
+                "geom",
+                name=f"ground_flat_{i}",
+                type="box",
+                size=f"{(x1-x0)/2} {(y1-y0)/2} .1",
+                pos=f"{(x0+x1)/2} {(y0+y1)/2} -.1",
+                contype="2",
+                conaffinity="1",
+                friction=f"{scene.friction} .005 .0001",
+                solref=".008 1",
+            )
+        ET.SubElement(world, "light", pos="0 0 8", dir="0 0 -1", directional="true")
+
     def install(self, model):
         import mujoco
 
-        model.hfield_data[:] = ((self.z - self.low) / self.relief).ravel()
+        if hasattr(self, "patches"):
+            for name, grid, low, relief in self.patches:
+                field = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_HFIELD, name)
+                start = model.hfield_adr[field]
+                model.hfield_data[start : start + grid.size] = ((grid - low) / relief).ravel()
+        else:
+            model.hfield_data[:] = ((self.z - self.low) / self.relief).ravel()
+        self.ground_ids = [
+            i
+            for i in range(model.ngeom)
+            if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, i) or "").startswith("ground")
+        ]
         model.geom_group[model.geom_bodyid != 0] = 1
         self.model = model
         self.data = mujoco.MjData(model)
@@ -101,9 +171,7 @@ class Atlas:
                 -1,
                 geomid,
             )
-            if distance < 0 or geomid[0] != mujoco.mj_name2id(
-                self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground"
-            ):
+            if distance < 0 or geomid[0] not in self.ground_ids:
                 raise ValueError("H1碰撞高度不可用")
             heights.append(2.0 - distance)
         return np.array(heights).reshape(xy.shape[:-1])

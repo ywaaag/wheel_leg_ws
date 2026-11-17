@@ -11,7 +11,9 @@ ALLOCATED_TRAINING = "selected_full_allocated_branch_v3"
 PREPARATION = "full_motion_course_preparation_v1"
 ALLOCATED_COURSE = "full_motion_course_allocated_v2"
 CONTINUED_COURSE = "full_motion_course_continued_v1"
-COURSE_RECORDS = (PREPARATION, ALLOCATED_COURSE, CONTINUED_COURSE)
+ALLOCATED_STAIR_COURSE = "full_motion_stair_allocated_v1"
+NEW_COURSE_GRANTS = (ALLOCATED_COURSE, ALLOCATED_STAIR_COURSE)
+COURSE_RECORDS = (PREPARATION, *NEW_COURSE_GRANTS, CONTINUED_COURSE)
 
 
 def _read_preparation(record, paths):
@@ -22,7 +24,7 @@ def _read_preparation(record, paths):
         or record.get("budget_status")
         != (
             "MOTION_TRAINING"
-            if record["version"] in (ALLOCATED_COURSE, CONTINUED_COURSE)
+            if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE)
             else "PREPARATION_ONLY"
         )
     ):
@@ -60,11 +62,11 @@ def _read_preparation(record, paths):
         or record["rolled_back_updates_not_refunded"] is not True
     ):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
-    if record["version"] in (ALLOCATED_COURSE, CONTINUED_COURSE) and (
+    if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE) and (
         state["status"] not in ("FAILED", "STOPPED_BOUNDED", "COMPLETED")
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
         or (
-            record["version"] == ALLOCATED_COURSE
+            record["version"] in NEW_COURSE_GRANTS
             and (
                 record.get("retired_remaining_updates") != record["shared_remaining_updates"]
                 or not record.get("new_authorization")
@@ -79,7 +81,7 @@ def _read_preparation(record, paths):
         )
     ):
         raise ValueError("新课程分配必须绑定已结算旧任务并退役旧余额")
-    if record["version"] in (ALLOCATED_COURSE, CONTINUED_COURSE):
+    if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE):
         ref = record["settlement"]
         if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
             raise ValueError("旧任务结算身份不同")
@@ -89,7 +91,7 @@ def _read_preparation(record, paths):
             or settlement["budget"] != paths.view(record["observed_budget"])
             or settlement["consumed_total"] != record["authorization_spent_updates"]
             or settlement["retired_remaining_updates"]
-            != (record["shared_remaining_updates"] if record["version"] == ALLOCATED_COURSE else 0)
+            != (record["shared_remaining_updates"] if record["version"] in NEW_COURSE_GRANTS else 0)
         ):
             raise ValueError("旧结算未绑定实际消耗和退役余额")
     return {
@@ -200,6 +202,21 @@ def validate_source(job, loaded):
         ):
             raise ValueError("课程接续不能改变累计授权上限")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
+            if key == "reward" and record["version"] == ALLOCATED_STAIR_COURSE:
+                import copy
+
+                transition = record["reward_transition"]
+                expected = copy.deepcopy(original["reward"])
+                expected["version"] = transition["target_version"]
+                expected["fields"]["stair"] = current["reward"]["fields"]["stair"]
+                if (
+                    json_digest(original["reward"]) != transition["source_sha256"]
+                    or json_digest(current["reward"]) != transition["target_sha256"]
+                    or expected != current["reward"]
+                    or not job.assets.get("stair_scene")
+                ):
+                    raise ValueError("显式Stair奖励接续身份或允许差异不一致")
+                continue
             if json_digest(original[key]) != json_digest(current[key]):
                 raise ValueError("课程准备不得改变来源合同: " + key)
         for key in (
@@ -265,7 +282,7 @@ def require_allocated(job):
     if record["version"] == PREPARATION:
         raise ValueError("课程准备不是训练分配；必须先完成旧attempt结算和显式接续")
     training = (
-        record["version"] in (ALLOCATED_TRAINING, ALLOCATED_COURSE, CONTINUED_COURSE)
+        record["version"] in (ALLOCATED_TRAINING, *NEW_COURSE_GRANTS, CONTINUED_COURSE)
         and record.get("budget_status") == "MOTION_TRAINING"
     )
     if not training and (

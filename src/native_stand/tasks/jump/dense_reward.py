@@ -22,6 +22,15 @@ def unit(value):
     return min(max(float(value), 0.0), 1.0)
 
 
+def policy_substep_reward(total, shaping, *, index, dt_s, discount_rate_s):
+    """Aggregate potential shaping at the same discount as the policy step.
+
+    Sum gamma_ms**j * (gamma_ms*Phi[j+1]-Phi[j]) telescopes to
+    gamma_policy*Phi[end]-Phi[start]. Other physical costs remain unchanged.
+    """
+    return total + (math.exp(-discount_rate_s * dt_s * index) - 1.0) * shaping
+
+
 @dataclass(frozen=True)
 class RewardConfig:
     crouch_leg_m: float = 0.145
@@ -62,6 +71,19 @@ class RewardConfig:
     w_settle_leg_speed: float = 0.1
     failure_cost: float = 20.0
     timeout_cost: float = 8.0
+    require_crouch: bool = True
+    goal_gate_landing: bool = False
+    no_takeoff_deadline_s: float = 0.0
+    w_velocity_potential: float = 0.0
+    potential_events: bool = False
+    discount_rate_s: float = 0.2
+    complete_partial_reward_scale: float = 1.0
+    maximum_horizontal_speed_m_s: float = 0.0
+    maximum_body_omega_rad_s: float = 0.0
+    w_horizontal_speed: float = 0.0
+    w_body_omega: float = 0.0
+    w_wheel_speed: float = 0.0
+    wheel_speed_reference_rad_s: float = 1.0
 
     def __post_init__(self):
         if any(not math.isfinite(x) or x < 0 for x in asdict(self).values()):
@@ -70,6 +92,10 @@ class RewardConfig:
             raise ValueError("reward geometry must respect the existing C guards")
         if min(self.crouch_span_m, self.airborne_dwell_s, self.stable_duration_s) <= 0:
             raise ValueError("positive progress span and dwell required")
+        if self.wheel_speed_reference_rad_s <= 0:
+            raise ValueError("positive wheel speed reference required")
+        if not 0 < self.complete_partial_reward_scale <= 1:
+            raise ValueError("bounded positive completion-stage partial reward scale required")
         if (
             min(
                 self.stable_tilt_rad,
@@ -85,6 +111,20 @@ class RewardConfig:
             raise ValueError("positive physical tolerances and terminal costs required")
 
 
+def motion_limit_violation(packet, config):
+    if (
+        config.maximum_horizontal_speed_m_s
+        and np.linalg.norm(packet.COM_velocity_m_s[:2]) > config.maximum_horizontal_speed_m_s
+    ):
+        return "horizontal_speed_limit"
+    if (
+        config.maximum_body_omega_rad_s
+        and np.linalg.norm(packet.omega_rad_s) > config.maximum_body_omega_rad_s
+    ):
+        return "body_angular_speed_limit"
+    return None
+
+
 @dataclass(frozen=True)
 class TaskSpec:
     kind: str
@@ -98,7 +138,7 @@ class TaskSpec:
     def __post_init__(self):
         if self.kind not in ("ground_active_jump", "landing_only"):
             raise ValueError("explicit reset provenance required")
-        values = [v for k, v in asdict(self).items() if k != "kind"]
+        values = [getattr(self, k) for k in TaskSpec.__dataclass_fields__ if k != "kind"]
         if any(not math.isfinite(v) or v <= 0 for v in values):
             raise ValueError("finite positive physical task parameters required")
         if not 0.126 < self.air_leg_m < 0.373 or self.target_clearance_m <= 0.002:
@@ -132,6 +172,7 @@ class Packet:
     external_takeoff_assist: bool = False
 
     def __post_init__(self):
+        finite = [self.COM_height_m, self.root_height_m]
         sizes = dict(
             COM_velocity_m_s=3,
             tilt_rad=2,
@@ -149,17 +190,22 @@ class Packet:
         )
         for name, size in sizes.items():
             value = tuple(getattr(self, name))
-            if len(value) != size or not np.isfinite(value).all():
+            if len(value) != size:
                 raise ValueError("finite explicitly aligned packet field " + name)
             if name != "contact":
                 value = tuple(float(x) for x in value)
             object.__setattr__(self, name, value)
+            finite.extend(value)
         if self.phase not in self.valid_phases:
             raise ValueError("未知C阶段")
         if self.owner not in range(5) or not 0 <= self.dt_s <= 0.02:
             raise ValueError("known owner and actual interval <=20ms required")
-        if not np.isfinite([self.COM_height_m, self.root_height_m]).all():
-            raise ValueError("finite measured heights required")
+        if not np.isfinite(finite).all():
+            if not np.isfinite([self.COM_height_m, self.root_height_m]).all():
+                raise ValueError("finite measured heights required")
+            for name in sizes:
+                if not np.isfinite(getattr(self, name)).all():
+                    raise ValueError("finite explicitly aligned packet field " + name)
         if any(type(x) not in (bool, np.bool_) for x in self.contact):
             raise ValueError("contact truth must be explicit booleans")
         object.__setattr__(self, "contact", tuple(bool(x) for x in self.contact))
@@ -249,8 +295,20 @@ class DenseReward:
     def active_eligible(self):
         return self.spec.kind == "ground_active_jump" and not self.assisted
 
+    def event_potential(self):
+        c = self.config
+        if not self.active_eligible:
+            return 0.0
+        return (
+            c.w_takeoff * self.has_taken_off
+            + c.w_air_rise * self.best["air_rise"]
+            + c.w_apex * self.apex_paid
+            + c.w_landing * self.landing_paid
+        )
+
     def step(self, p):
         c, s, previous = self.config, self.spec, self.previous
+        previous_events = self.event_potential() if c.potential_events else 0.0
         if p.dt_s == 0 and not p.fault:
             raise ValueError("zero interval is only legal for a pre-integration fault")
         if p.dt_s > 0 and not p.force_valid and not p.fault:
@@ -260,8 +318,18 @@ class DenseReward:
         active_control = p.owner == 2 and Phase.CROUCH <= p.phase <= Phase.SETTLE
         self.jump_control_s += p.dt_s if active_control else 0.0
         both, any_contact = all(p.contact), any(p.contact)
+        skill = hasattr(s, "objective")
+        mechanical_fault = (
+            min(p.leg_length_m) <= 0.126
+            or max(p.leg_length_m) >= 0.373
+            or min(p.spring_length_m) < 0.155 - 1e-5
+            or max(p.spring_length_m) > 0.215 + 1e-5
+        )
+        motion_fault = motion_limit_violation(p, c)
+        fault = p.fault or p.phase == Phase.FAULT or mechanical_fault or motion_fault is not None
+        valid_event = not skill or not (fault or self.failure_paid)
         vz = p.COM_velocity_m_s[2]
-        air = not any_contact and min(p.tire_clearance_m) > 0.002
+        air = not any_contact and min(p.tire_clearance_m) > getattr(s, "takeoff_clearance_m", 0.002)
         terms = {
             name: 0.0
             for name in (
@@ -300,7 +368,7 @@ class DenseReward:
         if active_control and p.phase == Phase.PUSH:
             if not self.push_seen:
                 self.best["extension"] = self.extension_score(previous)
-            self.push_seen = True
+            self.push_seen |= not skill or (any_contact and valid_event)
             if any_contact and not self.has_taken_off:
                 target_vz = math.sqrt(2 * 9.81 * s.target_rise_m)
                 self.progress(terms, "push", max(vz, 0.0) / target_vz, c.w_push)
@@ -315,10 +383,14 @@ class DenseReward:
         else:
             self.off_s = 0.0
         eligible = (
-            self.active_eligible and self.had_support and self.crouch_legal and self.push_seen
+            self.active_eligible
+            and self.had_support
+            and (not c.require_crouch or self.crouch_legal)
+            and self.push_seen
         )
         if (
             eligible
+            and valid_event
             and active_control
             and p.phase in (Phase.PUSH, Phase.FLIGHT)
             and self.off_s >= c.airborne_dwell_s - 1e-10
@@ -331,7 +403,13 @@ class DenseReward:
             self.peak_COM_m = p.COM_height_m
             terms["takeoff"] = c.w_takeoff
         flight_proven = self.has_taken_off or self.had_airborne_start
-        if self.has_taken_off and self.active_eligible and air and not self.has_landed:
+        if (
+            self.has_taken_off
+            and self.active_eligible
+            and valid_event
+            and air
+            and not self.has_landed
+        ):
             self.peak_COM_m = max(self.peak_COM_m, p.COM_height_m)
             self.peak_tire_clearance_m = max(self.peak_tire_clearance_m, min(p.tire_clearance_m))
             if not self.has_landed:
@@ -344,7 +422,7 @@ class DenseReward:
             if previous.COM_velocity_m_s[2] > 0 >= vz and not self.apex_paid:
                 self.apex_paid = True
                 terms["apex"] = c.w_apex * unit(self.rise_m / s.target_rise_m)
-        if flight_proven and any_contact and not self.has_landed:
+        if valid_event and flight_proven and any_contact and not self.has_landed:
             self.has_landed = True
             self.touchdown_down_v_m_s = max(-previous.COM_velocity_m_s[2], 0.2)
             self.best["cushion"] = self.best["settle"] = 0.0
@@ -380,7 +458,8 @@ class DenseReward:
             )
             self.progress(terms, "settle", score, c.w_settle)
         stable = (
-            self.has_landed
+            valid_event
+            and self.has_landed
             and both
             and max(abs(x) for x in p.tilt_rad) < c.stable_tilt_rad
             and np.linalg.norm(p.omega_rad_s) < c.stable_omega_rad_s
@@ -389,10 +468,26 @@ class DenseReward:
             and abs(p.root_height_m - s.entry_height_m) < c.stable_height_error_m
         )
         self.stable_s = self.stable_s + p.dt_s if stable else 0.0
-        if self.stable_s >= c.stable_duration_s - 1e-10 and not self.landing_paid:
+        physical_goal = (
+            self.rise_m + 1e-9 >= s.target_rise_m
+            and self.peak_tire_clearance_m + 1e-9 >= s.target_clearance_m
+        )
+        goal = not c.goal_gate_landing or s.kind != "ground_active_jump" or physical_goal
+        skill_landing = not skill or (valid_event and self.active_eligible and self.apex_paid)
+        if (
+            goal
+            and skill_landing
+            and self.stable_s >= c.stable_duration_s - 1e-10
+            and not self.landing_paid
+        ):
             self.landing_paid = True
             terms["landing_stable"] = c.w_landing
-        if p.motion_confirmed and self.landing_paid and not self.handover_paid:
+        if (
+            p.motion_confirmed
+            and self.landing_paid
+            and (not skill or (skill_landing and physical_goal))
+            and not self.handover_paid
+        ):
             self.handover_paid = True
             terms["handover"] = c.w_handover
 
@@ -454,13 +549,6 @@ class DenseReward:
                     * min(np.mean((np.asarray(p.actual_dq_rad_s)[list(LEGS)] / 5) ** 2), 4.0)
                     * dt
                 )
-        mechanical_fault = (
-            min(p.leg_length_m) <= 0.126
-            or max(p.leg_length_m) >= 0.373
-            or min(p.spring_length_m) < 0.155 - 1e-5
-            or max(p.spring_length_m) > 0.215 + 1e-5
-        )
-        fault = p.fault or p.phase == Phase.FAULT or mechanical_fault
         if fault and not self.failure_paid:
             terms["failure"] = -c.failure_cost
             self.failure_paid = True
@@ -474,20 +562,86 @@ class DenseReward:
             and self.handover_paid
             and not self.failure_paid
         )
+        if (c.goal_gate_landing or skill) and not full_success:
+            terms["handover"] = 0.0
+        if skill and not valid_event:
+            for name in ("takeoff", "air_rise_progress", "apex", "landing_stable", "handover"):
+                terms[name] = 0.0
+        objective = getattr(s, "objective", 2)
+        if skill and objective == 2:
+            for name in ("takeoff", "air_rise_progress", "apex", "landing_stable"):
+                terms[name] *= c.complete_partial_reward_scale
+        course_success = (
+            self.active_eligible
+            and not self.failure_paid
+            and (
+                self.has_taken_off
+                if objective == 0
+                else self.has_taken_off and self.apex_paid and self.landing_paid
+                if objective == 1
+                else full_success
+            )
+        )
         drop_success = (
             s.kind == "landing_only"
             and self.had_airborne_start
             and self.landing_paid
             and not self.failure_paid
         )
-        expired = self.elapsed_s >= s.horizon_s - 1e-10
+        expired = self.elapsed_s >= s.horizon_s - 1e-10 or (
+            c.no_takeoff_deadline_s > 0
+            and s.kind == "ground_active_jump"
+            and not self.has_taken_off
+            and self.elapsed_s >= c.no_takeoff_deadline_s - 1e-10
+        )
         if (
             expired
-            and not (full_success or drop_success or self.failure_paid)
+            and not (course_success or drop_success or self.failure_paid)
             and not self.timeout_paid
         ):
             terms["timeout"] = -c.timeout_cost
             self.timeout_paid = True
+        if c.w_velocity_potential:
+
+            def potential(packet):
+                if packet.owner != 2 or packet.phase != Phase.PUSH or not any(packet.contact):
+                    return 0.0
+                return c.w_velocity_potential * unit(
+                    packet.COM_velocity_m_s[2] / math.sqrt(2 * 9.81 * s.target_rise_m)
+                )
+
+            # gamma(dt)*Phi(next)-Phi(previous), with terminal Phi=0.
+            # Oscillating/holding a partial pose cannot accumulate progress pay.
+            next_value = (
+                0.0 if (fault or expired or course_success or drop_success) else potential(p)
+            )
+            terms["velocity_potential"] = math.exp(
+                -c.discount_rate_s * p.dt_s
+            ) * next_value - potential(previous)
+        if c.potential_events and s.kind == "ground_active_jump":
+            for name in ("takeoff", "air_rise_progress", "apex", "landing_stable"):
+                terms[name] = 0.0
+            terminal = fault or expired or course_success or drop_success
+            next_events = 0.0 if terminal else self.event_potential()
+            terms["progress_potential"] = (
+                math.exp(-c.discount_rate_s * p.dt_s) * next_events - previous_events
+            )
+        if p.owner == 2 and (c.w_horizontal_speed or c.w_body_omega or c.w_wheel_speed):
+            dt = p.dt_s
+            terms["horizontal_speed"] = (
+                -c.w_horizontal_speed * min(np.linalg.norm(p.COM_velocity_m_s[:2]) ** 2, 16) * dt
+            )
+            terms["body_omega"] = -c.w_body_omega * min(np.linalg.norm(p.omega_rad_s) ** 2, 16) * dt
+            terms["wheel_speed"] = (
+                -c.w_wheel_speed
+                * min(
+                    np.mean(
+                        (np.asarray(p.actual_dq_rad_s)[[2, 5]] / c.wheel_speed_reference_rad_s) ** 2
+                    ),
+                    16,
+                )
+                * dt
+            )
         self.previous = p
         total = float(sum(terms.values()))
         if not math.isfinite(total):
@@ -495,10 +649,11 @@ class DenseReward:
         return dict(
             total=total,
             terms=terms,
-            terminated=bool(fault or expired or full_success or drop_success),
+            terminated=bool(fault or expired or course_success or drop_success),
             truncated=False,
             timeout_bootstrap_allowed=False,
             active_jump_success=full_success,
+            course_success=course_success,
             landing_only_success=drop_success,
             actual_takeoff=self.has_taken_off,
             landing_stable=self.landing_paid,
@@ -532,8 +687,16 @@ class DenseReward:
                 add(
                     "goal." + name,
                     value,
-                    25.0 if name == "mass_kg" else 10.0 if name == "horizon_s" else 0.5,
-                    "kg, seconds or metres by field",
+                    1.0
+                    if name == "objective"
+                    else 25.0
+                    if name == "mass_kg"
+                    else 10.0
+                    if name == "horizon_s"
+                    else 0.5,
+                    "0=takeoff,1=stable_landing,2=complete_jump"
+                    if name == "objective"
+                    else "kg, seconds or metres by field",
                 )
         state = vars(self)
         for name, value in state.items():

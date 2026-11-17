@@ -3,6 +3,8 @@
 Never controls the plant. No successful-V4 label, clipping or teacher averaging.
 """
 
+import math
+
 import torch
 
 from native_stand.tasks.recovery.cubic_task import BASE_FIELDS
@@ -19,6 +21,10 @@ def offsets():
 
 class ActionPrior:
     def __init__(self, teacher, coefficient=0.0025, max_rows=64):
+        if isinstance(coefficient, bool) or not math.isfinite(coefficient) or coefficient < 0:
+            raise ValueError("Finite nonnegative Recovery prior coefficient")
+        if type(max_rows) is not int or max_rows <= 0:
+            raise ValueError("Positive integer Recovery prior row limit")
         self.teacher = teacher.eval().requires_grad_(False)
         self.coefficient = coefficient
         self.max_rows = max_rows

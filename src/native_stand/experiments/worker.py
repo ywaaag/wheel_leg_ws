@@ -255,9 +255,10 @@ class RunContext:
             "qualified_physical_BC_anchor",
             "old_Recovery_action_prior",
         )
-        payload["required_dependencies"] = {
-            k: self.job.assets[k] for k in names if k in self.job.assets
-        }
+        payload["required_dependencies"] = dict(payload.get("required_dependencies") or {})
+        payload["required_dependencies"].update(
+            {k: self.job.assets[k] for k in names if k in self.job.assets}
+        )
         for k in ("bank", "bank_metadata"):
             ref = self.job.assets.get("source_policy_retention", {}).get(k)
             if ref is not None:
@@ -580,29 +581,12 @@ def _execute_stage(context, stage: str, payload: dict[str, Any] | None):
             )
         if context.job.backend == "isaac_recovery":
             from native_stand.artifacts.model_refs import register_dependencies
+            from native_stand.simulation.recovery_isaac.bindings import training_dependencies
 
-            names = (
-                "recovery_initial_actor",
-                "recovery_training_contract",
-                "recovery_isaac_runtime",
-                "qualified_physical_BC_anchor",
-                "old_Recovery_action_prior",
-                "recovery_legacy_reward",
-            )
             register_dependencies(
                 context.refs,
                 consumer=context.run_dir.name,
-                references={
-                    name: context.job.assets[name] for name in names if name in context.job.assets
-                },
-            )
-            from native_stand.artifacts.runtime_paths import execution_json
-
-            runtime = execution_json(
-                context.job.assets["recovery_isaac_runtime"]["path"], context.job.assets
-            )
-            register_dependencies(
-                context.refs, consumer=context.run_dir.name, references=runtime["bindings"]
+                references=training_dependencies(context.job),
             )
         backend = resolve_backend(context.job)
         if service["module"] == "native_stand.simulation.jump_backend":
@@ -610,10 +594,11 @@ def _execute_stage(context, stage: str, payload: dict[str, Any] | None):
             from native_stand.simulation.driver import run_stage as drive
             from native_stand.simulation.jump_adapter import JumpAdapter
 
+            references = []
             for name, ref in context.job.assets["jump_bindings"].items():
                 if file_sha256(ref["path"]) != ref["sha256"]:
                     raise ValueError("Jump依赖身份不一致")
-                context.refs.register(
+                references.append(
                     ModelReference(
                         ref["sha256"],
                         str(Path(ref["path"]).resolve()),
@@ -626,11 +611,12 @@ def _execute_stage(context, stage: str, payload: dict[str, Any] | None):
                         kind=name,
                     )
                 )
+            context.refs.register_many(references)
             return drive(context, JumpAdapter(backend), stage=stage, resume_from=payload)
-        if (
-            context.job.backend == "isaac_recovery"
-            and context.job.assets.get("recovery_standalone_course", {}).get("version")
+        if context.job.backend == "isaac_recovery" and (
+            context.job.assets.get("recovery_standalone_course", {}).get("version")
             == "recovery_Swing_priority_own_hold_v2"
+            or context.job.reward.version == "recovery_leg_driven_low_wheel_v1"
         ):
             from native_stand.simulation.driver import run_stage as drive
             from native_stand.simulation.recovery_adapter import RecoveryAdapter

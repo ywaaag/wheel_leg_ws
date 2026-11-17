@@ -1,0 +1,133 @@
+# Jump 首次离地课程与配方
+
+## 支持范围与正式入口
+
+Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回到BALANCE。Motion仅提供已有补教来源，运行时没有Motion专家切换。`own_completion`表示Jump自身FSM完成，不表示已交回Motion。
+
+正式链为 `wheel-leg train` → 原owner/worker → 公共driver → `JumpAdapter` → `IsaacJump` → 共享PPO。配置与实际worker共用dispatch和registry；不新增trainer、watcher或独立常规能力评估。课程和候选仅消费正常PPO结束回合。补教使用原`distill`生命周期，播放和导出使用公共`play`、`export`消费者；工程接线通过与模型能力分开记录。当前尚无稳定主动起跳、落稳或完整跳跃能力认证。
+
+| 配方 | 用途与版本 |
+|---|---|
+| `configs/jobs/jump_stationary_local4096.json` | 当前原地跳：4096×64，显式stationary控制、技能奖励v2、有界候选统计；绑定已有学习来源和剩余额度 |
+| `configs/jobs/jump_supported_attempt_local4096.json` | 前版supported-attempt门禁，保留其控制与恢复来源 |
+| `configs/jobs/jump_first_takeoff_local4096_device_terminal.json` | 前版GPU终态版本，保留其完整恢复来源 |
+| `configs/jobs/jump_first_takeoff_local4096_10000.json` | 首次本机4096授权配方；授权不会因重跑配置而刷新 |
+| `configs/jobs/jump_first_takeoff_isaac_prepared.json` | 零额度2048×64设计配置 |
+| `configs/jobs/jump_first_takeoff_isaac_lr3e5_prepared.json` | 零额度学习率对照，其他配方语义相同 |
+
+计划检查不创建run、不启动物理：
+
+```bash
+PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train \
+  --config configs/jobs/jump_stationary_local4096.json --dry-run --json
+```
+
+配方含本机数据根中的SHA绑定来源。材料缺失时应明确失败，不临时换Actor或物理。preflight也核对实际本地C manifest及Response源码；引用另一个工作区的有效旧SHA不能替代当前执行者。已有run通过公共`inspect`读取state/budget，再按原授权`resume`；不要重复train。当前训练与消耗以run账本为准，本文不维护PID、剩余额度或逐轮吞吐。
+
+## Actor、Critic与执行合同
+
+Actor为ABI4、37D、2048/1024/512 ELU、raw Normal线性direct输出。腿增益0.5rad、轮增益10rad/s，无tanh、轨迹残差或新增滤波；六通道顺序为模型left hip/active/wheel、right hip/active/wheel。raw输出、实际采用目标和力矩分别保存，previous记录实际采用目标，影子推理不写执行缓存。
+
+| 消费者 | Critic版本 | 宽度／字段数 |
+|---|---|---:|
+| MuJoCo CPU | `jump_direct_full_causal_MuJoCo_critic_v1` | 6370／235 |
+| 原Isaac | `jump_isaac_full_execution_critic_v1` | 5591／226 |
+| 首次离地Isaac | `jump_isaac_skill_execution_critic_v2` | 5593／228 |
+
+技能Critic增加`objective`和`takeoff_clearance_m`。各版本按实际schema校验，不能按维度接近混用。Critic网络为512/512/256，完整执行历史不是Actor的额外部署输入。
+
+物理／PD／Actor周期为1/5/10ms，真实共享C/FSM和完整V4；腿40Nm、轮4.8Nm。motor、被动力与NET分路。Jump显式C弹簧补偿与Motion执行器不同；仅对齐物理目标、输入编码或静态PD数值，不证明两者闭环能力等价。补教通过显式observation/action adapter和实际C执行条件转换标签，来源、有效域及恢复身份同时保存。
+
+## 物理、接触与reset
+
+当前配方明确使用原Cylinder＋原生Plane，不修改USD源资产。self和cross-env碰撞关闭、场景没有其他props时，接触sensor的世界坐标net法向力可作地面接触；这不是总力矩NET，也不是filtered matrix失败后的fallback。增加props或改变隔离后必须重新定义接触来源。
+
+每1ms检查轮穿入≤1mm、闭链误差≤2mm；越界保留原始拒绝包并拒绝继续PPO。有限步长允许非零接触分离误差，本项目门禁不是PhysX零穿入保证。圆柱净空按实际姿态、半径和半宽的支撑函数计算，不用轮心减半径替代倾斜轮缘。
+
+旧薄盒、`wheel_convex30_v1` authored凸包和`wheel_convex30_cooked_v1`实际cooked凸包分别绑定物理身份，不能同时作为默认。30侧凸包的最大径向增加约330.5µm，只是authored界；显式cooked版本读取实际顶点、面和变换，对解析圆柱与cooked hull同时执行原1mm门禁。顶点数、GPU dynamics及broadphase读回均不能认证每个碰撞体的窄相设备。cooked API集成在本轮仅CPU验证，历史物理证据只覆盖其原源码／SDK；不得外推为本轮新物理验收。
+
+reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预埋毫米级穿入。partial reset不推进物理tick，TickDerivatives按真实tick和reset行更新，保持其他行测量与C/V4状态。首次结束的1ms帧先冻结terminal Actor/Critic，随后才reset；bootstrap不得使用reset后观测。
+
+## 原地跳控制边界
+
+当前配置选择`stationary_supported_attempt_v1`／C配置ID `0x4a050404`和`jump_stationary_skill_events_reward_v2`。50ms后持续保留请求，C估计双轮支撑、倾角<30°、gyro L2≤1rad/s连续10ms后尝试PUSH；没有额外轮速入口门槛。PUSH超时1.2s，未起跳总期限3s，回合最多6s；不强制先到指定下蹲姿势。
+
+前版`jump_unassisted_outcome_v1`及`supported_attempt_entry_v1`保留独立ID和旧run语义，不能静默升级。后者gyro使用L1<3rad/s；当前stationary使用L2≤1rad/s。请求phase与controller配置由任务定义、Isaac及MuJoCo播放器共用同一C实现。
+
+全阶段每1ms检查实际水平COM速度L2≤1m/s、机体三轴角速度L2≤1rad/s，竖直起跳速度独立。首次越界是任务失败，扣40分、拒绝同帧正事件，保存首次终态后reset；正常Actor动作仍是有效PPO失败样本，不bootstrap。C故障保留原无效样本规则。有限步长可产生首次略超限读数；训练边界不保证实机硬限速。
+
+持续低速负项为：
+
+```text
+-dt * (2*min(vxy²,16) + min(omega²,16)
+       + 0.2*min(mean((wheel_dq/(1/0.06))²),16))
+```
+
+16.667rad/s仅作轮速惩罚归一化，不等同机体1m/s；raw目标±80rad/s保护未改，不暗加动作限速。当前slip字段仍使用轮心正下方采样近似，倾斜时不能称精确接触点滑移；它与净空门禁分开。
+
+## 课程与成功判据
+
+100%主动跳，无被动下落复习。每32个正常结束回合形成一窗；连续两窗成功率≥80%且故障率<5%晋级，连续两窗成功率<40%降一级。旧generation回合可结算，不能填充新档窗口；课程RNG、计数、generation与pending均随完整状态保存。
+
+| 档位 | 正常成功条件 | 是否表示完整Jump |
+|---|---|---|
+| 主动离地 | 先有支撑及有接触PUSH、无外助；双轮真实无接触且净空均>5mm持续20ms，离地起点COM向上>0.15m/s | 否 |
+| 起跳后落稳 | 上述离地＋物理apex＋双轮落稳连续200ms | 否，除非也满足完整判据 |
+| 完整2cm | 离地后COM增高≥2cm、峰值双轮净空≥5mm、apex、落稳、C自身完成 | 是 |
+| 完整5cm | 同完整判据，增高≥5cm、峰值双轮净空≥2cm | 是 |
+| 完整10cm | 同完整判据，增高≥10cm、峰值双轮净空≥4cm | 是 |
+
+落稳要求双轮接触、倾角<5°、角速度范数<0.30rad/s、COM竖直速度绝对值<0.10m/s、水平速度范数<0.5m/s、root高度相对0.34m误差<3.5cm；不要求回出生位置。最终完成是同一个Jump的C/FSM回到BALANCE。接触与净空来自真实物理读回，不能以C_FLIGHT、支撑估计、压伸幅度或高站姿代替。
+
+`course_success`只推进当前技能目标，`success`用于完整Jump候选；balance、landing_only、active_jump分池。每更新保存同plant/DR/level/generation的精确分母、成功/故障及balance贡献，每组最多3示例；示例不是全量失败行普查。每100更新按原判据发布候选，游标、摘要、待发布窗口与引用保护沿公共checkpoint/ModelIndex恢复。
+
+37D Actor没有命令跳高输入，各高度是逐档最低验收条件；同一种更高跳跃可满足低档。带速度跳及运行时Motion专家切换尚未实现，需要另行合同和课程。
+
+## 奖励与设计假设
+
+完整结果信号稀疏，采用可观测的真实技能事件逐步推进，并固定探索尺度。该设计是学习假设，CPU工程验收不证明能解决停滞。蹲伏、蹬伸、腿伸长、站高和仅进入PUSH没有直接正奖励。
+
+| 项目 | 离地／落稳档 | 完整跳跃档 |
+|---|---:|---:|
+| 首次真实主动离地 | +6 | +1.5 |
+| 离地后高度增量 | 最多+4 | 最多+1 |
+| 物理apex，按目标高度比例封顶 | 最多+2 | 最多+0.5 |
+| 首次落稳 | +10 | +2.5 |
+| 全部完整判据 | +42 | +42 |
+| 故障／任务超时 | -40 | -40 |
+| 时间 | -1/控制秒 | -1/控制秒 |
+
+事件每回合只支付一次，高度按已达到最大值的增量支付并封顶。完整档部分事件系数0.25；不足目标的低跳不能领取42分、晋级或进入完整候选。故障、机械越界与事件同帧时拒绝正事件，先前有效事件保留，失败另扣分。
+
+向上速度势函数为`exp(-0.2*dt)*Phi(next)-Phi(previous)`，仅有接触的PUSH有效、terminal Phi=0；1ms→10ms聚合对齐PPO折扣。反复压伸不能累计收益。落稳档失败前事件最多12分，完整档未完成最多5.5分；6秒末失败扣分折扣至少`40*exp(-0.2*6)=12.0478`，加负时间成本，未完成回合不能靠拖延刷正回报。入口拒绝破坏该排序的过长horizon。
+
+姿态、角速度、对称、力矩、目标变化、slip近似、冲击峰、行程边缘、向下落地速度和落稳误差仅扣分。PUSH力矩／目标变化惩罚系数0.05，空中漂移权重0.05，不强制回原地。
+
+## PPO、完整恢复与GPU边界
+
+| 参数 | 当前原地跳 |
+|---|---|
+| 并行／rollout | 4096×64＝262144样本/更新 |
+| 优化 | 4 epochs×64 minibatches，每路每更新256 optimizer steps |
+| 学习率 | Actor6e-5，Critic9e-5 |
+| 探索 | 固定腿0.06rad／轮1rad/s，raw std0.12／0.1；log_std冻结、entropy_coef=0 |
+| 折扣 | gamma=0.9980019986673331，lambda=0.95 |
+| 预热 | Critic-only共10次，已完成warmup从完整学习来源继承，不重新执行 |
+| 保存 | 每100更新及终态；最近2份、里程碑、候选及真实引用的并集保护 |
+| 边界 | 训练墙钟null，产物3GiB、终态预留512MiB、启动磁盘门4GiB |
+
+当前来源为早期完整PPO u1，其Actor均值与BC60一致；Critic、双Adam、std、训练RNG及1次warmup完整继承。BC60 Actor-only来源与完整PPO来源走不同加载接口。完整初始化可回退模型进度，预算不退款；原run/spec/checkpoint保留，禁止改写。
+
+跨奖励、控制或物理版本由`jump_physics_transition`显式绑定源checkpoint SHA、执行identity、源/目标learning/training semantics，并启动新cohort。环境扩缩容须显式授权并保持课程映射。PhysX物理总是fresh-reset，不恢复隐藏solver/contact manifold；这不等于裁剪学习状态。同run resume严格检查原版本，不允许用一次性迁移配置绕过。
+
+显式CUDA compute复用共享固件C、Warp逆模型、device奖励、BatchCritic和首次terminal帧缓存。每环境控制→物理→测量→奖励按因果顺序，PPO仍先同策略采样再优化；没有异步旧策略采样。课程、持久化、动态结束索引和部分安全门仍有CPU边界，不宣称全进程零CPU或零同步。
+
+当前CUDA C构建目标固定为`sm_89`，本机证据来自RTX4080；不能将配置device字符串或CPU编译通过外推到其他GPU架构。改编译目标需新构建身份和对应设备验收。
+
+## 验证证据与限制
+
+CPU消费者覆盖真实C/V4、schema、scalar/device数学、terminal、partial reset隔离、显式full迁移、双Adam/std/RNG/warmup、课程与三池引用、播放器及导出。CPU fixture不能替代真实PhysX或CUDA运行。
+
+历史本机物理／保存恢复证据位于数据根`jump_first_takeoff_local4096_20261116/`、`jump_device_terminal_20261116/`、`jump_entry_diagnosis_20261117/`、`jump_stationary_20261117/`。每份收据绑定当时源码、动作和SDK；吞吐不是能力分数，训练窗口不是固定checkpoint认证。本机IsaacSim6.0.1不外推远端6.2或硬件。历史曾观察到有限起跳事件，仍不能证明当前Actor稳定完成Jump。
+
+现有带日期的物理与执行审查文档保留原身份；长期支持入口为本文和ARCHITECTURE。新运行日志、性能、故障原始包、测试输出及清理收据进入数据根，避免继续在技术文档追加逐次实验记录。

@@ -1,6 +1,6 @@
 # Native 闭链轮腿机器人训练
 
-统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；后续开发从main建立独立分支/worktree。main已有Motion／Spin、Recovery v8，以及Jump ABI4 MuJoCo CPU链。领域分支的新Recovery v9与Jump Isaac GPU实现不自动属于main支持范围；它们按普通扩展任务独立验收。CPU工程通过不代表模型能力或所有平台认证。
+统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；任务分支与worktree按AGENTS复用和收尾。统一链包含Motion／Spin、Recovery v8/v9及显式腿主导低轮速配方，以及Jump ABI4 MuJoCo CPU和显式Isaac PhysX后端。后端与生命周期支持不等于模型能力通过，物理证据只覆盖其绑定的平台和源码。
 
 ## 统一资产存储
 
@@ -21,6 +21,8 @@ train和distill共用此规则；监督数据、labels和完整恢复点位于�
 ## 主仓与本地依赖
 
 Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：0.34m站立、低速至±3.6m/s直线跟随及斜坡速度指令验收优先，原地±2rad/s自转的平面漂移速度≤1m/s；之后推进压弯、地形及0.20～0.40m高度。平地站立/直线要求机体水平及双腿对称，压弯允许内倾及不对称，地形尽量保持机体水平。目标与当前实现缺口在矩阵中分开列明；训练窗口、固定checkpoint验证与实机成绩分别记录，当前后端支持以实际实现为准。
+
+高速双向纯自转另见[Spin能力矩阵](docs/SPIN_CAPABILITY_MATRIX.md)：0.34m平地优先，正反方向独立探索有限端点，不预设最终yaw上限。现有Spin准备起点是015合同的共同u3000，区别于Motion050 Student；矩阵区分目标、拟议门槛及当前配方，不分配新额度或启动训练。
 
 训练、sim2sim、播放与部署共同遵循[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)：Isaac和MuJoCo使用同源完整V4，不额外叠加旧弹簧／C补偿；已有015实机保留原补偿。V4表示等效响应，采集力矩扣除补偿不消除实测q／dq中的补偿影响；当前共享C播放不等于完整电控补偿链验证。采集版本绑定和新050部署边界见该说明。
 
@@ -76,13 +78,15 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 
 | 流程 | 正式消费者与限制 |
 |---|---|
-| PPO | CLI→dispatch→owner/worker→公共driver→任务adapter；Motion／Spin领域组件由对应负责人维护；Recovery为当前v8/909D/4.8Nm配方。Motion已有其owner绑定的Isaac远端工程运行收据；Recovery真实接续由其owner安排，不能将Motion结果外推其他任务 |
+| PPO | CLI→dispatch→owner/worker→公共driver→任务adapter；Motion／Spin领域组件由对应负责人维护；Recovery按显式v8/v9（909D、10秒保持）或腿主导配方（942D、接稳0.5秒）选择，不混能力目标。Motion已有其owner绑定的Isaac远端工程运行收据；Recovery真实接续由其owner安排，不能将Motion结果外推其他任务 |
 | BC／DAgger／补教 | `SupervisionConfig`声明Teacher集合和collect/label/fit/compare/export顺序及有界重复；同一owner/worker和BC数学循环。累计数据视图保留来源、episode划分、实际Teacher路由；holdout不回灌。`--max-rounds N`可作监督轮边界停止，resume不刷新额度 |
 | 采集 | 显式make_collection_env，按真实观测行数、owner和实际子步计费，分块持久化；未实现采样工厂的后端拒绝，不能借evaluation.envs包装器代替 |
 | 播放 | 一个GUI/headless循环，公共推理factory与模型执行合同；暂停不推进tick，Recovery physical输出不重复cubic解码 |
 | sim2sim | recorded或live显式协议→顺序打开后端→统一轨迹→既有诊断；live核对实际条件/子步/终止/覆盖，复用采集factory及播放器。未提供诊断读回的后端拒绝，不自动加入PPO或课程 |
 | export | 原子发布完整部署目录：Actor、可选ONNX、推理架构、合同、执行参数、共享C身份、golden、来源与依赖。可搬迁读回；完整续训checkpoint另行保留 |
-| Jump | ABI4、37D线性raw、6370D MuJoCo CPU Critic；没有Isaac GPU backend，不允许改device冒充支持 |
+| Jump | ABI4、37D raw Normal；MuJoCo CPU Critic6370D/235字段，Isaac旧5591D/226字段、首次离地5593D/228字段。通过同一owner/worker/driver执行，正常PPO回合推进课程与三类候选；尚无稳定主动跳跃能力认证。合同和配方见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
+
+原地Jump配方为 `configs/jobs/jump_stationary_local4096.json`：原Cylinder＋native Plane，实际水平COM速度≤1m/s、机体角速度范数≤1rad/s；4096×64、每100更新保存，训练墙钟null。命令检查使用 `wheel-leg train --config configs/jobs/jump_stationary_local4096.json --dry-run --json`。配方绑定已有授权和完整学习来源，不代表可重复分配额度；已有run用 `wheel-leg inspect --run RUN` 查看，续训用原 `resume`。零额度设计配置 `jump_first_takeoff_isaac_prepared.json` 及学习率对照保留，旧物理／奖励版本仅供对应冻结消费者。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
@@ -315,3 +319,21 @@ wheel-leg play --checkpoint /absolute/path/export/actor.pt --panel-port 8765 --n
 普通checkpoint从祖先`run.json`解析配置；部署Actor从相邻`manifest.json`自动核验Actor和来源SHA、解析来源run。
 实际加载再次核验文件身份，并核对输入/输出、PD及执行时序合同；不修改模型文件，不将Actor-only作为完整恢复。
 来源缺失或合同不一致明确拒绝，可用显式`--run`补充来源；不按网络维数猜测物理合同。
+
+腿主导低轮速Recovery的新配方、初始化变换、942D Critic、课程和验收边界见[专项说明](docs/RECOVERY_LEG_DRIVEN.md)。先用零额度`configs/jobs/recovery_leg_overlap_prepared.json`执行train dry-run检查；历史执行配方和旧顺序语义保留，不能据此自动启动。使用原六通道确定性物理动作合同，完整起身后接稳0.5秒；不继承旧10秒保持或实机能力认证。
+
+## Recovery监督与部署
+
+`wheel-leg distill --config configs/jobs/recovery2100_mujoco_rise.json --dry-run`核对原XML MuJoCo起身蒸馏计划。
+复用公共owner/worker、Teacher路由、episode划分、BC与停止恢复；唯一Teacher为固定SHA的2100，31D学生使用Recovery三次绝对腿目标和轮100×mean。
+Isaac初轮和delay DAgger配方保留为历史复现配置。来源、选模与部署边界见[Recovery蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)。
+
+`wheel-leg export --run RUN --checkpoint CHECKPOINT --output PACKAGE --onnx --golden GOLDEN.json`使用SHA绑定NPZ的`states`和显式行号。
+Recovery PT/ONNX输出物理目标；`recovery_actor.c/.h`提供mean和一次三次解码，均使用包内共享C源码。主机核对与ARM、实机验证分别记录。
+
+Recovery→015 Motion同世界切换沿`wheel-leg sim2sim`的`recovery_motion_handoff_v1`协议进入；
+`configs/jobs/recovery2100_motion015_handoff_posture_fast.json`保留本体感知门的历史配置，可先`--dry-run`核对SHA和预算。
+它读取编码器/IMU，不以接触真值控制交接；准备门通过不等于真实承重或硬件放行。
+旧tjb及补偿A/B配方仅供历史诊断，完整V4仿真不额外叠加015补偿；实机边界见[执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)。
+
+Motion050全能力专项补教使用`configs/jobs/motion050_full_capability_auto_v2.json`，仍经`wheel-leg distill`的原owner/worker。它把0.34m水平/对称、自转漂移与差速、斜坡速度响应、压弯、H1和其他高度接入完整矩阵，累计解锁、冻结后独立最终和通过后导出。来源失败保留并阻止accepted，详见[能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)及[自动工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。

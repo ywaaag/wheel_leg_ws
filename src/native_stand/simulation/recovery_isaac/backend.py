@@ -52,6 +52,11 @@ SNAPSHOT = "recovery_Isaac_observable_execution_snapshot_v1"
 def validate_job(job):
     if job.task != "recovery" or job.backend != "isaac_recovery":
         raise ValueError("Explicit independent Recovery Isaac job required")
+    from native_stand.tasks.recovery.leg_driven import CRITIC_VERSION as LEG_CRITIC
+    from native_stand.tasks.recovery.leg_driven import CRITIC_WIDTH
+    from native_stand.tasks.recovery.leg_driven import VERSION as LEG_REWARD
+
+    leg_driven = job.reward.version == LEG_REWARD
     standalone = job.assets.get("recovery_standalone_course")
     if standalone:
         from native_stand.tasks.recovery.standalone_course import VERSION
@@ -70,13 +75,21 @@ def validate_job(job):
         REWARD_CRITIC_VERSION: REWARD_CRITIC_WIDTH,
         HANDOVER_CRITIC: HANDOVER_WIDTH,
         HEIGHT_CRITIC: HEIGHT_WIDTH,
+        LEG_CRITIC: CRITIC_WIDTH,
     }.get(job.model.critic_privileged_version)
     if (
         job.model.actor_input,
         job.model.actor_hidden_dims,
         job.model.critic_input,
         job.model.critic_hidden_dims,
-    ) != (31, (2048, 1024, 512), width, (512, 512, 256)):
+    ) != (
+        31,
+        tuple(job.model.actor_hidden_dims)
+        if job.algorithm == "distillation"
+        else (2048, 1024, 512),
+        width,
+        (512, 512, 256),
+    ):
         raise ValueError("Actual large Actor/versioned Recovery Critic required")
     if width is None or job.action.version != ACTION_VERSION:
         raise ValueError("Recovery Critic/physical Gaussian versions")
@@ -88,13 +101,45 @@ def validate_job(job):
         else REWARD_VERSION
     )
     if (
-        job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        job.reward.version
+        in ("recovery_preentry_runaway48_physical_v8", "recovery_early_settle48_physical_v9")
         and standalone
         and standalone.get("version") == "recovery_Swing_priority_own_hold_v2"
     ):
         expected_reward = job.reward.version
+    if leg_driven:
+        from native_stand.tasks.recovery.leg_driven import (
+            anti_prone_config,
+            course_fractions,
+            progression_config,
+        )
+
+        anti_prone_config(job.reward.fields.get("anti_prone"))
+        progress_recipe = progression_config(job.reward.fields.get("progression"))
+        course_fractions(job.curriculum.stages)
+        expected_reward = LEG_REWARD
+        if job.model.critic_privileged_version != LEG_CRITIC:
+            raise ValueError("Leg-driven task requires its actual causal Critic")
+        ref = job.assets.get("recovery_leg_driven_geometry")
+        if not ref or file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("Leg-driven geometry identity required")
+        if any(
+            job.assets.get(k) for k in ("qualified_physical_BC_anchor", "old_Recovery_action_prior")
+        ):
+            raise ValueError("Old high-wheel-speed demonstrations conflict with leg-driven goal")
     if job.reward.version != expected_reward:
         raise ValueError("Explicit Isaac reward revision required")
+    if job.reward.version == "recovery_early_settle48_physical_v9":
+        from .settle_lifecycle import PARAMETERS, VERSION
+
+        if job.assets.get("reward_critic_adaptation") != {"version": VERSION, "updates": 5}:
+            raise ValueError("v9 requires separate five-update Critic adaptation")
+        ref = job.assets.get("recovery_settle_reward")
+        if not ref or file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("v9 reward recipe identity")
+        recipe = read_json(ref["path"])
+        if recipe["version"] != VERSION or recipe["parameters"] != PARAMETERS:
+            raise ValueError("v9 actual reward parameters differ from recipe")
     if job.runtime.envs < 1 or job.runtime.device != "cuda:0":
         raise ValueError("Explicit GPU0 only, no auto device fallback")
     if job.initialization.mode not in ["actor_only", "full"]:
@@ -112,7 +157,9 @@ def validate_job(job):
         raise ValueError("Frozen physical timing/PD")
     expected_caps = (
         [40.0, 40.0, 4.8, 40.0, 40.0, 4.8]
-        if job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        if leg_driven
+        or job.reward.version
+        in ("recovery_preentry_runaway48_physical_v8", "recovery_early_settle48_physical_v9")
         else [40.0, 40.0, 2.44694786377709, 40.0, 40.0, 2.44694786377709]
     )
     if list(c.effort_limits_nm) != expected_caps:
@@ -135,7 +182,8 @@ def validate_job(job):
     if (
         job.ppo.entropy_coef != 0
         or job.ppo.critic_warmup_updates != 5
-        or (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s) != (0.02, 2.0)
+        or (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s)
+        != (0.02, 0.5 if leg_driven and progress_recipe is not None else 2.0)
     ):
         raise ValueError("Fixed physical std / five Critic-only updates")
 
@@ -148,7 +196,9 @@ def available(job):
     return (importlib.util.find_spec("isaaclab") is not None), "Isaac Lab interpreter required"
 
 
-def preflight(job, *, for_learning=False, resources=False):
+def preflight(job, *, for_learning=None, resources=False):
+    if for_learning is None:
+        for_learning = job.algorithm == "ppo"
     validate_job(job)
     from native_stand.tasks.recovery.spec import build_task
 
@@ -207,7 +257,12 @@ def preflight(job, *, for_learning=False, resources=False):
         if (
             changed != {"critic_privileged_version"}
             or contract["critic_privileged_version"]
-            not in (REWARD_CRITIC_VERSION, HANDOVER_CRITIC, HEIGHT_CRITIC)
+            not in (
+                REWARD_CRITIC_VERSION,
+                HANDOVER_CRITIC,
+                HEIGHT_CRITIC,
+                "recovery_leg_driven_causal942_v1",
+            )
             or m["source_actor_sha256"] != job.assets["recovery_initial_actor"]["sha256"]
             or m["target_contract_sha256"] != job.assets["recovery_training_contract"]["sha256"]
         ):
@@ -217,8 +272,74 @@ def preflight(job, *, for_learning=False, resources=False):
         or job.initialization.sha256 != job.assets["recovery_initial_actor"]["sha256"]
     ):
         raise ValueError("Initialization identity")
+    if job.reward.fields.get("progression") is not None:
+        allocation_ref = job.assets["training_allocation"]
+        if file_sha256(allocation_ref["path"]) != allocation_ref["sha256"]:
+            raise ValueError("Recovery allocation identity differs")
+        allocation = read_json(allocation_ref["path"])
+        charged = 0
+        for row in allocation["prior_attempts"]:
+            for name in ("state", "budget"):
+                if file_sha256(row[name]["path"]) != row[name]["sha256"]:
+                    raise ValueError("Recovery prior settlement identity differs")
+            prior_budget = read_json(row["budget"]["path"])
+            prior_state = read_json(row["state"]["path"])
+            used = sum(prior_budget["used"].values())
+            if (
+                used != row["used"]
+                or used != prior_state["updates_used"]
+                or prior_state["status"] not in ("FAILED", "STOPPED_BOUNDED", "COMPLETED")
+            ):
+                raise ValueError("Recovery prior settlement is not terminal and consistent")
+            charged += used
+        if (
+            charged != allocation["prior_updates_used"]
+            or charged + job.limits.formal_updates != allocation["authorized_total_updates"]
+            or job.limits.formal_updates != allocation["new_run_updates"]
+            or job.limits.smoke_updates != 0
+        ):
+            raise ValueError("Recovery allocation cannot refund prior updates")
+    transition_ref = job.assets.get("recovery_recipe_transition")
+    if transition_ref is not None:
+        if file_sha256(transition_ref["path"]) != transition_ref["sha256"]:
+            raise ValueError("Recovery recipe transition identity differs")
+        from native_stand.artifacts.io import json_digest
+
+        transition = read_json(transition_ref["path"])
+        if (
+            transition.get("version") != "recovery_full_recipe_transition_v1"
+            or job.initialization.mode != "full"
+            or Path(transition["source_checkpoint"]["path"]).resolve()
+            != Path(job.initialization.checkpoint).resolve()
+            or transition["source_checkpoint"]["sha256"] != job.initialization.sha256
+            or file_sha256(job.initialization.checkpoint) != job.initialization.sha256
+            or transition["to_reward_sha256"] != json_digest(job.as_run_record()["reward"])
+            or transition["to_curriculum_sha256"] != json_digest(job.as_run_record()["curriculum"])
+            or transition.get("fresh_physical_reset") is not True
+        ):
+            raise ValueError("Recovery recipe transition source/target differs")
     acceptance = read_json(job.assets["recovery_isaac_acceptance"]["path"])
-    if for_learning:
+    if for_learning and job.reward.version == "recovery_leg_driven_low_wheel_v1":
+        auth = read_json(job.assets["training_authorization"]["path"])
+        if (
+            file_sha256(job.assets["training_authorization"]["path"])
+            != job.assets["training_authorization"]["sha256"]
+        ):
+            raise ValueError("Leg-driven training authorization identity")
+        if auth.get("new_training_updates") != 10000 or auth.get("wall_s", "MISSING") is not None:
+            raise ValueError("Leg-driven explicit bounded update authorization required")
+        if not acceptance.get("CPU_leg_driven_wiring_accepted"):
+            raise ValueError("Leg-driven CPU consumer wiring not accepted")
+        if acceptance.get("actor_sha256") != job.assets["recovery_initial_actor"]["sha256"]:
+            raise ValueError("Leg-driven Actor source mismatch")
+        if (
+            acceptance.get("runtime_contract_sha256")
+            != job.assets["recovery_isaac_runtime"]["sha256"]
+        ):
+            raise ValueError("Leg-driven runtime identity mismatch")
+        if job.assets.get("recovery_probe_controls"):
+            raise ValueError("Engineering fixture controls cannot train")
+    elif for_learning:
         if acceptance.get("Isaac_PPO0_wiring_accepted") is not True:
             raise ValueError("Isaac PPO0 live wiring NOT_RUN/unaccepted; no real PPO launch")
         if acceptance.get("actor_sha256") != job.assets["recovery_initial_actor"]["sha256"]:
@@ -240,16 +361,26 @@ def preflight(job, *, for_learning=False, resources=False):
     )
     if resources:
         result["resources"] = require_idle_gpu(
-            job.assets["physical_gpu_uuid"], job.assets.get("gpu_resource_policy")
+            job.assets["physical_gpu_uuid"],
+            job.assets.get("gpu_resource_policy"),
+            distillation=job.algorithm == "distillation",
         )
     return result
 
 
-def require_idle_gpu(expected_uuid, policy=None):
+def require_idle_gpu(
+    expected_uuid,
+    policy=None,
+    *,
+    distillation=False,
+    allow_bounded_diagnostic_owner=False,
+    shared_training_task=None,
+):
     policy = policy or {"mode": "exclusive"}
     shared = policy.get("mode") == "shared_authorized"
     if policy.get("mode") not in ("exclusive", "shared_authorized"):
         raise ValueError("Explicit GPU resource mode")
+    concurrent_distillation = False
     if shared:
         authorization = policy["authorization"]
         if file_sha256(authorization["path"]) != authorization["sha256"]:
@@ -257,6 +388,20 @@ def require_idle_gpu(expected_uuid, policy=None):
         auth = read_json(authorization["path"])
         if auth.get("shared_GPU_allowed") is not True:
             raise ValueError("Shared GPU not authorized")
+        if shared_training_task is not None and (
+            shared_training_task != "jump"
+            or policy.get("shared_training_task") != shared_training_task
+            or auth.get("shared_training_task") != shared_training_task
+            or policy.get("bounded_physical_io_only") is True
+        ):
+            raise ValueError("Explicit Jump shared-training authorization required")
+        if policy.get("bounded_physical_io_only") is True and (
+            not allow_bounded_diagnostic_owner or auth.get("bounded_physical_io_only") is not True
+        ):
+            raise ValueError("Explicit bounded physical I/O authorization required")
+        concurrent_distillation = (
+            distillation and auth.get("Recovery_distillation_shared_allowed") is True
+        )
         import shutil
 
         if shutil.disk_usage(policy["storage_path"]).free < policy["minimum_disk_free_bytes"]:
@@ -277,6 +422,7 @@ def require_idle_gpu(expected_uuid, policy=None):
             continue
         if "native_stand.experiments.worker" in command:
             recovery = False
+            owner_tasks = set()
             for word in command.split():
                 candidate = Path(word)
                 if candidate.is_dir():
@@ -285,6 +431,8 @@ def require_idle_gpu(expected_uuid, policy=None):
                     try:
                         data = read_json(candidate)
                         data = data.get("config", data)
+                        if data.get("task"):
+                            owner_tasks.add(data["task"])
                         recovery |= (
                             data.get("task") == "recovery"
                             or data.get("backend") == "isaac_recovery"
@@ -292,7 +440,18 @@ def require_idle_gpu(expected_uuid, policy=None):
                         )
                     except (ValueError, OSError):
                         pass
-            if not shared or recovery:
+            bounded_diagnostic = (
+                shared
+                and allow_bounded_diagnostic_owner
+                and policy.get("bounded_physical_io_only") is True
+            )
+            named_sharing = shared and shared_training_task == "jump"
+            conflict = (
+                not owner_tasks or "jump" in owner_tasks
+                if named_sharing
+                else not shared or (recovery and not concurrent_distillation)
+            )
+            if conflict and not bounded_diagnostic:
                 raise RuntimeError("Existing conflicting training owner, PID=" + pid)
         if shared and "native_stand.experiments.recovery_isaac_probe" in command:
             raise RuntimeError("Duplicate Recovery probe owner, PID=" + pid)
@@ -335,23 +494,42 @@ class IsaacRecovery:
             measurement if measurement is not None else Measurement(False, job.runtime.device)
         )
         self.env = None
+        self.output = Path(output)
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.app = None
         self._owns_app = application is None
         if application is None:
-            preflight(job, resources=True)
+            preflight(job, for_learning=False, resources=True)
             from isaaclab.app import AppLauncher
 
             from .runtime_safety import preserve_worker_signals
 
             with preserve_worker_signals():
                 self.app = AppLauncher(
-                    {"headless": True, "device": job.runtime.device, "multi_gpu": False}
+                    {
+                        "headless": True,
+                        "device": job.runtime.device,
+                        "multi_gpu": False,
+                        "fast_shutdown": False,
+                    }
                 ).app
         else:
-            preflight(job, resources=False)
+            preflight(job, for_learning=False, resources=False)
             self.app = application
         try:
             self._initialize(job, output)
         except BaseException as exc:
+            import traceback
+
+            write_json(
+                self.output / "construction_failure.json",
+                dict(
+                    error=repr(exc),
+                    traceback=traceback.format_exc(),
+                    reported_before_application_shutdown=True,
+                ),
+            )
+            traceback.print_exc(file=sys.__stderr__)
             try:
                 self.close()
             except BaseException as cleanup:
@@ -365,7 +543,11 @@ class IsaacRecovery:
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         template = execution_json(runtime["bindings"]["scene_spec"]["path"], job.assets)
-        sys.path.insert(0, template["asset_module_root"])
+        # RuntimePaths maps SHA-bound files, not every directory. Derive the
+        # package root from the actual bound module, never the legacy hint.
+        from .bindings import asset_module_root
+
+        sys.path.insert(0, str(asset_module_root(template)))
         from native_stand.command_v6.runtime.configure import verify_asset_import
         from native_stand.env import NativeStandCfg
 
@@ -438,15 +620,32 @@ class IsaacRecovery:
         cfg.decimation = 10
         cfg.episode_length_s = 23.0
         cfg.is_finite_horizon = True
+        from native_stand.tasks.recovery.leg_driven import VERSION as LEG_REWARD
+
+        if job.reward.version == LEG_REWARD:
+            from native_stand.tasks.recovery.leg_driven import course_fractions
+
+            cfg.recovery_leg_driven = dict(
+                geometry=read_json(job.assets["recovery_leg_driven_geometry"]["path"]),
+                gamma=job.ppo.gamma,
+                anti_prone=job.reward.fields.get("anti_prone"),
+                progression=job.reward.fields.get("progression"),
+                course_fractions=course_fractions(job.curriculum.stages),
+            )
+            cfg.episode_length_s = 6.0
+        cfg.recovery_collection_cases = job.assets.get("recovery_distillation_collection_cases")
+        cfg.recovery_collection = job.algorithm == "distillation"
         cfg.recovery_measurement = self.measurement
         cfg.recovery_effort_caps = job.control.effort_limits_nm
         cfg.recovery_swing_priority = (
             job.assets.get("recovery_standalone_course", {}).get("version")
             == "recovery_Swing_priority_own_hold_v2"
         )
-        cfg.recovery_preentry_reward = (
-            job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        cfg.recovery_preentry_reward = job.reward.version in (
+            "recovery_preentry_runaway48_physical_v8",
+            "recovery_early_settle48_physical_v9",
         )
+        cfg.recovery_settle_reward = job.reward.version == "recovery_early_settle48_physical_v9"
         probe = job.assets.get("recovery_probe_controls")
         if probe:
             if len(probe["cases"]) != job.runtime.envs:
@@ -504,8 +703,55 @@ class IsaacRecovery:
 
     def step(self, raw):
         physical_before = self.env.actual_physics_steps
+        conditions = None
+        if self.job.algorithm == "distillation":
+            e = self.env
+            measured = e.measured()[3]
+            life = e.life
+            dual = (measured[:, 9:11] > 2.0).all(-1)
+            age = life.elapsed - life.entry
+            phase = torch.where(measured[:, 3] < 0.27, 1, 2)
+            phase = torch.where(life.elapsed <= 0.1, 0, phase)
+            phase = torch.where((life.entry >= 0) & ((age < 0.5) | ~dual), 3, phase)
+            phase = torch.where((life.entry >= 0) & (age >= 0.5) & dual, 4, phase)
+            disturbed = (
+                e.pulse_enabled
+                & (life.elapsed >= e.pulse_onset)
+                & (life.elapsed < e.pulse_onset + 1.0)
+            )
+            phase = torch.where(disturbed, 5, phase)
+            if e.height_conditioned:
+                phase = torch.where(e.height_dynamic & (life.elapsed >= 2.0), 6, phase)
+            conditions = dict(
+                recovery_phase=phase.clone(),
+                teacher_eligible=(
+                    (measured[:, 11] <= 0.005) & (measured[:, 12] >= 0.5) & (measured[:, 3] >= 0.10)
+                ).long(),
+                initial_Swing=(life.h0 < 0.27).long(),
+                Actor_age_ms=e.execution.packet_age.clone(),
+                effective_Actor_age_ms=e.execution.effective_packet_age.clone(),
+                target_delay_ms=e.execution.target_delay.clone(),
+                wheel_left_delay_ms=e.execution.wheel_delay[:, 0].clone(),
+                wheel_right_delay_ms=e.execution.wheel_delay[:, 1].clone(),
+                validation_cohort=torch.tensor(
+                    [c.get("cohort", 0) for c in e.cfg.recovery_collection_cases], device=e.device
+                )
+                if e.cfg.recovery_collection_cases is not None
+                else torch.zeros(e.num_envs, device=e.device),
+            )
         obs, reward, terminated, truncated, extras = self.env.step(raw)
         terminal = self.env.terminal_critic
+        if conditions is not None:
+            e = self.env
+            t = e.transition
+            s = t["physical_state"]
+            conditions.update(
+                task_success=t["task_success"].long(),
+                entered=t["collection_entered"],
+                continuous_hold_s=t["collection_hold"],
+                dual_contact=(s[:, 9:11] > 2.0).all(-1).long(),
+                HF_peak=t["collection_HF"],
+            )
         self._obs = self.convert(obs)
         return dict(
             observations=self._obs,
@@ -519,14 +765,20 @@ class IsaacRecovery:
                 ]
                 * self.num_envs,
                 control_owner=(~self.env.transition["student_mask"]).long(),
-                collection_conditions={
-                    "initial_Swing": self.env.transition["initial_Swing"].long()
-                },
+                collection_conditions=conditions
+                if conditions is not None
+                else {"initial_Swing": self.env.transition["initial_Swing"].long()},
                 terminal_critic=terminal,
                 time_outs=truncated,
                 # Environment publishes detached snapshots; the next step replaces
                 # the dictionary. This outcome owns it until the next step.
                 transition=self.env.transition,
+                collection_trace={
+                    key: self.env.transition[key]
+                    for key in ("policy_raw", "requested", "adopted", "motor")
+                }
+                if self.job.algorithm == "distillation"
+                else {},
             ),
         )
 
@@ -682,6 +934,31 @@ class IsaacRecovery:
             return self.initialize_from_training_state(state, same_run=True)
         return self.restore_execution(state["execution"])
 
+    def reset_collection(self, *, fresh=False, seed_offset=0):
+        self.env.cfg.recovery_collection_cases = self.job.assets.get(
+            "recovery_distillation_validation_cases"
+            if fresh
+            else "recovery_distillation_collection_cases"
+        )
+        import numpy as np
+
+        from native_stand.tasks.recovery.swing_priority_course import RecoveryCourse
+
+        e = self.env
+        e.courses = [
+            RecoveryCourse(self.job.runtime.seed + seed_offset + i) for i in range(self.num_envs)
+        ]
+        e.DR_rng = [
+            np.random.default_rng(self.job.runtime.seed + seed_offset + 170000 + i)
+            for i in range(self.num_envs)
+        ]
+        e.episode_spec = [None] * self.num_envs
+        e.episode_steps.zero_()
+        e.completed.clear()
+        raw, _ = self.env.reset()
+        self._obs = self.convert(raw)
+        return self._obs
+
     def set_measurement(self, measurement):
         self.measurement = measurement
         if self.env is not None:
@@ -694,15 +971,23 @@ class IsaacRecovery:
         finally:
             self.env = None
             if self._owns_app and self.app is not None:
-                try:
-                    self.app.close()
-                finally:
-                    self.app = None
+                # Kit may call _exit even when a launcher ignores fast_shutdown.
+                # Public worker must first settle Budget/state/report/notify.
+                import atexit
+
+                app, self.app = self.app, None
+                exit_code = 1 if sys.exc_info()[1] is not None else 0
+                atexit.register(lambda: app.close(exit_code=exit_code))
 
 
 def make_env(job, *, output=None, measurement=None):
     return IsaacRecovery(
-        job, output=output or Path("/tmp/recovery_isaac_execution"), measurement=measurement
+        job,
+        output=output
+        or job.assets.get("recovery_execution_artifacts")
+        or job.assets.get("recovery_execution_output")
+        or Path("/tmp/recovery_isaac_execution"),
+        measurement=measurement,
     )
 
 
@@ -713,4 +998,6 @@ def make_measured_env(job, measurement):
 def make_collection_env(job, *, resources):
     if resources != job.runtime:
         raise ValueError("Collection resources differ from runtime request")
-    return make_env(job)
+    import tempfile
+
+    return make_env(job, output=Path(tempfile.mkdtemp(prefix="recovery-collection-")))

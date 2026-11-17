@@ -78,3 +78,50 @@ C权重导出在正式 `artifacts.c_weights` 内按FP32输出行优先W、bias�
 | `deployment/`、`iteration/deployment_review/` | 正式部署包、C权重、050配置头和真实状态golden |
 
 `COMPLETED` 表示流程执行结束。能力终态另分 `ACCEPTED_LIMITED_MUJOCO`、`NOT_ACCEPTED`、`PLATEAU_REVIEW`、`BLOCK_LIMIT`、`SOURCE_GAP`。只有前者表示规定参考和样本内复刻通过，不代表全DR、Isaac或实机。
+
+## 四象限转弯专项补教
+
+转弯病例可显式声明 `turn_fidelity.version=motion_signed_bank_v1`。诊断仍使用同一 `motion_replication_probe_v2` 和冻结vM1物理参考，新增检查只作用于声明该合同的病例，旧协议和历史结果不改变。
+
+FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx命令×yaw命令)`。合同显式设置命令幅值下限、最小内倾角、内倾时间比例、实际行进/yaw方向正确比例、yaw响应增益范围和最小1kHz样本数。零内倾、向外倾、反向行驶或没有实际转向均不能通过。Teacher和Student使用相同门槛，并同时满足原支撑、跟踪、姿态和HF要求；配对比较核对转弯合同完全一致。稳态窗口之外的启动和突加失败仍按完整回合记录。
+
+专项数据须先检查Teacher在同物理配置下合格，再从当前最佳Student真实状态补教。观测准入box只根据合格的训练回合扩展，不能只扩命令范围而继续用旧box排除全部强转弯，也不能因扩box继承成功身份。保留UNKNOWN与原核心能力锚；完整回合划分train/development/holdout，新最终seed先冻结后评估。新配方仍走原 `distill`→owner/worker→BC/DAgger→配对选优，不增加独立训练入口或部署姿态修正。
+
+自动迭代提交前要求初始数据视图具备完整回合的train/development/holdout三个分区，缺失时在物理采集前拒绝。BC离线holdout与冻结候选后的闭环最终seed是不同数据；二者都不参与梯度训练，闭环最终seed不参与选优。专项补教可先用普通 `label→fit→compare` 配方复用已完成的Student采集，再把闭环验证通过的候选接回自动迭代，避免为修配方重跑同一批物理状态。
+
+当专项补齐需要保留某个已验证学生的旧行为，可显式使用 `motion_turn_retention_domain_v1`。当前可见yaw命令非零且速度／yaw幅值超出声明的旧转弯范围时选扩展Teacher，其余命令选冻结的保真Actor；模型来源、两套decoder和边界均由配方绑定。两个域互斥且覆盖同一输入，一行输出一个Teacher的完整六通道物理目标，不读取场景名、未来命令或实际速度。该路由只服务监督，部署仍是一个31D学生，不引入模式输入。旧协议继续使用原三Teacher路由；两种语义不得混称同一次续跑。
+
+可选损失 `loss.sensitivity.version=motion_local_response_v1` 在真实观测处监督局部响应。label阶段先按原路由和准入确定一个完整Teacher，再对该Teacher的物理标签转回Student合同后计算精确输入方向导数。方向只含gyro、q、dq和实际previous，不扰动重力单位向量、命令或模式位；使用独立固定seed生成，UNKNOWN不查询。Student训练用微小中心差分拟合导数，并沿用腿0.05rad/轮10rad/s的物理标尺；Teacher在真实状态处求导，不执行或标为成功任何虚构物理状态。配置明确权重、方向数、差分步长和Teacher批大小。
+
+方向、导数标签及其合同随原labels数据持久化，完整回合split、Adam/RNG和恢复仍走唯一BC循环。验证采用同一声明的目标损失，最终能力仍以冻结后的真实闭环判定；该选项不改变网络、观测、动作、时序或部署。未启用的旧损失路径保持原语义。
+
+局部响应可直接配置在`supervision.iteration`中，沿用最佳Student采集、label/BC、双候选配对选优、冻结、独立最终和导出。已有`motion050_turn_reteach_v10.json`与`motion050_turn_reteach_v11.json`分别保留v1/v2损失及来源身份；它们是已执行的专项配方，不表示完整能力矩阵覆盖或可重复提交同一run。
+
+新任务的Actor初始化与同run完整BC恢复分开：前者只导入显式选中的Actor，按新配方建立Adam/RNG；后者保留原Adam/RNG/split及全部消耗。CLI只做一次有界启动握手；两块无改善或资源边界触发时，原worker保存、结算并结束，不依赖人或Codex轮询，不自动重启或切PPO。普通非迭代BC配方继续供显式有界监督流程使用。
+
+`motion_local_response_gravity_tangent_v2`在原损失中增加姿态反馈监督：前两个方向是当前重力向量球面的正交切向，剩余方向仍只含gyro、q、dq和实际previous。Teacher在实际观测求切向导数；Student的正负微扰重新投影到原重力向量长度，命令和模式位不变。不监督径向的虚假重力缩放，也不执行这些微扰状态。方向、标签和显式版本沿用原provenance与完整BC恢复协议；v1冻结消费者保持原方向与RNG语义。
+
+专项模型选择、累计消耗及逐轮结果保存在数据根`motion050_turn_reteach_20261117/`的`automation_v10_handoff.json`、`automation_v11_handoff.json`和各run的`iteration/state.json`／`iteration/comparisons/`。已导出开发候选的合同、权重及golden见`motion050_firmware_v5b1r8_17aedf9f_20261117/`；开发通过、完整BC保存、部署包生成和独立能力验收各有独立身份，不能互相授予通过。
+
+CLI `export`保留checkpoint绑定的`inference_spec`数值表示。与run重建的推理合同逐值相同（例如100与100.0）时使用原声明；网络结构、输入归一化、输出包络或中心不同仍拒绝，底层模型SHA及部署包身份检查不放宽。该数值身份处理不修改权重、原合同或完整恢复状态。
+
+## 全能力专项补教
+
+`motion050_full_capability_auto_v2.json`复用本工作流，使用显式`capability`逐场景门槛、累计阶段和vM1纯yaw Teacher；旧`motion050_full_capability_auto.json`保留原实验身份。以v5完整BC提取Actor初始化，保持31D、256、050原中心与物理合同；不是完整恢复旧Adam或重新计费。每块8轮，比较offline best/latest，已通过的核心能力不能被后续学习丢失。失败状态由学生真实闭环产生，混入新train seed Teacher锚；来源box外UNKNOWN不训练。
+
+111项完整矩阵和门槛见能力矩阵文档及配方绑定cases SHA。基础全过才解锁压弯、再地形、再其他高度；全矩阵冻结后才做两新seed最终与0/30ms全矩阵压力，反馈不回训练。Teacher来源缺口保留并阻止最终接受；自动继续有价值补教，两块停滞结束SOURCE_GAP或PLATEAU_REVIEW。未完成的后续阶段明确UNKNOWN。
+
+正式启动仍是`wheel-leg distill --config configs/jobs/motion050_full_capability_auto_v2.json --runs-root /home/kellen/wheel_leg_training_data --run-id motion050_full_capability_v2 --json`，先加`--dry-run`检查。无需外部launcher、watcher或人工轮询。空间不足自动停止保存，需正式resume；不自动删除旧run。
+
+分阶段配方在补教前先对全部111条件记录Teacher和Student的初始能力矩阵，停滞结束前再次记录全部条件；学习次序与覆盖报告分开，不能让尚未解锁的能力从成绩单中消失。
+
+全能力参考闭环使用与label完全相同的`observable_teacher_router_v1`：每个真实31D选择一个完整Teacher，按它的decoder还原物理目标再表示为Student合同。它仅用于诊断和Teacher锚采集，不进入部署Actor。这样速度斜坡越过路由边界、扰动和地形上的同输入不会被隐藏场景指定另一个Teacher；参考与实际监督不再使用两套Teacher分工。
+
+Teacher资格检查独立于训练：不会靠增加相同监督轮次承诺修复Teacher未会的能力。新路由本身也必须作为闭环参考完整验收。H1引擎保留同一圆柱轮几何、2mm margin与vM1接触solver，地面patch和平面入口均为真实碰撞与mj_ray查询；Teacher地形失败原样保留，不能冒充能力通过。
+
+
+新版全能力配方使用`motion_capability_acceptance_v3`，旧v2评分和冻结run保持原身份。平地稳态roll/pitch各RMS≤3°、峰值≤5°；hip和active镜像误差分别RMS≤0.06rad，不允许合并平均掩盖单项超限。自转的漂移使用引擎实测世界水平面速度范数，全过程（起转、稳态、停转）逐样本≤1m/s；不要求腿对称。直线斜坡按方向及0–0.5/0.5–1/1–2/2–3/3–3.6m/s分段检查MAE≤max(.20m/s,15%该段平均绝对指令)，同时保留全斜坡MAE与峰值误差，不能只评平台或用高速容差掩盖低速。
+
+Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34m零平移命令的站立和普通自转使用vM1，有平移命令或其他高度使用u2200；各自decoder转换为物理目标，不按瞬时实际速度、未来场景或最终成绩切换。保留完整站立锚，增加自转/直线斜坡采样，学生异常状态标签仍UNKNOWN。0.34m核心全部过门后，依次累计加入四象限压弯、四H1及其他高度；未完成全部111条件、独立两新seed和0/30ms完整矩阵不得accepted或自动导出。
+
+当前配方在同一owner内自动推进，16个CPU诊断子任务、GPU标签/BC，每块8轮，保留最佳并评价offline-best/latest-full；两块停滞自动形成SOURCE_GAP或PLATEAU_REVIEW，禁止重复堆BC或自动切PPO。任务总输出、轮次和墙钟预算为null，每个物理子任务与BC块仍有输出/墙钟边界；可用盘低于2GiB时保存后STOPPED_BOUNDED，不自动删除旧run。历史已耗不退款，新域Actor初始化不冒充旧BC完整恢复。

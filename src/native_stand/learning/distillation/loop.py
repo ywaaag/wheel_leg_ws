@@ -143,7 +143,17 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
             if "teacher_actions" in payload
             else None
         )
+        phases = (
+            payload["condition_recovery_phase"].copy()
+            if "condition_recovery_phase" in payload
+            else None
+        )
         provenance = None
+        local_response = {
+            k: np.asarray(payload[k], dtype="float32")
+            for k in ("response_directions", "teacher_response")
+            if k in payload
+        }
         if "label_provenance" in payload:
             import json as _json
 
@@ -156,6 +166,8 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
         "episodes": episodes,
         "teacher_actions": teacher_actions,
         "label_provenance": provenance,
+        **local_response,
+        "phases": phases,
     }
 
 
@@ -262,7 +274,7 @@ def run_distillation(
             seed=job.runtime.seed if seed is None else seed,
         )
         start_round = 0
-    device = torch.device(job.runtime.device)
+    device = torch.device(job.assets.get("distillation_device", job.runtime.device))
     if device.type not in ("cpu", "cuda"):
         raise DistillationError("BC requires an explicit CPU or CUDA device")
     if resume_state is not None and resume_state.get("optimization_device", "cpu") != str(device):
@@ -316,8 +328,42 @@ def run_distillation(
     train_index = rows(split.train)
     validation_index = rows(split.validation)
 
-    def loss_for(prediction, target):
-        return supervised_loss(
+    sensitivity = (prepared or {}).get("loss", {}) or {}
+    sensitivity = sensitivity.get("sensitivity")
+    directions = response_target = None
+    if sensitivity is not None:
+        if data.get("response_directions") is None or data.get("teacher_response") is None:
+            raise DistillationError("Local-response supervision requires bound directional labels")
+        directions = torch.as_tensor(data["response_directions"], device=device)
+        response_target = torch.as_tensor(data["teacher_response"], device=device)
+        count = sensitivity["directions"]
+        if (
+            directions.shape != (len(states), count, states.shape[1])
+            or response_target.shape != (len(states), count, job.action.dim)
+            or not bool(torch.isfinite(directions).all() and torch.isfinite(response_target).all())
+            or label_meta.get("local_response", {}).get("config") != sensitivity
+        ):
+            raise DistillationError("Local-response label shape, values or provenance differ")
+
+    from .objective import per_row_loss, sampling_weights
+
+    objective = job.supervision.objective if job.supervision else None
+    if resume_state is not None and resume_state.get("objective") != objective:
+        raise DistillationError("Supervised objective changed on resume")
+    weights = None
+    if objective is not None:
+        if data.get("phases") is None:
+            raise DistillationError("Missing actual Recovery sampling phases")
+        weights = sampling_weights(
+            torch.as_tensor(data["episodes"])[train_index.cpu()],
+            torch.as_tensor(data["phases"])[train_index.cpu()],
+            objective["phase_weights"],
+        )
+
+    def loss_for(prediction, target, indices=None):
+        if objective is not None:
+            return per_row_loss(prediction, target, objective).mean()
+        value = supervised_loss(
             prediction,
             target,
             config=prepared.get("loss") if prepared is not None else None,
@@ -325,6 +371,19 @@ def run_distillation(
             if prepared is not None
             else None,
         )
+        if sensitivity is not None:
+            from .sensitivity import loss
+
+            value = value + loss(
+                student,
+                states[indices],
+                directions[indices],
+                response_target[indices],
+                sensitivity,
+                prepared["loss"],
+                prepared["student_spec"]["output_contract"],
+            )
+        return value
 
     student.train()
     optimizer = torch.optim.Adam(
@@ -375,6 +434,7 @@ def run_distillation(
                 loss_for(
                     student({"student_actor": states[validation_index]}, stochastic_output=False),
                     labels[validation_index],
+                    validation_index,
                 )
             )
         comparison_history.append(
@@ -399,6 +459,7 @@ def run_distillation(
         weights = {key: value.detach().clone() for key, value in student.state_dict().items()}
         return {
             **execution_metadata,
+            "objective": objective,
             "student": weights,
             "optimization_device": str(device),
             "actor": weights,
@@ -433,13 +494,22 @@ def run_distillation(
         if stop_requested is not None and stop_requested():
             break  # 只在轮边界停止；未开始的轮次不计费。
         round_index = start_round + offset
-        order = torch.randperm(len(train_index), generator=generator).to(device)
+        order = (
+            torch.multinomial(
+                weights,
+                objective["updates_per_round"] * batch_size,
+                replacement=True,
+                generator=generator,
+            )
+            if weights is not None
+            else torch.randperm(len(train_index), generator=generator)
+        ).to(device)
         total = 0.0
         batches = 0
         for start in range(0, len(order), batch_size):
             index = train_index[order[start : start + batch_size]]
             prediction = student({"student_actor": states[index]}, stochastic_output=False)
-            loss = loss_for(prediction, labels[index])
+            loss = loss_for(prediction, labels[index], index)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -450,6 +520,7 @@ def run_distillation(
                 loss_for(
                     student({"student_actor": states[validation_index]}, stochastic_output=False),
                     labels[validation_index],
+                    validation_index,
                 )
             )
         history.append(
@@ -528,6 +599,7 @@ def run_distillation(
         )
     record = {
         "version": "distillation_loop_v1",
+        "objective": objective,
         "rounds": rounds,
         "hyperparameters": {
             "batch_size": batch_size,

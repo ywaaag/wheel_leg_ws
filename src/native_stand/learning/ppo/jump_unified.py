@@ -24,6 +24,25 @@ class DirectActor(StudentNetwork):
         return self.mlp(x)
 
 
+def validate_saved_std(saved, log_std):
+    """The authoritative log_std is exact; exp differs across CPU/CUDA kernels."""
+    saved, log_std = saved.detach().cpu(), log_std.detach().cpu()
+    expected = log_std.exp()
+    if saved.shape != expected.shape or saved.dtype != expected.dtype:
+        raise ValueError("Jump raw std与Actor状态冲突")
+    spacing = torch.nextafter(expected, torch.full_like(expected, float("inf"))) - expected
+    if not bool(
+        (
+            torch.isfinite(saved)
+            & torch.isfinite(expected)
+            & (saved > 0)
+            & (expected > 0)
+            & ((saved - expected).abs() <= 2 * spacing)
+        ).all()
+    ):
+        raise ValueError("Jump raw std与Actor状态冲突")
+
+
 def validate_phases(observations, valid):
     actor = observations["student_actor"]
     bits = actor[..., 31:36]
@@ -57,14 +76,16 @@ class DirectPPO(NominalPPO):
         return result
 
 
-def build_policy(job, observations, *, device="cpu", source=None):
+def build_policy(job, observations, *, device="cpu", source=None, version=VERSION):
+    from native_stand.tasks.jump import skill_course
+
     handle = assemble_policy(
         job,
         observations,
         device=device,
         actor_class=DirectActor,
         ppo_class=DirectPPO,
-        version=VERSION,
+        version=version,
         action_semantics="raw_Normal_direct_linear_no_Tanh",
     )
     payload = getattr(source, "payload", source)
@@ -73,29 +94,109 @@ def build_policy(job, observations, *, device="cpu", source=None):
             raise ValueError("Jump首次PPO必须是匹配ABI4的Actor-only来源；BC状态不是PPO恢复点")
         handle["ppo"].actor.load_state_dict(payload["actor"], strict=True)
         handle["ppo"].actor.requires_grad_(True)
+        from native_stand.tasks.jump.outcome import enabled
+
+        if enabled(job):
+            from .actor_initialization import physical_std
+
+            with torch.no_grad():
+                handle["ppo"].actor.log_std.copy_(physical_std(job).to(device).log())
+    fixed_std = None
+    if skill_course.enabled(job):
+        from .actor_initialization import physical_std
+
+        fixed_std = physical_std(job)
+        with torch.no_grad():
+            handle["ppo"].actor.log_std.copy_(fixed_std.log().to(device))
+        handle["ppo"].actor.log_std.requires_grad_(False)
+    semantics = dict(
+        reward=job.reward.version,
+        course=job.assets.get("jump_course"),
+        objective=job.assets.get("jump_objective"),
+    )
+    from native_stand.tasks.jump.outcome import attempt_entry, controller_record
+
+    if attempt_entry(job):
+        semantics["controller"] = controller_record(job)
+    if fixed_std is not None:
+        semantics["exploration"] = dict(
+            version=skill_course.EXPLORATION, raw_std=fixed_std.tolist()
+        )
     capture = handle["capture"]
     restore = handle["restore"]
+    source_supervised_updates = int(
+        (payload or {}).get(
+            "source_supervised_updates",
+            (payload or {}).get(
+                "supervised_updates",
+                job.assets.get("source_supervised_updates", 0)
+                if (payload or {}).get("actor_only")
+                else 0,
+            ),
+        )
+    )
 
     def capture_state(*args, **kwargs):
         value = capture(*args, **kwargs)
+        value["jump_learning_semantics"] = semantics
         value["critic_schema"] = job.assets["jump_critic_schema"]
-        value["source_supervised_updates"] = int(
-            (payload or {}).get(
-                "source_supervised_updates", (payload or {}).get("supervised_updates", 0)
-            )
-        )
+        value["source_supervised_updates"] = source_supervised_updates
         value["output_contract"] = handle["contract"]
         return value
 
     def restore_state(state):
+        nonlocal source_supervised_updates
+        if (semantics["objective"] is not None or "jump_learning_semantics" in state) and (
+            state.get("jump_learning_semantics") != semantics
+        ):
+            transition = job.assets.get("jump_physics_transition", {})
+            previous = {k: v for k, v in semantics.items() if k != "controller"}
+            execution = state.get("execution_state", {})
+            permitted_source = state.get("jump_learning_semantics") == previous
+            if skill_course.stationary(job):
+                from dataclasses import replace
+
+                from native_stand.tasks.jump.outcome import ATTEMPT_PROFILE
+
+                source_assets = dict(job.assets)
+                source_assets.pop("jump_stationary_motion", None)
+                source_assets["jump_entry_profile"] = ATTEMPT_PROFILE
+                source_semantics = dict(previous, reward=skill_course.REWARD)
+                supported_source = dict(
+                    source_semantics,
+                    controller=controller_record(replace(job, assets=source_assets)),
+                )
+                permitted_source = (
+                    state.get("jump_learning_semantics") in (source_semantics, supported_source)
+                    and transition.get("source_learning_semantics")
+                    == state.get("jump_learning_semantics")
+                    and transition.get("target_learning_semantics") == semantics
+                )
+            if not (
+                attempt_entry(job)
+                and permitted_source
+                and job.initialization.mode == "full"
+                and transition.get("source_checkpoint_sha256") == job.initialization.sha256
+                and transition.get("source_execution_identity") == execution.get("identity")
+                and transition.get("source_training_semantics")
+                == execution.get("training_semantics")
+                and transition.get("target_training_semantics", {}).get("controller")
+                == semantics["controller"]
+                and transition.get("force_new_cohort") is True
+            ):
+                raise ValueError("Jump learning reward/course/controller semantics differ")
         if (
             state.get("critic_schema") != job.assets["jump_critic_schema"]
             or state.get("raw_action_semantics") != "raw_Normal_direct_linear_no_Tanh"
         ):
             raise ValueError("Jump完整恢复Critic/raw合同不同")
-        if not torch.equal(state["std"].cpu(), state["actor"]["log_std"].cpu().exp()):
-            raise ValueError("Jump raw std与Actor状态冲突")
+        validate_saved_std(state["std"], state["actor"]["log_std"])
+        if fixed_std is not None and not torch.allclose(
+            state["std"].detach().cpu(), fixed_std, atol=0, rtol=2e-6
+        ):
+            raise ValueError("Jump fixed physical exploration differs from saved distribution")
         restore(state)
+        source_supervised_updates = int(state.get("source_supervised_updates", 0))
 
     handle.update(capture=capture_state, restore=restore_state)
     return handle

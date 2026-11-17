@@ -31,11 +31,25 @@ def compare(student, teacher, groups, relative):
                     "score_window_s",
                     "commands",
                     "events",
+                    "turn_fidelity",
+                    "capability",
+                    "terrain",
+                    "execution_stress",
                 )
             )
             and "initial_state" in s
             and s["initial_state"] == t.get("initial_state"),
         )
+        if "turn_fidelity" in t["case"] or "turn_fidelity" in s["case"]:
+            checks["signed_turn"] = bool(
+                s.get("turn_fidelity", {}).get("passed", False)
+                and t.get("turn_fidelity", {}).get("passed", False)
+            )
+        if "capability" in t["case"] or "capability" in s["case"]:
+            checks["capability"] = bool(
+                s.get("capability", {}).get("passed", False)
+                and t.get("capability", {}).get("passed", False)
+            )
         for field, tolerance in (
             ("vx_MAE_mps", "vx_MAE_additive_mps"),
             ("yaw_MAE_rad_s", "yaw_MAE_additive_rad_s"),
@@ -78,9 +92,20 @@ def compare(student, teacher, groups, relative):
                 teacher=t,
             )
         )
+    score = [counts[k] for k in RANK]
+    if any("capability" in r["student"]["case"] for r in rows):
+        # Give partial physical improvement a deterministic rank without
+        # substituting offline loss for any hard capability gate.
+        partial = sum(
+            sum(r["student"].get("capability", {}).get("checks", {}).values()) for r in rows
+        )
+        error = sum(
+            r["student"].get("vx_MAE_mps", 10) + r["student"].get("yaw_MAE_rad_s", 10) for r in rows
+        )
+        score.extend([partial, -round(error, 6)])
     return dict(
         counts=counts,
-        score=[counts[k] for k in RANK],
+        score=score,
         rows=rows,
         all_passed=counts["retention_passes"] == counts["conditions"],
     )
@@ -91,13 +116,21 @@ def choose(incumbent, candidate):
     previous = {r["scenario"]: r for r in incumbent["rows"]}
     core_loss = any(
         r["group"] == "core"
-        and previous[r["scenario"]]["checks"]["task"]
-        and not r["checks"]["task"]
+        and (
+            previous[r["scenario"]]["checks"]["task"]
+            and not r["checks"]["task"]
+            or "capability" in r["student"]["case"]
+            and previous[r["scenario"]]["pass_retention"]
+            and not r["pass_retention"]
+        )
         for r in candidate["rows"]
     )
     replace = (
         not core_loss
-        and candidate["counts"]["teacher_qualified"] == candidate["counts"]["conditions"]
+        and (
+            candidate["counts"]["teacher_qualified"] == candidate["counts"]["conditions"]
+            or any("capability" in r["student"]["case"] for r in candidate["rows"])
+        )
         and candidate["score"] > incumbent["score"]
     )
     return dict(

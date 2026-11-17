@@ -24,19 +24,30 @@ class PhysicalActor(StudentNetwork):
         )
         del self.log_std
         self.contract = copy.deepcopy(contract)
-        self.register_buffer("physical_std", torch.tensor([0.02, 0.02, 2.0, 0.02, 0.02, 2.0]))
+        std = torch.tensor(
+            contract.get("sampling_distribution", {}).get(
+                "fixed_std", [0.02, 0.02, 2.0, 0.02, 0.02, 2.0]
+            )
+        )
+        if std.shape != (6,) or not bool(torch.isfinite(std).all()) or not bool((std > 0).all()):
+            raise ValueError("Six positive finite physical exploration std values required")
+        self.register_buffer("physical_std", std)
         self.register_buffer("center", torch.tensor(contract["center_rad"]))
         self.register_buffer("lower", torch.tensor(contract["leg_lower_rad"]))
         self.register_buffer("upper", torch.tensor(contract["leg_upper_rad"]))
 
     def physical_mean(self, x):
-        a = self.mean(x)
+        return self.decode_mean(self.mean(x))
+
+    def decode_mean(self, a):
         v = a[..., LEGS]
         reach = torch.where(v >= 0, self.upper - self.center, self.center - self.lower)
         q = self.center + 0.15 * v + (reach - 0.15) * v.pow(3)
-        out = a * 100.0
-        out = out.clone()
-        out[..., list(LEGS)] = q
+        # Explicit channels avoid ONNX advanced-index assignment/ScatterND export.
+        out = torch.stack(
+            (q[..., 0], q[..., 1], a[..., 2] * 100.0, q[..., 2], q[..., 3], a[..., 5] * 100.0),
+            dim=-1,
+        )
         if not bool(torch.isfinite(out).all()):
             raise ValueError("Nonfinite physical mean")
         return out
@@ -307,6 +318,20 @@ def build_policy(job, observation_sample, *, device: str = "cpu", source=None):
     contract = _json.loads(contract_path.read_text())
     actor = PhysicalActor(contract, hidden_dims=job.model.actor_hidden_dims)
 
+    expected_std = actor.physical_std.new_tensor(
+        [
+            job.ppo.exploration_leg_rad,
+            job.ppo.exploration_leg_rad,
+            job.ppo.exploration_wheel_rad_s,
+            job.ppo.exploration_leg_rad,
+            job.ppo.exploration_leg_rad,
+            job.ppo.exploration_wheel_rad_s,
+        ]
+    )
+    if contract.get("sampling_distribution") is not None and not torch.equal(
+        expected_std, actor.physical_std
+    ):
+        raise ValueError("Configured exploration differs from the physical sampling contract")
     mode = job.initialization.mode
     payload = getattr(source, "payload", source) or {}
     if mode == "actor_only" and "optimizer" not in payload:

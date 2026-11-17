@@ -12,6 +12,7 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
   → simulation/driver.py                   公共阶段驱动器：调度、计费、保存、边界、资源关闭
   → simulation/engine.py                   通用PPO适配者（GenericPPOAdapter）
   → simulation/isaac/motion_backend.py     生产Motion适配者（_Adapter：V4环境+受控PPO）
+  → simulation/jump_backend.py            注册ABI4合同→JumpAdapter→IsaacJump或MuJoCo UnifiedJumpEnv
   → learning/ppo/networks.py               显式输入/隐层，state_dict与既有Student一致
   → learning/ppo/assembly.py               观测列、两路学习率、完整恢复状态
   → learning/ppo/evaluate.py               完整评估（逐条件逐环境）
@@ -191,7 +192,11 @@ Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CA
 
 `artifacts/dataset.py`保存collection及物理episode身份、持久split和数据视图。label阶段组合累计collection与受信rehearsal，按sample_id去重。Teacher路由及各自动作合同在`learning/distillation/routing.py`，不能平均不同raw空间。Recovery physical Actor的forward即物理标签空间；BC、播放器与导出都使用它，不能再次cubic解码。
 
-`learning/inference.py`构造无Critic/Adam的显式Actor；Teacher、标签、播放器、sim2sim与部署导出复用。模型加载绑定同一打开文件的SHA/权重。语义身份仅忽略有内容SHA的存储引用路径，不递归删除任意path键。RuntimePaths在读取边界映射，旧记录只读。
+可选局部响应监督由`learning/distillation/sensitivity.py`实现纯数学：实际Teacher owner在真实观测处求方向导数，Student中心差分损失复用BC循环。`supervision_flow`负责绑定标签/方向/合同及IO，旧准入、完整episode分区和完整BC恢复保持；不新增仿真、Teacher路由、worker或部署控制器。
+
+显式`motion_local_response_gravity_tangent_v2`复用同一模块及provenance，增加两个正交重力切向与Student球面回缩，保持观测重力长度、命令和模式位；v1冻结消费者不变。方向构造与损失属于learning，不把诊断或自适应编排放入数学模块。自动补教仍由现有iteration配置选择，不能根据最终反馈重新选模或调门槛。
+
+`learning/inference.py`构造无Critic/Adam的显式Actor；Teacher、标签、播放器、sim2sim与部署导出复用。模型加载绑定同一打开文件的SHA/权重。推理对象的`mean()`负责将输入送往Actor设备并返回调用方设备，Teacher路由只依赖该接口并有界分块，不读取Actor内部结构。语义身份仅忽略有内容SHA的存储引用路径，不递归删除任意path键。RuntimePaths在读取边界映射，旧记录只读。
 
 `simulation/collection.py`按实际环境行数分配、设备端有界缓存与分块落盘，要求真实owner/路由条件和实际子步。采样工厂与评估工厂分开。partial reset不拼接其他环境，fresh-reset不拼旧未完成episode。正常资源/停止边界仍由公共worker管理。
 
@@ -270,6 +275,14 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 新正式协议`motion_replication_probe_v2`强制显式`plant.motion_vm1_contract={path,sha256}`，输出实际model、gear、solver与时序身份。Teacher与Student同一配置，31D输入/previous语义、各自输出decoder及050原u2200中心不受物理参考选择影响。验收目标是保留MuJoCo中Teacher合格能力，无需超越Teacher；双轮各>2N的1kHz承重比例严格>0.60，跟踪、扰后恢复、HF和漂移逐项报告。Isaac和实机证据分别记录，不以该参考宣称跨引擎或硬件等价。
 
+单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。
+
+Isaac在线配方`motion040_stair020_cloud10000_prepared.json`经原`train → owner/worker → MotionProductionAdapter → environment/fullchain`装配。`tasks.motion.stair_course`扩展原SplitCourse的正常PPO确认与复习，`stair_learning`只做Torch物理状态到奖励/结束信号的纯计算，`stair_candidates`给原训练候选增加完整20cm门。`simulation.isaac.stair_scene`构造逐环境竖直盒与有限下层地面、真实高度查询和合法reset；`stair_runtime`接唯一1ms物理循环、命令时序、奖励与结束回合统计，不接管动作。31D Actor/881D Critic、解码和完整V4链保持原合同；GPU驻留累积、低频CPU摘要和同run串行smoke/恢复均复用现有机制，无新增训练器、worker或例行独立PPO评估。参数及验证边界见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#同一actor的isaac台阶ppo)。
+
+050完整课程准备通过`tasks.motion.spec`的full来源声明，再由既有`artifacts.branch_initialization.validate_source`严格核验原Actor/Critic/双Adam/std/RNG、物理合同、课程SHA和实际预算；Actor-only仍须原wide准入。准备配置不能直接分配更新，也不能将未保存消耗退还。
+
+`artifacts.branch_initialization.ALLOCATED_STAIR_COURSE`只在上述完整来源边界接受显式新授权及奖励SHA接续，不放宽其余合同。`integrations.cloud_bundle.inventory`用RuntimePaths解析嵌套依赖并拒绝冲突映射；课程记录不依赖旧selection schema。已结算source_run/state/budget保留原SHA证据，不递归复活已清理的历史模型；当前完整来源、Teacher、bank、输出合同等真实执行引用仍须逐文件SHA闭合。原记录不改写，原有活跃run依赖规则不变。
+
 v1诊断与USD生成模型保留供既有冻结消费者和明确标注的诊断对照；`motion_vm1_contact_20261109_v1`是曾仅复制原XML局部参数的探索配置，未复现完整vM1调用链，不能用于后续正式蒸馏。新配方不得继续选它。数据、模型和全部原始证据仍进统一数据根及同一ModelIndex，无第二套索引。
 
 提速复用同一BC循环的显式runtime.device：CPU MuJoCo按独立物理回合并行；大Teacher批量标注与BC可在已核验的本机CUDA设备上运行。保存额外包含CUDA RNG和optimization_device，同run恢复禁止偷偷换设备，Adam/RNG/rounds仍由原owner/worker结算。单回合策略推理可留CPU，避免小batch设备往返；基准报告实测吞吐。portable测试保持CPU且不调用CUDA或物理积分。
@@ -295,8 +308,56 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 `playback.resolve_model_run`为播放入口的来源解析边界：祖先run或部署manifest来源，复用既有SHA与模型加载器。
 不创建新registry/播放器，不反序列化模型做dry-run。部署载荷缺少的顶层标签只在内存视图中由已核验manifest提供，推理/执行合同仍严格比对。
 
+`assets.value_files`可将具名JSON值写成 `{name: {path, sha256}}`，由 `experiments.config.load_job_config` 经 `artifacts.runtime_paths.asset_values` 在配置边界验SHA、读取一次并展开为具名asset；拒绝覆盖inline值和不完整引用。SHA引用路径相对所属配置／JSON解析，再应用显式RuntimePaths；普通字符串与USD prim路径不充当文件引用。已解析值及原path/SHA同时进入run记录和原有依赖闭包；worker／resume用 `job_from_record` 还原冻结值，不重读后来被修改的JSON。此接口不递归执行include、创建registry或改写原文档。
+
+## Jump执行、物理与学习边界
+
+正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
+
+`jump_isaac_scene`拥有场景及物理读回，当前配方选择原Cylinder＋native Plane，不改源USD。net法向力只在无self/cross-env碰撞、无其他props的显式场景中作为地面接触，不做filtered matrix失败后的fallback。原薄盒、authored凸包与新的`wheel_convex30_cooked_v1`各自绑定独立物理身份；后者通过`jump_collision_readback`读取实际顶点/面/变换，不能将authored误差界或GPU dynamics标签当成窄相设备证明。旧凸包合同语义不变，cooked校验不进入native Plane默认。
+
+`jump_isaac`在每个实际1ms子步检查轮穿入1mm和闭链2mm，异常保留原始拒绝包；普通跌倒、非轮接触与技能未成功仍是任务事件。TickDerivatives以真实tick缓存，partial reset不step、不污染未reset行。首次terminal帧的Actor/Critic先冻结在设备，再于10ms边界批量导出小型元数据、结算/reset；不能用reset后观测bootstrap。CUDA固件C、Warp逆模型、device奖励及BatchCritic均由显式compute合同选择，CPU参考保留；课程、持久化及部分安全同步仍在host。
+
+共享C源码与controller revision由`jump_control_source/manifest.json`绑定，CPU/CUDA/部署复用。正式preflight同时核对当前构建器/Response实际源码SHA与作业绑定，外部文件自身SHA正确不能替代实际消费者身份；同内容搬迁仍允许。motor、被动力、NET分路，raw动作、实际采用目标及限矩分别保存。`tasks.jump.outcome`定义持续请求及三种新控制profile，`job_controller_config`给Isaac与MuJoCo播放器同一配置；不能按37D形状猜控制版本。`tasks.jump.skill_course`定义首次离地→落稳→完整跳跃，scalar/device共用奖励；正常技能终态和速度越界保留有效Actor失败样本，C故障沿原无效规则。实际配置和限制见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
+
+完整checkpoint保留双Adam、std、RNG、warmup、课程及候选游标。MuJoCo6370D/235字段、旧Isaac5591D/226字段和技能5593D/228字段独立校验；学习完整恢复与PhysX fresh-reset分开，不能恢复隐藏solver/manifold。跨物理/控制/奖励版本仅用显式SHA绑定的full初始化和新cohort，Actor-only另行处理，模型回退不退款。`JumpAdapter`的`cohort_sufficient_statistics_v1`按plant/DR/level/generation保留精确分母、成功/故障和balance贡献，每组最多3示例；每100更新发布三池候选，checkpoint/ModelIndex引用保护复用公共生命周期。
+
+Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump_teaching`只声明专用命令、有效域及C补偿条件。TeacherConfig显式adapter把Jump37共享物理列映射到Motion31，并将Motion物理目标匹配Jump实际C执行器；条件、来源和变换进入恢复身份。Student执行仍是独立raw37 direct，不加入运行时Teacher或Motion切换。BC数学设备可由`assets.distillation_device`选择，未声明时沿原runtime.device；不是自动选择CPU。
+
+离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
+
 ## 文档与交付归属
 
 AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维护环境/用法/支持范围，help维护参数，领域docs维护长期合同和原理。STATUS只保留简短当前负责人、阻塞及证据入口；实验过程、性能原始数据、故障栈和测试输出进入对应run或统一数据根，临时探查在/tmp。技术文档可引用稳定测量结论，不粘贴逐轮日志；已结项MIGRATION不再接收普通功能日志。新增技术文档须说明独立主题及维护位置，内部bug无公开变化时无需机械改文档。
 
 集成审阅还需记录任务分支/实际基点、提交交付范围、公共接口负责人和语义冲突、文档归属、合入后清理安排及冻结目录消费者。补丁等价不以提交SHA不同判定缺失；有独有领域实现时等待对应消费者验收，不为降低分支数盲目合入。静态检查不能自动理解同一任务、文档质量或全部活动依赖。
+
+## Recovery训练支持
+
+`tasks/recovery/leg_driven.py`负责可配置的顺序/重叠阶段、1ms真实运动成本、942D因果Critic与窗口课程；`legacy_reward.py`保留v7及v9接稳数学。`recovery_isaac`适配实际PhysX、V4与执行读回，`RecoveryAdapter`组合公共PhysicalPPO/driver与领域候选，不复制生命周期。v8/v9的10秒保持与腿主导接稳0.5秒目标独立；完整合同见[Recovery训练合同](docs/RECOVERY_LEG_DRIVEN.md)。
+
+新run完整初始化保留学习状态而从新物理世界/新证据窗口开始；跨配方比较域需显式SHA迁移记录。同run恢复保留未发布窗口、课程/DR RNG、游标、CUDA RNG与warmup，v9独立Critic适应不重复；PhysX隐藏现场不承诺逐位恢复。
+
+`recovery_isaac.bindings.training_dependencies`集中声明Recovery实际资产、初态、runtime源码与结算依赖；worker沿ModelIndex登记，adapter沿同一声明写required_dependencies，公共save保留领域声明。任务特有的依赖与奖励条件不扩散成公共生命周期分支。构造异常先保存首因，owned Kit延至worker结算后关闭；HAPI可选sender失败不改训练结果。
+
+## Recovery监督与部署支持
+
+Recovery监督扩展：`learning/distillation/objective.py`负责显式物理Huber和回合/阶段采样质量；`tasks/recovery/distillation_metrics.py`只计算真实首回合指标。`supervision_flow`复用collector、现有Recovery环境和owner预算，显式选择教师/学生行为策略、固定更新数fit与有界闭环compare；环境在worker内复用并在finally关闭。compare不向数据聚合回灌。部署模块接收带SHA和行号的真实golden来源，复用C核心核对三次decoder。未新增scripts工具或训练进程创建点。
+
+Recovery collector通过显式collection/validation cases区分采集与评分；case只覆盖原有reset参数与具名队列时序，不新增延迟阶段。PhysicalActor.decode_mean复用同一三次解码，collector记录归一化network mean与原始物理动作、执行目标及力矩；训练/播放/导出仍调用原PhysicalActor前向。
+
+Recovery原XML MuJoCo采集由`simulation/recovery_mujoco.py`实现，通过`execution_service`和公共collection进入既有监督worker。只支持显式Recovery distillation合同，不开放MuJoCo PPO；执行器/生命周期用factory注入，禁止全局替换。原XML二进制模型、版本和源SHA属于外部构建产物；正式源码不导入旧scripts/isolated工具。源物理快照构建是一次性准备，不构成新训练入口。
+
+`artifacts/c_actor.py`仅在部署边界生成FP32 ELU/Tanh Actor C源码，复用`simulation.control_core.build(additional_sources=...)`和原`RLPolicyDecode`。生成模型不另建编译launcher或控制实现，golden核对包括完整C网络及一次解码，主机时延与MCU认证分开。
+
+Recovery逐条件保留指标在`tasks/recovery/distillation_metrics.paired_retention`，匹配显式environment/case身份，教师失败不计入必须保留分母；候选选择可配置此指标。部署真实golden由CLI `export --golden`声明，源码/数据SHA在边界核验；显式六通道stack修复当前ONNX导出器对高级索引回填的非法空输入图，不改变decoder物理定义。
+
+原生Recovery软件链诊断通过同一sim2sim handoff协议的native_firmware显式配置进入；simulation/native_recovery_firmware.py加载SHA绑定的原生C编码/解码/PD/电流限幅，factory注入RecoveryMuJoCoCollection，复用冻结V4 motor响应与NET。只支持Recovery-only、不叠加软件补偿，Actor观测年龄0/20ms显式扫描。0ms不是实机无延迟认证，物理弹簧和总线/推理耗时不由源码确定。没有新增训练/播放launcher或脚本。
+
+## Motion全能力验收与分阶段补教
+
+`tasks/motion/capability_matrix.py`是纯物理样本评分，给原replication_metrics和replication_selection使用；模式限定平地对称、自转漂移/差速、内倾转弯和地形水平的不同约束。`teacher_domain.py`新显式v2仅以当前可见31D选择保留/扩展Teacher，旧合同只读保持。`experiments/iterative_supervision.py`读取SHA绑定cases里的累计stages，复用原采集、BC、选优、预算和最终导出；不新增worker/脚本入口。未覆盖阶段和来源失败不能得到accepted。
+
+H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPlayer，只把原vM1机器人的ground替换为声明的H1 atlas。机器人、V4、wheel接触参数和solver保持；这是明确地形扩展，非原平地证据继承。rough输入相同不能靠隐藏场景改变Teacher。
+
+`learning/distillation/routing.RoutedReference`复用原label的逐行Teacher选择及物理合同，注入同一MotionPlayer作为诊断Teacher。原始权重和运行previous只读，不平均六通道、不增加部署输入、不导出路由控制器。分阶段矩阵在每轮引用中绑定路由Teacher完整身份，参考命令序列与Student完全一致。

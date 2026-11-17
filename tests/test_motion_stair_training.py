@@ -1,0 +1,1000 @@
+"""Actual stair course, reward, source boundary and production consumers on CPU."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+from test_motion_spin_branches import equal_tree
+from test_motion_wide_course_preparation import prepared_wide
+
+from native_stand.artifacts.branch_initialization import ALLOCATED_STAIR_COURSE, require_allocated
+from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
+from native_stand.simulation.isaac.motion_backend import _resolve_source
+from native_stand.simulation.isaac.stair_runtime import StairRuntime, command_program
+from native_stand.simulation.isaac.stair_scene import StairSurface
+from native_stand.tasks.motion.branch_state import confirmation_execution_identity
+from native_stand.tasks.motion.course_strategy import resolve
+from native_stand.tasks.motion.stair_course import RISES
+from native_stand.tasks.motion.stair_course import configuration as course_configuration
+from native_stand.tasks.motion.stair_learning import StairLearning, configuration, wide_narrow
+
+FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def physical(n=2):
+    z = torch.zeros(n)
+    return dict(
+        height=z + 0.4,
+        speed=z + 2,
+        yaw=z.clone(),
+        rise=z + 0.2,
+        angles=torch.zeros(n, 2),
+        wheel_bottom=torch.zeros(n, 2),
+        wheel_rear=torch.zeros(n, 2) - 0.15,
+        whole_rear=z - 0.2,
+        wheel_force=torch.ones(n, 2) * 30,
+        upper_force=torch.zeros(n, 2),
+        riser_contact=torch.zeros(n, dtype=torch.bool),
+        guide_force=z.clone(),
+        chassis_force=z.clone(),
+        forbidden_force=z.clone(),
+        wheel_effort=z + 0.2,
+    )
+
+
+def test_same_clock_approach_lift_rocking_does_not_fake_success_and_progress_is_bounded():
+    model = StairLearning(2, "cpu", configuration())
+    x = physical()
+    active = torch.ones(2, dtype=torch.bool)
+    for _ in range(105):
+        model.observe(x, active)
+    x["riser_contact"][:] = True
+    model.observe(x, active)
+    assert model.qualified.all()
+    x["wheel_bottom"][:] = 0.23
+    x["wheel_force"][:] = 0
+    model.observe(x, active)
+    assert not model.success.any()  # wheel height alone, behind the riser
+    first = model.reward().sum()
+    for _ in range(20):
+        x["wheel_bottom"][:] = 0
+        model.observe(x, active)
+        x["wheel_bottom"][:] = 0.23
+        model.observe(x, active)
+    assert model.reward().sum() == 0
+    assert first <= 2 * (
+        sum(configuration()["progress_weights"]) + configuration()["contact_bonus"]
+    )
+    model.reset(torch.tensor([0]))
+    assert not model.contacted[0] and model.contacted[1]
+    assert not model.history[0] and model.history[1] == 100
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "slow", "born_upper", "one_wheel", "body_behind", "pitch", "chassis"]
+)
+def test_full_single_stair_pass_requires_actual_qualified_approach_and_final_hold(failure):
+    model = StairLearning(1, "cpu", configuration())
+    x = physical(1)
+    active = torch.ones(1, dtype=torch.bool)
+    if failure == "slow":
+        x["speed"][:] = 0.8
+    if failure == "born_upper":
+        x["height"][:] = 0.6
+    for _ in range(105):
+        model.observe(x, active)
+    x["riser_contact"][:] = failure != "born_upper"
+    model.observe(x, active)
+    x.update(
+        height=torch.tensor([0.6]),
+        speed=torch.tensor([0.0]),
+        wheel_bottom=torch.ones(1, 2) * 0.2,
+        wheel_rear=torch.ones(1, 2) * 0.1,
+        whole_rear=torch.tensor([0.05]),
+        upper_force=torch.ones(1, 2) * 30,
+    )
+    if failure == "one_wheel":
+        x["upper_force"][:, 1] = 0
+    if failure == "body_behind":
+        x["whole_rear"][:] = -0.01
+    if failure == "pitch":
+        x["angles"][:, 0] = 0.2
+    if failure == "chassis":
+        x["chassis_force"][:] = 160
+    for _ in range(1001):
+        model.observe(x, active)
+    assert bool(model.success[0]) is (failure is None)
+    if failure is None:
+        assert model.reward()[0] > 10
+
+
+def test_broad_narrow_has_nonzero_far_gradient_and_fine_target_resolution():
+    err = torch.tensor([0.25, 0.10, 0.02, 0.0], requires_grad=True)
+    score = wide_narrow(err, [0.10, 0.025])
+    score.sum().backward()
+    assert (score[1:] > score[:-1]).all() and err.grad[0] < 0
+
+
+@pytest.mark.parametrize("precreated_geometry", [False, True])
+def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(
+    monkeypatch, precreated_geometry
+):
+    import sys
+
+    from test_terrain_geometry import inverse, rotate
+
+    from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+    # Substitute only the SDK math import/physical buffers. The production
+    # StairRuntime, geometry, contact classification and history all execute.
+    monkeypatch.setitem(
+        sys.modules, "isaaclab.utils.math", NS(quat_apply=rotate, quat_apply_inverse=inverse)
+    )
+    names = ["robot", "left_wheel", "right_wheel", "guide_wheel_lower_front"]
+    positions = torch.tensor(
+        [[[0, 4.4, 0.4], [-0.15, 3.0, 0.06], [0.15, 3.0, 0.06], [0, 4.5, 0.10]]],
+        dtype=torch.float32,
+    )
+    q = torch.tensor([2**-0.5, 0, 0, 2**-0.5]).expand(1, 4, 4).clone()
+    geometry = [
+        (dict(body=name, type="Sphere", radius=0.06), i, torch.eye(4))
+        for i, name in enumerate(names)
+    ]
+    data = NS(
+        body_pos_w=NS(torch=positions),
+        body_quat_w=NS(torch=q),
+        root_pos_w=NS(torch=positions[:, 0]),
+        root_quat_w=NS(torch=q[:, 0]),
+        root_lin_vel_w=NS(torch=torch.tensor([[0.0, 2.0, 0.0]])),
+        root_ang_vel_w=NS(torch=torch.tensor([[0.0, 0.0, 0.25]])),
+        joint_pos=NS(torch=torch.zeros(1, 6)),
+    )
+    forces = torch.zeros(1, 4, 3)
+    forces[:, [0, 3], 2] = 30
+    e = NS(
+        num_envs=1,
+        device="cpu",
+        stage_spec={"commands": [[2, 0]]},
+        robot=NS(data=data, body_names=names),
+        sensor=NS(
+            body_names=[names[2], names[3], names[0], names[1]],
+            data=NS(net_forces_w=NS(torch=forces)),
+        ),
+        recovery_config={"contacts": {"allowed_candidate": names}},
+        wheel_body_ids=[1, 2],
+        wheel_sensor_ids=[3, 0],
+        DR_geometry_support=GeometryGaps(geometry, {}, "cpu", torch.float32),
+        motion_stair_edges=torch.tensor([4.5]),
+        motion_stair_rise=torch.tensor([0.2]),
+        scene=NS(env_origins=torch.zeros(1, 3)),
+        student_actor_valid=torch.tensor([True]),
+        motion_stair_rows=torch.tensor([True]),
+        motion_flat_terrain=torch.tensor([False]),
+        motion_action_command=torch.tensor([[2.0, 0.0, 0.4]]),
+        target_xy=torch.tensor([[2.0, 0.0]]),
+        maneuver_goal_height=torch.tensor([0.4]),
+        rise_hold=NS(episode=NS(steps=torch.tensor([800]))),
+        ids=list(range(6)),
+        motion_timing=NS(
+            base=NS(tick=0, motor_actual=torch.zeros(1, 6)),
+            dr=NS(caps=torch.tensor([[40, 40, 4.8, 40, 40, 4.8]])),
+        ),
+        yaw=torch.tensor([99.0]),
+        geometry=geometry,
+        body_ids={name: i for i, name in enumerate(names)},
+    )
+    if not precreated_geometry:
+        del e.DR_geometry_support
+    e.motion_stair_readback = {}
+    runtime = StairRuntime(e, configuration())
+    for tick in range(105):
+        e.motion_timing.base.tick = tick
+        runtime.sample()
+    forces[:, 1, 1] = -10  # sensor1 is the near-edge guide, robot body1 is far away
+    e.motion_timing.base.tick = 105
+    runtime.sample()
+    assert runtime.model.contacted.all() and runtime.model.qualified.all()
+    assert e.DR_geometry_support.ids.tolist() == list(range(4))
+    assert runtime.sensor_body_ids.tolist() == [2, 3, 0, 1]
+    assert e.motion_stair_readback["contact_sensor_body_mapping"] == {
+        names[2]: 2,
+        names[3]: 3,
+        names[0]: 0,
+        names[1]: 1,
+    }
+    torch.testing.assert_close(runtime.model.final["yaw"], torch.tensor([0.25]))
+    assert runtime.model.final["angles"].abs().max() < 1e-6
+    before = runtime.model.age.clone()
+    runtime.sample()  # same physical tick cannot be double-counted at _get_dones
+    torch.testing.assert_close(runtime.model.age, before)
+
+
+def test_command_schedule_never_changes_contract_and_wait_is_observed_command_only():
+    age = torch.tensor([3.0, 5.0, 7.0, 11.0, 13.0])
+    target = torch.ones(5, 2) * torch.tensor([2.0, 0.0])
+    goals = torch.ones(5) * 0.4
+    cmd, rate = command_program(age, target, goals, torch.ones(5, dtype=torch.bool), torch.zeros(5))
+    assert cmd[:2, 0].eq(0).all() and cmd[2, 0] == 1 and cmd[-1, 0] == 0
+    assert cmd[2:, 2].eq(0.4).all() and cmd[:, 1].eq(0).all()
+    assert rate[0] == 0.02
+
+
+def test_exact_step_top_is_discontinuous_and_finite_without_flat_fallback():
+    class Flat:
+        origins = torch.zeros(2, 3)
+        family_ids = torch.zeros(2, dtype=torch.long)
+
+        def sample(self, xy, check=True):
+            return torch.zeros(xy.shape[:-1]), torch.zeros_like(xy)
+
+        def contains(self, xy, margin=0):
+            return torch.ones(xy.shape[:-1], dtype=torch.bool)
+
+    surface = StairSurface(
+        Flat(), torch.tensor([True, False]), torch.tensor([4.5, 4.5]), torch.tensor([0.2, 0.2])
+    )
+    xy = torch.tensor([[[0, 4.499], [0, 4.501]], [[0, 4.499], [0, 4.501]]])
+    height, gradient = surface.sample(xy)
+    torch.testing.assert_close(height, torch.tensor([[0.0, 0.2], [0.0, 0.0]]))
+    assert not gradient.any()
+    xy[0, 0, 1] = 9.51
+    with pytest.raises(RuntimeError, match="outside"):
+        surface.sample(xy)
+
+
+def test_stair_height_import_uses_surface_bridge_before_frozen_plane_module(tmp_path, monkeypatch):
+    import importlib
+    import sys
+
+    import native_stand
+    from native_stand.simulation import ground_surface
+    from native_stand.simulation.isaac.legacy_support import activate_view
+
+    view = tmp_path / "view"
+    marker = view / "native_stand/students/fullchain_runtime_impl.py"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "ground_height.py").write_text("raise AssertionError('old plane-only import')\n")
+    # Isolate the import boundary; do not import an Isaac application or mutate
+    # any already loaded frozen implementation in the test process.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(native_stand, "__path__", list(native_stand.__path__))
+    for name in (
+        "ground_height",
+        "native_stand.students",
+        "native_stand.recovery",
+        "native_stand.command_v6",
+    ):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    activate_view(view, bundle)
+    bridge = importlib.import_module("ground_height")
+    assert Path(bridge.__file__).parent.name == "numeric_bridge"
+    assert bridge.from_env is ground_surface.from_env
+
+
+def test_actual_stair_height_reset_and_alignment_keep_partial_rows_on_lower_floor(monkeypatch):
+    import sys
+
+    from native_stand.simulation.isaac.height import FixedHeightAdapter
+    from native_stand.simulation.isaac.terrain_scene import align_reset_height
+
+    cfg = course_configuration("a" * 64)
+    course = resolve(cfg["version"])
+    stage = course.stage_config(0, 4096, state=course.initial_state({"branch_course": cfg}))
+    stair_slot = stage["terrain_families"].index("stair020")
+    flat_slot = stage["terrain_families"].index("flat")
+    assert stage["height_targets_m"][stair_slot] == 0.34
+    assert stage["goal_heights_m"][stair_slot] == 0.4
+    origin = torch.tensor([[0.0, 0.0, 0.0], [20.0, 30.0, 0.0], [40.0, 60.0, 0.0]])
+    root = torch.zeros(3, 13)
+    root[:, 3:7] = torch.tensor([2**-0.5, 0, 0, 2**-0.5])
+    q, dq = torch.zeros(3, 6), torch.zeros(3, 6)
+
+    class Robot:
+        joint_names = [f"joint{i}" for i in range(6)]
+        data = NS(
+            root_state_w=NS(torch=root),
+            root_pos_w=NS(torch=root[:, :3]),
+            root_quat_w=NS(torch=root[:, 3:7]),
+        )
+
+        def write_root_pose_to_sim_index(self, root_pose, env_ids):
+            root[env_ids.long(), :7] = root_pose
+
+        def write_joint_position_to_sim_index(self, position, env_ids):
+            q[env_ids.long()] = position
+
+        def write_joint_velocity_to_sim_index(self, velocity, env_ids):
+            dq[env_ids.long()] = velocity
+
+    base = NS(
+        origins=origin,
+        family_ids=torch.zeros(3, dtype=torch.long),
+        contains=lambda xy, margin=0: torch.ones(xy.shape[:-1], dtype=torch.bool),
+        sample=lambda xy, check=False: (origin[:, 2], torch.zeros_like(xy)),
+    )
+    stair = torch.tensor([True, True, False])
+    env = NS(
+        num_envs=3,
+        device="cpu",
+        robot=Robot(),
+        ids=list(range(6)),
+        stage_spec=stage,
+        command_index=torch.tensor([stair_slot, stair_slot, flat_slot]),
+        scene=NS(env_origins=origin),
+        motion_stair_rows=stair,
+        motion_flat_terrain=~stair,
+        motion_timing=NS(dr=NS(episodes=torch.tensor([0, 91, 3]))),
+        motion_surface=StairSurface(base, stair, origin[:, 1] + 4.5, torch.full((3,), 0.2)),
+        executed_wheel=torch.zeros(3, 2),
+        wheel_target=torch.zeros(3, 2),
+        student_previous_physical=torch.zeros(3, 6),
+        student_h0=torch.zeros(3),
+    )
+    for name in ("executed_leg", "initial_leg_targets", "leg_target"):
+        setattr(env, name, torch.zeros(3, 4))
+    # Only replace the reset random stream and native buffer writes. The real
+    # fixed-height reset, row selection, jitter and terrain alignment execute.
+    monkeypatch.setitem(
+        sys.modules,
+        "runtime_support",
+        NS(
+            noise=lambda counter, ids, width, stream: torch.tensor([[-1.0, 1.0]]).expand(
+                len(ids), -1
+            )
+        ),
+    )
+    pose = {name: 0.01 * (i + 1) for i, name in enumerate(env.robot.joint_names)}
+    adapter = FixedHeightAdapter(env, {"height_poses": [dict(height_m=0.34, joint_pos=pose)]})
+    align_reset_height(env, torch.arange(3))
+    distance = origin[:2, 1] + 4.5 - root[:2, 1]
+    torch.testing.assert_close(distance, torch.full((2,), 4.2))
+    torch.testing.assert_close(root[:, 2] - origin[:, 2], torch.full((3,), 0.34))
+    assert not root[:, 7:].any() and not dq.any()
+    torch.testing.assert_close(env.executed_leg, q[:, [0, 1, 3, 4]])
+    torch.testing.assert_close(env.student_previous_physical[:, [0, 1, 3, 4]], env.executed_leg)
+    # Reset a row that was previously on the upper floor. No upper offset or
+    # stale target may leak into its new lower-floor episode or other rows.
+    root[0, 1:3] = torch.tensor([5.0, 0.6])
+    before = root.clone()
+    adapter.target[:] = 0.4
+    adapter.reset(torch.tensor([0]))
+    align_reset_height(env, torch.tensor([0]))
+    torch.testing.assert_close(root[0, :3], torch.tensor([-0.15, 0.30, 0.34]))
+    torch.testing.assert_close(root[1:], before[1:])
+    torch.testing.assert_close(adapter.target, torch.tensor([0.34, 0.4, 0.4]))
+
+
+@pytest.mark.parametrize("age,expected_height", [(0.0, 0.34), (2.5, 0.37), (8.0, 0.4)])
+def test_actual_command_actor_decoder_and881_terminal_use_same_relative_height(
+    age,
+    expected_height,
+    monkeypatch,
+):
+    import importlib
+    import sys
+
+    from test_motion_control_contract import contract
+
+    from native_stand.simulation import ground_surface
+    from native_stand.simulation.isaac import maneuver_planned, maneuver_runtime, stair_runtime
+    from native_stand.students.mcu_interface import actor_input, task
+    from native_stand.tasks.motion.action_contract import ActionDecoder
+    from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
+
+    monkeypatch.syspath_prepend(str(Path(maneuver_runtime.__file__).with_name("numeric_bridge")))
+    monkeypatch.delitem(sys.modules, "ground_height", raising=False)
+    assert importlib.import_module("ground_height").from_env is ground_surface.from_env
+
+    class PhysicalBuffers:
+        def _get_observations(self):
+            controlled_age = self.rise_hold.episode.steps.float() * 0.01
+            self.command.copy_(self.height_adapter.command(self.target_xy, controlled_age, True))
+            actor = actor_input(torch.zeros(2, 22), task("Motion", self.command))
+            return {"student_actor": actor, "student_critic": torch.zeros(2, 863)}
+
+    class PreResetBuffers(maneuver_runtime.environment_class(PhysicalBuffers, {})):
+        def _get_dones(self):
+            return torch.tensor([False, False]), torch.tensor([False, True])
+
+    env = maneuver_planned.environment_class(PreResetBuffers)()
+    # Separate frame identity from float32 subtraction roundoff at translated origins.
+    origin = torch.tensor([[0.0, 0.0, 1.0], [20.0, 30.0, 2.0]], dtype=torch.float64)
+    position = origin + origin.new_tensor(
+        [[0.0, 0.0, expected_height], [0.0, 5.0, 0.2 + expected_height]]
+    )
+    base = NS(
+        origins=origin,
+        family_ids=torch.zeros(2, dtype=torch.long),
+        contains=lambda xy, margin=0: torch.ones(2, dtype=torch.bool),
+        sample=lambda xy, check=False: (origin[:, 2], torch.zeros_like(xy)),
+    )
+    env.num_envs, env.device = 2, "cpu"
+    env.stage_spec = {"commands": [[2.0, 0.0]]}
+    env.robot = NS(data=NS(root_pos_w=NS(torch=position)))
+    env.motion_stair_rows = torch.ones(2, dtype=torch.bool)
+    env.motion_flat_terrain = ~env.motion_stair_rows
+    env.motion_surface = StairSurface(
+        base, env.motion_stair_rows, origin[:, 1] + 4.5, origin.new_full((2,), 0.2)
+    )
+    env.motion_surface_query_cache, env._sim_step_counter = True, 0
+    env.target_xy = torch.tensor([[2.0, 0.0]]).expand(2, -1)
+    env.maneuver_goal_height = torch.full((2,), 0.4)
+    env.maneuver_height_rate = torch.zeros(2)
+    env.height_adapter = NS(target=torch.full((2,), 0.34), rate=torch.zeros(2), command=None)
+    env.rise_hold = NS(episode=NS(steps=torch.full((2,), round(age * 100))))
+    env.command, env.standing_snapshot = torch.zeros(2, 3), torch.zeros(2, 2)
+    env.maneuver_critic_columns = dict(height=47, kinematics=535)
+    env.maneuver_ready = env.planned_value_ready = True
+    contact_config = dict(
+        version="motion_wheel_contact_reset_DR_v1",
+        sampling="reset_only",
+        profiles=[0],
+        compliant_probability=0.5,
+        stiffness_n_m=[1e5, 1e6],
+        damping_ns_m=[500, 3000],
+    )
+    env.motion_timing = NS(dr=NS(contact=NS(actual=torch.zeros(2, 4), config=contact_config)))
+    stair_runtime.attach(env, configuration())
+    normal = env._get_observations()
+    torch.testing.assert_close(
+        normal["student_actor"][:, 24], torch.full((2,), expected_height / 0.5)
+    )
+    torch.testing.assert_close(env.height_adapter.target, torch.full((2,), expected_height))
+    value = normal["student_critic"]
+    assert value.shape == (2, 881)
+    torch.testing.assert_close(value[:, [47, 535]], torch.zeros(2, 2), atol=2e-6, rtol=0)
+    torch.testing.assert_close(value[:, 863], normal["student_actor"][:, 24])
+    torch.testing.assert_close(value[:, 864], torch.full((2,), 0.8))
+    output = contract()
+    output.update(action_version=WIDE_OUTPUT_VERSION, leg_halfwidth_rad=0.5)
+    decoder = ActionDecoder.from_contract(output)
+    requested = decoder.decode(torch.zeros(2, 6), env.height_adapter.target)["requested_target"]
+    torch.testing.assert_close(requested[0], requested[1])
+    # At a later physical tick the upper robot is 2cm low. Actor has no terrain
+    # oracle; Critic/terminal observe -2cm, not a spurious +18cm world-Z error.
+    position[1, 2] -= 0.02
+    env._sim_step_counter += 1
+    env._get_dones()
+    terminal = env.student_terminal_critic.clone()
+    torch.testing.assert_close(
+        terminal[1, [47, 535]], torch.tensor([-0.02, -0.5]), atol=2e-6, rtol=0
+    )
+    torch.testing.assert_close(env.student_obs["student_actor"], normal["student_actor"])
+    position[1] = origin[1] + torch.tensor([0.0, 0.0, 0.34])
+    env._motion_reset_epoch = 1  # same tick, a partial reset invalidates surface cache
+    changed = env._get_observations()["student_critic"]
+    assert not torch.equal(changed[1], terminal[1])
+    torch.testing.assert_close(env.student_terminal_critic, terminal)
+
+
+def test_formal_course_distribution_has_stair_motion_rough_heights_and_no_Actor_prefix():
+    cfg = course_configuration("a" * 64)
+    strategy = resolve(cfg["version"])
+    state = strategy.initial_state({"branch_course": cfg})
+    stage = strategy.stage_config(0, 4096, state=state)
+    assert sum(stage["slot_counts"]) == 4096 and len(stage["commands"]) <= 128
+    assert stage["stair_rise_m"] == RISES[0]
+    count = sum(
+        n
+        for n, t in zip(stage["slot_counts"], stage["terrain_families"], strict=True)
+        if t == "stair020"
+    )
+    assert count / 4096 == pytest.approx(0.44, abs=0.002)
+    assert set(stage["terrain_families"]) == {
+        "flat",
+        "stair020",
+        "steep_waves_H1",
+        "cobblestones_H1",
+        "broken_rubble_H1",
+        "pitted_road_H1",
+    }
+    assert not any(stage["prefix_intervals"])
+    assert all(
+        profile == -1
+        for profile, terrain in zip(
+            stage["identified_profiles"], stage["terrain_families"], strict=True
+        )
+        if terrain == "stair020"
+    )
+    height_slots = [
+        n
+        for n, axis in zip(stage["slot_counts"], stage["maneuver_tasks"], strict=True)
+        if axis.startswith("height_")
+    ]
+    assert len(height_slots) == 36 and min(height_slots) >= 9
+    for axis in ("turn_fp", "turn_fn", "turn_bp", "turn_bn"):
+        assert abs(cfg["targets"][axis][-1][0]) == 3.6
+        assert abs(cfg["targets"][axis][-1][1]) == 0.75
+
+
+def test_rolling_window_drops_bad_approach_and_partial_reset_without_scalar_reads():
+    from test_motion_rollout_hotpath import ScalarReads
+
+    model = StairLearning(2, "cpu", configuration())
+    x, active = physical(), torch.ones(2, dtype=torch.bool)
+    x["speed"][0] = 0.5
+    model.observe(x, active)
+    x["speed"][0] = 2
+    with ScalarReads() as reads:
+        for _ in range(99):
+            model.observe(x, active)
+        x["riser_contact"][:] = True
+        model.observe(x, active)
+        model.reward()
+    assert reads.count == 0
+    assert model.qualified.tolist() == [False, True]
+    # One additional tick has aged out the bad sample, and reset clears only
+    # row0's history even though the shared physical ring cursor is nonzero.
+    model.reset(torch.tensor([0]))
+    x["riser_contact"][:] = False
+    for _ in range(100):
+        model.observe(x, active)
+    x["riser_contact"][:] = True
+    model.observe(x, active)
+    assert model.qualified.all()
+    torch.testing.assert_close(model.impact_speed, torch.full((2,), 2.0))
+
+
+@pytest.mark.parametrize("full20cm,stair_pass", [(False, 1.0), (True, 0.5), (True, 1.0)])
+def test_candidate_motion_requires_full20cm_and_evidence_agrees(full20cm, stair_pass):
+    from test_motion_spin_branches import report
+
+    from native_stand.tasks.motion import stair_candidates
+
+    cfg = course_configuration("a" * 64)
+    state = resolve(cfg["version"]).initial_state({"branch_course": cfg})
+    review = report(state, "motion")
+    for row in review["rows"]:
+        if row["axis"] == "stair020":
+            row.update(full20cm=full20cm, full_stair_pass_fraction=stair_pass)
+    result = stair_candidates.summarize(review, DR_level=1, comparison_sha256="a" * 64)
+    expected = full20cm and stair_pass >= 0.7
+    assert result["eligible_by_objective"] == {"standing": True, "motion": expected}
+    evidence = result["objective_evidence"]["motion"]
+    assert evidence["physical_candidate_eligible"] is expected
+    assert evidence["training_task_passed"] is expected
+    assert evidence["status"] == (
+        "UNKNOWN" if not full20cm else ("TASK_PASS" if expected else "TASK_GAP")
+    )
+    if not expected:
+        assert evidence["reasons"][-1]["metric"] == "full20cm_onpolicy"
+    assert result["independent_certificate"] is False
+
+
+def test_stage_rise_is_bound_to_confirmations_unknown_and_retention_block_promotion():
+    from test_motion_spin_branches import report as original_report
+
+    def report(state, branch, **kw):
+        value = original_report(state, branch, **kw)
+        stage = resolve(state["version"]).stage_config(state["stage"], 2560, state=state)
+        for row, profile in zip(value["rows"], stage["identified_profiles"], strict=True):
+            row["profile"] = profile
+        return value
+
+    strategy = resolve(course_configuration("a" * 64)["version"])
+    state = strategy.initial_state({"branch_course": course_configuration("a" * 64)})
+    original = strategy.implementation._conditions(state, 2560)["stair020"]["sha256"]
+    state, decision = strategy.advance(state, report(state, "motion"), 100, envs=2560)
+    assert state["levels"]["stair020"] == 0
+    unknown = report(state, "motion", unknown=True)
+    state, _ = strategy.advance(state, unknown, 200, envs=2560)
+    assert state["streaks"]["stair020"] == 0
+    state, _ = strategy.advance(state, report(state, "motion"), 300, envs=2560)
+    failed = report(state, "motion")
+    for row in failed["rows"]:
+        if not row["purpose"].startswith("focus_"):
+            row["pass_fraction"] = 0.0
+    blocked, _ = strategy.advance(state, failed, 400, envs=2560)
+    assert blocked["levels"]["stair020"] == 0
+    state, _ = strategy.advance(state, report(state, "motion"), 400, envs=2560)
+    assert state["levels"]["stair020"] == 1
+    assert strategy.implementation._conditions(state, 2560)["stair020"]["sha256"] != original
+
+
+def test_twenty_cm_requires_its_own_two_windows_before_contact_DR():
+    from test_motion_spin_branches import report
+
+    cfg = course_configuration("a" * 64)
+    cfg["initial_levels"]["stair020"] = 4
+    strategy = resolve(cfg["version"])
+    state = strategy.initial_state({"branch_course": cfg})
+
+    def good(state):
+        value = report(state, "motion")
+        stage = strategy.stage_config(state["stage"], 2560, state=state)
+        for row, profile in zip(value["rows"], stage["identified_profiles"], strict=True):
+            row["profile"] = profile
+        # Keep the global DR confirmation UNKNOWN; only the fixed core rows
+        # used for retention need known coverage to permit the focus direction.
+        return value
+
+    # A global DR revision breaks distribution confirmation; stabilize at its cap.
+    state["general_DR_frontier"] = 3
+    state["standing_DR_frontier"] = state["dq_level"] = 3
+    state["DR_levels"] = dict.fromkeys(state["DR_levels"], 3)
+    strategy.implementation._rebind_confirmations(state, envs=2560)
+    one, _ = strategy.advance(state, good(state), 100, envs=2560)
+    assert not one["stair_nominal_mastered"]
+    two, decision = strategy.advance(one, good(one), 200, envs=2560)
+    assert two["stair_nominal_mastered"] and decision["stair_DR_unlocked"]
+    stage = strategy.stage_config(two["stage"], 2560, state=two)
+    assert any(
+        p == 0
+        for p, t in zip(stage["identified_profiles"], stage["terrain_families"], strict=True)
+        if t == "stair020"
+    )
+
+
+def test_sphere_step_corner_tangency_is_not_false_penetration():
+    from test_terrain_geometry import inverse, rotate
+
+    from native_stand.simulation.terrain_geometry import primitive_box_gaps
+    from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+    geometry = [
+        (dict(body="robot", type="Sphere", radius=0.06), 0, torch.eye(4, dtype=torch.float64))
+    ]
+    helper = GeometryGaps(geometry, {}, "cpu", torch.float64)
+    distance = 0.06 / (2**0.5)
+    center = torch.tensor([[[0.0, -distance, 0.2 + distance]]], dtype=torch.float64)
+    q = torch.tensor([[[0.0, 0.0, 0.0, 1.0]]], dtype=torch.float64)
+    low = torch.tensor([[-2.5, 0, 0]], dtype=torch.float64)
+    high = torch.tensor([[2.5, 5, 0.2]], dtype=torch.float64)
+    gaps = primitive_box_gaps(helper, center, q, low, high, inverse, rotate)
+    assert gaps.abs().max() < 1e-10
+
+
+@pytest.mark.parametrize("terminated", [False, True])
+def test_stair_completed_statistics_pass_through_actual_export_and_restore(terminated):
+    from test_motion_window_accounting import environment
+
+    from native_stand.simulation.isaac.stair_runtime import StairRuntime
+    from native_stand.tasks.motion.maneuver_statistics import RESPONSE_VERSION, episode_class
+
+    e = environment()
+    e.stage_spec.update(terrain_families=["stair020", "flat"], stair_rise_m=0.2)
+    e.student_actor_valid[:] = True
+    e.motion_stair_rows = torch.tensor([True, False])
+    e.motion_flat_terrain = ~e.motion_stair_rows
+    e.stair_runtime = StairRuntime(e, configuration())
+    e.stair_runtime.model.age[0] = 14
+    e.stair_runtime.model.success[0] = True
+    e.stair_runtime.model.qualified[0] = True
+    e.stair_runtime.model.best[0] = 1
+    e.stair_runtime.flat_n[1] = 2000
+    s = e.onpolicy_episodes
+    terminal = torch.tensor([terminated, False])
+    s.observe_final((terminal, ~terminal))
+    saved = s.completed_state()
+    restored = episode_class(object, version=RESPONSE_VERSION)(e)
+    restored.restore_completed(saved)
+    result = restored.export(100)
+    row = result["rows"][0]
+    assert row["completed_episodes"] == int(not terminated)
+    assert row["pass_fraction"] == int(not terminated)
+    assert row["full20cm"] and row["impact_qualified_fraction"] == 1
+    assert row["full_stair_pass_fraction"] == int(not terminated)
+
+
+def test_gpu_quality_refinement_scopes_speed_and_accumulates_without_scalar_reads():
+    from test_motion_rollout_hotpath import ScalarReads
+
+    env = NS(
+        num_envs=2,
+        device="cpu",
+        stage_spec={"commands": [[0, 2], [2, 0]]},
+        motion_stair_rows=torch.tensor([False, False]),
+        motion_flat_terrain=torch.tensor([True, True]),
+        motion_action_command=torch.tensor([[0.0, 2.0, 0.34], [2.0, 0.0, 0.34]]),
+        recovery_snapshot=torch.zeros(2, 31),
+        command_index=torch.tensor([0, 1]),
+    )
+    runtime = StairRuntime(env, configuration())
+    runtime.flat_n[:] = 1000
+    runtime.flat_speed[:] = 500  # .5m/s average error: required for straight only
+    runtime.flat_drift[:] = 0.9
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+    modes = mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain)
+    with ScalarReads() as reads:
+        full, quality, passed = runtime.outcomes(
+            torch.arange(2),
+            torch.ones(2, dtype=torch.bool),
+            torch.ones(2, dtype=torch.bool),
+            torch.ones(2, dtype=torch.bool),
+            terminated=torch.zeros(2, dtype=torch.bool),
+            modes=modes,
+        )
+    assert reads.count == 0 and full.all() and quality.all()
+    assert passed.tolist() == [True, False]
+    assert not runtime.extra_count.any()
+
+
+def test_old_horizontal_quality_is_scoped_but_real_failure_is_preserved():
+    from native_stand.simulation.isaac.maneuver_runtime import QualityAdapter
+
+    seen = {}
+
+    class Monitor:
+        sent = torch.zeros(2, dtype=torch.bool)
+
+        def observe(self, **kw):
+            seen.update(kw)
+            return dict(
+                terminated=torch.tensor([False, True]), causes=torch.zeros(2, 7, dtype=torch.bool)
+            )
+
+    env = NS(
+        motion_stair_rows=torch.tensor([True, False]),
+        motion_action_command=torch.tensor([[2.0, 0, 0.4], [0, 0, 0.34]]),
+        motion_flat_terrain=torch.tensor([False, True]),
+    )
+    adapter = QualityAdapter(Monitor(), env)
+    result = adapter.observe(
+        posture=torch.zeros(2, 10),
+        wheel_offset=torch.zeros(2),
+        height=torch.ones(2) * 0.4,
+        contacts=torch.ones(2, 2) * 30,
+        target=torch.zeros(2, 2),
+        controlled=torch.ones(2, dtype=torch.bool),
+        valid=torch.ones(2, dtype=torch.bool),
+    )
+    assert seen["controlled"].tolist() == [False, True]
+    assert result["terminated"].tolist() == [False, True]
+
+
+def test_actual_reward_consumer_keeps_precontact_tracking_and_HF_once():
+    env = NS(
+        num_envs=2,
+        device="cpu",
+        stage_spec={"commands": [[2, 0], [0, 0]]},
+        motion_stair_rows=torch.tensor([True, False]),
+        motion_flat_terrain=torch.tensor([False, True]),
+        motion_action_command=torch.tensor([[2.0, 0, 0.4], [0, 0, 0.34]]),
+        standing_snapshot=torch.zeros(2, 10),
+    )
+    runtime = StairRuntime(env, configuration())
+
+    def reward():
+        from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+        dt = torch.tensor([[0.04, -0.01, -0.001]]).expand(2, -1).clone()
+        return dict(
+            fields=("linear_tracking", "physical_hf_velocity_cost", "effort"),
+            raw=dt.clone(),
+            density=dt / 0.01,
+            dt=dt,
+            total=dt.sum(-1),
+            eligible=torch.ones(2, dtype=torch.bool),
+            maneuver_modes=mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain),
+        )
+
+    env.student_reward_result = reward()
+    runtime.apply_reward()
+    torch.testing.assert_close(env.student_reward_result["total"], torch.full((2,), 0.029))
+    env.student_reward_result = reward()
+    runtime.model.contacted[0] = True
+    runtime.model.event[0] = 1
+    runtime.apply_reward()
+    torch.testing.assert_close(env.student_reward_result["total"], torch.tensor([0.989, 0.029]))
+    assert not runtime.model.event.any()
+    assert env.student_reward_result["dt"][0, 1] == -0.01
+
+
+def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semantics(
+    tmp_path, monkeypatch
+):
+    from tensordict import TensorDict
+
+    from native_stand.artifacts.checkpoint import load_complete_state
+    from native_stand.experiments import worker
+    from native_stand.experiments.budget import Budget
+    from native_stand.experiments.owner import create_run
+    from native_stand.experiments.state import RunStateStore
+    from native_stand.learning.ppo.source_anchor import KEY
+    from native_stand.simulation.isaac.motion_backend import MotionProductionAdapter
+    from native_stand.students.resume import rng_state
+    from native_stand.tasks.motion.maneuver_statistics import RESPONSE_VERSION, episode_class
+
+    job, _, _ = allocated(tmp_path)
+    job.assets["prefix_output_contract_sha256"] = file_sha256(job.assets["prefix_output_contract"])
+    # Portable boundary replaces only external asset verification and physical
+    # environment construction; real source validation, course, PPO and IO run.
+    monkeypatch.setattr("native_stand.simulation.stair_scene.load_scene", lambda c: object())
+    # Small fixture retains its genuine877 source; production recipe's881
+    # validation is checked separately using the actual complete checkpoint.
+    monkeypatch.setattr("native_stand.simulation.isaac.motion_backend.validate_job", lambda j: True)
+    directory = create_run(job, runs_root=tmp_path / "runs", run_id=job.name)
+    Budget.create(directory / "budget.json", smoke_updates=0, formal_updates=10000)
+    RunStateStore(directory).create(run_id=job.name, owner={"pid": 0}, stage="formal")
+    context = worker._new_context(directory, "formal", suffix="ab" * 8)
+
+    def physics_boundary(adapter):
+        env = NS(
+            num_envs=4,
+            device="cpu",
+            stage_spec=adapter.spec["curriculum"]["stages"][0],
+            identified_dr=NS(episodes=torch.ones(4, dtype=torch.long)),
+            transient_events=NS(summary=lambda: {}),
+        )
+        env.stair_runtime = StairRuntime(env, configuration())
+        env.onpolicy_episodes = episode_class(object, version=RESPONSE_VERSION)(env)
+        adapter.env = env
+        adapter.obs = TensorDict(
+            dict(
+                student_actor=torch.zeros(4, 31),
+                student_critic=torch.zeros(4, job.model.critic_input),
+                recovery_actor_valid=torch.ones(4, 1, dtype=torch.bool),
+                **{KEY: torch.full((4, 1), -1, dtype=torch.long)},
+            ),
+            batch_size=[4],
+        )
+        adapter.modules = {"rng_state": rng_state}
+
+    monkeypatch.setattr(MotionProductionAdapter, "_open_environment", physics_boundary)
+    monkeypatch.setattr(MotionProductionAdapter, "_write_restoration", lambda self: None)
+    first = MotionProductionAdapter()
+    try:
+        first.build(context, "formal", None)
+        assert (
+            first.algorithm.actor_update_enabled
+            and first.state["version"] == job.curriculum.version
+        )
+        first.env.stair_runtime.extra_count[0] = 3
+        first.env.stair_runtime.extra_sums[0] = 4
+        payload = first.capture(context, {})
+        reference = context.save(payload, update=0, stage="formal")
+        # No PPO step was performed by this CPU engineering verification.
+        restored = MotionProductionAdapter()
+        restored.build(context, "formal", load_complete_state(reference["checkpoint"]))
+        equal_tree(payload["actor"], restored.algorithm.actor.state_dict())
+        equal_tree(payload["critic"], restored.algorithm.critic.state_dict())
+        equal_tree(payload["optimizer"], restored.algorithm.optimizer.state_dict())
+        assert restored.source["warmup_updates_done"] == 50
+        assert restored.env.stair_runtime.extra_count[0] == 3
+        assert restored.env.stair_runtime.extra_sums[0].eq(4).all()
+        assert restored.state == first.state
+    finally:
+        context.metrics.close()
+
+
+def allocated(tmp_path):
+    job, source, obs = prepared_wide(tmp_path)
+
+    def ref(p):
+        return dict(path=str(p), sha256=file_sha256(p))
+
+    record = read_json(job.assets["branch_initialization"]["path"])
+    for key in ("observed_state", "observed_budget"):
+        p = Path(record[key]["path"])
+        v = read_json(p)
+        if key == "observed_state":
+            v["status"] = "STOPPED_BOUNDED"
+        else:
+            v["attempts"] = {}
+        write_json(p, v)
+        record[key] = ref(p)
+    fields = copy.deepcopy(job.reward.fields)
+    fields["stair"] = configuration()
+    old_reward = job.as_run_record()["reward"]
+    dummy = tmp_path / "stair_asset.json"
+    write_json(dummy, dict(version="portable_stub"))
+    dummy_ref = ref(dummy)
+    job = replace(
+        job,
+        name="stair_new_grant",
+        reward=replace(job.reward, version=configuration()["version"], fields=fields),
+        limits=replace(job.limits, smoke_updates=0, formal_updates=10000),
+        assets={
+            **job.assets,
+            "stair_scene": {
+                "version": "fixture",
+                **{key: dummy_ref for key in ("usd", "metadata", "mjcf")},
+            },
+            "preparation_only": False,
+            "new_independent_authorization": True,
+            "original_online_limit": 15152,
+        },
+    )
+    cfg = course_configuration(confirmation_execution_identity(job))
+    job = replace(
+        job,
+        curriculum=replace(job.curriculum, version=cfg["version"], stages=(cfg,)),
+        assets={**job.assets, "branch_course": cfg},
+    )
+    grant = tmp_path / "grant.json"
+    write_json(
+        grant,
+        dict(
+            status="APPROVED",
+            run_id=job.name,
+            branch="motion",
+            updates=10000,
+            preserved_consumption=5152,
+        ),
+    )
+    settlement = tmp_path / "settlement_new.json"
+    write_json(
+        settlement,
+        dict(
+            state=record["observed_state"],
+            budget=record["observed_budget"],
+            consumed_total=5152,
+            retired_remaining_updates=4945,
+        ),
+    )
+    plan = tmp_path / "allocation.json"
+    write_json(
+        plan,
+        dict(
+            version="selected_branch_shared_allocations_v1",
+            settlement_sha256=file_sha256(settlement),
+            already_consumed_updates=5152,
+            remaining_before_allocation=10000,
+            allocations=[
+                dict(
+                    run_id=job.name,
+                    branch="motion",
+                    smoke_updates=0,
+                    formal_updates=10000,
+                    source_sha256=job.initialization.sha256,
+                    output_contract_sha256=job.assets["output_contract_sha256"],
+                    execution_sha256=cfg["confirmation_execution_sha256"],
+                )
+            ],
+        ),
+    )
+    record.update(
+        version=ALLOCATED_STAIR_COURSE,
+        budget_status="MOTION_TRAINING",
+        new_authorization=ref(grant),
+        retired_remaining_updates=4945,
+        settlement=ref(settlement),
+        allocation=ref(plan),
+        target_course_sha256=json_digest(cfg),
+        reward_transition=dict(
+            source_sha256=json_digest(old_reward),
+            target_sha256=json_digest(job.as_run_record()["reward"]),
+            target_version=configuration()["version"],
+        ),
+    )
+    p = tmp_path / "allocated.json"
+    write_json(p, record)
+    job.assets["branch_initialization"] = ref(p)
+    return job, source, obs
+
+
+def test_new_grant_preserves_dual_Adam_std_RNG_and_never_refunds_unsaved_updates(tmp_path):
+    job, source, _ = allocated(tmp_path)
+    assert require_allocated(job)["formal_updates"] == 10000
+    loaded = _resolve_source(job, None)
+    for name in ("actor", "critic", "optimizer", "std", "training_rng", "warmup_updates_done"):
+        equal_tree(source[name], loaded.payload[name])
+    assert (
+        job.assets["historical_online_updates"] - loaded.payload["online_updates_including_smoke"]
+        == 55
+    )
+
+
+@pytest.mark.parametrize("change", ["PD", "reward_base", "reward_SHA", "budget"])
+def test_explicit_stair_semantic_transition_does_not_loosen_other_contracts(tmp_path, change):
+    job, _, _ = allocated(tmp_path)
+    if change == "PD":
+        job = replace(job, control=replace(job.control, leg_kp=41))
+    elif change == "reward_base":
+        job = replace(job, reward=replace(job.reward, weights=tuple([1.0] * 14)))
+    elif change == "reward_SHA":
+        job.reward.fields["stair"]["success_bonus"] += 1
+    else:
+        job = replace(job, limits=replace(job.limits, formal_updates=10001))
+    with pytest.raises(ValueError):
+        require_allocated(job)
+        _resolve_source(job, None)

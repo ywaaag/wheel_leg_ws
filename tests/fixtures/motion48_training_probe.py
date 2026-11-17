@@ -28,8 +28,10 @@ a=Adapter()
 try:
  a.build(context,'smoke',None)
  context.updates_used=100
- a._update_scope={'stats':NS(export=lambda:{}),'diagnostics':{},'detail':{},'channel_clips':torch.zeros(6),'valid_samples':torch.tensor(1.)}
+ a._update_scope={'stats':NS(export=lambda:{}),'execution_stats':NS(export=lambda:{'scope':'scripted fixture'}),'diagnostics':{},'detail':{},'channel_clips':torch.zeros(6),'valid_samples':torch.tensor(1.)}
  a.after_update(context,100,{})
+ from native_stand.artifacts.io import read_json
+ assert read_json(context.run_dir/'diagnostics/update_00100.json')['cohort_execution_statistics']=={'scope':'scripted fixture'}
  data=a.capture(context,{'updates':100})
  assert all(torch.equal(x,y) for x,y in zip(data['training_rng']['torch_cuda'],a.source['training_rng']['torch_cuda'],strict=True))
  ref=context.save(data,update=100,stage='smoke');a.after_save(context,ref)

@@ -146,6 +146,12 @@ class CourseStrategy:
 
 
 def resolve(version, *, frozen_course=None):
+    from .split_course import STAIR_VERSION
+
+    if version == STAIR_VERSION:
+        from .stair_course import StairCourse
+
+        return CourseStrategy(StairCourse(), tuple(progressive_course.FAMILIES))
     if version in SPLIT_VERSIONS:
         return CourseStrategy(SplitCourse(version), tuple(progressive_course.FAMILIES))
     if version == LEGACY_VERSION:

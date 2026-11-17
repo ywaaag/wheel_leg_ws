@@ -20,22 +20,83 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 def test_formal_supervision_guard_retains_unknown_samples_and_does_not_train_them(tmp_path):
     job = supervision_job(tmp_path)
     original = job.supervision.dataset
-    with np.load(original['path']) as data:
-        states=data['states'].copy(); episodes=data['episodes'].copy()
-    states[0] = 50.
-    write_npz(original['path'], dict(states=states, episodes=episodes))
-    ref = dict(original, sha256=file_sha256(original['path']),
-               observation_envelope=dict(version='teacher_observation_box_v1',
-                                         lower=[-10.]*31, upper=[10.]*31))
-    job=dataclasses.replace(job, supervision=dataclasses.replace(job.supervision,dataset=ref))
-    state,done=execute(job,tmp_path/'guarded',stop_requested=lambda:False,
-                       on_round_complete=lambda r:None,on_round_saved=lambda r:None)
+    with np.load(original["path"]) as data:
+        states = data["states"].copy()
+        episodes = data["episodes"].copy()
+    states[0] = 50.0
+    write_npz(original["path"], dict(states=states, episodes=episodes))
+    ref = dict(
+        original,
+        sha256=file_sha256(original["path"]),
+        observation_envelope=dict(
+            version="teacher_observation_box_v1", lower=[-10.0] * 31, upper=[10.0] * 31
+        ),
+    )
+    job = dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, dataset=ref))
+    state, done = execute(
+        job,
+        tmp_path / "guarded",
+        stop_requested=lambda: False,
+        on_round_complete=lambda r: None,
+        on_round_saved=lambda r: None,
+    )
     assert done
-    with np.load(tmp_path/'guarded/phase_000_label/labels.npz') as data:
-        assert len(data['states'])==len(states)
-        assert not data['valid'][0] and data['teacher_owner'][0]==-1
-        assert np.isnan(data['teacher_actions'][0]).all()
-        assert data['valid'][1:].all()
+    with np.load(tmp_path / "guarded/phase_000_label/labels.npz") as data:
+        assert len(data["states"]) == len(states)
+        assert not data["valid"][0] and data["teacher_owner"][0] == -1
+        assert np.isnan(data["teacher_actions"][0]).all()
+        assert data["valid"][1:].all()
+
+
+def test_cli_exports_fitted_bc_with_declared_contract_and_rejects_drift(tmp_path):
+    from native_stand.artifacts.deployment import verify_package
+    from native_stand.cli import main
+    from native_stand.learning.inference import InferenceSpec, load_model
+
+    job = supervision_job(tmp_path)
+    job = dataclasses.replace(
+        job,
+        supervision=dataclasses.replace(
+            job.supervision, phases=(PhaseConfig("label"), PhaseConfig("fit", rounds=1))
+        ),
+    )
+    run = tmp_path / "run"
+    run.mkdir()
+    write_json(run / "run.json", dict(config=job.as_run_record()))
+    state, done = execute(
+        job,
+        run / "supervision",
+        stop_requested=lambda: False,
+        on_round_complete=lambda r: None,
+        on_round_saved=lambda r: None,
+    )
+    assert done
+    selected = state["selected"]
+    output = tmp_path / "package"
+    arguments = [
+        "export",
+        "--run",
+        str(run),
+        "--checkpoint",
+        selected["path"],
+        "--output",
+        str(output),
+    ]
+    assert main(arguments) == 0
+    record = verify_package(output)
+    spec = InferenceSpec.from_record(job.supervision.student)
+    original = load_model(selected["path"], spec, sha256=selected["sha256"])
+    deployed = load_model(output / "actor.pt", spec, sha256=file_sha256(output / "actor.pt"))
+    states = torch.randn(5, spec.input_dim)
+    torch.testing.assert_close(original.mean(states), deployed.mean(states), atol=0, rtol=0)
+    payload = torch.load(output / "actor.pt", weights_only=False)
+    assert payload["actor_only"] and "optimizer" not in payload and "critic" not in payload
+    assert record["source"]["sha256"] == selected["sha256"]
+    bad = torch.load(selected["path"], weights_only=False)
+    bad["inference_spec"]["input_contract"] = {"version": "wrong_columns"}
+    torch.save(bad, selected["path"])
+    assert main(arguments[:-1] + [str(tmp_path / "bad_package")]) == 2
+    assert not (tmp_path / "bad_package").exists()
 
 
 def test_two_collections_accumulate_deduplicate_and_resume(tmp_path):
@@ -293,10 +354,16 @@ def test_phase_counts_only_apply_to_executed_operation(operation, steps, rounds)
 def _wait_fixture_terminal(run):
     import time
 
+    from native_stand.experiments.owner import process_identity
+
     for _ in range(200):
         state = read_json(run / "state.json") or {}
         if state.get("status") in ("COMPLETED", "FAILED", "STOPPED_BOUNDED"):
-            return state
+            # The worker publishes terminal state before finishing its report.
+            # Moving the fixture root requires actual process exit as well.
+            pid = state.get("worker_pid")
+            if pid is None or process_identity(pid, str(run))["status"] != "OK":
+                return state
         time.sleep(0.05)
     raise AssertionError("bounded fixture worker did not finish")
 
@@ -680,3 +747,31 @@ def test_formal_bc_handoff_moves_all_dependencies_then_resumes(tmp_path, capsys)
     assert terminal["status"] == "COMPLETED", read_json(target / "worker_failure.json")
     assert read_json(target / "budget.json")["used"]["distill"] == 3
     assert (target / "supervision/phase_003_export/package/manifest.json").exists()
+
+
+def test_teacher_routing_uses_mean_interface_with_bounded_real_inference(tmp_path):
+    from native_stand.learning.distillation.routing import ActionLabels, Teacher, label
+    from native_stand.learning.inference import InferenceSpec, build_actor, load_model
+
+    spec = InferenceSpec("direct", 31, (8,), 6, {"version": "fixture31"}, {"mean_activation": "linear"})
+    path = tmp_path / "teacher.pt"
+    torch.save(dict(actor=build_actor(spec).state_dict(), inference_spec=spec.record()), path)
+    model = load_model(path, spec, sha256=file_sha256(path))
+    observations = torch.linspace(-1, 1, 4101 * 31).reshape(4101, 31)
+    expected = model.mean(observations)
+    calls = []
+
+    def mean(rows):
+        calls.append((len(rows), rows.device))
+        return model.mean(rows)
+
+    # Routing consumes mean(), not the implementation's Actor ownership.
+    teacher = Teacher("actual", NS(mean=mean), ActionLabels("physical"), 0, {})
+    before = observations.clone()
+    rng = torch.get_rng_state().clone()
+    result, owner, valid = label([teacher], observations, {}, ActionLabels("physical"))
+    assert calls == [(4096, torch.device("cpu")), (5, torch.device("cpu"))]
+    assert valid.all() and (owner == 0).all()
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(observations, before, rtol=0, atol=0)
+    assert torch.equal(torch.get_rng_state(), rng)

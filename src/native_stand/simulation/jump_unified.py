@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+from functools import partial
 
 import mujoco
 import numpy as np
@@ -12,6 +13,25 @@ from native_stand.simulation.jump_dense_env import ScoringPlant
 from native_stand.simulation.jump_shared_c import SharedJump
 from native_stand.simulation.jump_shared_v4 import SharedV4Execution
 from native_stand.tasks.jump import unified
+
+
+def job_controller_config(job):
+    from native_stand.simulation.jump_shared_c import Config
+    from native_stand.tasks.jump.outcome import controller_record, enabled
+
+    if not enabled(job):
+        return None
+    return Config(
+        unified.ABI,
+        unified.INPUT_ID,
+        unified.OUTPUT_ID,
+        controller_record(job)["config_id"],
+        1,
+        1,
+        0x53494D34,
+        unified.INPUT_ID,
+        unified.OUTPUT_ID,
+    )
 
 
 class UnifiedJump(SharedJump):
@@ -25,6 +45,20 @@ class UnifiedJump(SharedJump):
         if not library_sha:
             raise ValueError("verified ABI4 library SHA required")
         super().__init__(*args, library_sha=library_sha, **kwargs)
+        from native_stand.tasks.jump.outcome import (
+            ATTEMPT_CONFIG_ID,
+            CONFIG_ID,
+            STATIONARY_CONFIG_ID,
+        )
+
+        if self.config.config_id not in (
+            unified.CONFIG_ID,
+            CONFIG_ID,
+            ATTEMPT_CONFIG_ID,
+            STATIONARY_CONFIG_ID,
+        ):
+            raise ValueError("Unknown Jump controller config")
+        self.CONFIG_CONTRACT = self.config.config_id
         self.lib.RLJumpUpstreamMotorCommand.argtypes = [C.c_void_p] * 3
 
 
@@ -43,12 +77,12 @@ class UnifiedV4Execution(SharedV4Execution):
 
 
 class UnifiedPlant(ScoringPlant):
-    def __init__(self, *args, unified_library, unified_library_sha, **kwargs):
+    def __init__(self, *args, unified_library, unified_library_sha, config=None, **kwargs):
         super().__init__(
             *args,
             library=unified_library,
             library_sha=unified_library_sha,
-            execution_factory=UnifiedV4Execution,
+            execution_factory=partial(UnifiedV4Execution, config=config),
             **kwargs,
         )
         cfg = self.execution.c.config
@@ -63,16 +97,28 @@ class UnifiedPlant(ScoringPlant):
             self.model.actuator_ctrllimited[a] = self.model.actuator_forcelimited[a] = 1
         self.command = np.array([0.0, 0.0, 0.34])
         self.jump_request_after_ms = None
+        self.jump_request_persistent = False
 
     def feedback(self):
         i = super().feedback()
         i.command[:] = self.command
         i.upstream_owner = 2
         elapsed = self.execution.tick - self.episode_start_tick
-        i.key_down = int(
-            self.jump_request_after_ms is not None
-            and self.jump_request_after_ms <= elapsed < self.jump_request_after_ms + 20
-        )
+        if self.jump_request_persistent:
+            from native_stand.tasks.jump.outcome import request_phase
+
+            state = self.execution.c.states[0]
+            i.key_down = int(
+                self.jump_request_after_ms is not None
+                and elapsed >= self.jump_request_after_ms
+                and state.epoch == 0
+                and request_phase(state.phase, supported_attempt=True)
+            )
+        else:
+            i.key_down = int(
+                self.jump_request_after_ms is not None
+                and self.jump_request_after_ms <= elapsed < self.jump_request_after_ms + 20
+            )
         return i
 
     def initialize_case(self, case):

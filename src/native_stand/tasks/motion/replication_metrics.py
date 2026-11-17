@@ -7,6 +7,69 @@ import numpy as np
 LEGS = [0, 1, 3, 4]
 
 
+def validate_turn_fidelity(config):
+    """Opt-in contract; frozen cases without it retain their original meaning."""
+    keys = {
+        "version",
+        "min_command_vx_mps",
+        "min_command_yaw_rad_s",
+        "min_inward_roll_rad",
+        "min_inward_fraction",
+        "min_response_fraction",
+        "min_yaw_gain",
+        "max_yaw_gain",
+        "minimum_samples",
+    }
+    if set(config) != keys or config["version"] != "motion_signed_bank_v1":
+        raise ValueError("Explicit motion_signed_bank_v1 turn contract required")
+    if any(not np.isfinite(config[k]) or config[k] <= 0 for k in keys - {"version"}):
+        raise ValueError("Positive finite turn thresholds required")
+    if (
+        max(config["min_inward_fraction"], config["min_response_fraction"]) > 1
+        or config["min_yaw_gain"] > config["max_yaw_gain"]
+        or type(config["minimum_samples"]) is not int
+        or config["minimum_samples"] < 1000
+    ):
+        raise ValueError("Invalid turn fractions, gain or physical sample count")
+
+
+def signed_turn_metrics(roll, vx, yaw, command, config):
+    """FLU positive roll leans right; score bank and actual command response."""
+    valid = (np.abs(command[:, 0]) >= config["min_command_vx_mps"]) & (
+        np.abs(command[:, 1]) >= config["min_command_yaw_rad_s"]
+    )
+    samples = int(valid.sum())
+    if samples < config["minimum_samples"]:
+        return dict(
+            version=config["version"],
+            samples_1ms=samples,
+            passed=False,
+            reason="insufficient scored turning samples",
+        )
+    v, y = vx[valid], yaw[valid]
+    target = command[valid]
+    inward = roll[valid] * -np.sign(target[:, 0] * target[:, 1])
+    response = (v * target[:, 0] > 0) & (y * target[:, 1] > 0)
+    gain = float(np.mean(y / target[:, 1]))
+    fraction = float((inward >= config["min_inward_roll_rad"]).mean())
+    response_fraction = float(response.mean())
+    return dict(
+        version=config["version"],
+        samples_1ms=samples,
+        roll_mean_rad=float(roll[valid].mean()),
+        inward_roll_mean_rad=float(inward.mean()),
+        inward_fraction=fraction,
+        response_fraction=response_fraction,
+        yaw_gain=gain,
+        outward_fraction=float((inward < 0).mean()),
+        passed=bool(
+            fraction >= config["min_inward_fraction"]
+            and response_fraction >= config["min_response_fraction"]
+            and config["min_yaw_gain"] <= gain <= config["max_yaw_gain"]
+        ),
+    )
+
+
 def band_rms(value, rate=1000, low=10, high=40):
     value = np.asarray(value, dtype=float)
     if len(value) < rate // low:
@@ -102,6 +165,11 @@ def summarize(trace, case, termination, gates):
         and result["yaw_MAE_rad_s"] <= gates["yaw_MAE_rad_s"]
     )
     result["teacher_eligible"] = bool(quality and task)
+    if "turn_fidelity" in case:
+        result["turn_fidelity"] = signed_turn_metrics(
+            take("roll"), velocity, take("yaw"), command, case["turn_fidelity"]
+        )
+        result["teacher_eligible"] &= result["turn_fidelity"]["passed"]
     result["absolute_stationary_drift_pass"] = (
         bool(np.abs(velocity).mean() <= gates["absolute_stationary_speed_mps"])
         if np.all(command[:, :2] == 0)
@@ -184,4 +252,9 @@ def summarize(trace, case, termination, gates):
     result["events"] = events
     if events and any(e["recovery_status"] != "PASS" for e in events):
         result["teacher_eligible"] = False
+    if "capability" in case:
+        from .capability_matrix import metrics
+
+        result["capability"] = metrics(trace, case, result)
+        result["teacher_eligible"] = result["teacher_eligible"] and result["capability"]["passed"]
     return result

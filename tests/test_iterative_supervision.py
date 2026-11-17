@@ -272,6 +272,11 @@ class ScriptedDiagnostics:
                         dq_band10_40_RMS_rad_s=[0] * 4,
                         dq_full_RMS_rad_s=[0] * 4,
                         events=[],
+                        **(
+                            {"capability": {"passed": passed, "checks": {"quality": passed}}}
+                            if "capability" in case
+                            else {}
+                        ),
                         trace_sha256=file_sha256(folder / "trace.npz"),
                     )
                 )
@@ -403,8 +408,28 @@ def test_CUDA_identity_accepts_torch_UUID_without_prefix_but_refuses_a_different
         preflight(job)
 
 
-def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path):
+@pytest.mark.parametrize("response_version", [None, "motion_local_response_gravity_tangent_v2"])
+def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path, response_version):
     job = fixture_job(tmp_path)
+    if response_version:
+        job = dataclasses.replace(
+            job,
+            supervision=dataclasses.replace(
+                job.supervision,
+                loss=dict(
+                    kind="motion_physical_huber",
+                    leg_scale_rad=0.05,
+                    wheel_scale_rad_s=10,
+                    sensitivity=dict(
+                        version=response_version,
+                        weight=0.04,
+                        directions=4,
+                        finite_step=0.001,
+                        batch_size=16,
+                    ),
+                ),
+            ),
+        )
     ctx, completed, saved = context(job, tmp_path)
     runner = ScriptedDiagnostics()
     done = execute(
@@ -437,6 +462,9 @@ def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path):
     ) as data:
         assert (data["teacher_owner"][~data["valid"]] == -1).all()
         assert np.isnan(data["teacher_actions"][~data["valid"]]).all()
+        if response_version:
+            assert np.isnan(data["teacher_response"][~data["valid"]]).all()
+            assert np.isfinite(data["teacher_response"][data["valid"]]).all()
 
 
 def test_stop_resume_preserves_Adam_split_and_does_not_repeat_collected_physics(tmp_path):
@@ -531,3 +559,111 @@ def test_partial_diagnostic_is_preserved_then_retried_with_new_identity(tmp_path
     write_json(partial / "progress.json", dict(physics_steps=4, completed=False))
     with pytest.raises(ValueError, match="exact final physical counter"):
         plan_attempt(tmp_path, "episode", protocol, account=lambda key, n: None)
+
+
+def test_preflight_rejects_missing_partition_before_any_physics(tmp_path, monkeypatch):
+    from native_stand.experiments.iterative_supervision import preflight
+
+    job = fixture_job(tmp_path)
+    monkeypatch.setattr("native_stand.simulation.motion_vm1_plant.load_contract", lambda _: {})
+    monkeypatch.setattr("native_stand.artifacts.dataset.expand_sources", lambda _: [{}])
+    monkeypatch.setattr(
+        "native_stand.artifacts.dataset.read_source",
+        lambda _: {"roles": np.array(["train", "development"])},
+    )
+    with pytest.raises(ValueError, match="before physical collection"):
+        preflight(job)
+
+
+def test_capability_stages_expand_cumulatively_before_any_final(tmp_path):
+    from native_stand.experiments.iterative_supervision import Iteration
+
+    job = fixture_job(tmp_path, max_blocks=1, rounds=1)
+    manifest = read_json(job.supervision.iteration["cases"]["path"])
+    for c in manifest["cases"]:
+        c["capability"] = dict(
+            version="motion_capability_acceptance_v2",
+            ability="M01" if c["scenario"] == "one" else "M07",
+            mode="stand" if c["scenario"] == "one" else "height",
+            limits=dict(roll_peak_rad=0.1),
+        )
+    manifest["stages"] = [
+        dict(name="base", scenarios=["one"]),
+        dict(name="height", scenarios=["two"]),
+    ]
+    p = tmp_path / "staged_cases.json"
+    write_json(p, manifest)
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["cases"] = ref(p)
+    job = dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, iteration=cfg))
+    ctx, complete, saved = context(job, tmp_path)
+    flow = Iteration(job, ctx, lambda: False, complete, saved, ScriptedDiagnostics())
+    assert [c["scenario"] for c in flow.cases] == ["one"]
+    with pytest.raises(ValueError, match="all capability stages"):
+        flow.final()
+    flow.state["matrix_stage"] = 1
+    flow.activate_stage()
+    assert [c["scenario"] for c in flow.cases] == ["one", "two"]
+    assert flow.groups == dict(one="core", two="new")
+    flow.save("expanded")
+    restored = Iteration(job, ctx, lambda: False, complete, saved, ScriptedDiagnostics())
+    assert len(restored.cases) == 2 and restored.state["matrix_stage"] == 1
+
+
+def test_staged_manifest_cannot_drop_or_duplicate_a_required_ability(tmp_path):
+    from native_stand.experiments.iterative_supervision import _manifest
+
+    job = fixture_job(tmp_path)
+    m = read_json(job.supervision.iteration["cases"]["path"])
+    m["stages"] = [dict(name="base", scenarios=["one"])]
+    p = tmp_path / "bad_stages.json"
+    write_json(p, m)
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["cases"] = ref(p)
+    recipe = dataclasses.replace(job.supervision, iteration=cfg)
+    with pytest.raises(ValueError, match="every scenario"):
+        _manifest(recipe)
+
+
+def test_source_gap_does_not_prevent_useful_BC_or_allow_acceptance(tmp_path):
+    job = fixture_job(tmp_path, max_blocks=1, rounds=1)
+    manifest = read_json(job.supervision.iteration["cases"]["path"])
+    for c in manifest["cases"]:
+        c["capability"] = dict(
+            version="motion_capability_acceptance_v2",
+            ability="M03",
+            mode="spin",
+            limits=dict(speed_peak_mps=1),
+        )
+    manifest["stages"] = [dict(name="base", scenarios=["one", "two"])]
+    p = tmp_path / "gap_stages.json"
+    write_json(p, manifest)
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["cases"] = ref(p)
+    job = dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, iteration=cfg))
+    ctx, complete, saved = context(job, tmp_path)
+
+    class GapDiagnostics(ScriptedDiagnostics):
+        def run(self, paths, **kwargs):
+            def result(path, value):
+                protocol = read_json(path)
+                if Path(protocol["actor"]["path"]).name == "teacher.pt":
+                    value["results"][0]["teacher_eligible"] = False
+                    value["results"][0]["capability"]["passed"] = False
+                    write_json(Path(protocol["output"]) / "result.json", value)
+                kwargs["on_result"](path, value)
+
+            return super().run(paths, **{**kwargs, "on_result": result})
+
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=complete,
+        on_round_saved=saved,
+        runner=GapDiagnostics(latest_passes=True),
+    )
+    assert ctx.budget.used()["distill"] == 1
+    assert read_json(ctx.run_dir / "iteration/source_gaps.json")["acceptance_blocked"]
+    assert not read_json(ctx.run_dir / "iteration/summary.json")["capability_accepted"]
+    assert not (ctx.run_dir / "iteration/candidate_freeze.json").exists()

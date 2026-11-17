@@ -60,7 +60,7 @@
     "height_command_m": 0.34
   },
   "reward": {
-    "version": "jump_unified_dense_reward_wheel48_v1",
+    "version": "jump_unified_dense_reward_wheel48_v2",
     "dt": 0.01,
     "weights": [
       1.0,
@@ -2314,11 +2314,11 @@
         "sha256": "002d71a072f941b2fa1a9b8fe71b689629ad368e7ee46a47d620cddcc087bb0e"
       },
       "critic_schema": {
-        "path": "/home/kellen/wheel_leg_refactor_ws/configs/contracts/jump_unified_dense_causal_CPU_critic_v1.json",
+        "path": "../contracts/jump_unified_dense_causal_CPU_critic_v1.json",
         "sha256": "6e968df2f14502897e7db16c976bd9e7381e46b1453521d933c4b0c6977880b2"
       },
       "contract": {
-        "path": "/home/kellen/wheel_leg_refactor_ws/configs/contracts/jump_unified_raw37_wheel48_v1.json",
+        "path": "../contracts/jump_unified_raw37_wheel48_v1.json",
         "sha256": "80d72686b928efe512f2e0d0b87c1b69946c14340dffa00d048b8699a9bf7336"
       },
       "teacher": {
@@ -2394,12 +2394,12 @@
         "sha256": "5f6297327e8c337d88a0da4dde1546d7710d1227d59668e865bd0ba599d2aad2"
       },
       "execution_jump_response": {
-        "path": "/home/kellen/wheel_leg_refactor_ws/src/native_stand/simulation/jump_response.py",
+        "path": "../../src/native_stand/simulation/jump_response.py",
         "sha256": "b5307b651adc22bfa57870af5dba181a241810d1c9e684d901a54a9c1a34372d"
       },
       "execution_manifest": {
-        "path": "/home/kellen/wheel_leg_refactor_ws/src/native_stand/simulation/jump_control_source/manifest.json",
-        "sha256": "cffc7c01b669920b1bd2c04604612b7f2efe9acafb0025c68bddef28fd642263"
+        "path": "../../src/native_stand/simulation/jump_control_source/manifest.json",
+        "sha256": "4712a12d2086ed808170bafd7d5a7e4211fcbeb818e3fbcb73e2fcf990f15a6b"
       }
     },
     "jump_course": {
