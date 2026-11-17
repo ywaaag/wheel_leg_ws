@@ -262,7 +262,7 @@ def run_distillation(
             seed=job.runtime.seed if seed is None else seed,
         )
         start_round = 0
-    device = torch.device(job.runtime.device)
+    device = torch.device(job.assets.get("distillation_device", job.runtime.device))
     if device.type not in ("cpu", "cuda"):
         raise DistillationError("BC requires an explicit CPU or CUDA device")
     if resume_state is not None and resume_state.get("optimization_device", "cpu") != str(device):

@@ -610,10 +610,11 @@ def _execute_stage(context, stage: str, payload: dict[str, Any] | None):
             from native_stand.simulation.driver import run_stage as drive
             from native_stand.simulation.jump_adapter import JumpAdapter
 
+            references = []
             for name, ref in context.job.assets["jump_bindings"].items():
                 if file_sha256(ref["path"]) != ref["sha256"]:
                     raise ValueError("Jump依赖身份不一致")
-                context.refs.register(
+                references.append(
                     ModelReference(
                         ref["sha256"],
                         str(Path(ref["path"]).resolve()),
@@ -626,6 +627,7 @@ def _execute_stage(context, stage: str, payload: dict[str, Any] | None):
                         kind=name,
                     )
                 )
+            context.refs.register_many(references)
             return drive(context, JumpAdapter(backend), stage=stage, resume_from=payload)
         if (
             context.job.backend == "isaac_recovery"
