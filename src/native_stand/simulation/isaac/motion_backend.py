@@ -193,6 +193,16 @@ def preflight(job):
         if file_sha256(job.assets[name]) != job.assets[sha_name]:
             raise ValueError("引用身份改变: " + name)
     template = execution_json(job.assets["runtime_template"], job.assets)
+    bundle = Path(job.assets["frozen_bundle"])
+    if (bundle / "transient_events.py").is_file():
+        basis = bundle / "modal_basis.json"
+        if not basis.is_file():
+            raise ValueError("冻结扰动数值依赖缺失: " + str(basis))
+        ref = job.assets.get("modal_basis")
+        if ref is not None and (
+            Path(ref["path"]).resolve() != basis.resolve() or file_sha256(basis) != ref["sha256"]
+        ):
+            raise ValueError("冻结扰动modal_basis身份不同")
     for path_key, sha_key in (
         ("asset_path", "asset_sha256"),
         ("asset_module_path", "asset_module_sha256"),
@@ -312,14 +322,14 @@ class MotionProductionAdapter:
         self.source_object = loaded
         from native_stand.artifacts.model_refs import ModelReference
 
-        context.refs.register(
+        references = [
             ModelReference(
                 loaded.sha256,
                 str(loaded.path.resolve()),
                 ("resume" if resume_from is not None else "initialization",),
                 context.run_dir.name,
             )
-        )
+        ]
         for key in ("prefix_onnx", "prefix_output_contract"):
             path = job.assets.get(key)
             if path and Path(path).is_file():
@@ -328,11 +338,21 @@ class MotionProductionAdapter:
                 ]
                 if file_sha256(path) != expected:
                     raise ValueError("前控模型或合同身份不一致")
-                context.refs.register(
+                references.append(
                     ModelReference(
                         expected, str(Path(path).resolve()), ("control",), context.run_dir.name
                     )
                 )
+        modal = job.assets.get("modal_basis")
+        if modal is not None:
+            if file_sha256(modal["path"]) != modal["sha256"]:
+                raise ValueError("冻结扰动modal_basis身份不同")
+            references.append(
+                ModelReference(modal["sha256"], modal["path"], ("control",), context.run_dir.name)
+            )
+        # One existing ModelIndex transaction preserves all consumers without
+        # serializing the project-wide index separately for every input.
+        context.refs.register_many(references)
         from native_stand.artifacts.io import json_digest
 
         motion_candidates = candidate_strategy(self.job)

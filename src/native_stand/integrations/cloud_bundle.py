@@ -261,6 +261,10 @@ def inventory(jobs, source_root, *, runs=(), references=()):
             for subtree in roots:
                 for path in sorted(subtree.rglob("*.py")):
                     add(path, job.task + "/" + key)
+            if key == "frozen_bundle" and (Path(root) / "transient_events.py").is_file():
+                # Events reads this numerical input relative to its own module;
+                # it is not discoverable through absolute JSON references.
+                add(Path(root) / "modal_basis.json", job.task + "/frozen_bundle/modal_basis")
         template = job.assets.get("runtime_template")
         if template is None and job.assets.get("recovery_isaac_runtime"):
             runtime = json.loads(Path(job.assets["recovery_isaac_runtime"]["path"]).read_text())

@@ -167,6 +167,29 @@ def test_explicit_preparation_references_preserve_identity_and_consumers(tmp_pat
         package(bad, tmp_path / "bad.tar")
 
 
+def test_frozen_events_relative_modal_basis_is_required_and_packaged(tmp_path):
+    bundle = tmp_path / "numeric"
+    bundle.mkdir()
+    (bundle / "transient_events.py").write_text("# frozen Events numerical consumer\n")
+    root, config = fixture(tmp_path, {"frozen_bundle": str(bundle)})
+    missing = inventory([config], root)
+    assert any(row["path"] == str(bundle / "modal_basis.json") for row in missing["unresolved"])
+    with pytest.raises(ValueError, match="依赖闭包"):
+        package(missing, tmp_path / "missing.tar")
+    basis = bundle / "modal_basis.json"
+    write_json(basis, {"torque_directions": [[1, 0, 0, 0]] * 4})
+    complete = inventory([config], root)
+    assert not complete["unresolved"]
+    row = next(row for row in complete["artifacts"] if row["path"] == str(basis))
+    assert row["sha256"] == file_sha256(basis)
+    archive = tmp_path / "complete.tar"
+    package(complete, archive)
+    import tarfile
+
+    with tarfile.open(archive) as packaged:
+        assert packaged.extractfile(row["archive_path"]).read() == basis.read_bytes()
+
+
 def test_closure_checks_sha_and_does_not_follow_history_or_unbound_json(tmp_path):
     hidden = tmp_path / "not_for_training.pt"
     hidden.write_bytes(b"not consumed")
