@@ -305,3 +305,17 @@ wheel-leg play --checkpoint /absolute/path/export/actor.pt --panel-port 8765 --n
 普通checkpoint从祖先`run.json`解析配置；部署Actor从相邻`manifest.json`自动核验Actor和来源SHA、解析来源run。
 实际加载再次核验文件身份，并核对输入/输出、PD及执行时序合同；不修改模型文件，不将Actor-only作为完整恢复。
 来源缺失或合同不一致明确拒绝，可用显式`--run`补充来源；不按网络维数猜测物理合同。
+
+## Recovery监督与部署
+
+`wheel-leg distill --config configs/jobs/recovery2100_mujoco_rise.json --dry-run`核对原XML MuJoCo起身蒸馏计划。
+复用公共owner/worker、Teacher路由、episode划分、BC与停止恢复；唯一Teacher为固定SHA的2100，31D学生使用Recovery三次绝对腿目标和轮100×mean。
+Isaac初轮和delay DAgger配方保留为历史复现配置。来源、选模与部署边界见[Recovery蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)。
+
+`wheel-leg export --run RUN --checkpoint CHECKPOINT --output PACKAGE --onnx --golden GOLDEN.json`使用SHA绑定NPZ的`states`和显式行号。
+Recovery PT/ONNX输出物理目标；`recovery_actor.c/.h`提供mean和一次三次解码，均使用包内共享C源码。主机核对与ARM、实机验证分别记录。
+
+Recovery→015 Motion同世界切换沿`wheel-leg sim2sim`的`recovery_motion_handoff_v1`协议进入；
+`configs/jobs/recovery2100_motion015_handoff_posture_fast.json`保留本体感知门的历史配置，可先`--dry-run`核对SHA和预算。
+它读取编码器/IMU，不以接触真值控制交接；准备门通过不等于真实承重或硬件放行。
+旧tjb及补偿A/B配方仅供历史诊断，完整V4仿真不额外叠加015补偿；实机边界见[执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)。

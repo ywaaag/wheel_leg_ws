@@ -81,3 +81,18 @@ sim2sim通过可以证明对应跨引擎条件下的表现，不能单独证明�
 - 后续追溯优先绑定采集固件commit／构建身份、CSV SHA、左右通道、补偿配置、PD请求、补偿量、最终发送值与有效反馈时刻。只读核对不足时如实记UNKNOWN，不据此自动开新采集、评估矩阵、训练或刷板。
 
 当前训练的工程准备与上述物理等价证据分别记录。本次文档统一没有改配方、奖励、V4、补偿、预算、冻结源码或部署包，也没有授予原Student050实机通过。
+
+## 共享C与部署包的仓库边界
+
+训练仓与电控仓保持独立。共享C的`manifest.shared_policy_binding`以电控commit和文件SHA绑定`rl_policy_core.c/.h`；仅对应这些纯函数，不代表两仓全部控制/FSM源码相同。
+正式`export`复用网络factory、RuntimePaths与ModelIndex。selected Actor用于闭环候选，latest保留完整BC继续状态，部署包用于推理；不能相互替代。
+包内C构建使用所附SHA绑定源码，搬迁后通过`control_binding()`解析包内路径，不依赖另一个worktree。
+
+| 输出合同 | 网络后的物理解码 | 解码次数 |
+|---|---|---|
+| 015 Motion | 原poly5中心+0.15×mean，轮80×mean | 原mean只解码一次 |
+| 050 Motion | 自身支撑中心+0.50×mean，轮80×mean | 原mean只解码一次 |
+| 本轮Recovery2100 | 固定中心的三次绝对腿目标，轮100×mean | PT/ONNX已输出物理目标；生成C的Physical接口内部解码一次 |
+
+这些合同的31D输入归一化和实际previous分别保持原定义。golden记录归一化输入、mean/物理输出空间与rad、rad/s单位；SHA绑定数据行仍需由生产者证明真实状态来源和资格。
+源码SHA、合同SHA、主机库SHA与实际BIN/HEX SHA分别留证。主机C/ONNX一致不等于ARM时序、补偿后限矩链、CAN或实机能力通过；本节不改变已有015限流或硬件参数。

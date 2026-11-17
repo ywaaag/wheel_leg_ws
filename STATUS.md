@@ -1,3 +1,9 @@
+## 跨任务蒸馏与部署收敛（2026-11-17）
+
+负责人：7e855c08；公共集成：76f769e5。Recovery功能来源收敛到`recovery/motion-handoff`，保留物理监督、独立比较、真实golden、C网络及本体感知交接；不逐条合入四份旧补丁链。公共监督同时保留Motion CUDA、当前输入Teacher路由和完整BC状态。
+
+本轮仅CPU/dry-run，不新增训练、物理诊断或烧录。旧distill/delay/mujoco目录被原run与恢复记录引用；incumbent-retention仍被发布源码回执引用，未完成消费者切换前保留。提交与验收输出在数据根`history/distillation_deployment_closeout_20261117/`；main由公共负责人串行集成。
+
 ## Motion／Spin分支收敛（2026-11-17）
 
 Motion负责人复用`motion/v5-weight-export`整理已完成的导出、四象限压弯、可见输入Teacher路由和局部响应监督；其中已包含五条转弯中间分支，交公共负责人串行集成，不重复合并。`motion/full-capability-reteach`由原负责人继续保管，活动源码及未提交修改不动。Spin不启动、不分配新额度。当前模型引用、原始结果、CPU验收与工作区依赖清单见数据根`history/motion_branch_closeout_20261117/`；训练与能力状态以各run为准。

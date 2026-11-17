@@ -143,6 +143,11 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
             if "teacher_actions" in payload
             else None
         )
+        phases = (
+            payload["condition_recovery_phase"].copy()
+            if "condition_recovery_phase" in payload
+            else None
+        )
         provenance = None
         local_response = {
             k: np.asarray(payload[k], dtype="float32")
@@ -162,6 +167,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
         "teacher_actions": teacher_actions,
         "label_provenance": provenance,
         **local_response,
+        "phases": phases,
     }
 
 
@@ -339,7 +345,24 @@ def run_distillation(
         ):
             raise DistillationError("Local-response label shape, values or provenance differ")
 
+    from .objective import per_row_loss, sampling_weights
+
+    objective = job.supervision.objective if job.supervision else None
+    if resume_state is not None and resume_state.get("objective") != objective:
+        raise DistillationError("Supervised objective changed on resume")
+    weights = None
+    if objective is not None:
+        if data.get("phases") is None:
+            raise DistillationError("Missing actual Recovery sampling phases")
+        weights = sampling_weights(
+            torch.as_tensor(data["episodes"])[train_index.cpu()],
+            torch.as_tensor(data["phases"])[train_index.cpu()],
+            objective["phase_weights"],
+        )
+
     def loss_for(prediction, target, indices=None):
+        if objective is not None:
+            return per_row_loss(prediction, target, objective).mean()
         value = supervised_loss(
             prediction,
             target,
@@ -436,6 +459,7 @@ def run_distillation(
         weights = {key: value.detach().clone() for key, value in student.state_dict().items()}
         return {
             **execution_metadata,
+            "objective": objective,
             "student": weights,
             "optimization_device": str(device),
             "actor": weights,
@@ -470,7 +494,16 @@ def run_distillation(
         if stop_requested is not None and stop_requested():
             break  # 只在轮边界停止；未开始的轮次不计费。
         round_index = start_round + offset
-        order = torch.randperm(len(train_index), generator=generator).to(device)
+        order = (
+            torch.multinomial(
+                weights,
+                objective["updates_per_round"] * batch_size,
+                replacement=True,
+                generator=generator,
+            )
+            if weights is not None
+            else torch.randperm(len(train_index), generator=generator)
+        ).to(device)
         total = 0.0
         batches = 0
         for start in range(0, len(order), batch_size):
@@ -566,6 +599,7 @@ def run_distillation(
         )
     record = {
         "version": "distillation_loop_v1",
+        "objective": objective,
         "rounds": rounds,
         "hyperparameters": {
             "batch_size": batch_size,
