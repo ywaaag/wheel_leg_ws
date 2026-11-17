@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json, write_npz
-from native_stand.tasks.motion.replication_metrics import summarize
+from native_stand.tasks.motion.replication_metrics import summarize, validate_turn_fidelity
 
 VERSION = "motion_replication_probe_v1"
 # Frozen USD reference gradients, transposed from modal_basis.json. Unit vector
@@ -55,6 +55,8 @@ def validate(cfg):
             raise ValueError("Bounded 5-60s cases required")
         if not 0 <= c["score_window_s"][0] < c["score_window_s"][1] <= c["duration_s"]:
             raise ValueError("Explicit score window required")
+        if "turn_fidelity" in c:
+            validate_turn_fidelity(c["turn_fidelity"])
         times = []
         for row in c["commands"]:
             if len(row) != 4 or not all(

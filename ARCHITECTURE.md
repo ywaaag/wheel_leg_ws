@@ -191,7 +191,11 @@ Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CA
 
 `artifacts/dataset.py`保存collection及物理episode身份、持久split和数据视图。label阶段组合累计collection与受信rehearsal，按sample_id去重。Teacher路由及各自动作合同在`learning/distillation/routing.py`，不能平均不同raw空间。Recovery physical Actor的forward即物理标签空间；BC、播放器与导出都使用它，不能再次cubic解码。
 
-`learning/inference.py`构造无Critic/Adam的显式Actor；Teacher、标签、播放器、sim2sim与部署导出复用。模型加载绑定同一打开文件的SHA/权重。语义身份仅忽略有内容SHA的存储引用路径，不递归删除任意path键。RuntimePaths在读取边界映射，旧记录只读。
+可选局部响应监督由`learning/distillation/sensitivity.py`实现纯数学：实际Teacher owner在真实观测处求方向导数，Student中心差分损失复用BC循环。`supervision_flow`负责绑定标签/方向/合同及IO，旧准入、完整episode分区和完整BC恢复保持；不新增仿真、Teacher路由、worker或部署控制器。
+
+显式`motion_local_response_gravity_tangent_v2`复用同一模块及provenance，增加两个正交重力切向与Student球面回缩，保持观测重力长度、命令和模式位；v1冻结消费者不变。方向构造与损失属于learning，不把诊断或自适应编排放入数学模块。自动补教仍由现有iteration配置选择，不能根据最终反馈重新选模或调门槛。
+
+`learning/inference.py`构造无Critic/Adam的显式Actor；Teacher、标签、播放器、sim2sim与部署导出复用。模型加载绑定同一打开文件的SHA/权重。推理对象的`mean()`负责将输入送往Actor设备并返回调用方设备，Teacher路由只依赖该接口并有界分块，不读取Actor内部结构。语义身份仅忽略有内容SHA的存储引用路径，不递归删除任意path键。RuntimePaths在读取边界映射，旧记录只读。
 
 `simulation/collection.py`按实际环境行数分配、设备端有界缓存与分块落盘，要求真实owner/路由条件和实际子步。采样工厂与评估工厂分开。partial reset不拼接其他环境，fresh-reset不拼旧未完成episode。正常资源/停止边界仍由公共worker管理。
 
@@ -306,3 +310,17 @@ AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维�
 新run完整初始化保留学习状态而从新物理世界/新证据窗口开始；跨配方比较域需显式SHA迁移记录。同run恢复保留未发布窗口、课程/DR RNG、游标、CUDA RNG与warmup，v9独立Critic适应不重复；PhysX隐藏现场不承诺逐位恢复。
 
 `recovery_isaac.bindings.training_dependencies`集中声明Recovery实际资产、初态、runtime源码与结算依赖；worker沿ModelIndex登记，adapter沿同一声明写required_dependencies，公共save保留领域声明。任务特有的依赖与奖励条件不扩散成公共生命周期分支。构造异常先保存首因，owned Kit延至worker结算后关闭；HAPI可选sender失败不改训练结果。
+
+## Recovery监督与部署支持
+
+Recovery监督扩展：`learning/distillation/objective.py`负责显式物理Huber和回合/阶段采样质量；`tasks/recovery/distillation_metrics.py`只计算真实首回合指标。`supervision_flow`复用collector、现有Recovery环境和owner预算，显式选择教师/学生行为策略、固定更新数fit与有界闭环compare；环境在worker内复用并在finally关闭。compare不向数据聚合回灌。部署模块接收带SHA和行号的真实golden来源，复用C核心核对三次decoder。未新增scripts工具或训练进程创建点。
+
+Recovery collector通过显式collection/validation cases区分采集与评分；case只覆盖原有reset参数与具名队列时序，不新增延迟阶段。PhysicalActor.decode_mean复用同一三次解码，collector记录归一化network mean与原始物理动作、执行目标及力矩；训练/播放/导出仍调用原PhysicalActor前向。
+
+Recovery原XML MuJoCo采集由`simulation/recovery_mujoco.py`实现，通过`execution_service`和公共collection进入既有监督worker。只支持显式Recovery distillation合同，不开放MuJoCo PPO；执行器/生命周期用factory注入，禁止全局替换。原XML二进制模型、版本和源SHA属于外部构建产物；正式源码不导入旧scripts/isolated工具。源物理快照构建是一次性准备，不构成新训练入口。
+
+`artifacts/c_actor.py`仅在部署边界生成FP32 ELU/Tanh Actor C源码，复用`simulation.control_core.build(additional_sources=...)`和原`RLPolicyDecode`。生成模型不另建编译launcher或控制实现，golden核对包括完整C网络及一次解码，主机时延与MCU认证分开。
+
+Recovery逐条件保留指标在`tasks/recovery/distillation_metrics.paired_retention`，匹配显式environment/case身份，教师失败不计入必须保留分母；候选选择可配置此指标。部署真实golden由CLI `export --golden`声明，源码/数据SHA在边界核验；显式六通道stack修复当前ONNX导出器对高级索引回填的非法空输入图，不改变decoder物理定义。
+
+原生Recovery软件链诊断通过同一sim2sim handoff协议的native_firmware显式配置进入；simulation/native_recovery_firmware.py加载SHA绑定的原生C编码/解码/PD/电流限幅，factory注入RecoveryMuJoCoCollection，复用冻结V4 motor响应与NET。只支持Recovery-only、不叠加软件补偿，Actor观测年龄0/20ms显式扫描。0ms不是实机无延迟认证，物理弹簧和总线/推理耗时不由源码确定。没有新增训练/播放launcher或脚本。

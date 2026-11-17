@@ -33,13 +33,24 @@ class PhaseConfig:
     operation: str
     steps: int = 0
     rounds: int = 0
+    policy: str = "student"
+    final: bool = False
 
     def __post_init__(self):
+        if type(self.final) is not bool or self.final and self.operation != "compare":
+            raise ValueError("Final holdout flag only belongs to compare")
+        if self.policy != "student" and self.operation != "collect":
+            raise ValueError("Explicit behavior policy only belongs to collect")
         if self.operation not in ("collect", "label", "fit", "compare", "export"):
             raise ValueError("Unknown supervision phase")
         if type(self.steps) is not int or type(self.rounds) is not int:
             raise ValueError("Phase counts must be integers")
-        if self.operation != "collect" and self.steps or self.operation != "fit" and self.rounds:
+        if (
+            self.operation not in ("collect", "compare")
+            and self.steps
+            or self.operation != "fit"
+            and self.rounds
+        ):
             raise ValueError("steps only belongs to collect; rounds only belongs to fit")
         if self.steps < 0 or self.rounds < 0:
             raise ValueError("Negative supervision consumption")
@@ -63,17 +74,31 @@ class SupervisionConfig:
     holdout_fraction: float = 0.2
     initial_student: dict | None = None
     rehearsal: tuple[dict, ...] = ()
+    objective: dict | None = None
+    selection_metrics: tuple[str, ...] = ("continuous_10s_rate", "rise_success_rate")
     loss: dict | None = None
     iteration: dict | None = None
 
     def __post_init__(self):
+        from native_stand.learning.distillation.objective import validate_objective
+
+        validate_objective(self.objective, self.student.get("kind"))
+        allowed = (
+            {"continuous_10s_rate", "rise_success_rate"},
+            {"teacher_rise_retention", "teacher_hold_retention"},
+        )
+        if len(self.selection_metrics) != 2 or set(self.selection_metrics) not in allowed:
+            raise ValueError("Explicit rise/hold closed-loop selection priority required")
+        names = {t.name for t in self.teachers}
+        if any(p.policy != "student" and p.policy not in names for p in self.phases):
+            raise ValueError("Collection policy must name an explicit Teacher")
         if self.iteration is not None:
             from .iterative_supervision import validate_recipe
 
             validate_recipe(self)
         if self.loss is not None:
             if (
-                set(self.loss) != {"kind", "leg_scale_rad", "wheel_scale_rad_s"}
+                set(self.loss) - {"sensitivity"} != {"kind", "leg_scale_rad", "wheel_scale_rad_s"}
                 or self.loss["kind"] != "motion_physical_huber"
             ):
                 raise ValueError("Unknown explicit supervision loss")
@@ -88,6 +113,12 @@ class SupervisionConfig:
                 raise ValueError("Positive physical loss scales required")
             if self.student_labels.get("kind") != "motion_contract":
                 raise ValueError("Motion physical Huber requires Motion label contract")
+            if "sensitivity" in self.loss:
+                from native_stand.learning.distillation.sensitivity import validate
+
+                validate(self.loss["sensitivity"])
+                if self.student.get("input_dim") != 31 or self.student.get("kind") != "tanh":
+                    raise ValueError("Local response requires the explicit Motion31 Tanh Actor")
         if not self.teachers or len({t.name for t in self.teachers}) != len(self.teachers):
             raise ValueError("Unique explicit Teachers required")
         if self.repetitions < 1 or self.batch_size < 1 or self.learning_rate <= 0:
@@ -105,9 +136,13 @@ class SupervisionConfig:
                 and teacher.labels.get("kind") != "physical"
             ):
                 raise ValueError("Recovery Teacher output must not be cubic-decoded twice")
+        final_seen = False
         labelled = False
         fitted = False
         for phase in self.phases:
+            if final_seen and phase.operation != "export":
+                raise ValueError("Final closed-loop holdout cannot select or feed later fitting")
+            final_seen |= phase.final
             if phase.operation == "collect":
                 labelled = False
             if phase.operation == "label":
@@ -129,11 +164,25 @@ class SupervisionConfig:
                 "teachers": tuple(TeacherConfig(**r) for r in record["teachers"]),
                 "phases": tuple(PhaseConfig(**r) for r in record["phases"]),
                 "rehearsal": tuple(record.get("rehearsal", ())),
+                "selection_metrics": tuple(
+                    record.get("selection_metrics", ("continuous_10s_rate", "rise_success_rate"))
+                ),
             }
         )
 
     def record(self):
         result = asdict(self)
+        if self.selection_metrics == ("continuous_10s_rate", "rise_success_rate"):
+            result.pop("selection_metrics")
+        if self.objective is None:
+            result.pop("objective")
+            for phase in result["phases"]:
+                if phase["policy"] == "student":
+                    phase.pop("policy")
+                if not phase["final"]:
+                    phase.pop("final")
+        elif self.loss is None:
+            result.pop("loss")
         if self.iteration is None:
             result.pop("iteration")
         return result
@@ -151,7 +200,8 @@ class SupervisionConfig:
             phases=[asdict(p) for p in self.phases],
             repetitions=self.repetitions,
             supervised_rounds=self.rounds,
-            collection_policy_steps=self.repetitions * sum(p.steps for p in self.phases),
+            collection_policy_steps=self.repetitions
+            * sum(p.steps * (2 if p.operation == "compare" else 1) for p in self.phases),
             PPO_updates=0,
             starts_engine=False,
             writes=False,

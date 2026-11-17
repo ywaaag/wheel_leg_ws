@@ -220,11 +220,15 @@ def preflight(job):
     load_contract(cfg["plant"]["motion_vm1_contract"])
     if job.task != "motion" or job.limits.smoke_updates or job.limits.formal_updates:
         raise ValueError("Iterative supervision has zero PPO authorization")
+    partitions = set()
     for ref in expand_sources(recipe.dataset):
         data = read_source(ref)
         roles = set(data["roles"].tolist()) if data["roles"] is not None else {ref.get("role")}
         if not roles <= {"train", "development", "holdout"}:
             raise ValueError("Initial dataset requires persisted whole-episode roles")
+        partitions.update(roles)
+    if partitions != {"train", "development", "holdout"}:
+        raise ValueError("Iteration requires train/development/holdout before physical collection")
     resources = cfg["resources"]
     for case in cases:
         validate(

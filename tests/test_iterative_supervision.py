@@ -403,8 +403,28 @@ def test_CUDA_identity_accepts_torch_UUID_without_prefix_but_refuses_a_different
         preflight(job)
 
 
-def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path):
+@pytest.mark.parametrize("response_version", [None, "motion_local_response_gravity_tangent_v2"])
+def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path, response_version):
     job = fixture_job(tmp_path)
+    if response_version:
+        job = dataclasses.replace(
+            job,
+            supervision=dataclasses.replace(
+                job.supervision,
+                loss=dict(
+                    kind="motion_physical_huber",
+                    leg_scale_rad=0.05,
+                    wheel_scale_rad_s=10,
+                    sensitivity=dict(
+                        version=response_version,
+                        weight=0.04,
+                        directions=4,
+                        finite_step=0.001,
+                        batch_size=16,
+                    ),
+                ),
+            ),
+        )
     ctx, completed, saved = context(job, tmp_path)
     runner = ScriptedDiagnostics()
     done = execute(
@@ -437,6 +457,9 @@ def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path):
     ) as data:
         assert (data["teacher_owner"][~data["valid"]] == -1).all()
         assert np.isnan(data["teacher_actions"][~data["valid"]]).all()
+        if response_version:
+            assert np.isnan(data["teacher_response"][~data["valid"]]).all()
+            assert np.isfinite(data["teacher_response"][data["valid"]]).all()
 
 
 def test_stop_resume_preserves_Adam_split_and_does_not_repeat_collected_physics(tmp_path):
@@ -531,3 +554,17 @@ def test_partial_diagnostic_is_preserved_then_retried_with_new_identity(tmp_path
     write_json(partial / "progress.json", dict(physics_steps=4, completed=False))
     with pytest.raises(ValueError, match="exact final physical counter"):
         plan_attempt(tmp_path, "episode", protocol, account=lambda key, n: None)
+
+
+def test_preflight_rejects_missing_partition_before_any_physics(tmp_path, monkeypatch):
+    from native_stand.experiments.iterative_supervision import preflight
+
+    job = fixture_job(tmp_path)
+    monkeypatch.setattr("native_stand.simulation.motion_vm1_plant.load_contract", lambda _: {})
+    monkeypatch.setattr("native_stand.artifacts.dataset.expand_sources", lambda _: [{}])
+    monkeypatch.setattr(
+        "native_stand.artifacts.dataset.read_source",
+        lambda _: {"roles": np.array(["train", "development"])},
+    )
+    with pytest.raises(ValueError, match="before physical collection"):
+        preflight(job)
