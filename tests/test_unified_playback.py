@@ -92,3 +92,19 @@ def test_actual_C_V4_target_transport_and_wheel_arrivals(tmp_path):
             if motor[channel] and channel not in arrivals:arrivals[channel]=tick
     assert arrivals=={2:12,5:16}
     assert e.tick==30 and abs(e.motor[2])==pytest.approx(2.44694786377709)
+
+    # Reset after nonzero transport/motor history must match a fresh consumer.
+    e.reset(q, dq)
+    fresh_core = ControlCore(core.binding, contract)
+    fresh = PlaybackExecution(fresh_core, V4, configuration(), job.control,
+        [-1.5,-1.5,-80,-1.5,-1.5,-80], [1.5,1.5,80,1.5,1.5,80])
+    fresh.reset(q, dq)
+    assert e.tick == 0
+    np.testing.assert_array_equal(core.adopted, fresh_core.adopted)
+    for _ in range(25):
+        np.testing.assert_array_equal(e.observation([0,0,0],[0,-1,0],[0,0,.34]),
+            fresh.observation([0,0,0],[0,-1,0],[0,0,.34]))
+        motor, net = e.step(q, dq)
+        fresh_motor, fresh_net = fresh.step(q, dq)
+        np.testing.assert_array_equal(motor, fresh_motor)
+        np.testing.assert_array_equal(net, fresh_net)

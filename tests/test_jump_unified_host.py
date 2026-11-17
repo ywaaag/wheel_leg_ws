@@ -202,6 +202,7 @@ def test_jump_playback_dry_run_contract_has_no_engine_or_integration(tmp_path, m
     prepared = plan(run, j.initialization.checkpoint)
     assert prepared.record()["driver_caps_nm"][2] == 4.8
     assert prepared.record()["C_core"] == "jump_ABI4"
+    assert prepared.assets["checkpoint_sha256"] == file_sha256(prepared.checkpoint)
     assert prepared.output_contract == j.assets["jump_contract_data"]
     assert prepared.record()["physics_steps"] == 0
     controls = Controls()

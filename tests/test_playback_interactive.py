@@ -163,6 +163,7 @@ def test_keyboard_focus_guard_excludes_editors_but_not_action_buttons():
 
 def test_model_only_resolution_checks_deployment_identity(tmp_path):
     import json
+
     from native_stand.artifacts.io import file_sha256
     from native_stand.simulation.playback import resolve_model_run
 
@@ -186,3 +187,46 @@ def test_model_only_resolution_checks_deployment_identity(tmp_path):
     actor.write_bytes(b"changed")
     with pytest.raises(ValueError, match="SHA"):
         resolve_model_run(actor)
+
+
+def test_jump_plan_binds_model_identity_and_deployment_before_task_dispatch(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+
+    from test_motion_production_integration import make_job
+
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation import jump_backend, playback
+
+    job, _ = make_job(tmp_path, retention=False)
+    checkpoint = tmp_path / "actor.pt"
+    checkpoint.write_bytes(b"actor fixture: never deserialize")
+    manifest = {
+        "version": "wheel_leg_deployment_v1",
+        "files": {"actor.pt": file_sha256(checkpoint)},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "run.json").write_text(json.dumps({"config": job.as_run_record()}))
+    # Isolate the public loading boundary from host-only Jump assets and physics.
+    jump_job = replace(
+        job,
+        task="jump",
+        assets={"jump_bindings": {"asset": {"sha256": "fixture"}}, "jump_contract_data": {}},
+    )
+    monkeypatch.setattr("native_stand.artifacts.runtime_paths.execution_job", lambda _: jump_job)
+    monkeypatch.setattr(jump_backend, "validate_job", lambda _: None)
+    prepared = playback.plan(run, checkpoint)
+    assert prepared.assets["checkpoint_sha256"] == file_sha256(checkpoint)
+    assert prepared.assets["deployment_manifest"] == manifest
+    checkpoint.write_bytes(b"replaced actor")
+    with pytest.raises(ValueError, match="manifest"):
+        playback.plan(run, checkpoint)
+    (tmp_path / "manifest.json").unlink()
+    monkeypatch.setattr(
+        "native_stand.artifacts.checkpoint.load_actor_source",
+        lambda _: NS(sha256=file_sha256(checkpoint), payload={}),
+    )
+    with pytest.raises(ValueError, match="实际模型SHA"):
+        playback.create_player(prepared)
