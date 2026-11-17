@@ -72,7 +72,8 @@ def test_full_static_critic_state_C_bytes_and_exact_restore(tmp_path):
         env.close()
 
 
-def test_public_worker_update_save_publish_and_restore(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bounded_statistics", [False, True])
+def test_public_worker_update_save_publish_and_restore(tmp_path, monkeypatch, bounded_statistics):
     from test_phase3_fixes import _production_context
     from native_stand.experiments.worker import _execute_stage
     from native_stand.simulation import jump_backend
@@ -88,6 +89,10 @@ def test_public_worker_update_save_publish_and_restore(tmp_path, monkeypatch):
             j.diagnostics, minimum_unique_actor_samples=1, minimum_minibatch_samples=1
         ),
     )
+    if bounded_statistics:
+        from native_stand.simulation.jump_adapter import BOUNDED_STATISTICS
+
+        j = replace(j, assets=dict(j.assets, jump_statistics=BOUNDED_STATISTICS))
     source = tmp_path / "actor.pt"
     torch.save(
         dict(

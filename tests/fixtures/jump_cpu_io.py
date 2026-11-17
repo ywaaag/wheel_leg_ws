@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from native_stand.artifacts.io import read_json
+from native_stand.artifacts.io import file_sha256, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.simulation.jump_shared_c import declared_input
@@ -28,6 +28,9 @@ def mapped_job(root, data_root, *, name="jump_unified_raw37_wheel48"):
     ):
         record["assets"]["jump_bindings"][name]["path"] = str(
             root / "src/native_stand/simulation" / local
+        )
+        record["assets"]["jump_bindings"][name]["sha256"] = file_sha256(
+            record["assets"]["jump_bindings"][name]["path"]
         )
     record["source_root"] = str(root / "src")
     record["assets"]["jump_bindings"]["critic_schema"]["path"] = str(
