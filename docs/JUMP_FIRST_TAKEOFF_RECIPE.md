@@ -8,7 +8,8 @@ Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回�
 
 | 配方 | 用途与版本 |
 |---|---|
-| `configs/jobs/jump_stationary_local4096.json` | 当前原地跳：4096×64，显式stationary控制、技能奖励v2、有界候选统计；绑定已有学习来源和剩余额度 |
+| `configs/jobs/jump_effective_push_isaac_prepared.json` | 有效蹬地设计：4096×64，显式stationary控制、有效腿电机奖励v3；零额度，正式接续须绑定终态完整学习来源与原授权剩额 |
+| `configs/jobs/jump_stationary_local4096.json` | 原地跳v2冻结配方：4096×64，显式stationary控制、有界候选统计；绑定原学习来源和额度 |
 | `configs/jobs/jump_supported_attempt_local4096.json` | 前版supported-attempt门禁，保留其控制与恢复来源 |
 | `configs/jobs/jump_first_takeoff_local4096_device_terminal.json` | 前版GPU终态版本，保留其完整恢复来源 |
 | `configs/jobs/jump_first_takeoff_local4096_10000.json` | 首次本机4096授权配方；授权不会因重跑配置而刷新 |
@@ -19,7 +20,7 @@ Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回�
 
 ```bash
 PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train \
-  --config configs/jobs/jump_stationary_local4096.json --dry-run --json
+  --config configs/jobs/jump_effective_push_isaac_prepared.json --dry-run --json
 ```
 
 配方含本机数据根中的SHA绑定来源。材料缺失时应明确失败，不临时换Actor或物理。preflight也核对实际本地C manifest及Response源码；引用另一个工作区的有效旧SHA不能替代当前执行者。已有run通过公共`inspect`读取state/budget，再按原授权`resume`；不要重复train。当前训练与消耗以run账本为准，本文不维护PID、剩余额度或逐轮吞吐。
@@ -50,11 +51,11 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 ## 原地跳控制边界
 
-当前配置选择`stationary_supported_attempt_v1`／C配置ID `0x4a050404`和`jump_stationary_skill_events_reward_v2`。50ms后持续保留请求，C估计双轮支撑、倾角<30°、gyro L2≤1rad/s连续10ms后尝试PUSH；没有额外轮速入口门槛。PUSH超时1.2s，未起跳总期限3s，回合最多6s；不强制先到指定下蹲姿势。
+原地跳v2与有效蹬地v3都选择`stationary_supported_attempt_v1`／C配置ID `0x4a050404`。50ms后持续保留请求，C估计双轮支撑、倾角<30°、gyro L2≤1rad/s连续10ms后尝试PUSH；没有额外轮速入口门槛。PUSH超时1.2s，未起跳总期限3s，回合最多6s；不强制先到指定下蹲姿势。奖励版本分别为`jump_stationary_skill_events_reward_v2`和`jump_stationary_push_effort_reward_v3`，不能同run静默替换。
 
 前版`jump_unassisted_outcome_v1`及`supported_attempt_entry_v1`保留独立ID和旧run语义，不能静默升级。后者gyro使用L1<3rad/s；当前stationary使用L2≤1rad/s。请求phase与controller配置由任务定义、Isaac及MuJoCo播放器共用同一C实现。
 
-全阶段每1ms检查实际水平COM速度L2≤1m/s、机体三轴角速度L2≤1rad/s，竖直起跳速度独立。首次越界是任务失败，扣40分、拒绝同帧正事件，保存首次终态后reset；正常Actor动作仍是有效PPO失败样本，不bootstrap。C故障保留原无效样本规则。有限步长可产生首次略超限读数；训练边界不保证实机硬限速。
+全阶段每1ms检查实际水平COM速度L2≤1m/s、机体三轴角速度L2≤1rad/s，竖直起跳速度独立。首次越界是任务失败，v2扣40分、v3扣80分，拒绝同帧正事件，保存首次终态后reset；正常Actor动作仍是有效PPO失败样本，不bootstrap。C故障保留原无效样本规则。有限步长可产生首次略超限读数；训练边界不保证实机硬限速。
 
 持续低速负项为：
 
@@ -85,23 +86,27 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 ## 奖励与设计假设
 
-完整结果信号稀疏，采用可观测的真实技能事件逐步推进，并固定探索尺度。该设计是学习假设，CPU工程验收不证明能解决停滞。蹲伏、蹬伸、腿伸长、站高和仅进入PUSH没有直接正奖励。
+完整结果信号稀疏，采用可观测的真实技能事件逐步推进，并固定探索尺度。该设计是学习假设，CPU工程验收不证明能解决停滞。蹲伏、腿伸长、站高和仅进入PUSH没有直接正奖励。下表为有效蹬地v3；v2的高度上限为4、故障和超时为-40，且没有有效腿电机纪录奖励。
 
 | 项目 | 离地／落稳档 | 完整跳跃档 |
 |---|---:|---:|
+| 有接触向上速度纪录 | 最多+4 | 最多+1 |
+| 双腿有效motor发力纪录 | 最多+4 | 最多+1 |
 | 首次真实主动离地 | +6 | +1.5 |
-| 离地后高度增量 | 最多+4 | 最多+1 |
+| 离地后高度增量 | 最多+8 | 最多+2 |
 | 物理apex，按目标高度比例封顶 | 最多+2 | 最多+0.5 |
 | 首次落稳 | +10 | +2.5 |
 | 全部完整判据 | +42 | +42 |
-| 故障／任务超时 | -40 | -40 |
+| 故障／任务超时 | -80 | -80 |
 | 时间 | -1/控制秒 | -1/控制秒 |
 
 事件每回合只支付一次，高度按已达到最大值的增量支付并封顶。完整档部分事件系数0.25；不足目标的低跳不能领取42分、晋级或进入完整候选。故障、机械越界与事件同帧时拒绝正事件，先前有效事件保留，失败另扣分。
 
-向上速度势函数为`exp(-0.2*dt)*Phi(next)-Phi(previous)`，仅有接触的PUSH有效、terminal Phi=0；1ms→10ms聚合对齐PPO折扣。反复压伸不能累计收益。落稳档失败前事件最多12分，完整档未完成最多5.5分；6秒末失败扣分折扣至少`40*exp(-0.2*6)=12.0478`，加负时间成本，未完成回合不能靠拖延刷正回报。入口拒绝破坏该排序的过长horizon。
+v3显式选择`jump_push_effort=leg_motor_upward_record_v1`。每1ms，仅在无外助、无故障、双轮实际接触的PUSH中，计算`u=clip(COM_vz/sqrt(2*g*target_rise),0,1)`。仅刷新本回合最大u时支付`4*Δu`，并另付`4*Δu*min(e_left,e_right)`。每侧两个腿电机的`e=clip(mean(abs(actual_motor_Nm))/40,0,1)`，且该侧`sum(actual_motor_Nm*actual_dq_rad_s)>0`；否则e为0。电机力矩和关节速度使用模型顺序中的共轭量，不用NET或被动力代替。允许腿电机用满原40Nm，轮仍4.8Nm；不提高执行限矩。顶止挡不动、单侧不做正功或轮空转没有发力加分，重复压伸也不重复支付纪录奖励。
 
-姿态、角速度、对称、力矩、目标变化、slip近似、冲击峰、行程边缘、向下落地速度和落稳误差仅扣分。PUSH力矩／目标变化惩罚系数0.05，空中漂移权重0.05，不强制回原地。
+向上速度势函数仍为`exp(-0.2*dt)*Phi(next)-Phi(previous)`，仅有接触的PUSH有效、terminal Phi=0；1ms→10ms聚合对齐PPO折扣。v3未落稳前的正信用最多24分，完整档未完成最多8.5分；6秒末失败扣分折扣至少`80*exp(-0.2*6)=24.0955`，加负时间成本，未完成回合不能靠过程刷正回报。入口拒绝破坏该排序的过长horizon。v2对应上限12／5.5分和折扣失败成本12.0478分保持原样。
+
+姿态、角速度、对称、slip近似、冲击峰、行程边缘、向下落地速度和落稳误差仅扣分。v3在PUSH取消力矩／目标变化惩罚，其他阶段保留；v2的PUSH惩罚系数仍为0.05。空中漂移权重0.05，不强制回原地。纪录奖励假设有效的双腿正功与COM向上速度共同改善起跳；它不能单独认证离地或证明发力时序已学成。
 
 ## PPO、完整恢复与GPU边界
 
@@ -116,7 +121,7 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 | 保存 | 每100更新及终态；最近2份、里程碑、候选及真实引用的并集保护 |
 | 边界 | 训练墙钟null，产物3GiB、终态预留512MiB、启动磁盘门4GiB |
 
-当前来源为早期完整PPO u1，其Actor均值与BC60一致；Critic、双Adam、std、训练RNG及1次warmup完整继承。BC60 Actor-only来源与完整PPO来源走不同加载接口。完整初始化可回退模型进度，预算不退款；原run/spec/checkpoint保留，禁止改写。
+v2冻结配方来源为早期完整PPO u1，其Actor均值与BC60一致；Critic、双Adam、std、训练RNG及1次warmup完整继承。v3零额度prepared配置仅以BC60 Actor-only验证设计；正式接续须覆盖为原训练终态完整checkpoint，继承Actor、Critic、双Adam、std、RNG及已完成warmup，以新cohort开始奖励统计。不能将prepared Actor-only来源当成已完成接续。完整初始化可回退模型进度，预算不退款；原run/spec/checkpoint保留，禁止改写。
 
 跨奖励、控制或物理版本由`jump_physics_transition`显式绑定源checkpoint SHA、执行identity、源/目标learning/training semantics，并启动新cohort。环境扩缩容须显式授权并保持课程映射。PhysX物理总是fresh-reset，不恢复隐藏solver/contact manifold；这不等于裁剪学习状态。同run resume严格检查原版本，不允许用一次性迁移配置绕过。
 

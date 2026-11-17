@@ -47,6 +47,7 @@ class RewardConfig:
     force_reference_bodyweights: float = 3.0
     w_crouch: float = 4.0
     w_push: float = 5.0
+    w_push_effort: float = 0.0
     w_extension: float = 0.5
     w_air_rise: float = 1.0
     w_air_shape: float = 1.0
@@ -62,6 +63,7 @@ class RewardConfig:
     w_symmetry: float = 0.2
     w_torque: float = 0.02
     w_target_change: float = 0.05
+    push_cost_scale: float = 0.05
     w_drift: float = 0.2
     w_down_speed: float = 0.5
     w_slip: float = 0.2
@@ -369,9 +371,23 @@ class DenseReward:
             if not self.push_seen:
                 self.best["extension"] = self.extension_score(previous)
             self.push_seen |= not skill or (any_contact and valid_event)
-            if any_contact and not self.has_taken_off:
+            push_credit = any_contact and not self.has_taken_off
+            if c.w_push_effort:
+                push_credit &= self.active_eligible and both and valid_event and vz > 0
+            if push_credit:
                 target_vz = math.sqrt(2 * 9.81 * s.target_rise_m)
+                increment = max(unit(max(vz, 0.0) / target_vz) - self.best["push"], 0.0)
                 self.progress(terms, "push", max(vz, 0.0) / target_vz, c.w_push)
+                if c.w_push_effort:
+                    # Model-order motor torque and measured joint velocity are
+                    # conjugate. Both legs must supply positive mechanical work;
+                    # wheel spin and force against a stationary stop earn nothing.
+                    effort = []
+                    for side in ((0, 1), (3, 4)):
+                        tau = np.asarray(p.actual_motor_Nm)[list(side)]
+                        dq = np.asarray(p.actual_dq_rad_s)[list(side)]
+                        effort.append(unit(np.mean(abs(tau)) / 40) if np.dot(tau, dq) > 0 else 0.0)
+                    terms["push_effort_progress"] = c.w_push_effort * increment * min(effort)
                 if vz > 0:
                     self.progress(terms, "extension", self.extension_score(p), c.w_extension)
 
@@ -505,7 +521,13 @@ class DenseReward:
             dl = (p.leg_length_m[0] - p.leg_length_m[1]) / 0.03
             da = math.remainder(p.leg_swing_rad[0] - p.leg_swing_rad[1], 2 * math.pi) / 0.15
             terms["symmetry"] = -c.w_symmetry * min(dl * dl + da * da, 4.0) * dt
-            relax = 0.05 if p.phase == Phase.PUSH else 1.0 if p.phase == Phase.SETTLE else 0.3
+            relax = (
+                c.push_cost_scale
+                if p.phase == Phase.PUSH
+                else 1.0
+                if p.phase == Phase.SETTLE
+                else 0.3
+            )
             terms["torque"] = (
                 -c.w_torque
                 * relax
@@ -567,10 +589,16 @@ class DenseReward:
         if skill and not valid_event:
             for name in ("takeoff", "air_rise_progress", "apex", "landing_stable", "handover"):
                 terms[name] = 0.0
+            if c.w_push_effort:
+                for name in ("push_progress", "push_effort_progress"):
+                    terms[name] = 0.0
         objective = getattr(s, "objective", 2)
         if skill and objective == 2:
             for name in ("takeoff", "air_rise_progress", "apex", "landing_stable"):
                 terms[name] *= c.complete_partial_reward_scale
+            if c.w_push_effort:
+                for name in ("push_progress", "push_effort_progress"):
+                    terms[name] = terms.get(name, 0.0) * c.complete_partial_reward_scale
         course_success = (
             self.active_eligible
             and not self.failure_paid
