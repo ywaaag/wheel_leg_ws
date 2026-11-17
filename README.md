@@ -132,7 +132,7 @@ PPO更新、监督round、实际监督优化步和物理子步分别记账。com
 
 采集factory必须实现configure_diagnostic(protocol)实际条件读回及step.extras.diagnostic的q/dq/motor/NET/state。每步terminated/truncated、actual_physics_steps与故障如实保留；短步故障不按10ms计费。输出包含有SHA的统一NPZ、实际读回及诊断JSON，不宣称PhysX/MuJoCo等价。timing采用physics_ms／PD_ms／policy_ms、actor_packet_ms／actor_leg_packet_ms、target_ms、wheel_transport_ms／wheel_tau_ms；初态声明kind=model_bound_reset和seed，实际初态另记录。MuJoCo侧只支持已声明平地，rough拒绝；V4逐端核对同一SHA。两引擎严格先close再创建下一引擎，没有Popen或独立监督生命周期。未知后端或未提供实际读回时在执行前拒绝；支持范围以实际adapter为准。
 
-当前live诊断支持范围如下。播放器或训练后端可用，不等于该任务已提供sim2sim诊断适配。
+`sim2sim_live_protocol_v1`的诊断支持范围如下。播放器或训练后端可用，不等于该任务已提供该双后端协议的诊断适配。此门禁不限制普通collection、普通播放、确定性推理或合法recorded信号诊断。独立的`recovery_motion_handoff_v1`沿本页Recovery→015 Motion说明执行自己的有界同世界交接协议，不据此授予双后端资格。
 
 | 任务 | collection端点 | MuJoCo playback端点 |
 | --- | --- | --- |
