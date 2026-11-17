@@ -95,7 +95,7 @@ def test_cli_exports_fitted_bc_with_declared_contract_and_rejects_drift(tmp_path
     bad = torch.load(selected["path"], weights_only=False)
     bad["inference_spec"]["input_contract"] = {"version": "wrong_columns"}
     torch.save(bad, selected["path"])
-    assert main(arguments[:-1] + [str(tmp_path / "bad_package")]) == 1
+    assert main(arguments[:-1] + [str(tmp_path / "bad_package")]) == 2
     assert not (tmp_path / "bad_package").exists()
 
 

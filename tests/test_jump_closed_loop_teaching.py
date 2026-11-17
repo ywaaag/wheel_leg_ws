@@ -55,6 +55,28 @@ def test_routing_projects_teacher_only_and_preserves_raw_student_labels():
     assert owner.tolist() == [0, -1, 0, -1]
 
 
+def test_projected_teacher_batches_keep_row_order_and_the_mean_only_interface():
+    x = torch.zeros(8201, 37)
+    x[:, 0] = torch.arange(len(x)) / len(x)
+    x[:, 24] = 0.68
+    x[:, 25:31] = x.new_tensor([0, 0, 1, 0, 0, 1])
+    seen = []
+
+    def mean(obs):
+        seen.append(tuple(obs.shape))
+        assert torch.equal(obs[:, 25:31], obs.new_tensor([1, 0, 0, 1, 0, 0]).expand(len(obs), -1))
+        return obs[:, :1].expand(-1, 6)
+
+    teacher = Teacher(
+        "motion", SimpleNamespace(mean=mean), ActionLabels("physical"), 0, {},
+        observation_adapter="jump37_to_motion31_v1",
+    )
+    labels, owner, valid = label([teacher], x, {}, ActionLabels("physical"))
+    assert seen == [(4096, 31), (4096, 31), (9, 31)]
+    assert valid.all() and (owner == 0).all()
+    assert torch.equal(labels, x[:, :1].expand(-1, 6))
+
+
 def test_collection_is_supervised_only_with_small_explicit_commands():
     job = SimpleNamespace(
         algorithm="distillation",

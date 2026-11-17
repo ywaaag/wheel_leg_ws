@@ -1,6 +1,7 @@
 """Public export preserves frozen numeric representation and rejects real drift."""
 
 import copy
+from dataclasses import replace
 
 import pytest
 import torch
@@ -18,6 +19,9 @@ def test_cli_export_uses_bound_checkpoint_spec_without_silently_changing_it(tmp_
     job = fixture_job(tmp_path)
     contract = job.supervision.student["output_contract"]
     spec = spec_for_job(job, contract)
+    # This case tests the full observation contract, so bind that same contract
+    # in the supervised run instead of the fixture's abbreviated BC input spec.
+    job = replace(job, supervision=replace(job.supervision, student=spec.record()))
     actor = build_actor(spec)
     declared = copy.deepcopy(spec.record())
     declared["input_contract"]["observation"]["wheel_input_scale_rad_s"] = 100

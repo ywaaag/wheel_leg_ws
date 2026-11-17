@@ -118,3 +118,22 @@ def test_bounded_exception_cannot_be_used_as_training_permission(resources):
     policy["shared_training_task"] = "jump"
     with pytest.raises(ValueError, match="shared-training authorization"):
         require_idle_gpu("GPU-test", policy, shared_training_task="jump")
+
+
+def test_recovery_BC_sharing_remains_explicit_beside_Jump_permissions(resources):
+    policy, authorization = resources
+    regular = {k: v for k, v in policy.items() if k != "bounded_physical_io_only"}
+    write_json(authorization, dict(shared_GPU_allowed=True))
+    regular["authorization"]["sha256"] = file_sha256(authorization)
+    with pytest.raises(RuntimeError, match="conflicting training owner"):
+        require_idle_gpu("GPU-test", regular, distillation=True)
+    write_json(
+        authorization,
+        dict(shared_GPU_allowed=True, Recovery_distillation_shared_allowed=True),
+    )
+    regular["authorization"]["sha256"] = file_sha256(authorization)
+    assert require_idle_gpu("GPU-test", regular, distillation=True)["free_MiB"] == 24000
+    with pytest.raises(RuntimeError, match="conflicting training owner"):
+        require_idle_gpu("GPU-test", regular)
+    with pytest.raises(ValueError, match="shared-training authorization"):
+        require_idle_gpu("GPU-test", regular, distillation=True, shared_training_task="jump")
