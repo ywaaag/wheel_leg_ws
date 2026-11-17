@@ -1,3 +1,11 @@
+## Motion050指定v5权重电控导出（2026-11-17）
+
+用户指定将v5第1块第8轮（完整BC SHA`17aedf9f…b0ef977`）部署到现有050电控分支。独立工具工作树`/home/kellen/wheel_leg_motion_export_weights_ws`复用正式CLI export、C权重与真实状态golden模块；修复CLI因`100`/`100.0`JSON表示不同误拒同一输入尺度的问题。保留checkpoint已声明推理合同，并与run重建合同逐值核对；真实尺度或结构变化仍拒绝。原完整BC、所有run及活动v11冻结源码不改写。
+
+电控目标`feature/rl-motion31-supported050-multiteacher`远端基点`e9462df`；当前31/256/128/64/6、050原u2200中心、0.50/80及PD/限矩/补偿/时序与v5相容。只替换运行C权重数组，模型身份、32条golden与文档同步。正式Actor SHA`61f46e03…54fba79b`，198936B C blob SHA`7fce0a98…803f3a`；开发68任务/67保真，独立最终和实机NOT_RUN，不授予自动流程accepted。272真实输入对照、原固件C解码/PD/编码、401高度中心及ARM ELF/BIN权重绑定通过。证据与固件在数据根`motion050_firmware_v5b1r8_17aedf9f_20261117/`。不启动/停止训练或刷板。
+
+导出消费者26 passed，portable CPU2109 passed/31 skipped/13 warnings（254.56s），架构230/0及Ruff0.8.4通过。电控8组C主机回归与12项Python工具检查通过，2项既有25D来源检查skip；272真实输入权重回读最大误差3.50e-7，实际固件decoder/PD/编码误差0，ARM FLASH434716B/DTCMRAM129536B与原050一致。1562份其他运行源码SHA不变，C数组之外的模板文本不变；板端时延/实机/独立最终NOT_RUN。
+
 ## Motion050姿态反馈专项自动补教（2026-11-17）
 
 独立工作树`/home/kellen/wheel_leg_motion_turn_gravity_ws`、分支`motion/turn-gravity-response`从main建立并沿用`d5f9f1d`。v10已自动结项`PLATEAU_REVIEW`：两块16轮、30648次监督优化、11232000物理步、2614.95s；最佳仍为SHA`17aedf9f…b0ef977`，开发68/68任务、67/68保真，剩余`turn_-1_-0.5`全频dq。最终留出未执行，没有部署候选导出。
