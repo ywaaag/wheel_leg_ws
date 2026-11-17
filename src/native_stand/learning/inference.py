@@ -94,8 +94,11 @@ class InferenceModel:
     spec: InferenceSpec
 
     def mean(self, inputs):
+        device = next(self.actor.parameters()).device
         with torch.no_grad():
-            return self.actor({"student_actor": inputs}, stochastic_output=False)
+            return self.actor({"student_actor": inputs.to(device)}, stochastic_output=False).to(
+                inputs.device
+            )
 
 
 def from_source(source, spec):
