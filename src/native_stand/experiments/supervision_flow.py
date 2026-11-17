@@ -265,6 +265,33 @@ def execute(
                 action_dim=job.action.dim,
                 teacher_set=state["identity"],
             )
+            local_response = {}
+            sensitivity = (recipe.loss or {}).get("sensitivity")
+            if sensitivity is not None:
+                from native_stand.learning.distillation.sensitivity import (
+                    make_directions,
+                    teacher_targets,
+                )
+
+                observed = torch.as_tensor(data["states"], device=job.runtime.device)
+                directions = make_directions(observed, sensitivity, job.runtime.seed)
+                targets = teacher_targets(
+                    teachers,
+                    observed,
+                    owner,
+                    ActionLabels(**recipe.student_labels),
+                    directions,
+                    sensitivity,
+                )
+                local_response = dict(
+                    response_directions=directions.cpu().numpy(),
+                    teacher_response=targets.cpu().numpy(),
+                )
+                provenance["local_response"] = dict(
+                    config=sensitivity,
+                    seed=job.runtime.seed,
+                    source="exact Teacher derivative at actual observations and actual owner; no physical perturbations",
+                )
             output = folder / "labels.npz"
             write_npz(
                 output,
@@ -294,6 +321,7 @@ def execute(
                     transition_valid=behavior_valid,
                     **{"condition_" + k: v for k, v in conditions.items()},
                     label_provenance=np.array(json.dumps(provenance)),
+                    **local_response,
                 ),
             )
             state["dataset"] = dict(path=str(output), sha256=file_sha256(output))
@@ -306,6 +334,9 @@ def execute(
                 valid, roles = raw["valid"], raw["roles"]
             for key in ("states", "teacher_actions"):
                 data[key] = data[key][valid]
+            for key in ("response_directions", "teacher_response"):
+                if data.get(key) is not None:
+                    data[key] = data[key][valid]
             data["episodes"] = np.asarray(data["episodes"])[valid].tolist()
             roles = roles[valid]
             split = EpisodeSplit(

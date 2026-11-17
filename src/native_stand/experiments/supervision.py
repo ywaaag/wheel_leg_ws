@@ -73,7 +73,7 @@ class SupervisionConfig:
             validate_recipe(self)
         if self.loss is not None:
             if (
-                set(self.loss) != {"kind", "leg_scale_rad", "wheel_scale_rad_s"}
+                set(self.loss) - {"sensitivity"} != {"kind", "leg_scale_rad", "wheel_scale_rad_s"}
                 or self.loss["kind"] != "motion_physical_huber"
             ):
                 raise ValueError("Unknown explicit supervision loss")
@@ -88,6 +88,12 @@ class SupervisionConfig:
                 raise ValueError("Positive physical loss scales required")
             if self.student_labels.get("kind") != "motion_contract":
                 raise ValueError("Motion physical Huber requires Motion label contract")
+            if "sensitivity" in self.loss:
+                from native_stand.learning.distillation.sensitivity import validate
+
+                validate(self.loss["sensitivity"])
+                if self.student.get("input_dim") != 31 or self.student.get("kind") != "tanh":
+                    raise ValueError("Local response requires the explicit Motion31 Tanh Actor")
         if not self.teachers or len({t.name for t in self.teachers}) != len(self.teachers):
             raise ValueError("Unique explicit Teachers required")
         if self.repetitions < 1 or self.batch_size < 1 or self.learning_rate <= 0:
