@@ -7,6 +7,18 @@ from native_stand.tasks.jump.spec import build_task
 from native_stand.tasks.jump.unified import VERSION
 
 
+def validate_execution_sources(job):
+    """A valid external SHA must also match the code this consumer executes."""
+    sources = {
+        "execution_manifest": "jump_control_source/manifest.json",
+        "execution_jump_response": "jump_response.py",
+    }
+    for name, relative in sources.items():
+        actual = Path(__file__).parent / relative
+        if file_sha256(actual) != job.assets["jump_bindings"][name]["sha256"]:
+            raise ValueError("Jump实际执行源码与配方绑定不同: " + name)
+
+
 def validate_job(job):
     from native_stand.tasks.jump.isaac_contract import TRAINING
 
@@ -17,6 +29,7 @@ def validate_job(job):
         for ref in job.assets["jump_bindings"].values():
             if file_sha256(ref["path"]) != ref["sha256"]:
                 raise ValueError("Jump Isaac dependency identity: " + ref["path"])
+        validate_execution_sources(job)
         return
     build_task(job)
     if job.action.version != VERSION or job.backend != "mujoco" or job.runtime.device != "cpu":
@@ -37,6 +50,7 @@ def validate_job(job):
     for ref in job.assets["jump_bindings"].values():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Jump来源身份不同: " + ref["path"])
+    validate_execution_sources(job)
 
 
 def preflight(job):

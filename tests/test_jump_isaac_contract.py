@@ -23,6 +23,24 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ.get("WHEEL_LEG_DATA_ROOT", "/home/kellen/wheel_leg_training_data"))
 
 
+def test_formal_preflight_rejects_correctly_hashed_external_manifest_not_used_by_builder(tmp_path):
+    import copy
+    from dataclasses import replace
+
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation.jump_backend import preflight
+
+    job = mapped_job(ROOT, DATA, name="jump_isaac_raw37_wheel48")
+    assert preflight(job)["physical_steps"] == 0
+    assets = copy.deepcopy(job.assets)
+    ref = assets["jump_bindings"]["execution_manifest"]
+    path = tmp_path / "manifest.json"
+    path.write_bytes(Path(ref["path"]).read_bytes() + b"\n")
+    ref.update(path=str(path), sha256=file_sha256(path))
+    with pytest.raises(ValueError, match="实际执行源码.*execution_manifest"):
+        preflight(replace(job, assets=assets))
+
+
 def test_actual_C_V4_layout_matches_frozen_Isaac_schema_and_has_no_solver_padding(tmp_path):
     job = mapped_job(ROOT, DATA, name="jump_isaac_raw37_wheel48")
     actual = schema(job, tmp_path)

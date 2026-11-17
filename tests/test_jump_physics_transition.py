@@ -13,6 +13,33 @@ from native_stand.tasks.jump.isaac_contract import TRAINING
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
+@pytest.mark.parametrize("name", ["execution_manifest", "execution_jump_response"])
+def test_valid_external_identity_cannot_substitute_different_actual_execution_source(tmp_path, name):
+    from pathlib import Path
+
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation.jump_backend import validate_execution_sources
+
+    directory = Path(__file__).parents[1] / "src/native_stand/simulation"
+    refs = {
+        key: dict(path=str(directory / path), sha256=file_sha256(directory / path))
+        for key, path in (
+            ("execution_manifest", "jump_control_source/manifest.json"),
+            ("execution_jump_response", "jump_response.py"),
+        )
+    }
+    job = SimpleNamespace(assets=dict(jump_bindings=refs))
+    original = refs[name]
+    moved = tmp_path / Path(original["path"]).name
+    moved.write_bytes(Path(original["path"]).read_bytes())
+    refs[name] = dict(path=str(moved), sha256=file_sha256(moved))
+    validate_execution_sources(job)  # Relocation of equal bytes is still supported.
+    moved.write_bytes(moved.read_bytes() + b"\n")
+    refs[name]["sha256"] = file_sha256(moved)
+    with pytest.raises(ValueError, match="实际执行源码.*" + name):
+        validate_execution_sources(job)
+
+
 def transition_env(tmp_path):
     prior = [AdaptiveCourse(seed=i, plant_id="old", DR_id="nominal") for i in range(2)]
     for course in prior:

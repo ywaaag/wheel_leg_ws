@@ -22,7 +22,7 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
   --config configs/jobs/jump_stationary_local4096.json --dry-run --json
 ```
 
-配方含本机数据根中的SHA绑定来源。材料缺失时应明确失败，不临时换Actor或物理。已有run通过公共`inspect`读取state/budget，再按原授权`resume`；不要重复train。当前训练与消耗以run账本为准，本文不维护PID、剩余额度或逐轮吞吐。
+配方含本机数据根中的SHA绑定来源。材料缺失时应明确失败，不临时换Actor或物理。preflight也核对实际本地C manifest及Response源码；引用另一个工作区的有效旧SHA不能替代当前执行者。已有run通过公共`inspect`读取state/budget，再按原授权`resume`；不要重复train。当前训练与消耗以run账本为准，本文不维护PID、剩余额度或逐轮吞吐。
 
 ## Actor、Critic与执行合同
 
