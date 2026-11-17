@@ -175,7 +175,7 @@ def test_terrain_patch_layout_has_real_planar_approaches_without_overlapping_rou
 
     from native_stand.simulation.playback_terrain import Atlas
 
-    terrain = Atlas([np.zeros((301, 151), np.float32) for _ in range(4)], 0.02)
+    terrain = Atlas([np.zeros((151, 301), np.float32) for _ in range(4)], 0.02)
     xml = ET.Element("mujoco")
     world = ET.SubElement(xml, "worldbody")
     terrain.author(xml, world, SimpleNamespace(friction=0.5), flat_approaches=True)

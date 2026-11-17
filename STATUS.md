@@ -18,7 +18,7 @@ Motion负责人复用`motion/v5-weight-export`整理已完成的导出、四象�
 
 111项：61基础/鲁棒、12压弯、8四H1双向、30其他高度。实际新自转来源24回合均通过；初步核心Teacher61项中54通过，7项低速/斜坡响应失败保持原证据，不降低门槛。仍可自动补教已定位自转退化，两块停滞形成SOURCE_GAP并阻止导出；源能力不被自动假定成功。地形复用原SHA网格和MJCF机器人，显式H1地面扩展/真实平面进入，严格按实际接触/地面高度评分。
 
-配方`configs/jobs/motion050_full_capability_auto.json`；授权正式run `motion050_full_capability_v1`，是否已启动以数据根同名run的startup_handshake.json为准。最终portable CPU2100 passed/31 skipped/13 warnings（140.48s），新增patch结构测试另验；Ruff0.8.4与架构检查通过。原v5/checkpoint/旧run/预算、主仓dirty和电控源码未变。准备、数值门槛、Teacher失败和引擎证据位于数据根`motion050_full_capability_20261117/`。
+配方`configs/jobs/motion050_full_capability_auto.json`；授权正式run `motion050_full_capability_v1`，是否已启动以数据根同名run的startup_handshake.json为准。最终portable CPU2100 passed/31 skipped/13 warnings（140.48s），新增patch结构与地形CPU测试26 passed；Ruff0.8.4与架构检查通过。原v5/checkpoint/旧run/预算、主仓dirty和电控源码未变。准备、数值门槛、Teacher失败和引擎证据位于数据根`motion050_full_capability_20261117/`。
 
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
