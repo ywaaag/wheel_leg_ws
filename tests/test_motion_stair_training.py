@@ -239,6 +239,234 @@ def test_exact_step_top_is_discontinuous_and_finite_without_flat_fallback():
         surface.sample(xy)
 
 
+def test_stair_height_import_uses_surface_bridge_before_frozen_plane_module(tmp_path, monkeypatch):
+    import importlib
+    import sys
+
+    import native_stand
+    from native_stand.simulation import ground_surface
+    from native_stand.simulation.isaac.legacy_support import activate_view
+
+    view = tmp_path / "view"
+    marker = view / "native_stand/students/fullchain_runtime_impl.py"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "ground_height.py").write_text("raise AssertionError('old plane-only import')\n")
+    # Isolate the import boundary; do not import an Isaac application or mutate
+    # any already loaded frozen implementation in the test process.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(native_stand, "__path__", list(native_stand.__path__))
+    for name in (
+        "ground_height",
+        "native_stand.students",
+        "native_stand.recovery",
+        "native_stand.command_v6",
+    ):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    activate_view(view, bundle)
+    bridge = importlib.import_module("ground_height")
+    assert Path(bridge.__file__).parent.name == "numeric_bridge"
+    assert bridge.from_env is ground_surface.from_env
+
+
+def test_actual_stair_height_reset_and_alignment_keep_partial_rows_on_lower_floor(monkeypatch):
+    import sys
+
+    from native_stand.simulation.isaac.height import FixedHeightAdapter
+    from native_stand.simulation.isaac.terrain_scene import align_reset_height
+
+    cfg = course_configuration("a" * 64)
+    course = resolve(cfg["version"])
+    stage = course.stage_config(0, 4096, state=course.initial_state({"branch_course": cfg}))
+    stair_slot = stage["terrain_families"].index("stair020")
+    flat_slot = stage["terrain_families"].index("flat")
+    assert stage["height_targets_m"][stair_slot] == 0.34
+    assert stage["goal_heights_m"][stair_slot] == 0.4
+    origin = torch.tensor([[0.0, 0.0, 0.0], [20.0, 30.0, 0.0], [40.0, 60.0, 0.0]])
+    root = torch.zeros(3, 13)
+    root[:, 3:7] = torch.tensor([2**-0.5, 0, 0, 2**-0.5])
+    q, dq = torch.zeros(3, 6), torch.zeros(3, 6)
+
+    class Robot:
+        joint_names = [f"joint{i}" for i in range(6)]
+        data = NS(
+            root_state_w=NS(torch=root),
+            root_pos_w=NS(torch=root[:, :3]),
+            root_quat_w=NS(torch=root[:, 3:7]),
+        )
+
+        def write_root_pose_to_sim_index(self, root_pose, env_ids):
+            root[env_ids.long(), :7] = root_pose
+
+        def write_joint_position_to_sim_index(self, position, env_ids):
+            q[env_ids.long()] = position
+
+        def write_joint_velocity_to_sim_index(self, velocity, env_ids):
+            dq[env_ids.long()] = velocity
+
+    base = NS(
+        origins=origin,
+        family_ids=torch.zeros(3, dtype=torch.long),
+        contains=lambda xy, margin=0: torch.ones(xy.shape[:-1], dtype=torch.bool),
+        sample=lambda xy, check=False: (origin[:, 2], torch.zeros_like(xy)),
+    )
+    stair = torch.tensor([True, True, False])
+    env = NS(
+        num_envs=3,
+        device="cpu",
+        robot=Robot(),
+        ids=list(range(6)),
+        stage_spec=stage,
+        command_index=torch.tensor([stair_slot, stair_slot, flat_slot]),
+        scene=NS(env_origins=origin),
+        motion_stair_rows=stair,
+        motion_flat_terrain=~stair,
+        motion_timing=NS(dr=NS(episodes=torch.tensor([0, 91, 3]))),
+        motion_surface=StairSurface(base, stair, origin[:, 1] + 4.5, torch.full((3,), 0.2)),
+        executed_wheel=torch.zeros(3, 2),
+        wheel_target=torch.zeros(3, 2),
+        student_previous_physical=torch.zeros(3, 6),
+        student_h0=torch.zeros(3),
+    )
+    for name in ("executed_leg", "initial_leg_targets", "leg_target"):
+        setattr(env, name, torch.zeros(3, 4))
+    # Only replace the reset random stream and native buffer writes. The real
+    # fixed-height reset, row selection, jitter and terrain alignment execute.
+    monkeypatch.setitem(
+        sys.modules,
+        "runtime_support",
+        NS(
+            noise=lambda counter, ids, width, stream: torch.tensor([[-1.0, 1.0]]).expand(
+                len(ids), -1
+            )
+        ),
+    )
+    pose = {name: 0.01 * (i + 1) for i, name in enumerate(env.robot.joint_names)}
+    adapter = FixedHeightAdapter(env, {"height_poses": [dict(height_m=0.34, joint_pos=pose)]})
+    align_reset_height(env, torch.arange(3))
+    distance = origin[:2, 1] + 4.5 - root[:2, 1]
+    torch.testing.assert_close(distance, torch.full((2,), 4.2))
+    torch.testing.assert_close(root[:, 2] - origin[:, 2], torch.full((3,), 0.34))
+    assert not root[:, 7:].any() and not dq.any()
+    torch.testing.assert_close(env.executed_leg, q[:, [0, 1, 3, 4]])
+    torch.testing.assert_close(env.student_previous_physical[:, [0, 1, 3, 4]], env.executed_leg)
+    # Reset a row that was previously on the upper floor. No upper offset or
+    # stale target may leak into its new lower-floor episode or other rows.
+    root[0, 1:3] = torch.tensor([5.0, 0.6])
+    before = root.clone()
+    adapter.target[:] = 0.4
+    adapter.reset(torch.tensor([0]))
+    align_reset_height(env, torch.tensor([0]))
+    torch.testing.assert_close(root[0, :3], torch.tensor([-0.15, 0.30, 0.34]))
+    torch.testing.assert_close(root[1:], before[1:])
+    torch.testing.assert_close(adapter.target, torch.tensor([0.34, 0.4, 0.4]))
+
+
+@pytest.mark.parametrize("age,expected_height", [(0.0, 0.34), (2.5, 0.37), (8.0, 0.4)])
+def test_actual_command_actor_decoder_and881_terminal_use_same_relative_height(
+    age,
+    expected_height,
+    monkeypatch,
+):
+    import importlib
+    import sys
+
+    from test_motion_control_contract import contract
+
+    from native_stand.simulation import ground_surface
+    from native_stand.simulation.isaac import maneuver_planned, maneuver_runtime, stair_runtime
+    from native_stand.students.mcu_interface import actor_input, task
+    from native_stand.tasks.motion.action_contract import ActionDecoder
+    from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
+
+    monkeypatch.syspath_prepend(str(Path(maneuver_runtime.__file__).with_name("numeric_bridge")))
+    monkeypatch.delitem(sys.modules, "ground_height", raising=False)
+    assert importlib.import_module("ground_height").from_env is ground_surface.from_env
+
+    class PhysicalBuffers:
+        def _get_observations(self):
+            controlled_age = self.rise_hold.episode.steps.float() * 0.01
+            self.command.copy_(self.height_adapter.command(self.target_xy, controlled_age, True))
+            actor = actor_input(torch.zeros(2, 22), task("Motion", self.command))
+            return {"student_actor": actor, "student_critic": torch.zeros(2, 863)}
+
+    class PreResetBuffers(maneuver_runtime.environment_class(PhysicalBuffers, {})):
+        def _get_dones(self):
+            return torch.tensor([False, False]), torch.tensor([False, True])
+
+    env = maneuver_planned.environment_class(PreResetBuffers)()
+    # Separate frame identity from float32 subtraction roundoff at translated origins.
+    origin = torch.tensor([[0.0, 0.0, 1.0], [20.0, 30.0, 2.0]], dtype=torch.float64)
+    position = origin + origin.new_tensor(
+        [[0.0, 0.0, expected_height], [0.0, 5.0, 0.2 + expected_height]]
+    )
+    base = NS(
+        origins=origin,
+        family_ids=torch.zeros(2, dtype=torch.long),
+        contains=lambda xy, margin=0: torch.ones(2, dtype=torch.bool),
+        sample=lambda xy, check=False: (origin[:, 2], torch.zeros_like(xy)),
+    )
+    env.num_envs, env.device = 2, "cpu"
+    env.stage_spec = {"commands": [[2.0, 0.0]]}
+    env.robot = NS(data=NS(root_pos_w=NS(torch=position)))
+    env.motion_stair_rows = torch.ones(2, dtype=torch.bool)
+    env.motion_flat_terrain = ~env.motion_stair_rows
+    env.motion_surface = StairSurface(
+        base, env.motion_stair_rows, origin[:, 1] + 4.5, origin.new_full((2,), 0.2)
+    )
+    env.motion_surface_query_cache, env._sim_step_counter = True, 0
+    env.target_xy = torch.tensor([[2.0, 0.0]]).expand(2, -1)
+    env.maneuver_goal_height = torch.full((2,), 0.4)
+    env.maneuver_height_rate = torch.zeros(2)
+    env.height_adapter = NS(target=torch.full((2,), 0.34), rate=torch.zeros(2), command=None)
+    env.rise_hold = NS(episode=NS(steps=torch.full((2,), round(age * 100))))
+    env.command, env.standing_snapshot = torch.zeros(2, 3), torch.zeros(2, 2)
+    env.maneuver_critic_columns = dict(height=47, kinematics=535)
+    env.maneuver_ready = env.planned_value_ready = True
+    contact_config = dict(
+        version="motion_wheel_contact_reset_DR_v1",
+        sampling="reset_only",
+        profiles=[0],
+        compliant_probability=0.5,
+        stiffness_n_m=[1e5, 1e6],
+        damping_ns_m=[500, 3000],
+    )
+    env.motion_timing = NS(dr=NS(contact=NS(actual=torch.zeros(2, 4), config=contact_config)))
+    stair_runtime.attach(env, configuration())
+    normal = env._get_observations()
+    torch.testing.assert_close(
+        normal["student_actor"][:, 24], torch.full((2,), expected_height / 0.5)
+    )
+    torch.testing.assert_close(env.height_adapter.target, torch.full((2,), expected_height))
+    value = normal["student_critic"]
+    assert value.shape == (2, 881)
+    torch.testing.assert_close(value[:, [47, 535]], torch.zeros(2, 2), atol=2e-6, rtol=0)
+    torch.testing.assert_close(value[:, 863], normal["student_actor"][:, 24])
+    torch.testing.assert_close(value[:, 864], torch.full((2,), 0.8))
+    output = contract()
+    output.update(action_version=WIDE_OUTPUT_VERSION, leg_halfwidth_rad=0.5)
+    decoder = ActionDecoder.from_contract(output)
+    requested = decoder.decode(torch.zeros(2, 6), env.height_adapter.target)["requested_target"]
+    torch.testing.assert_close(requested[0], requested[1])
+    # At a later physical tick the upper robot is 2cm low. Actor has no terrain
+    # oracle; Critic/terminal observe -2cm, not a spurious +18cm world-Z error.
+    position[1, 2] -= 0.02
+    env._sim_step_counter += 1
+    env._get_dones()
+    terminal = env.student_terminal_critic.clone()
+    torch.testing.assert_close(
+        terminal[1, [47, 535]], torch.tensor([-0.02, -0.5]), atol=2e-6, rtol=0
+    )
+    torch.testing.assert_close(env.student_obs["student_actor"], normal["student_actor"])
+    position[1] = origin[1] + torch.tensor([0.0, 0.0, 0.34])
+    env._motion_reset_epoch = 1  # same tick, a partial reset invalidates surface cache
+    changed = env._get_observations()["student_critic"]
+    assert not torch.equal(changed[1], terminal[1])
+    torch.testing.assert_close(env.student_terminal_critic, terminal)
+
+
 def test_formal_course_distribution_has_stair_motion_rough_heights_and_no_Actor_prefix():
     cfg = course_configuration("a" * 64)
     strategy = resolve(cfg["version"])
