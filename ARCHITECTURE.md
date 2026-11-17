@@ -135,7 +135,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；remote以当前Git配置为准，required checks须核验托管设置。CI文件及本地检查通过不代表平台已强制阻止不合规合并；推送须在用户授权范围内执行。
 
-迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。新工作从当前main建独立分支/worktree，活动领域worktree及训练冻结版本不被rebase或热改。
+迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。独立新任务从更新后的main开始；连续交付（含bug、审阅、补测试/文档）复用原分支/worktree，在其中吸收main增量。另建工作区仅用于独立并行工作或保留活动冻结版本，正常进度说明原因即可。验收后由唯一公共集成人串行合入，检查dirty/ignored产物与实际消费者后及时worktree remove、branch -d；活动冻结目录不得rebase或热改。
 
 ## 生产路径与公共驱动器
 
@@ -292,3 +292,9 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 
 `playback.resolve_model_run`为播放入口的来源解析边界：祖先run或部署manifest来源，复用既有SHA与模型加载器。
 不创建新registry/播放器，不反序列化模型做dry-run。部署载荷缺少的顶层标签只在内存视图中由已核验manifest提供，推理/执行合同仍严格比对。
+
+## 文档与交付归属
+
+AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维护环境/用法/支持范围，help维护参数，领域docs维护长期合同和原理。STATUS只保留简短当前负责人、阻塞及证据入口；实验过程、性能原始数据、故障栈和测试输出进入对应run或统一数据根，临时探查在/tmp。技术文档可引用稳定测量结论，不粘贴逐轮日志；已结项MIGRATION不再接收普通功能日志。新增技术文档须说明独立主题及维护位置，内部bug无公开变化时无需机械改文档。
+
+集成审阅还需记录任务分支/实际基点、提交交付范围、公共接口负责人和语义冲突、文档归属、合入后清理安排及冻结目录消费者。补丁等价不以提交SHA不同判定缺失；有独有领域实现时等待对应消费者验收，不为降低分支数盲目合入。静态检查不能自动理解同一任务、文档质量或全部活动依赖。
