@@ -6,6 +6,19 @@
 
 活动run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。旧first_takeoff、terminal、teaching、outcome及gpu目录仍有原run或ModelIndex源文件消费者，未完成RuntimePaths切换前保留；其他无引用祖先仅在main包含且证据保全后退役。不为清理暂停、重启或热改训练。
 
+## 跨任务蒸馏与部署收敛（2026-11-17）
+
+负责人：7e855c08；公共集成：76f769e5。Recovery功能来源收敛到`recovery/motion-handoff`，保留物理监督、独立比较、真实golden、C网络及本体感知交接；不逐条合入四份旧补丁链。公共监督同时保留Motion CUDA、当前输入Teacher路由和完整BC状态。
+
+本轮仅CPU/dry-run，不新增训练、物理诊断或烧录。旧distill/delay/mujoco目录被原run与恢复记录引用；incumbent-retention仍被发布源码回执引用，未完成消费者切换前保留。提交与验收输出在数据根`history/distillation_deployment_closeout_20261117/`；main由公共负责人串行集成。
+
+## Motion／Spin分支收敛（2026-11-17）
+
+Motion负责人复用`motion/v5-weight-export`整理已完成的导出、四象限压弯、可见输入Teacher路由和局部响应监督；其中已包含五条转弯中间分支，交公共负责人串行集成，不重复合并。`motion/full-capability-reteach`由原负责人继续保管，活动源码及未提交修改不动。Spin不启动、不分配新额度。当前模型引用、原始结果、CPU验收与工作区依赖清单见数据根`history/motion_branch_closeout_20261117/`；训练与能力状态以各run为准。
+
+专项开发候选完整BC及部署证据见`motion050_turn_reteach_20261117/automation_v11_handoff.json`与`motion050_firmware_v5b1r8_17aedf9f_20261117/`。长期合同与用法仍见已有蒸馏工作流和能力矩阵；本轮不新增训练、物理、最终验收或固件操作。
+
+
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
 独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。

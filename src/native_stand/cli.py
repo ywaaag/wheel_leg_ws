@@ -409,7 +409,20 @@ def cmd_export(args) -> int:
         if contract is None:
             raise CommandError("部署来源缺少明确输出合同", EXIT_INVALID)
         spec = spec_for_job(job, contract)
+    if source.payload.get("inference_spec") is not None:
+        declared = InferenceSpec.from_record(source.payload["inference_spec"])
+        if declared != spec:
+            raise CommandError("部署来源的推理合同与run配置不一致", EXIT_INVALID)
+        # Preserve the frozen JSON identity, including equivalent 100 vs 100.0
+        # representations. Physical values and network semantics still agree.
+        spec = declared
     index = ModelIndex(record.get("model_index", run_dir.parent / "models.json"))
+    timing = job.assets.get("delayed_execution")
+    if job.action.version == "recovery_cubic_physical_Gaussian_v2":
+        from native_stand.simulation.recovery_isaac.execution import nominal_timing
+
+        timing = nominal_timing()
+    golden = read_json(args.golden) if getattr(args, "golden", None) else None
     jump_controller = None
     if job.task == "jump":
         from native_stand.tasks.jump.outcome import controller_record, enabled
@@ -423,7 +436,7 @@ def cmd_export(args) -> int:
         execution={
             "control": job.as_run_record()["control"],
             "observation": job.as_run_record()["observation"],
-            "timing": job.assets.get("delayed_execution"),
+            "timing": timing,
             "hardware_output": "OFF",
             "C_core": "jump_ABI4" if job.task == "jump" else "rl_policy_core_v1",
             "jump_controller": jump_controller,
@@ -431,6 +444,7 @@ def cmd_export(args) -> int:
         dependencies=job_dependencies(job),
         onnx=args.onnx,
         index=index,
+        golden=golden,
     )
     _emit(
         args,
@@ -526,7 +540,15 @@ def cmd_sim2sim(args):
     if not args.dry_run and args.output is None:
         raise CommandError("sim2sim需要显式--output", EXIT_INVALID)
     result = from_file(args.config, args.output, dry_run=args.dry_run)
-    _emit(args, result, text="跨引擎既有轨迹诊断；无新增积分")
+    if args.dry_run:
+        message = "sim2sim只读计划；未启动引擎、未创建输出"
+    elif "actual_integration_steps" in result:
+        message = f"sim2sim {result['status']}；实际积分{result['actual_integration_steps']}子步"
+    elif result.get("extra_simulation_steps") == 0:
+        message = "既有轨迹诊断；无新增积分"
+    else:
+        message = "跨引擎顺序采集完成；实际积分与覆盖见输出报告"
+    _emit(args, result, text=message)
     return EXIT_OK
 
 
@@ -828,11 +850,22 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.set_defaults(func=cmd_evaluate)
 
     sim2sim = sub.add_parser(
-        "sim2sim", help="显式跨引擎顺序采集或既有轨迹诊断", parents=[json_flag]
+        "sim2sim",
+        help="跨引擎诊断或同世界Recovery→Motion切换探查",
+        description="按version选择recorded轨迹诊断、live跨引擎顺序采集或handoff同世界切换。handoff使用0.5ms积分、10ms策略周期，dwell为门槛持续时间；不训练、不操作硬件。",
+        parents=[json_flag],
     )
-    sim2sim.add_argument("--config", type=Path, required=True)
-    sim2sim.add_argument("--output", type=Path)
-    sim2sim.add_argument("--dry-run", action="store_true")
+    sim2sim.add_argument(
+        "--config", type=Path, required=True, help="显式协议JSON；handoff需物理步/墙钟/空间上限"
+    )
+    sim2sim.add_argument(
+        "--output",
+        type=Path,
+        help="recorded/live为结果JSON，live另建同名_traces目录；handoff为新目录",
+    )
+    sim2sim.add_argument(
+        "--dry-run", action="store_true", help="只读校验和计划，不创建输出或启动引擎"
+    )
     sim2sim.set_defaults(func=cmd_sim2sim)
 
     distill = sub.add_parser("distill", help="策略蒸馏与最佳学生自动迭代", parents=[json_flag])
@@ -892,6 +925,9 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--output", default=None)
     export.add_argument("--dry-run", action="store_true")
     export.add_argument("--onnx", action="store_true", help="同时导出ONNX；不授予ORT或ARM验证")
+    export.add_argument(
+        "--golden", help="真实观测golden JSON：path、sha256、indices；导出前验证来源"
+    )
     export.set_defaults(func=cmd_export)
 
     dashboard = sub.add_parser(

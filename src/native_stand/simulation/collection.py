@@ -39,6 +39,7 @@ def collect(
     stop_requested=lambda: False,
     chunk_steps=64,
     required_conditions=(),
+    environment=None,
 ):
     import numpy as np
     import torch
@@ -123,7 +124,7 @@ def collect(
         buffers.clear()
 
     try:
-        env = make_environment(job)
+        env = make_environment(job) if environment is None else environment
         obs = env.observations()["student_actor"]
         if obs.ndim != 2 or obs.shape[1] != spec["input_dim"] or len(obs) < 1:
             raise ValueError("Invalid collection observation layout")
@@ -139,9 +140,15 @@ def collect(
                 raise ValueError("Collection environment layout changed")
             # Clone pre-step input; engines may reuse their observation storage.
             current = obs.detach().clone()
+            with torch.no_grad():
+                if spec["kind"] == "recovery_physical":
+                    network_mean = model.actor.mean(obs)
+                    raw_action = model.actor.decode_mean(network_mean)
+                else:
+                    raw_action = model.mean(obs)
+                    network_mean = raw_action
             try:
-                with torch.no_grad():
-                    result = env.step(model.mean(obs))
+                result = env.step(raw_action)
             except BaseException as failure:
                 # A backend can fail after real substeps without returning a
                 # transition. Keep its measured consumption, never fabricate a
@@ -199,6 +206,8 @@ def collect(
                 raise ValueError("Invalid per-environment done shape")
             row = dict(
                 states=current,
+                trace_network_mean=network_mean.detach().clone(),
+                trace_raw_action=raw_action.detach().clone(),
                 episodes=counters.clone(),
                 environment_id=ids,
                 policy_index=ids.new_full((actual_envs,), state["policy_steps"]),
@@ -209,6 +218,8 @@ def collect(
                 transition_valid=durations
                 == round(job.control.policy_dt_s / job.control.physics_dt_s),
             )
+            for key, value in extra.get("collection_trace", {}).items():
+                row["trace_" + key] = value.detach().clone()
             for key, value in conditions.items():
                 value = torch.as_tensor(value, device=obs.device)
                 if value.shape != (actual_envs,):
@@ -245,5 +256,5 @@ def collect(
         write_json(state_path, state)
         raise
     finally:
-        if env is not None:
+        if env is not None and environment is None:
             env.close()

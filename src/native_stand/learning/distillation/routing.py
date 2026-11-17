@@ -188,9 +188,10 @@ def label(teachers, observation, conditions, student_codec, *, student_kind=None
                 teacher_observation = motion_teacher_observation(
                     teacher_observation, teacher.observation_adapter
                 )
-            physical = teacher.codec.physical(
-                teacher.model.mean(teacher_observation), teacher_observation
+            values = torch.cat(
+                [teacher.model.mean(chunk) for chunk in teacher_observation.split(4096)]
             )
+            physical = teacher.codec.physical(values, teacher_observation)
             if teacher.action_adapter is not None:
                 from native_stand.learning.distillation.jump_labels import match_jump_executor
 

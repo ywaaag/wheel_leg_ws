@@ -31,11 +31,17 @@ def compare(student, teacher, groups, relative):
                     "score_window_s",
                     "commands",
                     "events",
+                    "turn_fidelity",
                 )
             )
             and "initial_state" in s
             and s["initial_state"] == t.get("initial_state"),
         )
+        if "turn_fidelity" in t["case"] or "turn_fidelity" in s["case"]:
+            checks["signed_turn"] = bool(
+                s.get("turn_fidelity", {}).get("passed", False)
+                and t.get("turn_fidelity", {}).get("passed", False)
+            )
         for field, tolerance in (
             ("vx_MAE_mps", "vx_MAE_additive_mps"),
             ("yaw_MAE_rad_s", "yaw_MAE_additive_rad_s"),

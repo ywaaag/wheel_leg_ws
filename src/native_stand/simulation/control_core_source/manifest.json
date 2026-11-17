@@ -3,6 +3,15 @@
   "ABI": 1,
   "authority_worktree": "/home/kellen/combat-dm-balance-control-integration",
   "base_commit": "4ba73bc2a194ad8c1ff9ef3d12cde732f03121ef",
+  "shared_policy_binding": {
+    "repository": "combat-dm-balance-main",
+    "commit": "78d179cce10355eb7f7bee2b635e9ba2010192e7",
+    "files": ["rl_policy_core.c", "rl_policy_core.h"],
+    "path": "application/chassis",
+    "scope": "shared_policy_C_H_only_not_full_firmware",
+    "ARM": "NOT_RUN",
+    "hardware": "NOT_RUN"
+  },
   "files": {
     "rl_policy_core.c": "7bf74020d4c8aa77e79d5af224ce1f3fc208e5d9e6511d2b9d4f5a1982865931",
     "rl_policy_core.h": "05406a18a4ec3631cbafecdef1f07b9782d9ecaff278ef36d346daa467c95450",

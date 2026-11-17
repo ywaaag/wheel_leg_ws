@@ -747,3 +747,31 @@ def test_formal_bc_handoff_moves_all_dependencies_then_resumes(tmp_path, capsys)
     assert terminal["status"] == "COMPLETED", read_json(target / "worker_failure.json")
     assert read_json(target / "budget.json")["used"]["distill"] == 3
     assert (target / "supervision/phase_003_export/package/manifest.json").exists()
+
+
+def test_teacher_routing_uses_mean_interface_with_bounded_real_inference(tmp_path):
+    from native_stand.learning.distillation.routing import ActionLabels, Teacher, label
+    from native_stand.learning.inference import InferenceSpec, build_actor, load_model
+
+    spec = InferenceSpec("direct", 31, (8,), 6, {"version": "fixture31"}, {"mean_activation": "linear"})
+    path = tmp_path / "teacher.pt"
+    torch.save(dict(actor=build_actor(spec).state_dict(), inference_spec=spec.record()), path)
+    model = load_model(path, spec, sha256=file_sha256(path))
+    observations = torch.linspace(-1, 1, 4101 * 31).reshape(4101, 31)
+    expected = model.mean(observations)
+    calls = []
+
+    def mean(rows):
+        calls.append((len(rows), rows.device))
+        return model.mean(rows)
+
+    # Routing consumes mean(), not the implementation's Actor ownership.
+    teacher = Teacher("actual", NS(mean=mean), ActionLabels("physical"), 0, {})
+    before = observations.clone()
+    rng = torch.get_rng_state().clone()
+    result, owner, valid = label([teacher], observations, {}, ActionLabels("physical"))
+    assert calls == [(4096, torch.device("cpu")), (5, torch.device("cpu"))]
+    assert valid.all() and (owner == 0).all()
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(observations, before, rtol=0, atol=0)
+    assert torch.equal(torch.get_rng_state(), rng)

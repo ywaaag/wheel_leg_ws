@@ -4,9 +4,26 @@ import math
 
 VERSION = "motion_observable_teacher_domain_v1"
 ROLES = ("quiet_c0", "core_vm1", "new_u2200")
+TURN_VERSION = "motion_turn_retention_domain_v1"
 
 
 def validate(config):
+    if config.get("version") == TURN_VERSION:
+        expected = {
+            "version",
+            "role",
+            "command_tolerance",
+            "retained_max_turn_vx_mps",
+            "retained_max_turn_yaw_rad_s",
+        }
+        if set(config) != expected or config["role"] not in ("retained_actor", "turn_teacher"):
+            raise ValueError("Explicit turn/retention partition required")
+        if any(
+            not isinstance(config[k], int | float) or not math.isfinite(config[k]) or config[k] <= 0
+            for k in expected - {"version", "role"}
+        ):
+            raise ValueError("Finite positive turn partition parameters required")
+        return
     expected = {
         "version",
         "role",
@@ -32,6 +49,12 @@ def mask(observation, config):
 
     tolerance = config["command_tolerance"]
     command = observation[:, 22:25] * observation.new_tensor([4.0, 4.0, 0.5])
+    if config["version"] == TURN_VERSION:
+        extended_turn = (command[:, 1].abs() > tolerance) & (
+            (command[:, 0].abs() > config["retained_max_turn_vx_mps"] + tolerance)
+            | (command[:, 1].abs() > config["retained_max_turn_yaw_rad_s"] + tolerance)
+        )
+        return extended_turn if config["role"] == "turn_teacher" else ~extended_turn
     same_height = (command[:, 2] - config["reference_height_m"]).abs() <= tolerance
     straight = command[:, 1].abs() <= tolerance
     core = same_height & straight & (command[:, 0].abs() <= config["core_max_vx_mps"] + tolerance)
