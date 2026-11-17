@@ -255,9 +255,10 @@ class RunContext:
             "qualified_physical_BC_anchor",
             "old_Recovery_action_prior",
         )
-        payload["required_dependencies"] = {
-            k: self.job.assets[k] for k in names if k in self.job.assets
-        }
+        payload["required_dependencies"] = dict(payload.get("required_dependencies") or {})
+        payload["required_dependencies"].update(
+            {k: self.job.assets[k] for k in names if k in self.job.assets}
+        )
         for k in ("bank", "bank_metadata"):
             ref = self.job.assets.get("source_policy_retention", {}).get(k)
             if ref is not None:

@@ -158,6 +158,34 @@ def test_save_failure_fails_run_and_blocks_next_stage(tmp_path, monkeypatch):
     assert not (run_dir / "formal").exists(), "保存失败后不得启动下一阶段"
 
 
+def test_public_checkpoint_save_preserves_adapter_required_dependencies(tmp_path):
+    from native_stand.artifacts.checkpoint import load_source
+
+    run_dir, _ = _prepare_inprocess(tmp_path, _config(tmp_path))
+    context = worker._new_context(run_dir, "smoke", suffix="dependency_test")
+    context.startup_stage("smoke")
+    source = tmp_path / "domain_input.json"
+    io.write_json(source, dict(version="fixture_domain_input_v1"))
+    reference = dict(path=str(source), sha256=io.file_sha256(source))
+    state = dict(
+        actor={"w": torch.ones(1)},
+        critic={"w": torch.ones(1)},
+        optimizer={},
+        std=torch.ones(1),
+        rng=torch.get_rng_state(),
+        counters={"updates": 0},
+        required_dependencies={"domain_input": reference},
+    )
+    try:
+        saved = context.save(state, update=0, stage="smoke")
+        assert saved is not None
+        assert load_source(saved["checkpoint"]).payload["required_dependencies"] == {
+            "domain_input": reference
+        }
+    finally:
+        context.metrics.close()
+
+
 def test_report_failure_does_not_change_terminal_state(tmp_path, monkeypatch):
     config = _config(tmp_path)
     run_dir, _ = _prepare_inprocess(tmp_path, config)
