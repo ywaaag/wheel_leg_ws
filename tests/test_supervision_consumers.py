@@ -582,7 +582,19 @@ def test_formal_bc_handoff_moves_all_dependencies_then_resumes(tmp_path, capsys)
         == 0
     )
     run = original / "runs/handoff"
-    assert _wait_fixture_terminal(run)["status"] == "STOPPED_BOUNDED"
+    terminal = _wait_fixture_terminal(run)
+    assert terminal["status"] == "STOPPED_BOUNDED"
+    # A terminal state can precede final report writes. Moving the directory
+    # requires the original worker to have exited, not merely settled state.
+    import time
+
+    worker_stat = Path(f"/proc/{terminal['worker_pid']}/stat")
+    for _ in range(200):
+        if not worker_stat.exists() or worker_stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("settled fixture worker is still using the source directory")
     source_record = read_json(run / "run.json")
     logical = source_record["logical_run_id"]
     source_latest = read_json(run / "supervision/supervision_state.json")["latest"]
