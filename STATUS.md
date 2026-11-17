@@ -10,7 +10,7 @@
 
 本轮仅CPU和dry-run；公共集成验收与领域收尾完成。原始收据位于数据根 `history/branch_integration_20261118/jump/verification.json` 及 `integration/jump_convergence_20261117/closeout_after_cleanup_1914a35.json`。模型稳定主动起跳/落稳/完整Jump仍未认证，不能以工程通过代替。
 
-活动run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。8个无消费者祖先分支/worktree已正常退役；entry、first_takeoff、terminal、teaching、outcome、gpu及stationary共7个目录仍有原run或ModelIndex消费者，未完成RuntimePaths切换前保留。entry与gpu的5条旧源码引用已按原SHA保全，旧run恢复前需映射原版本，详见同目录 `retained_historical_source_boundaries.json`。不为清理暂停、重启或热改训练。
+旧stationary run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。8个无消费者祖先分支/worktree已正常退役；entry、first_takeoff、terminal、teaching、outcome、gpu及stationary共7个目录仍有原run或ModelIndex消费者，未完成RuntimePaths切换前保留。entry与gpu的5条旧源码引用已按原SHA保全，旧run恢复前需映射原版本，详见同目录 `retained_historical_source_boundaries.json`。不为清理暂停、重启或热改训练。
 
 ## Motion全能力矩阵补教v2（2026-11-17）
 
