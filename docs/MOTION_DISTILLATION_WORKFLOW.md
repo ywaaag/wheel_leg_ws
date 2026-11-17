@@ -76,3 +76,11 @@ C权重导出在正式 `artifacts.c_weights` 内按FP32输出行优先W、bias�
 | `deployment/`、`iteration/deployment_review/` | 正式部署包、C权重、050配置头和真实状态golden |
 
 `COMPLETED` 表示流程执行结束。能力终态另分 `ACCEPTED_LIMITED_MUJOCO`、`NOT_ACCEPTED`、`PLATEAU_REVIEW`、`BLOCK_LIMIT`、`SOURCE_GAP`。只有前者表示规定参考和样本内复刻通过，不代表全DR、Isaac或实机。
+
+## 四象限转弯专项补教
+
+转弯病例可显式声明 `turn_fidelity.version=motion_signed_bank_v1`。诊断仍使用同一 `motion_replication_probe_v2` 和冻结vM1物理参考，新增检查只作用于声明该合同的病例，旧协议和历史结果不改变。
+
+FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx命令×yaw命令)`。合同显式设置命令幅值下限、最小内倾角、内倾时间比例、实际行进/yaw方向正确比例、yaw响应增益范围和最小1kHz样本数。零内倾、向外倾、反向行驶或没有实际转向均不能通过。Teacher和Student使用相同门槛，并同时满足原支撑、跟踪、姿态和HF要求；配对比较核对转弯合同完全一致。稳态窗口之外的启动和突加失败仍按完整回合记录。
+
+专项数据须先检查Teacher在同物理配置下合格，再从当前最佳Student真实状态补教。观测准入box只根据合格的训练回合扩展，不能只扩命令范围而继续用旧box排除全部强转弯，也不能因扩box继承成功身份。保留UNKNOWN与原核心能力锚；完整回合划分train/development/holdout，新最终seed先冻结后评估。新配方仍走原 `distill`→owner/worker→BC/DAgger→配对选优，不增加独立训练入口或部署姿态修正。

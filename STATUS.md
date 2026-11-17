@@ -1,3 +1,13 @@
+## Motion050四象限转弯补教（2026-11-17）
+
+独立分支`motion/turn-lean-reteach`、工作树`/home/kellen/wheel_leg_motion_turn_reteach_ws`，从main `9fa9463`创建。修复原c21d66a2在+2m/s、yaw=-1rad/s稳定外倾的模型缺口；不翻转通道或符号，不改电控。固定31D/256网络、050原u2200中心、vM1 MuJoCo、V4、40/4.8Nm和原时序。
+
+正式诊断与配对选优新增显式`motion_signed_bank_v1`病例合同，检查内倾、真实行进/yaw方向和yaw响应增益；未声明的冻结病例语义不变。旧u2200观测box命令yaw只有±.5，不能准入±1强转弯；新box只由合格Teacher训练轨迹扩展，保留UNKNOWN。新Teacher 24个独立train/development回合全部资格通过，最低评分窗双支撑63.52%、整回合65.628%；原审计与最终证据只读。
+
+配方`configs/jobs/motion050_turn_reteach_v1.json`复用正式distill→owner/worker→BC/DAgger自动流程，原56条件加12强转弯／邻域条件，260个源保留核心锚；任务额度null，每块8轮，连续两块无改善自动审查。最终独立seed先冻结后执行；不要求超越失败Teacher。本任务证据根`/home/kellen/wheel_leg_training_data/motion050_turn_reteach_20261117/`，实际训练终态与能力以新run为准。
+
+提交前相关消费者32 passed，portable2087 passed/31 skipped/13 warnings（157.34s），架构229/0、Ruff0.8.4通过，CLI dry-run通过。尚未选出新部署候选，未修改或覆盖旧Actor／原电控分支，PPO0、实机NOT_RUN。
+
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
 独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。
