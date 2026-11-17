@@ -5,6 +5,8 @@ import math
 VERSION = "motion_observable_teacher_domain_v1"
 ROLES = ("quiet_c0", "core_vm1", "new_u2200")
 TURN_VERSION = "motion_turn_retention_domain_v1"
+MATRIX_VERSION = "motion_capability_teacher_domain_v2"
+MATRIX_ROLES = ("retained_vm1", "extended_u2200")
 
 
 def validate(config):
@@ -23,6 +25,24 @@ def validate(config):
             for k in expected - {"version", "role"}
         ):
             raise ValueError("Finite positive turn partition parameters required")
+        return
+    if config.get("version") == MATRIX_VERSION:
+        keys = {
+            "version",
+            "role",
+            "reference_height_m",
+            "command_tolerance",
+            "retained_max_vx_mps",
+            "spin_max_vx_mps",
+            "spin_max_yaw_rad_s",
+        }
+        if set(config) != keys or config["role"] not in MATRIX_ROLES:
+            raise ValueError("Explicit capability Teacher domain required")
+        if any(
+            not isinstance(config[k], int | float) or not math.isfinite(config[k]) or config[k] <= 0
+            for k in keys - {"version", "role"}
+        ):
+            raise ValueError("Positive finite capability Teacher domain required")
         return
     expected = {
         "version",
@@ -55,6 +75,16 @@ def mask(observation, config):
             | (command[:, 1].abs() > config["retained_max_turn_yaw_rad_s"] + tolerance)
         )
         return extended_turn if config["role"] == "turn_teacher" else ~extended_turn
+    if config["version"] == MATRIX_VERSION:
+        same_height = (command[:, 2] - config["reference_height_m"]).abs() <= tolerance
+        straight = (command[:, 1].abs() <= tolerance) & (
+            command[:, 0].abs() <= config["retained_max_vx_mps"] + tolerance
+        )
+        spin = (command[:, 0].abs() <= config["spin_max_vx_mps"]) & (
+            command[:, 1].abs() <= config["spin_max_yaw_rad_s"] + tolerance
+        )
+        retained = same_height & (straight | spin)
+        return retained if config["role"] == "retained_vm1" else ~retained
     same_height = (command[:, 2] - config["reference_height_m"]).abs() <= tolerance
     straight = command[:, 1].abs() <= tolerance
     core = same_height & straight & (command[:, 0].abs() <= config["core_max_vx_mps"] + tolerance)

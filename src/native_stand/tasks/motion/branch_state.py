@@ -48,6 +48,14 @@ def confirmation_execution_identity(job):
                 if record["assets"].get("wheel_contact_dr")
                 else {}
             ),
+            **(
+                {
+                    "stair_scene": semantic(record["assets"]["stair_scene"]),
+                    "stair_reward": record["reward"].get("fields", {}).get("stair"),
+                }
+                if record["assets"].get("stair_scene")
+                else {}
+            ),
         )
     )
 

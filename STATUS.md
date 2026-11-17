@@ -6,6 +6,12 @@
 
 活动run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。旧first_takeoff、terminal、teaching、outcome及gpu目录仍有原run或ModelIndex源文件消费者，未完成RuntimePaths切换前保留；其他无引用祖先仅在main包含且证据保全后退役。不为清理暂停、重启或热改训练。
 
+## Motion全能力矩阵补教v2（2026-11-17）
+
+负责人7e855c08。工作区motion/full-capability-reteach-v2保留main105d892与已集成公共接口；旧full_capability_v1已STOPPED_BOUNDED，源码947d3a2和16轮/11360优化/13531233物理步只读保留。新配方复用统一distill/owner/worker/BC、vM1 MuJoCo/V4、31D256和原050中心，不改电控或PPO。
+
+v3评分修正镜像分关节、世界全窗自转漂移和斜坡分速度区间。Teacher职责、来源检查、配方及启动回执见数据根motion050_full_capability_v2_20261117；111条件与独立最终全过才导出。启动收据已确认统一owner握手RUNNING且formal_started=false；这只证明启动，不代表首轮BC或矩阵能力通过。活动v2目录保留冻结，进度以run产物为准。
+
 ## 跨任务蒸馏与部署收敛（2026-11-17）
 
 负责人：7e855c08；公共集成：76f769e5。Recovery功能来源收敛到`recovery/motion-handoff`，保留物理监督、独立比较、真实golden、C网络及本体感知交接；不逐条合入四份旧补丁链。公共监督同时保留Motion CUDA、当前输入Teacher路由和完整BC状态。

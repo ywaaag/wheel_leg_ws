@@ -127,6 +127,7 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
                 if job.assets.get("terrain_scene")
                 else {}
             ),
+            **({"stair_scene": job.assets["stair_scene"]} if job.assets.get("stair_scene") else {}),
         },
         spec["student_training"]["height_dr_state"],
         handover=router,
@@ -146,6 +147,10 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
         cls = maneuver_env(cls, corrections, reward_config=job.reward.fields["maneuver"])
         if job.model.critic_input in (877, 881):
             cls = planned_env(cls)
+    if job.assets.get("stair_scene"):
+        from .stair_runtime import environment_class as stair_environment
+
+        cls = stair_environment(cls)
     recovery = copy.deepcopy(spec["recovery"])
     recovery.pop("support_record_reward", None)
     recovery.pop("drawback_guidance", None)
@@ -185,6 +190,10 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
             "motion_multiheight020_support_center_015_80_v2",
             "motion_multiheight020_support_center_050_80_v1",
         )
+    if job.assets.get("stair_scene"):
+        from .stair_runtime import attach as attach_stair
+
+        attach_stair(env, job.reward.fields["stair"])
     env.curriculum_training = False
     env.motion_height_range_m = router.student_decoder.center.height_range_m
     env.student_performance = performance

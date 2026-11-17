@@ -252,4 +252,9 @@ def summarize(trace, case, termination, gates):
     result["events"] = events
     if events and any(e["recovery_status"] != "PASS" for e in events):
         result["teacher_eligible"] = False
+    if "capability" in case:
+        from .capability_matrix import metrics
+
+        result["capability"] = metrics(trace, case, result)
+        result["teacher_eligible"] = result["teacher_eligible"] and result["capability"]["passed"]
     return result

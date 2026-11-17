@@ -58,7 +58,7 @@ def episode_class(base_class, *, version=VERSION):
             ]
             if response_checked:
                 names.append("response_groups")
-            return dict(
+            result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
                 tensors={name: getattr(self, name).detach().cpu().clone() for name in names},
@@ -66,6 +66,13 @@ def episode_class(base_class, *, version=VERSION):
                 last_export_identity=copy.deepcopy(self._last_export_identity),
                 last_export_report=copy.deepcopy(self._last_export_report),
             )
+            runtime = getattr(self.env, "stair_runtime", None)
+            if runtime is not None:
+                result["stair_statistics"] = dict(
+                    count=runtime.extra_count.detach().cpu().clone(),
+                    sums=runtime.extra_sums.detach().cpu().clone(),
+                )
+            return result
 
         def restore_completed(self, record):
             current = self.completed_state()
@@ -88,6 +95,15 @@ def episode_class(base_class, *, version=VERSION):
             self.observed_policy_steps = self.sample_accounting.policy_steps
             self._last_export_identity = copy.deepcopy(record.get("last_export_identity"))
             self._last_export_report = copy.deepcopy(record.get("last_export_report"))
+            runtime = getattr(self.env, "stair_runtime", None)
+            if runtime is not None:
+                values = record.get("stair_statistics")
+                if values is None:
+                    raise ValueError("Stair same-run restore missing completed statistics")
+                for name, target in (("count", runtime.extra_count), ("sums", runtime.extra_sums)):
+                    if values[name].shape != target.shape or not torch.isfinite(values[name]).all():
+                        raise ValueError("Stair completed statistics damaged")
+                    target.copy_(values[name].to(target.device))
 
         def bind_sample_window(self, window):
             self.sample_accounting.bind(window)
@@ -241,6 +257,11 @@ def episode_class(base_class, *, version=VERSION):
                     -1,
                 )
                 self.response_groups.index_add_(0, index, extra)
+            stair_runtime = getattr(e, "stair_runtime", None)
+            if stair_runtime is not None:
+                full, quality, passed = stair_runtime.outcomes(
+                    ids, full, quality, passed, terminated=result[0][ids], modes=mode
+                )
             self.count.index_add_(0, index, torch.ones_like(count))
             self.complete.index_add_(0, index, full.float())
             self.quality.index_add_(0, index, quality.float())
@@ -347,6 +368,25 @@ def episode_class(base_class, *, version=VERSION):
                         measured_motion_bank_MAE_rad=extra[3],
                         bank_diagnostic="measured vx*yaw projection; not independent force/curve certification",
                     )
+                stair_runtime = getattr(self.env, "stair_runtime", None)
+                if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
+                    count = float(stair_runtime.extra_count[i])
+                    values = (stair_runtime.extra_sums[i] / max(1, count)).cpu().tolist()
+                    rows[-1].update(
+                        stair_rise_m=stage["stair_rise_m"],
+                        stair_target_speed_mps=2.0,
+                        impact_qualified_fraction=values[0] if count else None,
+                        unloading_progress=values[1] if count else None,
+                        lift_progress=values[2] if count else None,
+                        edge_progress=values[3] if count else None,
+                        mean_peak_guide_force_N=values[4] if count else None,
+                        full_stair_pass_fraction=values[5] if count else None,
+                        full20cm=stage["stair_rise_m"] == 0.2,
+                    )
+            stair_runtime = getattr(self.env, "stair_runtime", None)
+            if stair_runtime is not None:
+                stair_runtime.extra_count.zero_()
+                stair_runtime.extra_sums.zero_()
             self.count.zero_()
             self.complete.zero_()
             self.passed.zero_()

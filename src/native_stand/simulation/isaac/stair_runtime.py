@@ -1,0 +1,347 @@
+"""Stair semantics inside the production environment, using its only physics loop."""
+
+from __future__ import annotations
+
+import fnmatch
+import math
+
+import torch
+
+from native_stand.tasks.motion.stair_learning import StairLearning, configuration, wide_narrow
+
+
+def command_program(age, target, goals, stair, wait):
+    from native_stand.tasks.motion.maneuver_program import extended_tensor_program
+
+    command, rate = extended_tensor_program(age, target, goals)
+    h = 0.34 + 0.06 * ((age - 1) / 3).clamp(0, 1)
+    ramp = ((age - 6 - wait) / 2).clamp(0, 1)
+    brake = (1 - (age - 10.5 - wait)).clamp(0, 1)
+    values = torch.stack((2 * ramp * brake, torch.zeros_like(h), h), -1)
+    return torch.where(stair[:, None], values, command), torch.where(
+        stair, torch.where((age > 1) & (age < 4), 0.02, 0), rate
+    )
+
+
+class StairRuntime:
+    def __init__(self, env, config):
+        self.env = env
+        self.model = StairLearning(env.num_envs, env.device, config)
+        self.last_tick = -1
+        n = env.num_envs
+        self.wait = torch.zeros(n, device=env.device)
+        self.gravity_w = torch.zeros(n, 3, device=env.device)
+        self.gravity_w[:, 2] = -1
+        self.flat_n = torch.zeros(n, device=env.device)
+        self.flat_pose = torch.zeros(n, 2, device=env.device)
+        self.flat_peak = self.flat_pose.clone()
+        self.flat_mirror = self.flat_pose.clone()
+        self.flat_speed = torch.zeros(n, device=env.device)
+        self.flat_drift = torch.zeros(n, device=env.device)
+        self.extra_count = torch.zeros(len(env.stage_spec["commands"]), device=env.device)
+        self.extra_sums = torch.zeros(len(env.stage_spec["commands"]), 6, device=env.device)
+        self.bounds_cache = None
+        self.forbidden = None
+        self.guide = None
+        self.chassis = None
+        self.reward_keep = None
+
+    def reset(self, ids):
+        self.model.reset(ids)
+        for name in ("flat_n", "flat_pose", "flat_peak", "flat_mirror", "flat_speed", "flat_drift"):
+            getattr(self, name)[ids] = 0
+        from runtime_support import noise
+
+        self.wait[ids] = 0.35 * (
+            noise(self.env.motion_timing.dr.episodes[ids], ids, 1, 24802)[:, 0] + 1
+        )
+
+    def bounds(self):
+        e = self.env
+        tick = e.motion_timing.base.tick
+        epoch = getattr(e, "_motion_reset_epoch", 0)
+        if self.bounds_cache is not None and self.bounds_cache[:2] == (tick, epoch):
+            return self.bounds_cache[2:]
+        from isaaclab.utils.math import quat_apply, quat_apply_inverse
+
+        from native_stand.simulation.terrain_geometry import primitive_bounds
+
+        helper = getattr(e, "DR_geometry_support", None)
+        if helper is None:
+            from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+            # Stair sampling precedes the first ordinary _get_dones geometry
+            # query. Build the same shared cache from actual authored colliders.
+            helper = e.DR_geometry_support = GeometryGaps(
+                e.geometry, e.body_ids, e.device, e.robot.data.body_pos_w.torch.dtype
+            )
+        low, high = primitive_bounds(
+            helper,
+            e.robot.data.body_pos_w.torch,
+            e.robot.data.body_quat_w.torch,
+            quat_apply_inverse,
+            quat_apply,
+        )
+        self.bounds_cache = (tick, epoch, low, high)
+        return low, high
+
+    def sample(self):
+        e = self.env
+        tick = e.motion_timing.base.tick
+        if tick == self.last_tick:
+            return
+        self.last_tick = tick
+        from isaaclab.utils.math import quat_apply_inverse
+
+        data = e.robot.data
+        low, high = self.bounds()
+        helper = e.DR_geometry_support
+        if self.forbidden is None:
+            names = e.sensor.body_names
+            allowed = e.recovery_config["contacts"]["allowed_candidate"]
+            self.forbidden = torch.tensor(
+                [i for i, n in enumerate(names) if not any(fnmatch.fnmatch(n, p) for p in allowed)],
+                device=e.device,
+                dtype=torch.long,
+            )
+            self.guide = torch.tensor(
+                [i for i, n in enumerate(names) if n.startswith("guide_wheel_")],
+                device=e.device,
+                dtype=torch.long,
+            )
+            self.chassis = torch.tensor([names.index("robot")], device=e.device, dtype=torch.long)
+            sensor_body_ids = [e.robot.body_names.index(name) for name in names]
+            self.sensor_body_ids = torch.tensor(sensor_body_ids, device=e.device, dtype=torch.long)
+            readback = getattr(e, "motion_stair_readback", None)
+            if readback is not None:
+                readback["contact_sensor_body_mapping"] = dict(
+                    zip(names, sensor_body_ids, strict=True)
+                )
+            self.wheel_shapes = torch.tensor(
+                [int((helper.ids == b).nonzero(as_tuple=True)[0][0]) for b in e.wheel_body_ids],
+                device=e.device,
+            )
+        forces = e.sensor.data.net_forces_w.torch
+        magnitudes = forces.norm(dim=-1)
+
+        def force(ids):
+            return magnitudes[:, ids].amax(-1) if len(ids) else magnitudes.new_zeros(e.num_envs)
+
+        gravity = quat_apply_inverse(data.root_quat_w.torch, self.gravity_w)
+        velocity_body = quat_apply_inverse(data.root_quat_w.torch, data.root_lin_vel_w.torch)
+        angles = torch.stack(
+            (
+                torch.atan2(gravity[:, 2], -gravity[:, 1]),
+                torch.atan2(gravity[:, 0], -gravity[:, 1]),
+            ),
+            -1,
+        )
+        wheel_z = forces[:, e.wheel_sensor_ids, 2].clamp_min(0)
+        edge = e.motion_stair_edges
+        origin = e.scene.env_origins
+        bottom = low[:, self.wheel_shapes, 2] - origin[:, None, 2]
+        rear = low[:, self.wheel_shapes, 1] - edge[:, None]
+        near = (
+            (high[..., 1] >= edge[:, None] - 0.01)
+            & (low[..., 1] <= edge[:, None] + 0.08)
+            & (low[..., 2] < origin[:, None, 2] + e.motion_stair_rise[:, None])
+        ).any(-1)
+        contact_centers = data.body_pos_w.torch[:, self.sensor_body_ids, 1]
+        bodies_near = (contact_centers - edge[:, None]).abs() < 0.4
+        riser = near & (((-forces[..., 1]).clamp_min(0) * bodies_near).sum(-1) > 5)
+        upper = torch.where(
+            (rear >= -0.01) & (bottom >= e.motion_stair_rise[:, None] - 0.015), wheel_z, 0
+        )
+        caps = e.motion_timing.dr.caps[:, [2, 5]]
+        active = e.student_actor_valid & data.root_pos_w.torch.isfinite().all(-1)
+        x = dict(
+            height=data.root_pos_w.torch[:, 2] - origin[:, 2],
+            speed=data.root_lin_vel_w.torch[:, 1],
+            yaw=data.root_ang_vel_w.torch[:, 2],
+            rise=e.motion_stair_rise,
+            angles=angles,
+            wheel_bottom=bottom,
+            wheel_rear=rear,
+            whole_rear=low[..., 1].amin(-1) - edge,
+            wheel_force=wheel_z,
+            upper_force=upper,
+            riser_contact=riser,
+            guide_force=force(self.guide),
+            chassis_force=force(self.chassis),
+            forbidden_force=force(self.forbidden),
+            wheel_effort=(e.motion_timing.base.motor_actual[:, [2, 5]].abs() / caps).mean(-1),
+        )
+        self.model.observe(x, active & e.motion_stair_rows)
+        # Strict flat quality is measured on the same real1ms clock, with each
+        # mirrored joint scored separately. It does not replace banking scoring.
+        age = e.rise_hold.episode.steps.float() * 0.01
+        from native_stand.tasks.motion.maneuver_program import extended_scored_start
+
+        mask = (
+            active
+            & ~e.motion_stair_rows
+            & (age >= extended_scored_start(e.target_xy, e.maneuver_goal_height))
+        )
+        q = data.joint_pos.torch[:, e.ids]
+        mirror = torch.stack((q[:, 0] + q[:, 3], q[:, 1] - q[:, 4]), -1)
+        self.flat_n += mask
+        self.flat_pose += angles.square() * mask[:, None]
+        self.flat_peak = torch.maximum(self.flat_peak, angles.abs() * mask[:, None])
+        self.flat_mirror += mirror.square() * mask[:, None]
+        self.flat_speed += (-velocity_body[:, 2] - e.motion_action_command[:, 0]).abs() * mask
+        self.flat_drift = torch.maximum(
+            self.flat_drift,
+            data.root_lin_vel_w.torch[:, :2].norm(dim=-1) * (active & ~e.motion_stair_rows),
+        )
+
+    def outcomes(self, ids, full, quality, passed, *, terminated, modes):
+        e = self.env
+        model = self.model
+        stair = e.motion_stair_rows[ids]
+        done_full = (
+            (model.age[ids] >= configuration()["episode_seconds"] - 0.02)
+            & ~model.failed[ids]
+            & ~e.recovery_snapshot[ids, 4].bool()
+            & ~terminated
+        )
+        done_good = done_full & model.success[ids]
+        full = torch.where(stair, done_full, full)
+        quality = torch.where(stair, done_good, quality)
+        passed = torch.where(stair, done_good, passed)
+        mode = modes
+        n = self.flat_n[ids].clamp_min(1)
+        level = ((self.flat_pose[ids] / n[:, None]).sqrt() <= math.radians(3)).all(-1) & (
+            self.flat_peak[ids] <= math.radians(5)
+        ).all(-1)
+        sym = ((self.flat_mirror[ids] / n[:, None]).sqrt() <= 0.06).all(-1)
+        flat = e.motion_flat_terrain[ids]
+        pose_ok = torch.where(flat & ~mode["travel_turn"][ids], level, True)
+        symmetry_ok = torch.where(mode["symmetry_required"][ids], sym, True)
+        speed_ok = ~mode["symmetry_required"][ids] | (
+            self.flat_speed[ids] / n
+            <= torch.maximum(0.15 * e.motion_action_command[ids, 0].abs(), n.new_full(n.shape, 0.2))
+        )
+        spin_ok = ~mode["spin"][ids] | (self.flat_drift[ids] <= 1)
+        quality &= pose_ok & symmetry_ok
+        passed &= quality & torch.where(~stair, speed_ok & spin_ok, True)
+        index = e.command_index[ids]
+        weight = stair.to(model.age.dtype)
+        self.extra_count.index_add_(0, index, weight)
+        self.extra_sums.index_add_(
+            0,
+            index,
+            torch.stack(
+                (
+                    model.qualified[ids].float(),
+                    model.best[ids, 0],
+                    model.best[ids, 1],
+                    model.best[ids, 2],
+                    model.peak_guide[ids],
+                    done_good.float(),
+                ),
+                -1,
+            )
+            * weight[:, None],
+        )
+        return full, quality, passed
+
+    def apply_reward(self):
+        e = self.env
+        r = e.student_reward_result
+        mask = e.motion_stair_rows & self.model.contacted
+        # Keep actual motor/target effort and the already-integrated physical HF.
+        if self.reward_keep is None:
+            self.reward_keep = torch.tensor(
+                [
+                    (
+                        "effort" in name
+                        or "target" in name
+                        or "torque" in name
+                        or "hf" in name.lower()
+                        or "antiosc" in name.lower()
+                    )
+                    for name in r["fields"]
+                ],
+                device=e.device,
+                dtype=torch.bool,
+            )
+        old = r["dt"].sum(-1)
+        retained = ~mask[:, None] | self.reward_keep[None, :]
+        for field in ("raw", "density", "dt"):
+            r[field].masked_fill_(~retained, 0)
+        # Dense recovery and one-shot progress events have explicit units and dt.
+        delta = r["dt"].sum(-1) - old
+        r["total"] += delta + torch.where(e.motion_stair_rows, self.model.reward(), 0)
+        mode = r["maneuver_modes"]
+        symmetry = mode["symmetry_required"] & r["eligible"]
+        angles = e.standing_snapshot[:, :2].abs().amax(-1)
+        mirror = e.standing_snapshot[:, 4:6]
+        # Explicit new-recipe refinement; no hard symmetry projection/PD change.
+        pose_cost = 2 * (wide_narrow(angles, configuration()["widths"]["attitude_rad"]) - 1)
+        mirror_cost = -0.5 * ((mirror / 0.06).square() / (1 + (mirror / 0.06).square())).mean(-1)
+        r["total"] += symmetry * (pose_cost + mirror_cost) * configuration()["policy_dt_s"]
+        r["stair_reward_version"] = configuration()["version"]
+
+
+def environment_class(base):
+    class StairEnvironment(base):
+        def _apply_action(self):
+            if getattr(self, "stair_runtime", None) is not None:
+                self.stair_runtime.sample()
+            return super()._apply_action()
+
+        def _reset_idx(self, ids):
+            result = super()._reset_idx(ids)
+            if getattr(self, "stair_runtime", None) is not None:
+                chosen = torch.arange(self.num_envs, device=self.device) if ids is None else ids
+                self.stair_runtime.reset(chosen)
+            return result
+
+        def _geometry_gaps(self):
+            gaps, chassis = super()._geometry_gaps()
+            if getattr(self, "stair_runtime", None) is None:
+                return gaps, chassis
+            low, high = self.stair_runtime.bounds()
+            origin = self.scene.env_origins
+            edge = self.motion_stair_edges
+            # Conservative primitive projection separation, not a claim of a
+            # complete collision audit. Both riser and top are retained.
+            from isaaclab.utils.math import quat_apply, quat_apply_inverse
+
+            from native_stand.simulation.terrain_geometry import primitive_box_gaps
+
+            bottom = torch.stack((origin[:, 0] - 2.5, edge, origin[:, 2]), -1)
+            top = torch.stack(
+                (origin[:, 0] + 2.5, edge + 5, origin[:, 2] + self.motion_stair_rise), -1
+            )
+            box = primitive_box_gaps(
+                self.DR_geometry_support,
+                self.robot.data.body_pos_w.torch,
+                self.robot.data.body_quat_w.torch,
+                bottom,
+                top,
+                quat_apply_inverse,
+                quat_apply,
+            )
+            actual = torch.minimum(low[..., 2] - origin[:, None, 2], box)
+            gaps = torch.where(self.motion_stair_rows[:, None], actual, gaps)
+            return gaps, gaps[:, self.DR_geometry_support.chassis].amin(-1)
+
+    return StairEnvironment
+
+
+def attach(env, config):
+    env.stair_runtime = StairRuntime(env, config)
+    original = env.height_adapter.command
+
+    def command(target, age, training):
+        values, rate = command_program(
+            age, target, env.maneuver_goal_height, env.motion_stair_rows, env.stair_runtime.wait
+        )
+        env.maneuver_height_rate.copy_(rate)
+        env.height_adapter.target.copy_(values[:, 2])
+        env.height_adapter.rate.copy_(rate)
+        return values
+
+    env.height_adapter.command = command
+    env.stair_original_command = original

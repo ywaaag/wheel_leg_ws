@@ -16,6 +16,9 @@ VERSIONS = {
     "motion48_turn_focus_branch_v3": "motion",
 }
 TURN_FOCUS_VERSION = "motion48_turn_focus_branch_v3"
+STAIR_VERSION = "motion040_stair020_branch_v1"
+VERSIONS[STAIR_VERSION] = "motion"
+FOCUS_VERSIONS = (TURN_FOCUS_VERSION, STAIR_VERSION)
 MAX_COMMAND_MAGNITUDE = 3.4028234663852886e38  # Actual command tensors use float32.
 DR_PROGRESSION = "shared_strength_independent_of_task_axes"
 
@@ -43,7 +46,7 @@ def validate_configuration(value):
         raise ValueError("分支必须显式声明DR强度共用、独立于任务方向晋级")
     if len(value.get("confirmation_execution_sha256", "")) != 64:
         raise ValueError("连续确认必须绑定明确的执行合同")
-    if value["version"] == TURN_FOCUS_VERSION:
+    if value["version"] in FOCUS_VERSIONS:
         levels = value.get("initial_levels", {})
         if set(levels) != set(value["targets"]) or any(
             type(level) is not int or not 0 <= level < len(value["targets"][axis])
@@ -137,7 +140,7 @@ class SplitCourse:
             DR_levels={f: frontier for f in FAMILIES},
             dq_level=frontier,
             levels=copy.deepcopy(cfg["initial_levels"])
-            if self.VERSION == TURN_FOCUS_VERSION
+            if self.VERSION in FOCUS_VERSIONS
             else {axis: 0 for axis in cfg["targets"]},
             streaks={axis: 0 for axis in (*cfg["targets"], "DR")},
             regressions={axis: 0 for axis in cfg["targets"]},
@@ -207,7 +210,7 @@ class SplitCourse:
                 )
             },
         )
-        if self.VERSION == TURN_FOCUS_VERSION:
+        if self.VERSION in FOCUS_VERSIONS:
             base["curriculum_policy"] = {
                 k: cfg[k] for k in ("focus_weights", "minimum_signed_yaw_gain", "retention_gate")
             }
@@ -313,7 +316,7 @@ class SplitCourse:
                     add(n, target, p, f"anchor_{axis}_{p}", axis=axis)
             elif name == "focus":
                 axes = list(cfg["targets"])
-                if self.VERSION == TURN_FOCUS_VERSION:
+                if self.VERSION in FOCUS_VERSIONS:
                     axis_counts = [int(quota * cfg["focus_weights"][a]) for a in axes]
                     for i in range(quota - sum(axis_counts)):
                         axis_counts[i % len(axes)] += 1
@@ -357,7 +360,7 @@ class SplitCourse:
                 for r in rows
             ],
         )
-        if self.VERSION == TURN_FOCUS_VERSION:
+        if self.VERSION in FOCUS_VERSIONS:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result
 
@@ -399,7 +402,7 @@ class SplitCourse:
             )
 
         retention = None
-        if self.VERSION == TURN_FOCUS_VERSION:
+        if self.VERSION in FOCUS_VERSIONS:
             base_rows = [r for r in rows if not r["purpose"].startswith("focus_")]
             failures = []
             unknown = not covered(base_rows)

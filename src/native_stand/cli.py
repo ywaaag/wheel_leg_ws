@@ -650,6 +650,8 @@ def cmd_diagnose(args) -> int:
     if args.config and read_json(args.config).get("version") in (
         "motion_replication_probe_v1",
         "motion_replication_probe_v2",
+        "motion_stair_probe_v1",
+        "motion_stair_probe_v2",
     ):
         from native_stand.simulation.motion_replication_probe import from_file
 
