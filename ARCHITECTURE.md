@@ -171,9 +171,9 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 ## Motion／Spin领域组合
 
-Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，版本`motion_capability_matrix_v1`。涉及Motion课程、奖励/评分、播放器和部署的开发先按该矩阵核对场景约束及证据等级；0.34m基础持续保留，只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差。目标文档不表示运行实现已接通或模型已通过。
+Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，当前版本见该文档。涉及Motion课程、奖励/评分、播放器和部署的开发先按矩阵核对场景约束及证据等级；0.34m基础优先，平地直线须覆盖低速至±3.6m/s跟随及斜坡速度指令验收，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差，地形尽量保持机体水平；随后扩展0.20～0.40m高度。目标文档不表示运行实现已接通或模型已通过，当前缺口在同一矩阵内列明。
 
-配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前范围见下述v3准备配方。
+配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前实现缺口见矩阵，下述v3准备配方保留其历史身份。
 
 `tasks/motion/execution_statistics.py`累计Student有效样本的六通道执行诊断；生产adapter仅在每100更新的报告更新采集，并写入同一`diagnostics/update_*.json`的`cohort_execution_statistics`。cohort_index与同文件onpolicy.rows/阶段cohort顺序一致，用于区分命令、DR和方向。统计覆盖该更新rollout的策略步末reset前快照，非100更新窗口、非1ms积分；设备端固定形状归约，导出时统一读回。不接课程/候选评分，不改变PPO、执行缓存或保存恢复状态；原physical_control保留为最后策略步的全环境读回。
 
