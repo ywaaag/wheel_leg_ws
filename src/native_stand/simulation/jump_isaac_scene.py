@@ -428,7 +428,10 @@ class IsaacScene:
         ]
         self.geometry = description
         self.wheel_convex_points = {}
-        if self.physical_contract.get("clearance_reference") == "minimum_original_cylinder_and_convex30":
+        if (
+            self.physical_contract.get("clearance_reference")
+            == "minimum_original_cylinder_and_convex30"
+        ):
             for body in self.wheel_ids:
                 shape = next(
                     g

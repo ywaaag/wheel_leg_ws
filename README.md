@@ -1,6 +1,6 @@
 # Native 闭链轮腿机器人训练
 
-统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；后续开发从main建立独立分支/worktree。main已有Motion／Spin、Recovery v8，以及Jump ABI4 MuJoCo CPU链。领域分支的新Recovery v9与Jump Isaac GPU实现不自动属于main支持范围；它们按普通扩展任务独立验收。CPU工程通过不代表模型能力或所有平台认证。
+统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；任务分支与worktree按AGENTS复用和收尾。本代码版本包含Motion／Spin、Recovery v8，以及Jump ABI4 MuJoCo CPU和显式Isaac PhysX后端；新Recovery版本须按自身交付验收。后端与生命周期支持不等于模型能力通过，物理证据只覆盖其绑定的平台和源码。
 
 ## 统一资产存储
 
@@ -82,21 +82,12 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 | 播放 | 一个GUI/headless循环，公共推理factory与模型执行合同；暂停不推进tick，Recovery physical输出不重复cubic解码 |
 | sim2sim | recorded或live显式协议→顺序打开后端→统一轨迹→既有诊断；live核对实际条件/子步/终止/覆盖，复用采集factory及播放器。未提供诊断读回的后端拒绝，不自动加入PPO或课程 |
 | export | 原子发布完整部署目录：Actor、可选ONNX、推理架构、合同、执行参数、共享C身份、golden、来源与依赖。可搬迁读回；完整续训checkpoint另行保留 |
-| Jump | ABI4、37D线性raw；旧MuJoCo CPU Critic6370D、旧Isaac5591D，新首次离地课程Isaac5593D。原远端u1363正常停止，历史3790次保留、6210余额退役；新授10000次已在本机4096环境完成前12次及u13完整续训验收，长训运行中。设计、奖励与验证边界见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
+| Jump | ABI4、37D raw Normal；MuJoCo CPU Critic6370D/235字段，Isaac旧5591D/226字段、首次离地5593D/228字段。通过同一owner/worker/driver执行，正常PPO回合推进课程与三类候选；尚无稳定主动跳跃能力认证。合同和配方见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
 
-当前原地Jump配置为`configs/jobs/jump_stationary_local4096.json`：全阶段水平COM速度≤1m/s、机体角速度范数≤1rad/s，竖直起跳速度独立；50ms请求、有支撑即可按新C门禁尝试PUSH，越界失败仍进入Actor学习。4096×64、每100保存、墙钟null；旧u161正常停止，累计消耗858/新10000，剩9142只转移一次。完整学习状态回退早期u1、物理fresh-reset及有界统计分别留证。真实离地和完整成功仍按物理事件计分，详见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。以下旧run运行快照仅作历史来源，当前状态以STATUS和实际run账本为准。
+原地Jump配方为 `configs/jobs/jump_stationary_local4096.json`：原Cylinder＋native Plane，实际水平COM速度≤1m/s、机体角速度范数≤1rad/s；4096×64、每100更新保存，训练墙钟null。命令检查使用 `wheel-leg train --config configs/jobs/jump_stationary_local4096.json --dry-run --json`。配方绑定已有授权和完整学习来源，不代表可重复分配额度；已有run用 `wheel-leg inspect --run RUN` 查看，续训用原 `resume`。零额度设计配置 `jump_first_takeoff_isaac_prepared.json` 及学习率对照保留，旧物理／奖励版本仅供对应冻结消费者。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
-Jump设计阶段保留零额度的 `configs/jobs/jump_first_takeoff_isaac_prepared.json`，另备 `jump_first_takeoff_isaac_lr3e5_prepared.json` 作学习率对照。两份均2048×64、固定物理探索、每100更新保存，课程从真实离地推进到落稳和完整2/5/10cm。用 `wheel-leg train --config configs/jobs/jump_first_takeoff_isaac_prepared.json --dry-run --json` 检查计划，不给这两份配置重复分配额度。
-
-用户后续已新授本机10000次／不限时并要求大并行；本机配置 `configs/jobs/jump_first_takeoff_local4096_10000.json` 采用4096×64＝262144样本/更新。真实GPU物理门、partial reset、前12次PPO／完整保存及同run恢复后u13真实更新均通过，原1mm／2mm门禁保留；沿 `wheel-leg resume --run RUN` 接续且没有重复预热。u13快照已用13／剩9987；不重复train、不改原远端冻结run。当前run为数据根 `2026_11_16__jump_first_takeoff_local4096_10000/`，物理、保存恢复和启动收据在 `jump_first_takeoff_local4096_20261116/`。首12次的509次训练窗口主动离地不代表落稳或完整Jump能力通过；恢复后u13没有离地，技能仍待学习。
-
-当前GPU终态性能版本为 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，前版已正常u19保存退出，19次消耗保留、9981余额转移一次；从完整u19学习状态初始化，物理fresh-reset，不重做Actor-only初始化或预热。热路径终态Critic／Actor留设备、元数据合并回读；GPU、物理／学习语义和save100不变。新run `2026_11_16__jump_first_takeoff_device4096_remaining9981` 已长训RUNNING；首两次真实更新29.957／31.220秒，首个完整保存及双Adam连续性通过。4096同负载采样72.845→28.100秒为有界对照，当前消耗与运行收据见数据根 `jump_device_terminal_20261116/` 及STATUS；不重复提交旧配方。
-
-最新完整恢复点、各目标候选、selected/pin及真实来源依赖取并集保护。项目级ModelIndex为唯一权威，多消费者分别登记；本轮不清理真实文件。BC latest与selected用途不同。数据域变化时重新计算incumbent开发损失基线，旧best作为历史保留。
-
-`configs/jobs/dual_teacher_offline_import.json`是可审阅配方，真实提交仍因旧142条数据索引中的NPZ缺失而拒绝；dry-run成功不等于数据齐全。换目录必须使用SHA绑定RuntimePaths及显式handoff，不改旧文件。
 
 ## 性能观测
 

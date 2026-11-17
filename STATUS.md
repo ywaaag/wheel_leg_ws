@@ -1,28 +1,10 @@
-## Jump原地速度约束（2026-11-17，本机长训RUNNING）
+## Jump集成验收与冻结训练
 
-独立worktree `/home/kellen/wheel_leg_jump_stationary_ws`／`jump/stationary-motion`，从main9fa9463建立并合入既有Jump提交。旧supported-attempt run于u161正常STOPPED_BOUNDED／failure=null，worker1773931已退出，完整SHA `48ee28367442b72740b1581e65342471a36e6923bc2b16c2b787f2fe45727eda`。新10000已耗858、余9142；含更早3790后累计4648／13790，不退款、不刷新。旧run及主仓无关dirty保持。
+负责人：Jump会话；集成工作区 `/home/kellen/wheel_leg_jump_entry_ws`／`jump/attempt-entry`，复用原工作区，交公共负责人串行合入main。已包含stationary及collision-readback-audit有效实现；原Cylinder＋native Plane仍是当前配方，cooked guard独立显式合同。当前支持和限制见README、ARCHITECTURE及docs/JUMP_FIRST_TAKEOFF_RECIPE.md。
 
-当前配方 `configs/jobs/jump_stationary_local4096.json`：水平COM速度范数≤1m/s，机体三轴角速度范数≤1rad/s，竖直起跳独立；新C profile0x4a050404、任务奖励v2，50ms请求／10ms双轮支撑确认，轮速持续惩罚。速度越界失败保留Actor有效动作和首次终态，三类成功及课程判据保持。训练、播放器与导出元数据同步；不注入真值到Actor/C，不加动作限速、控制器或限矩。
+本轮仅CPU和dry-run；验收输出、初始/结束进程身份、源码SHA、分支祖先/引用清单及清理状态位于数据根 `integration/jump_convergence_20261117/`。完整portable由公共负责人在集成状态运行；模型稳定主动起跳/落稳/完整Jump仍未认证，不能以工程通过代替。
 
-显式full初始化早期u1 SHA `85289e37a31077fdf2a92f089d76d75faf129c25de1a9d23a1e4150b8302af73`；Actor均值与BC60一致，同CUDA0完整Actor/Critic/双Adam/std/RNG恢复逐项相同，保留warmup1／总10。模型回退与u161预算结算独立；物理fresh-reset、课程计数与RNG保留后新generation。4096×64、save100、墙钟null，复用原CLI/owner/worker/公共driver。候选新增显式有界cohort精确统计与3条示例，正常结束回合全部计入分母；累计摘要与游标随checkpoint恢复，避免原数十万整行复制。
-
-CPU portable2262 passed／31 skip／13 warning，实际消费者35 passed；架构244／0、Ruff0.8.4通过。4096环境1600tick零PPO实测全4096行进入PUSH；原1mm穿入／2mm闭链通过；partial reset未reset行16类测量最大变化均0，C状态逐位一致，未推进tick。新C CPU/CUDA四阶段状态/Actor逐位、PD最大9.54e-7Nm（容限2e-6）通过。真实离地仍0，只是接线和物理边界验收。首次失败的诊断上下文、磁盘门与CPU子进程路径收据保留，最终通过见数据根 `jump_stationary_20261117/`。原Cylinder＋native Plane及37／5593D合同保持。本机Isaac6.0.1证据不代替远端、MuJoCo或实机能力。
-
-正式冻结提交ba38606（统计2fc0933）；统一CLI只提交一次，run为数据根 `2026_11_17__jump_stationary4096_remaining9142`，唯一worker1863463/start_ticks189306592，RUNNING／failure=null。真实首更u1完整SHA `9b59c38a5954c53c93b761f94d76c6ff3a826f99f3949c444490f75a1576cc3f`；Critic Adam256→512、Actor未提前更新、warmup1→2/10及固定std保持。首更采样+优化26.806秒、含保存77.289秒；第二次整更新25.385秒，不把首次保存或启动成本计作稳态性能。新有界统计已实际随首个151252790字节完整checkpoint保存，已消费回合不重复进入runtime整行列表。当前核对u6、本次新授权累计864／10000、余9136，精确消耗后续读run账本，不按此快照刷新。仍处warmup且真实离地0，不宣称能力进步。看板引用artifact_root=/home/kellen/wheel_leg_training_data、上述run、startup_handshake.json；与Motion1844510共享4080并已发HAPI协调消息，未操作他人任务。首更与全部文件/SHA收据见数据根jump_stationary_20261117/first_update_verified.json、running_verified.json、delivery.json。
-
-追加真实Actor接线验收：u10结束warmup，Actor/Critic各256步，258154有效Actor样本，损失有限，RUNNING／failure=null；首个Actor更新65.330秒，近期整更新约25–65秒且波动原因未隔离。此时新授权累计870／10000、余9130（账本快照）；真实离地仍0。原先u6/warmup记录是启动快照，当前以run账本和first_actor_update_verified.json为准。
-
-## Jump起跳门禁修复（2026-11-17，长训RUNNING）
-
-旧device-terminal run正常STOPPED_BOUNDED／failure=null于u678，完整SHA `85a360d6be581be791af5d9d98de55857b4481b723704f09c22c4b8d625b050d`，旧worker1543410已退出。新10000已耗697、余9303；历史3790保留，累计4487／13790，不刷新。原源码、run与失败证据只读。
-
-新worktree `/home/kellen/wheel_leg_jump_entry_ws`／`jump/attempt-entry` 从当时main9fa9463建立，并合入既有Jump实现，保留Motion可见输入Teacher域与现有BC device/RNG恢复语义。原始门禁记录确认旧轮速<6rad/s、gyro L1<.3rad/s、100ms连续等待与仅BALANCE请求阻断尝试。新显式C profile supported_attempt_entry_v1／0x4a050403，50ms保留首请求，支持BALANCE/被动FLIGHT/LAND/SETTLE中待请求；双轮C支撑确认、倾角<30°、gyro L1<3rad/s连续10ms才进PUSH，无轮速门槛。限矩、机械/输入保护、原物理门、真实离地与奖励保持。
-
-同一u678 Actor的128环境3200tick对照：旧0／新128行进入PUSH，真实离地均0；只作接线证据。4096环境1280tick检查全4096行获得首个PUSH尝试、85～175ms接受，原1mm／2mm门通过，零PPO。新配置 `configs/jobs/jump_supported_attempt_local4096.json` 完整继承学习状态、物理fresh-reset、新课程generation；PPO仍统一CLI/owner/worker/driver，没有新trainer、watcher或独立能力评估。详细配方及旧门禁证据见docs/JUMP_FIRST_TAKEOFF_RECIPE.md；当前CPU/物理/正式启动收据持续写数据根 `jump_entry_diagnosis_20261117/`，正式是否RUNNING以run状态为准。
-
-修复提交5bd63b4，源码保持冻结；正式run为数据根 `2026_11_17__jump_supported_attempt4096_remaining9303`，唯一worker1773931，统一CLI仅提交一次，真实RUNNING／failure=null。首更28.276秒，完整u1 SHA `34686ccaf52e0618c51dc54efff967c94067bfef11c6b42ff0b609f864996333`；4096行C快照全部请求且接受，实际PUSH采样312.955环境秒，真实主动离地未出现。双Adam175872→176128／178432→178688，固定std、5593D Critic、warmup10保留；完整学习状态与新课程generation／物理fresh-reset分别核验通过。每100保存、墙钟null、剩余9303次为唯一新分配；当前已耗取原run账本，不按此快照刷新。
-
-最终portable首轮2238 passed／31既有skip／13warning；冻结源码并行补跑2237通过、1项监督搬迁fixture在worker最终报告前移动目录而失败，原单项复验通过；只修测试等待实际worker退出，修正后监督消费者20项通过，训练源码不动。实际host／播放／导出43通过，追加实际消费者7通过，架构244／0、Ruff0.8.4通过。CPU/CUDA的C状态及Actor逐位一致；未改的弹簧补偿有9.54e-7Nm浮点差，PD按2e-6Nm界核对，不宣称全字段逐位。收据 `first_update_verified.json`、`first_C_state.json`，完整修改文件清单与证据在同根 `delivery.json`。看板引用复用artifact_root=`/home/kellen/wheel_leg_training_data`、上述run和startup_handshake.json。仅本机Isaac6.0.1接线证据，不外推MuJoCo、远端或硬件能力；未操作其他owner。
+活动run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。旧first_takeoff、terminal、teaching、outcome及gpu目录仍有原run或ModelIndex源文件消费者，未完成RuntimePaths切换前保留；其他无引用祖先仅在main包含且证据保全后退役。不为清理暂停、重启或热改训练。
 
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
@@ -65,42 +47,6 @@ portable2067 passed/31 skipped/10 warnings，消费者32通过；架构224/0、R
 官方export_candidate_v1保留PT/ONNX/全部依赖/共享C源码；数据根另有256 C权重副本、050中心配置头、96+128条真实状态单条golden，最大PT/ONNX误差2.24e-7、C解码1.49e-7、PD6.68e-6，头文件编译解码误差0。板端050适配、ARM时延/内存与补偿后实机验收NOT_RUN；原015不能只换权重运行。完整BC恢复点与部署Actor分开，原Teacher/旧失败/账本只读。
 
 最终portable2067 passed/31 skipped/10 warnings，导出消费者49 passed、路由81 passed、真实CUDA保存恢复数值核验通过；架构224/0、Ruff0.8.4规定范围与dry-run通过。仓库无remote，未推送。主仓原dirty STATUS与未跟踪文档未修改。
-
-## Jump GPU终态提速接续（2026-11-16，长训RUNNING）
-
-用户授权把终态／传输留在GPU并允许重启，随后要求尽快进入长训、不继续测速。旧run `2026_11_16__jump_first_takeoff_local4096_10000` 已正常STOPPED_BOUNDED／failure=null于u19，完整SHA `441d77b773e0beb8094987896672747273f6fe5ccc760fd8bf2644a36f24ba1f`；本轮19次已耗保留、9981余额只转移一次。历史3790、累计3809／上限13790分别记录，不刷新额度。
-
-性能版本位于 `/home/kellen/wheel_leg_jump_terminal_ws` / `jump/device-terminal`，从当时main0baa131建立并合并Jump已有实现；原活动源码保持冻结。GPU直接捕获首次结束1ms帧的选中行完整Critic／Actor，奖励记忆及小型元数据在10ms边界批量回读；C状态只传reset行，固定Critic参数缓存。启动引用复用已有register_many批登记；未新建trainer、watcher、异步旧策略采样或修改PPO顺序。CPU课程与文件生命周期、动态结束索引及原每1ms安全门仍有CPU边界，不称整个进程零CPU。
-
-CPU联合67项通过，引用登记／终态追加15项通过，portable2196 passed／31历史skip／10warning（152.24s），固定Ruff0.8.4与架构235／0通过。两环境1280tick正常结束、fresh-reset通过；物理、奖励和V4逐策略步与旧版一致，8次同世界GPU／Row终态Critic对照精确一致。跨进程C逆模型小量浮点差也出现在旧版自重复，不宣称全字段bitwise。4096×64同动作／同8306个结束回合，旧采样72.845秒、新28.100秒，约2.59倍；原1mm／2mm门未触发，不外推固定模型能力。
-
-正式配置 `configs/jobs/jump_first_takeoff_local4096_device_terminal.json`，从完整u19初始化Actor／Critic／双Adam／std／RNG／课程，物理fresh-reset；4096×64、save100、墙钟null，分配剩余9981次。新run为数据根 `2026_11_16__jump_first_takeoff_device4096_remaining9981`，唯一worker1543410，已经真实RUNNING／failure=null。首两次正式更新29.957／31.220秒，首次含完整保存边界59.164秒；未重复预热，Actor Adam2304→2560、Critic4864→5120，固定std及4096课程保留。新u1完整SHA `cadb522523acfa8d041da6080c69bff0e74e3df9e3bdc9318008749c307d596b`。首两次结束回合仍全部故障，尚无稳定完整Jump能力，不用提速或优化器更新冒充能力提升。
-
-全部新run更新均从9981扣除，当前消耗取state/budget；首更核验快照新run已用2、原新10000已用21、剩9979、历史累计3811／13790。证据根为 `jump_device_terminal_20261116/`，正式收据 `first_update_verified.json`。CLI看板复用artifact_root=`/home/kellen/wheel_leg_training_data`、该run、identity_record=`startup_handshake.json`。不再追加独立测速或停止训练，后续直接查看真实PPO指标。代码冻结于b1bbc88，之后仅更新运行文档；未操作其他owner。
-
-## Jump 本机4096环境新10000次授权（2026-11-16，长训已接续）
-
-以下为性能接续前的历史快照，当前入口及结算见顶部。
-
-用户明确要求本机开启长训、GPU资源自由使用，随后新授10000次不限时PPO并要求大并行。新配方 `configs/jobs/jump_first_takeoff_local4096_10000.json` 选择4096×64＝262144样本/更新，主Actor LR6e-5、Critic9e-5、10次Critic-only预热、固定std腿0.06rad／轮1rad/s，save100；物理仍原Cylinder＋native Plane与原1mm／2mm门。旧已耗3790保留、旧余额6210退役，新额度独立10000，累计消耗上限13790；所有本轮有界PPO计入10000，不退款、不双分配。
-
-本机GPU0 RTX4080 UUID `GPU-e704e7d4-2965-4712-9759-ba6b9910bd72`，SDK目录VERSION3.0.0／IsaacSim6.0.1，当前环境包isaaclab6.1.14；均按实际读回，不外推远端6.2。21项针对性CPU通过；两环境GPU3200tick、partial reset、20次Critic逐位对照及16次GPU/CPU逆模型读回通过，5593D/228字段一致。4096随机探索3200tick、4297个正常结束回合、partial reset未reset行全部测量及C字节隔离、fresh-reset恢复通过，零PPO；原物理门禁未触发。这些是接线验收，诊断课程数据未送入训练。
-
-正式run为数据根 `2026_11_16__jump_first_takeoff_local4096_10000/`，仅提交一次train，前12次全部计费。10次Critic-only后有2次Actor更新，双Adam累计512／3072步，Actor相对BC60最大权重变化0.00372368；u12完整checkpoint SHA `10cde2558c6f9357b89b575bae32b9ba9235487966ab946cb45cb20504fb26a1`，固定std、训练RNG、4096课程及5593D／228字段检查通过。首attempt正常STOPPED_BOUNDED／failure=null，完整快照已保全；同run完整恢复后u13已真实更新及保存，双Adam768／3328步、warmup仍10、4096课程保留，u13 SHA `b0d51eaf0235d3c1d7091f5096ea93fecb39f135f3404fb2ae9a5d0f62fe7bdf`。13次已耗／9987剩余、累计3803，均不刷新；物理fresh-reset与隐藏PhysX求解器未恢复分开记录。
-
-前12次15001个正常PPO结束回合中509次符合新主动离地判据，全部出现在u12；落稳／完整成功均0，4096行仍第一档。更新中位数37.619秒，两个Actor更新38.386／49.195秒，约6968样本/秒为前12次中位数换算，不含启动与保存。恢复后u13耗时67.902秒、含首更保存等边界97.700秒，5189回合全部故障、无请求接受或离地；不能用先前509次推断当前Actor稳定能力。公共约306MiB模型索引逐项重写造成数分钟启动成本，不是PPO更新耗时。
-
-续训worker1515512／start_ticks183937749，u13验收时RUNNING／failure=null、无attempt更新上限、墙钟null、save100。CLI看板引用复用artifact_root=`/home/kellen/wheel_leg_training_data`、上述run与`startup_handshake.json`。授权、原物理门、完整学习状态、终态与启动收据位于数据根 `jump_first_takeoff_local4096_20261116/`，关键验收为 `resume_verified_u13.json`。真实持续状态取run/state/budget，不以本页快照作为能力认证；未启动远端或操作其他任务。只补配置和运行文档，训练Python源码SHA保持 `972449b1409e82eb551fbe7f9fa3dbfd18ee5f5f49ceb385a046d873c9411768`。
-
-## Jump 新首次离地配方（2026-11-16，工程准备完成）
-
-以下为当日较早配方准备阶段的历史快照，后续新授权与本机开训见顶部。
-
-用户已重新开启配方设计，本轮完成工程准备，不启动训练。独立worktree `/home/kellen/wheel_leg_jump_first_takeoff_ws` / `jump/first-takeoff-course` 接续WIP cbdaedf；从main31aaeb9建立并合并原Jump实现的基线为b34d974。新课程按真实主动离地→起跳落稳→完整2/5/10cm推进；不强制下蹲、无被动下落复习。新增5593D/228字段Critic，固定物理std腿0.06rad／轮1rad/s；主Actor LR6e-5及3e-5对照，2048×64、save100、BC60 Actor-only＋fresh Critic/双Adam。全部复用统一CLI、owner/worker、公共driver与JumpAdapter。
-
-修复新目标的三处接线／奖励问题：低跳落稳不能拿完整完成42分；故障当帧不计正事件；策略步中途正常课程成功仍进入PPO有效样本。完整档部分事件缩放0.25，故障／超时40分；按真实折扣检查6秒拖延仍为负回报。`course_success`与完整Jump候选分离。CPU联合231 passed（47.30s）；补充fullgraph捕获1 passed，公共资产最终39 passed；最终portable2192 passed／31历史skip／10warning（156.79s），架构235文件／0例外，Ruff0.8.4 check及240文件format通过，两份正式CLI dry-run均零额度／不创建引擎。初次portable仅因新文档尚未登记Git失败，登记后导航单项及全套重跑通过；原失败收据保留。物理/GPU/正式PPO尚未重验。
-
-原远端run经统一CLI正常STOPPED_BOUNDED/failure=null于u1363，worker2363已退出；累计3790/10000、剩6210。本轮不退款、不刷新、不分配剩额，两份prepared配置额度均0。完整u1363 SHA01d3e9c6…90d83f已备份本机，原终态以数据根 `jump_first_takeoff_design_20261116/pause_terminal_verified.json` 为准；不据下方历史RUNNING条目重启。新设计、正式调用链与未验证边界见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。本轮不操作远端、主仓或Motion／Recovery冻结任务。
 
 ## 实机反馈文档登记（2026-11-15）
 
@@ -283,21 +229,6 @@ Jump闭环补教已完成：统一owner的v4正常COMPLETED/failure=null，60BC�
 当前覆盖（原Cylinder＋原生Plane，2026-11-14）：用户明确倾向学习Motion静态Plane。独立jump/native-plane开发，无热改。CPU/GPU400tick冲量/reset、两次4096x6400tick原1mm/2mm门通过。新增终态Critic CPU snapshot引用释放，真实CPU数值/weakref与同窗口RSS从43GB增长改为约10.6GB。旧v15遭系统OOM，公共owner已结算FAILED75，最后有效u3；累计543/余9457，未保存72次不退款。正式配方切native_plane_v1，不再使用凸包/薄盒；正在完成最终回归与正常PPO保存恢复，尚未重新长训。以下旧状态均按原冻结run读取。
 
 严格凸包门v6后续覆盖：独立worktree开发，未热改v14。min(圆柱,凸包)净空、同1mm门，CPU43/portable1954通过、Ruff/架构通过；GPU4096x6400tick自然PASS、Critic54/inverse48及fresh reset通过。v14有界16次STOPPED_BOUNDED/failure=null，u16完整学习状态/双Adam/RNG/预测精确复验通过；累计468、剩9532。下一版本从u16接续，旧run余款退役，不叠加额度。Motion/Recovery没有相同1ms/1mm门，未停训不等于从未发生。
-
-## Jump 最终轮凸包验收（2026-11-14）
-
-显式wheel_convex30_v1已完成本机CPU/GPU cooked读回（60顶点/32面，support差0～0.331mm）；4096环境6400tick零PPO随机闭环通过，6634正常结束行，Critic54次逐位、inverse48次对照、fresh reset通过。两环境CPU/GPU各400tick冲量/reset通过，未reset行全部测量差0。保留1mm穿入/2mm闭链门禁，不改奖励/限矩/时序；原Cylinder动态倾斜接触内部根因未确认，未声称几何完全等价。实际入口仍CLI→owner/worker→公共driver。
-
-相关CPU42通过，portable1953通过/31历史skip；Ruff0.8.4 check/format与当前main架构检查218/0通过。预算已耗452/10000、剩9548，新物理cohort从v13有效u1完整学习状态继承，2次未保存更新不退款。正式配方含显式轮碰撞；下一步统一CLI有界16次正常PPO与完整恢复，再同run续训。站稳/跳跃尚无能力认证。收据artifacts/jump_diagnosis_20261113/convex30_acceptance_v150.json；各run实际状态优先于本导航。
-
-
-## Jump 独立本机修复（2026-11-13接替）
-
-分支`jump/isaac-training`保持独立。已修复单个128m薄盒造成的轮接触丢失、真实u407因exp舍入被误拒完整恢复、C把去抖未确认误作支撑不可用导致25ms故障。执行合同`jump_PhysX_tiled_flat_ground_support_valid_v3`，源USD、ABI4输入/输出、40/4.8Nm和1/5/10ms不变。新增8次有界PPO及同run完整resume已终态结算：累计415/10000、剩9585；原失败证据与账本保留。最终完整模型SHA `2ea1f5c9f42d2e7519e6daa41fc7850c8b1188679145fc536ec71c3c1c276f42`。相关CPU155通过、portable1915通过/31历史skip、Ruff0.8.4与当前main架构检查通过。本机CPU/GPU接触/冲量/reset及远端实际6.2 CPU PhysX通过；远端GPU仍0，修复后GPU验收未完成，长训未放行。继承Actor仍约0.25m/SETTLE，站稳与跳跃未认证，三类池均无accepted。远端新源码、完整模型、33依赖SHA、三段预算和剩9585配方已准备；当前结果与剩余门槛见`docs/JUMP_DIAGNOSIS_20261113.md`末节，原始收据`artifacts/jump_diagnosis_20261113/`。以下公共历史记录不覆盖此独立分支新状态。
-
-本轮续做：已补齐UnifiedReward v2对意外下落SETTLE的站高约束，以及Isaac请求在1.5s后等待首次BALANCE的单次调度。成功门控/安全边界不变；Jump相关CPU83项通过，新版正常PPO按用户性能要求改为14+2完整恢复，已正常结算16次；累计431/10000、剩9569。Critic批量读回/编码和显式环境扩容已完成CPU92项、portable1925项及真实GPU两环境I/O逐位对照，正在准备32/128/256环境各2次的性能实测。旧远端v44准备包为旧语义，暂不可用于新版开训。
-
-当前覆盖：用户指定4096×64/minibatches64。原cd24127正常完成1次并精确恢复核验，累计436、剩9564；checkpoint SHA197c84743987de0d497576d3482b2e2e93928aaec297c25de7b1a535318a5b49。等价FK/packet/schema性能版本97a3765已在原worker退出后合入，最终portable1948通过；GPU短I/O v69自然PASS，原v66手动中断诊断证据保留。新版8次有界PPO待启动，预算不能叠加旧未用局部额度。远端GPU0且SSH后转拒绝连接，等待用户通知，不自动开平台或长训。
 
 ## 主仓基线与依赖归档（2026-11-12，当前收尾）
 
@@ -491,26 +422,3 @@ r10/r11的实际故障已定位为rough穿透检测位置错误：lower-leg的�
 - 前段 run：[spec](configs/experiments/2026_11_5-16_51__motion_smoke12_supported015_dqgain_formal9988/spec.json)、`formal/supervisor_terminal.json`、`formal/terminal_report.json`、`formal/completion_error.json`
 - 重构范围与验证：[迁移报告](docs/MIGRATION_20261105.md)
 
-## Jump大并行增量（2026-11-13）
-
-用户明确选择4096环境，不执行256测量。32/128性能各2次已终态；累计435/10000、剩9565。4096×64/minibatches64，地面256m/8m tiles、实际出生边界33.5m，零PPO120tick/partial reset/6次Critic逐位对照PASS。正式4096首更冻结cd24127在原worktree运行，尚未完成优化；另在jump/isaac-throughput worktree开发等价FK性能补丁，未热改活动源码。远端连接后转拒绝连接，无卡；等待用户GPU通知，不启动平台或watcher。课程/候选均无能力accepted，原ready_support_v44已过时，不用于新版开训。
-
-
-## Jump本机长训授权与接触门禁（2026-11-13当前）
-
-用户明确授权本机GPU、原任务总10000次、墙钟不限。实际fast4096 v8在3次已计费后因`wheel penetration 0.00101678818m`退出FAILED；最后有效完整保存u2，模型回退1次不退款。累计439/10000，剩9561；原分配未用5次退役，旧run不resume。结算`artifacts/jump_diagnosis_20261113/task_settlement_v82.json`。本机长训pending配置已dry-run，接触失败根因尚待确认，因此尚未提交。新增失败原始packet持久化，1mm阈值不变；portable1948通过/31skip，Ruff和架构212/0通过。u2完整GPU学习状态/双Adam/std/RNG/预测精确核验PASS。32环境自由下落/随机有界力矩、128环境6s随机Actor及独立轮倾斜/冲击证据在v76-v83；4096接触探针v84正在执行，均零PPO且不作能力评估。Motion与本会话已协商各用一台：Motion远端4090，Jump本机4080；远端当前仅约12GiB余量，Jump不迁移。新SSH30548，不包含认证信息。
-
-
-Jump本机v88启动准备：v84实际4096环境零PPO2000tick物理/C/随机Actor接线自然PASS，未处理奖励/课程，不是能力评估；先前罕见1.017mm超限根因仍未确认。用户已明确授权在本机执行，决定保留原1mm fail-fast启动剩9561、不设墙钟。新run完整初始化u2 SHA7c2394d6，439已耗（含未保存1次）不退款；checkpoint每10次、最近2份+里程碑；故障packet进入execution/physical_failure.json。长训配置与授权/结算位于artifacts的v82/v88；启动收据后续以真实run为准，不能因启动声明全部前置或能力accepted。
-
-
-Jump保存频率调整：用户要求每100次保存。v9在u3正常边界保存STOPPED_BOUNDED/failure=null；前三次711.248/706.914/712.979秒。原run未用9558额度退役，完整u3 SHA6dc5b94f接续新run`2026_11_13__jump_4096_local_save100_remaining9558_v10`，累计442/10000、剩9558，墙钟null，4096×64；每100例行保存，首次/终态保存保留。统一CLI启动worker3511614，握手RUNNING、首更尚未确认。收据`artifacts/jump_diagnosis_20261113/local_save100_receipt_v89.json`；无源码热改，无预算刷新。
-
-
-Jump GPU采样提速：实现25e9968，Critic5080列V4/response历史留设备，5591列保持；逆模型仅消费阶段+单实例scratch，C/FSM和dense reward仍CPU。CPU46/portable1948、GPU两环境1800tick及4096×12步逐位/reset通过。同GPU短窗口平均10.5139→6.5048秒/策略步，非整轮PPO结果。旧v10正常u1退出，累计443/10000、剩9557，旧未用额度退役。正式新run`2026_11_13__jump_IsaacGPU_device4096_save100_v11`，唯一worker3525582，IsaacLab/PhysX GPU，4096×64、save100、墙钟null，启动握手RUNNING，首更尚未确认。原1mm物理门禁保留；之前罕见超限根因未确认。详细精确文件/收据见artifacts/jump_diagnosis_20261113/DELIVERY_GPU_ROLLOUT_v98.md。
-
-
-Jump v11后续真实整轮：3次449.77/451.61/461.20秒，随后物理tick2515因轮穿入1.04868mm FAILED；故障行636接触164.90N、闭链最大0.02418mm，根因未确认，保留原1mm保护。用户显式要求重启；完整u1 SHA c2f174e8接续新run`2026_11_13__jump_IsaacGPU_restart9554_v12`，未保存2次不退款，累计446/10000、剩9554，save100、墙钟null、4096×64。启动收据artifacts/jump_diagnosis_20261113/local_restart_receipt_v99.json；首更尚未确认。CPU奖励/编码进一步GPU化仍未实现，不将本次重启称新一轮提速完成。
-
-
-Jump全面GPU改造db0fcf9已实现并实测：C源码CUDA FSM/PD/编码、Warp仅inverse、device reward/terminal/Critic，正式Isaac物理不变。相关CPU41/portable1949、4096x640tick对照/reset、两行3200tick/inverse对照通过。真实PPO u2=24.545s、u3=37.442s，随后tick2239原1mm门禁因1.102507mm退出FAILED；轮接触216.817/103.189N，闭链0.0161mm，根因未确认。不是当前RUNNING。u1完整学习状态GPUroundtrip PASS；模型落后2已耗不退款。累计452/10000，余9548未分配，save100/墙钟null偏好保持。拒绝姿态fresh replay200tick仅证短暂恢复，不恢复hidden solver。指标旧CPU_batch_uploads误名已纠正为device_packs，构建补生成c/cu SHA。详见artifacts/jump_diagnosis_20261113/DELIVERY_FULLGPU_v125.md和task_settlement_v125.json。

@@ -12,6 +12,7 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
   → simulation/driver.py                   公共阶段驱动器：调度、计费、保存、边界、资源关闭
   → simulation/engine.py                   通用PPO适配者（GenericPPOAdapter）
   → simulation/isaac/motion_backend.py     生产Motion适配者（_Adapter：V4环境+受控PPO）
+  → simulation/jump_backend.py            注册ABI4合同→JumpAdapter→IsaacJump或MuJoCo UnifiedJumpEnv
   → learning/ppo/networks.py               显式输入/隐层，state_dict与既有Student一致
   → learning/ppo/assembly.py               观测列、两路学习率、完整恢复状态
   → learning/ppo/evaluate.py               完整评估（逐条件逐环境）
@@ -295,20 +296,21 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 
 `assets.value_files`可将具名JSON值写成 `{name: {path, sha256}}`，由 `experiments.config.load_job_config` 经 `artifacts.runtime_paths.asset_values` 在配置边界验SHA、读取一次并展开为具名asset；拒绝覆盖inline值和不完整引用。SHA引用路径相对所属配置／JSON解析，再应用显式RuntimePaths；普通字符串与USD prim路径不充当文件引用。已解析值及原path/SHA同时进入run记录和原有依赖闭包；worker／resume用 `job_from_record` 还原冻结值，不重读后来被修改的JSON。此接口不递归执行include、创建registry或改写原文档。
 
-## Jump PhysX物理边界
+## Jump执行、物理与学习边界
 
-`simulation/jump_isaac_scene.py`拥有显式地面／轮碰撞合同与物理读回不变量；当前Jump配方明确选择原Cylinder＋native Plane，旧地面／凸包版本保留服务冻结消费者，不修改源USD。`jump_isaac.py`在已有host读回上验证，无额外设备同步；物理合同参与恢复身份。跨物理版本仅经配置声明的full初始化迁移，新物理证据与旧物理窗口分开，Actor-only不冒充完整学习恢复。正式训练仍经CLI→owner/worker→公共driver/JumpAdapter。
+正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
 
-Jump共享C控制器的controller revision及实际源码SHA由`jump_control_source/manifest.json`绑定，CPU/Isaac/部署复用同一源码。新鲜支撑估计与滞回未确认的接触分类分别判定；真不可用估计仍故障，未确认分类仍阻止相关FSM事件。ABI4布局不变，物理/控制行为版本进入完整恢复身份，不能混用旧C库。
+`jump_isaac_scene`拥有场景及物理读回，当前配方选择原Cylinder＋native Plane，不改源USD。net法向力只在无self/cross-env碰撞、无其他props的显式场景中作为地面接触，不做filtered matrix失败后的fallback。原薄盒、authored凸包与新的`wheel_convex30_cooked_v1`各自绑定独立物理身份；后者通过`jump_collision_readback`读取实际顶点/面/变换，不能将authored误差界或GPU dynamics标签当成窄相设备证明。旧凸包合同语义不变，cooked校验不进入native Plane默认。
 
-首次离地配方由 `tasks.jump.skill_course` 声明takeoff／landing／complete目标，复用AdaptiveCourse和scalar/device奖励；实际reset请求携带目标，5593D/228字段Critic收录目标与净空，旧5591D与6370D消费者保持独立。`course_success`推进技能档，`success`仍用于完整Jump候选；三类候选分池。正常技能成功发生在策略步中途也保留为PPO有效样本，终态观测先冻结再reset。固定物理Normal通过原PPO factory冻结log_std；完整恢复检查分布、双Adam、课程和Critic身份，首次配方用BC60 Actor-only及fresh Critic/Adam，不假装旧PPO完整恢复。具体奖励、防刷分、折扣排序与验收边界见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
+`jump_isaac`在每个实际1ms子步检查轮穿入1mm和闭链2mm，异常保留原始拒绝包；普通跌倒、非轮接触与技能未成功仍是任务事件。TickDerivatives以真实tick缓存，partial reset不step、不污染未reset行。首次terminal帧的Actor/Critic先冻结在设备，再于10ms边界批量导出小型元数据、结算/reset；不能用reset后观测bootstrap。CUDA固件C、Warp逆模型、device奖励及BatchCritic均由显式compute合同选择，CPU参考保留；课程、持久化及部分安全同步仍在host。
 
-原地跳版本在同一任务模块声明水平COM／机体角速度上限与持续负项，scalar/device共用配置；速度越界是有限任务失败，其正常策略动作保留学习，C工程故障的无效规则保持。C入口只使用原部署可见传感量，不注入COM真值；播放器复用任务上限，导出记录实际控制版本。改奖励／控制仅经绑定源与目标learning/training semantics的full初始化，新课程cohort与物理fresh-reset独立，不退款。`JumpAdapter`的显式`cohort_sufficient_statistics_v1`按正常结束回合逐更新积累同域精确计数、balance贡献和有界示例；游标、累计摘要及待发布窗口随完整checkpoint恢复，原三池判据与每100保存发布不变，不新增trainer、watcher或模型索引。
+共享C源码与controller revision由`jump_control_source/manifest.json`绑定，CPU/CUDA/部署复用。motor、被动力、NET分路，raw动作、实际采用目标及限矩分别保存。`tasks.jump.outcome`定义持续请求及三种新控制profile，`job_controller_config`给Isaac与MuJoCo播放器同一配置；不能按37D形状猜控制版本。`tasks.jump.skill_course`定义首次离地→落稳→完整跳跃，scalar/device共用奖励；正常技能终态和速度越界保留有效Actor失败样本，C故障沿原无效规则。实际配置和限制见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
 
+完整checkpoint保留双Adam、std、RNG、warmup、课程及候选游标。MuJoCo6370D/235字段、旧Isaac5591D/226字段和技能5593D/228字段独立校验；学习完整恢复与PhysX fresh-reset分开，不能恢复隐藏solver/manifold。跨物理/控制/奖励版本仅用显式SHA绑定的full初始化和新cohort，Actor-only另行处理，模型回退不退款。`JumpAdapter`的`cohort_sufficient_statistics_v1`按plant/DR/level/generation保留精确分母、成功/故障和balance贡献，每组最多3示例；每100更新发布三池候选，checkpoint/ModelIndex引用保护复用公共生命周期。
 
-Jump闭环补教复用`simulation.collection`与`experiments.supervision_flow`，`simulation.jump_teaching`仅声明监督专用命令/有效域和真实C补偿条件，不创建worker或训练循环。TeacherConfig显式observation_adapter/action_adapter将Jump37共享物理列映射Motion31、Motion无旧C补偿目标映射到Jump既有补偿执行器，转换进入标签来源与恢复identity。学生仍原raw37 direct部署输出，不新增运行时Teacher或补偿控制器。`assets.distillation_device`显式选择BC数学device，缺省CPU保持旧消费者；物理仍job.runtime.device。
+Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump_teaching`只声明专用命令、有效域及C补偿条件。TeacherConfig显式adapter把Jump37共享物理列映射到Motion31，并将Motion物理目标匹配Jump实际C执行器；条件、来源和变换进入恢复身份。Student执行仍是独立raw37 direct，不加入运行时Teacher或Motion切换。BC数学设备可由`assets.distillation_device`选择，未声明时沿原runtime.device；不是自动选择CPU。
 
-Jump共享C新增显式 `supported_attempt_entry_v1` 配置ID0x4a050403；请求阶段判定与控制配置由 `tasks.jump.outcome`、`simulation.jump_unified.job_controller_config` 共用，Isaac与原MuJoCo播放器接同一C实现。旧配置分支保持冻结消费者语义。CLI导出与播放计划记录实际job控制版本，不按Actor形状猜配置。新控制的完整学习初始化沿现有 `jump_physics_transition` 显式绑定来源SHA、执行身份、源／目标控制语义，物理仍fresh-reset；新学习checkpoint将controller写入原learning semantics，默认同run恢复不可越版本。
+离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
 
 ## 文档与交付归属
 

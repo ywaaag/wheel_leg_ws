@@ -1,4 +1,4 @@
-"""ABI4 MuJoCo environment factory; public lifecycle uses the common PPO adapter."""
+"""ABI4 MuJoCo/Isaac factories; public lifecycle uses the common PPO adapter."""
 
 from pathlib import Path
 
@@ -20,7 +20,7 @@ def validate_job(job):
         return
     build_task(job)
     if job.action.version != VERSION or job.backend != "mujoco" or job.runtime.device != "cpu":
-        raise ValueError("ABI4 Jump仅开放当前MuJoCo CPU执行链；Isaac未实现")
+        raise ValueError("ABI4 Jump需匹配显式MuJoCo CPU或Isaac CUDA动作合同")
     from native_stand.tasks.jump.adaptive_course import VERSION as COURSE
     from native_stand.tasks.jump.unified_reward import VERSION as REWARD
 

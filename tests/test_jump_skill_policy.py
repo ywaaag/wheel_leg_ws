@@ -156,6 +156,17 @@ def test_prepared_recipes_have_zero_allocation_and_a_single_lr_difference():
     assert job.assets["jump_ground"] == "native_plane_v1"
     assert build_task(job).contract["control"]["final_motor_caps"] == [40, 40, 4.8, 40, 40, 4.8]
     assert execution_service(job)["module"] == "native_stand.simulation.jump_backend"
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation.jump_unified import job_controller_config
+    from native_stand.tasks.jump.outcome import CONFIG_ID
+
+    for recipe in (job, other):
+        manifest = recipe.assets["jump_bindings"]["execution_manifest"]
+        assert manifest["path"] == str(
+            ROOT / "src/native_stand/simulation/jump_control_source/manifest.json"
+        )
+        assert file_sha256(manifest["path"]) == manifest["sha256"]
+        assert job_controller_config(recipe).config_id == CONFIG_ID
 
 
 @pytest.mark.parametrize(
