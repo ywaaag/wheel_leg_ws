@@ -1,10 +1,14 @@
-## Jump起跳门禁定位与修复（2026-11-17，接续准备）
+## Jump起跳门禁修复（2026-11-17，长训RUNNING）
 
 旧device-terminal run正常STOPPED_BOUNDED／failure=null于u678，完整SHA `85a360d6be581be791af5d9d98de55857b4481b723704f09c22c4b8d625b050d`，旧worker1543410已退出。新10000已耗697、余9303；历史3790保留，累计4487／13790，不刷新。原源码、run与失败证据只读。
 
 新worktree `/home/kellen/wheel_leg_jump_entry_ws`／`jump/attempt-entry` 从当时main9fa9463建立，并合入既有Jump实现，保留Motion可见输入Teacher域与现有BC device/RNG恢复语义。原始门禁记录确认旧轮速<6rad/s、gyro L1<.3rad/s、100ms连续等待与仅BALANCE请求阻断尝试。新显式C profile supported_attempt_entry_v1／0x4a050403，50ms保留首请求，支持BALANCE/被动FLIGHT/LAND/SETTLE中待请求；双轮C支撑确认、倾角<30°、gyro L1<3rad/s连续10ms才进PUSH，无轮速门槛。限矩、机械/输入保护、原物理门、真实离地与奖励保持。
 
 同一u678 Actor的128环境3200tick对照：旧0／新128行进入PUSH，真实离地均0；只作接线证据。4096环境1280tick检查全4096行获得首个PUSH尝试、85～175ms接受，原1mm／2mm门通过，零PPO。新配置 `configs/jobs/jump_supported_attempt_local4096.json` 完整继承学习状态、物理fresh-reset、新课程generation；PPO仍统一CLI/owner/worker/driver，没有新trainer、watcher或独立能力评估。详细配方及旧门禁证据见docs/JUMP_FIRST_TAKEOFF_RECIPE.md；当前CPU/物理/正式启动收据持续写数据根 `jump_entry_diagnosis_20261117/`，正式是否RUNNING以run状态为准。
+
+修复提交5bd63b4，源码保持冻结；正式run为数据根 `2026_11_17__jump_supported_attempt4096_remaining9303`，唯一worker1773931，统一CLI仅提交一次，真实RUNNING／failure=null。首更28.276秒，完整u1 SHA `34686ccaf52e0618c51dc54efff967c94067bfef11c6b42ff0b609f864996333`；4096行C快照全部请求且接受，实际PUSH采样312.955环境秒，真实主动离地未出现。双Adam175872→176128／178432→178688，固定std、5593D Critic、warmup10保留；完整学习状态与新课程generation／物理fresh-reset分别核验通过。每100保存、墙钟null、剩余9303次为唯一新分配；当前已耗取原run账本，不按此快照刷新。
+
+最终portable2238 passed／31既有skip／13warning；实际host／播放／导出43通过，追加实际消费者7通过，架构244／0、Ruff0.8.4通过。CPU/CUDA的C状态及Actor逐位一致；未改的弹簧补偿有9.54e-7Nm浮点差，PD按2e-6Nm界核对，不宣称全字段逐位。收据 `first_update_verified.json`、`first_C_state.json`，完整修改文件清单与证据在同根 `delivery.json`。看板引用复用artifact_root=`/home/kellen/wheel_leg_training_data`、上述run和startup_handshake.json。仅本机Isaac6.0.1接线证据，不外推MuJoCo、远端或硬件能力；未操作其他owner。
 
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 

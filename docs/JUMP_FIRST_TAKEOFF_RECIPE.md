@@ -24,7 +24,7 @@
 
 控制版本同步用于Isaac训练、现有MuJoCo播放器的共享C配置和请求语义，以及CLI部署manifest的 `jump_controller`；MuJoCo/硬件表现不由本机PhysX对照代证。完整恢复严格绑定新控制语义；唯一旧→新迁移必须显式绑定来源checkpoint SHA、执行身份与源／目标语义，完整学习状态继承与物理fresh-reset分别记录。
 
-旧新10000额度已耗19+678=697，余额9303只转移一次；更早3790保留，累计4487／13790，不退款、不刷新。新run仍4096×64、每100保存，正式训练只经统一CLI→owner/worker→公共driver→JumpAdapter。
+旧新10000额度已耗19+678=697，余额9303只转移一次；更早3790保留，累计4487／13790，不退款、不刷新。新run仍4096×64、每100保存，正式训练只经统一CLI→owner/worker→公共driver→JumpAdapter。正式run为数据根 `2026_11_17__jump_supported_attempt4096_remaining9303`，首个真实更新28.276秒、u1完整保存；首轮C状态全4096行接受，真实起跳未出现，不能把PUSH采样当离地成绩。具体完整继承、后续消耗与状态以原run及 `jump_entry_diagnosis_20261117/first_update_verified.json` 为准。
 
 ## 依据与假设
 
