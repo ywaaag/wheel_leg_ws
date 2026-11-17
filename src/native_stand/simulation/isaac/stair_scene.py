@@ -1,0 +1,127 @@
+"""Static per-row stair boxes and lower floors; no physics loop or controller."""
+
+from __future__ import annotations
+
+import torch
+
+
+class StairSurface:
+    """Exact top surfaces of authored boxes; vertical riser is never a ramp."""
+
+    def __init__(self, base, stair, edges, rise):
+        self.base, self.stair, self.edges, self.rise = base, stair, edges, rise
+        self.origins = base.origins
+        self.family_ids = torch.where(
+            stair, base.family_ids.new_full(stair.shape, 5), base.family_ids
+        )
+
+    def _columns(self, xy):
+        shape = (len(self.origins),) + (1,) * (xy.ndim - 2)
+        return (
+            self.stair.reshape(shape),
+            self.edges.reshape(shape),
+            self.rise.reshape(shape),
+            self.origins.reshape(*shape, 3),
+        )
+
+    def contains(self, xy, *, margin=0.0):
+        stair, edge, _, origin = self._columns(xy)
+        valid = (xy[..., 0] - origin[..., 0]).abs() <= 2.5 - margin
+        valid &= (
+            (xy[..., 1] >= edge - 6 + margin)
+            & (xy[..., 1] <= edge + 5 - margin)
+            & torch.isfinite(xy).all(-1)
+        )
+        return torch.where(stair, valid, self.base.contains(xy, margin=margin))
+
+    def sample(self, xy, *, check=True):
+        if check and not bool(self.contains(xy).all()):
+            raise RuntimeError("Stair query outside actual finite collision map")
+        z, gradient = self.base.sample(xy, check=False)
+        stair, edge, rise, origin = self._columns(xy)
+        height = origin[..., 2] + (xy[..., 1] >= edge) * rise
+        return torch.where(stair, height, z), torch.where(stair[..., None], 0, gradient)
+
+
+def setup(env, config):
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+
+    from native_stand.simulation.stair_scene import load_scene
+
+    load_scene(config)  # original USD, metadata and MJCF SHA, dimensions and orientation
+    slots = torch.tensor(env.stage_spec["sampling_slots"], device=env.device)
+    stair = torch.tensor(
+        [x == "stair020" for x in env.stage_spec["terrain_families"]], device=env.device
+    )[slots]
+    env.motion_stair_rows = stair
+    origins = env.scene.env_origins
+    origins[stair, 2] = 0
+    env.DR_static_ground_angle[stair] = 0
+    env.DR_static_ground_normal[stair] = origins.new_tensor([0, 0, 1])
+    edge = origins[:, 1] + 4.5
+    rise = origins.new_full((env.num_envs,), env.stage_spec["stair_rise_m"])
+    stage = env.sim.stage
+    plane_groups = [
+        UsdPhysics.CollisionGroup(p)
+        for p in stage.Traverse()
+        if p.IsA(UsdPhysics.CollisionGroup) and "plane_" in str(p.GetPath())
+    ]
+    for i in stair.nonzero(as_tuple=True)[0].cpu().tolist():
+        group = UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{i}")
+        for plane in plane_groups:
+            plane.GetFilteredGroupsRel().RemoveTarget(group.GetPath())
+            group.GetFilteredGroupsRel().RemoveTarget(plane.GetPath())
+        path = f"/World/MotionStairs/row_{i}"
+        UsdGeom.Xform.Define(stage, path)
+        x, y, z = origins[i].cpu().tolist()
+        h = float(rise[i])
+        for name, center, size in (
+            ("approach", [x, y + 4.0, z - 0.05], [5, 11, 0.1]),
+            ("step", [x, y + 7.0, z + h / 2], [5, 5, h]),
+        ):
+            cube = UsdGeom.Cube.Define(stage, path + "/" + name)
+            cube.CreateSizeAttr(1.0)
+            cube.AddTranslateOp().Set(Gf.Vec3d(*center))
+            cube.AddScaleOp().Set(Gf.Vec3f(*size))
+            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(
+                UsdShade.Material.Get(stage, env.cfg.ground_material_path),
+                materialPurpose="physics",
+            )
+        collision = UsdPhysics.CollisionGroup.Define(stage, path + "/collision_group")
+        collection = Usd.CollectionAPI.Apply(collision.GetPrim(), "colliders")
+        collection.CreateExpansionRuleAttr("expandPrims")
+        collection.CreateIncludesRel().AddTarget(Sdf.Path(path))
+        collision.CreateFilteredGroupsRel().AddTarget(group.GetPath())
+        group.CreateFilteredGroupsRel().AddTarget(collision.GetPath())
+    env.motion_surface = StairSurface(env.motion_surface, stair, edge, rise)
+    env.motion_flat_terrain &= ~stair
+    env.motion_stair_edges = edge
+    env.motion_stair_rise = rise
+    env.motion_stair_readback = dict(
+        version="motion040_isaac_stair_boxes_v1",
+        rows=int(stair.sum()),
+        rise_m=env.stage_spec["stair_rise_m"],
+        target_rise_m=0.2,
+        source=config,
+        source_selection="first box; 6/10/14/18cm auxiliary versions, 20cm original dimensions",
+        collision="actual static Cube plus finite approach slab; per-environment inverted groups; not a heightfield",
+        Actor_terrain_oracle=False,
+    )
+
+
+def reset_position(env, ids):
+    ids = ids[env.motion_stair_rows[ids]]
+    if not len(ids):
+        return
+    from runtime_support import noise
+
+    pose = torch.cat(
+        (env.robot.data.root_pos_w.torch[ids], env.robot.data.root_quat_w.torch[ids]), -1
+    ).clone()
+    counter = env.motion_timing.dr.episodes[ids] + 1
+    jitter = noise(counter, ids, 2, 24801)
+    pose[:, 0] = env.scene.env_origins[ids, 0] + 0.15 * jitter[:, 0]
+    pose[:, 1] = env.scene.env_origins[ids, 1] + 0.30 * jitter[:, 1]
+    env.robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids.to(torch.int32))
+    env._motion_reset_epoch = getattr(env, "_motion_reset_epoch", 0) + 1

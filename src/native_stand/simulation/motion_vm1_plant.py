@@ -45,13 +45,19 @@ def make_model(
     xml = next(r for r in contract["members"] if r["role"] == "mjcf")
     text = Path(xml["path"]).read_text()
     if terrain is not None:
+        from .stair_scene import SingleStair
+
         tree = ET.fromstring(text)
         world = tree.find("worldbody")
-        ground = world.find("geom[@name='ground']")
-        if ground is None or scene is None:
-            raise ValueError("Explicit vM1 ground and terrain scene required")
-        world.remove(ground)
-        terrain.author(tree, world, scene, flat_approaches=True)
+        if isinstance(terrain, SingleStair):
+            # Preserve the reference approach ground for this explicit overlay.
+            terrain.author(tree, world, scene)
+        else:
+            ground = world.find("geom[@name='ground']")
+            if ground is None or scene is None:
+                raise ValueError("Explicit vM1 ground and terrain scene required")
+            world.remove(ground)
+            terrain.author(tree, world, scene, flat_approaches=True)
         text = ET.tostring(tree, encoding="unicode")
     assets = {
         r["asset_name"]: Path(r["path"]).read_bytes()
@@ -59,6 +65,8 @@ def make_model(
         if r["role"] == "mesh"
     }
     model = mujoco.MjModel.from_xml_string(text, assets=assets)
+    if terrain is not None:
+        terrain.install(model)
     refs = {
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j): j
         for j in range(model.njnt)
@@ -108,6 +116,15 @@ def make_model(
     mujoco.mj_setConst(model, mujoco.MjData(model))
     metadata = dict(version=VERSION, contract=reference, loop_sites=pairs)
     if terrain is not None:
-        terrain.install(model)
-        metadata["terrain_extension"] = "vM1_robot_with_SHA_bound_H1_patches_v1"
+        from .stair_scene import SingleStair
+
+        if isinstance(terrain, SingleStair):
+            metadata.update(
+                effective_version="motion_vm1_stair020_overlay_v1",
+                terrain_overlay=terrain.config,
+                geometry_scope="vM1 reference robot plus first source stair box; not PhysX equivalence",
+                collision_audit="solver active pairs only; full mechanical audit remains required",
+            )
+        else:
+            metadata["terrain_extension"] = "vM1_robot_with_SHA_bound_H1_patches_v1"
     return model, refs, metadata

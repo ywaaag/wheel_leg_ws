@@ -1,0 +1,163 @@
+"""Single Actor stair curriculum; reuse SplitCourse's accounting and progression."""
+
+from __future__ import annotations
+
+from .split_course import STAIR_VERSION as VERSION
+from .split_course import SplitCourse
+
+RISES = (0.06, 0.10, 0.14, 0.18, 0.20)
+
+
+def configuration(execution_sha256):
+    from .split_course import DR_PROGRESSION
+
+    targets = dict(
+        stair020=[[2.0, 0.0, 0.4] for _ in RISES],
+        stair_approach_cruise=[[2.0, 0.0, 0.4]],
+        stair_approach_stand=[[0.0, 0.0, 0.4]],
+    )
+    shares = dict(stair020=44.0, stair_approach_cruise=6.0, stair_approach_stand=3.0)
+    for axis, vx, yaw in (
+        ("turn_fp", 2, 0.5),
+        ("turn_fn", 2, -0.5),
+        ("turn_bp", -2, 0.5),
+        ("turn_bn", -2, -0.5),
+    ):
+        targets[axis] = [
+            [v * (1 if vx > 0 else -1), w * (1 if yaw > 0 else -1), 0.34]
+            for v, yaws in (
+                (2, (0.5, 0.65, 0.8, 1)),
+                (2.5, (0.5, 0.65, 0.8)),
+                (3, (0.5, 0.65, 0.8)),
+                (3.6, (0.5, 0.65, 0.75)),
+            )
+            for w in yaws
+        ]
+        shares[axis] = 1.5
+    rough = ("steep_waves_H1", "cobblestones_H1", "broken_rubble_H1", "pitted_road_H1")
+    for family in rough:
+        targets["rough_" + family] = [
+            [v, 0, 0.34] for v in (0.15, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 3.6)
+        ]
+        shares["rough_" + family] = 0.75
+    for cm in (20, 24, 28, 32, 36, 40):
+        for name, speed in (("stand", 0), ("forward", 0.25), ("backward", -0.25)):
+            axis = f"height_{cm}_{name}"
+            targets[axis] = [[speed, 0, cm / 100]]
+            # >=9 rows/cohort at4096: two complete31s episodes can cover16
+            # ended episodes in the normal100-update window, without extra eval.
+            shares[axis] = 8 / 18
+    return dict(
+        version=VERSION,
+        branch="motion",
+        initial_DR_level=1,
+        DR_amplitudes=[0.25, 0.5, 0.75, 1.0],
+        DR_enabled=True,
+        confirmations=2,
+        regression_confirmations=3,
+        regression_pass_fraction=0.35,
+        minimum_ended=16,
+        minimum_complete_fraction=0.9,
+        task_pass_fraction=0.7,
+        review_every_updates=100,
+        command_program_version="motion48_height020_rate_limited_schedule_v3",
+        teacher_prefix_fraction=0.0,
+        old_confirmations_are_history=True,
+        rough_terrain="FOUR_STATIC_H1",
+        symmetry="flat standing and straight only; banking and stairs may be asymmetric",
+        height_range_m=[0.2, 0.4],
+        height_020_decoder="EXPLICIT_BC_LOADED_CENTER",
+        evidence="normal ended on-policy episodes only; no independent certificate",
+        source_retention_scope="unchanged qualified .34 nominal [zero,+3.6,-3.6] bank; no stair/rough/DR pullback",
+        fractions=dict(clean=0.05, combined=0.05, modal=0.05, anchors=0.15, focus=0.70),
+        anchors=dict(
+            forward=[3.6, 0, 0.34],
+            backward=[-3.6, 0, 0.34],
+            low_forward=[0.25, 0, 0.34],
+            low_backward=[-0.25, 0, 0.34],
+            medium_forward=[1, 0, 0.34],
+            medium_backward=[-1, 0, 0.34],
+            yaw_positive=[0, 2, 0.34],
+            yaw_negative=[0, -2, 0.34],
+        ),
+        targets=targets,
+        initial_levels={k: 0 for k in targets},
+        focus_weights={k: v / 70 for k, v in shares.items()},
+        straight_limit_mps=3.6,
+        pure_spin_limit_rad_s=2.0,
+        minimum_signed_yaw_gain=0.75,
+        retention_gate=dict(
+            nominal_pass=0.95, nominal_complete=0.95, DR_pass=0.5, DR_complete=0.85
+        ),
+        DR_progression=DR_PROGRESSION,
+        confirmation_execution_sha256=execution_sha256,
+        terrain_by_axis={**{"rough_" + f: f for f in rough}, "stair020": "stair020"},
+        stair_rises_m=list(RISES),
+        stair_target_speed_mps=2.0,
+        stair_DR="nominal until full20cm accepted twice; then shared independent strength",
+    )
+
+
+class StairCourse(SplitCourse):
+    def __init__(self):
+        super().__init__(VERSION)
+
+    def initial_state(self, configuration, previous=None):
+        result = super().initial_state(configuration, previous)
+        result["stair_nominal_mastered"] = False
+        return result
+
+    def task_rows(self, state, envs):
+        rows = super().task_rows(state, envs)
+        if not state.get("stair_nominal_mastered", False):
+            for row in rows:
+                if row["axis"] == "stair020":
+                    row.update(profile=-1, amplitude=0.0, dq_amplitude=0.0)
+        return rows
+
+    def _conditions(self, state, envs):
+        from native_stand.artifacts.io import json_digest
+
+        result = super()._conditions(state, envs)
+        condition = result["stair020"]["conditions"]
+        condition["stair_rise_m"] = RISES[state["levels"]["stair020"]]
+        condition["stair_DR_unlocked"] = state.get("stair_nominal_mastered", False)
+        result["stair020"]["sha256"] = json_digest(condition)
+        return result
+
+    def stage_config(self, stage, envs, *, state, families=()):
+        result = super().stage_config(stage, envs, state=state, families=families)
+        level = state["levels"]["stair020"]
+        result.update(
+            stair_level=level,
+            stair_rise_m=RISES[level],
+            stair_nominal_mastered=state.get("stair_nominal_mastered", False),
+        )
+        return result
+
+    def advance(self, state, report, update, *, envs, families=()):
+        result, decision = super().advance(state, report, update, envs=envs, families=families)
+        if (
+            state["levels"]["stair020"] == len(RISES) - 1
+            and state["streaks"]["stair020"] >= 1
+            and state["confirmation_conditions"]["stair020"]
+            == self._conditions(state, envs)["stair020"]
+            and decision["decisions"]["stair020"]["passed"]
+            and not decision["decisions"]["stair020"].get("promotion_blocked", False)
+            and not decision["DR_promoted"]
+            and not result.get("stair_nominal_mastered", False)
+        ):
+            result["stair_nominal_mastered"] = True
+            result["stage"] += 1
+            result["stage_started_update"] = update
+            result["streaks"]["stair020"] = 0
+            self._rebind_confirmations(result, envs=envs)
+            result["assessment_keys"] = self.stage_config(result["stage"], envs, state=result)[
+                "cohort_keys"
+            ]
+            decision.update(state_revision_changed=True, stair_DR_unlocked=True)
+        decision.update(
+            stair_rise_m=RISES[result["levels"]["stair020"]],
+            full20cm_accepted=result.get("stair_nominal_mastered", False),
+        )
+        return result, decision

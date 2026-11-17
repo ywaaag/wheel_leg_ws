@@ -167,6 +167,29 @@ def test_explicit_preparation_references_preserve_identity_and_consumers(tmp_pat
         package(bad, tmp_path / "bad.tar")
 
 
+def test_frozen_events_relative_modal_basis_is_required_and_packaged(tmp_path):
+    bundle = tmp_path / "numeric"
+    bundle.mkdir()
+    (bundle / "transient_events.py").write_text("# frozen Events numerical consumer\n")
+    root, config = fixture(tmp_path, {"frozen_bundle": str(bundle)})
+    missing = inventory([config], root)
+    assert any(row["path"] == str(bundle / "modal_basis.json") for row in missing["unresolved"])
+    with pytest.raises(ValueError, match="依赖闭包"):
+        package(missing, tmp_path / "missing.tar")
+    basis = bundle / "modal_basis.json"
+    write_json(basis, {"torque_directions": [[1, 0, 0, 0]] * 4})
+    complete = inventory([config], root)
+    assert not complete["unresolved"]
+    row = next(row for row in complete["artifacts"] if row["path"] == str(basis))
+    assert row["sha256"] == file_sha256(basis)
+    archive = tmp_path / "complete.tar"
+    package(complete, archive)
+    import tarfile
+
+    with tarfile.open(archive) as packaged:
+        assert packaged.extractfile(row["archive_path"]).read() == basis.read_bytes()
+
+
 def test_closure_checks_sha_and_does_not_follow_history_or_unbound_json(tmp_path):
     hidden = tmp_path / "not_for_training.pt"
     hidden.write_bytes(b"not consumed")
@@ -260,3 +283,58 @@ def test_package_deduplicates_content_and_failure_keeps_previous_archive(tmp_pat
     with pytest.raises(ValueError, match="changed during packaging"):
         package(plan, archive)
     assert file_sha256(archive) == previous and not archive.with_name("bundle.tar.tmp").exists()
+
+
+def test_inventory_resolves_nested_runtime_paths_without_rewriting_evidence(tmp_path):
+    leaf = tmp_path / "relocated.pt"
+    leaf.write_bytes(b"complete immutable learning state")
+    old = "/retired-mount/checkpoint.pt"
+    parent = tmp_path / "source.json"
+    write_json(parent, dict(required={"path": old, "sha256": file_sha256(leaf)}))
+    original_sha = file_sha256(parent)
+    mapping = tmp_path / "runtime_paths.json"
+    write_json(mapping, dict(version="runtime_path_mapping_v1", files={old: str(leaf)}))
+    root, config = fixture(tmp_path, dict(path_mapping=ref(mapping), source_binding=ref(parent)))
+    plan = inventory([config], root)
+    assert not plan["unresolved"]
+    assert str(leaf) in {r["path"] for r in plan["artifacts"]}
+    assert file_sha256(parent) == original_sha
+    assert json.loads(parent.read_text())["required"]["path"] == old
+    # Two tasks may not silently resolve one nested source identity differently.
+    other = tmp_path / "other.pt"
+    other.write_bytes(leaf.read_bytes())
+    mapping2 = tmp_path / "runtime_paths2.json"
+    write_json(mapping2, dict(version="runtime_path_mapping_v1", files={old: str(other)}))
+    raw = json.loads(config.read_text())
+    raw["assets"]["path_mapping"] = ref(mapping2)
+    config2 = config.with_name("other.json")
+    write_json(config2, raw)
+    with pytest.raises(ValueError, match="conflicting RuntimePaths"):
+        inventory([config, config2], root)
+
+
+def test_course_inventory_keeps_settlement_SHA_without_reviving_pruned_models(tmp_path):
+    from test_motion_stair_training import allocated
+
+    job, _, _ = allocated(tmp_path)
+    branch = json.loads(Path(job.assets["branch_initialization"]["path"]).read_text())
+    source_run = Path(branch["source_run"]["path"])
+    original = json.loads(source_run.read_text())
+    original["latest_model"] = dict(path="/retired/model_update_1.pt", sha256="b" * 64)
+    write_json(source_run, original)
+    branch["source_run"] = ref(source_run)
+    branch_path = Path(job.assets["branch_initialization"]["path"])
+    write_json(branch_path, branch)
+    root, config = fixture(tmp_path, {"branch_initialization": ref(branch_path)})
+    plan = inventory([config], root)
+    paths = {r["path"] for r in plan["artifacts"]}
+    assert str(source_run) in paths and branch["source"]["path"] in paths
+    assert not any(r["path"] == "/retired/model_update_1.pt" for r in plan["unresolved"])
+    # An execution dependency keeps the ordinary strict SHA closure.
+    required = tmp_path / "execution.json"
+    write_json(required, original)
+    raw = json.loads(config.read_text())
+    raw["assets"]["execution_binding"] = ref(required)
+    write_json(config, raw)
+    plan = inventory([config], root)
+    assert any(r["path"] == "/retired/model_update_1.pt" for r in plan["unresolved"])

@@ -48,7 +48,14 @@ class QualityAdapter:
         if getattr(self.env, "extended_height_quality", False):
             measured_height = measured_height + 0.34 - self.env.motion_action_command[:, 2]
         decision = self.original.observe(
-            **{**kw, "posture": p, "wheel_offset": w, "height": measured_height}
+            **{
+                **kw,
+                "posture": p,
+                "wheel_offset": w,
+                "height": measured_height,
+                "controlled": kw["controlled"]
+                & ~getattr(self.env, "motion_stair_rows", torch.zeros_like(kw["controlled"])),
+            }
         )
         # Banking never removes the original absolute attitude safety bound.
         hard = (actual[:, 1].abs() > 0.50) & kw["controlled"] & kw["valid"]
@@ -83,6 +90,15 @@ def append_critic(env, value):
         from native_stand.tasks.motion.maneuver_program import extended_phase_flags
 
         quiet, ramp = extended_phase_flags(age, env.maneuver_goal_height)
+    if getattr(env, "stair_runtime", None) is not None:
+        wait = env.stair_runtime.wait
+        stair = env.motion_stair_rows
+        quiet = torch.where(stair, (age >= 4) & (age < 6 + wait), quiet)
+        ramp = torch.where(
+            stair,
+            ((age >= 6 + wait) & (age < 8 + wait)) | ((age >= 10.5 + wait) & (age < 11.5 + wait)),
+            ramp,
+        )
     extra = torch.stack(
         (
             cmd[:, 2] / 0.5,
@@ -129,6 +145,9 @@ def environment_class(base, config, *, reward_config=None):
             return result
 
         def _get_dones(self):
+            stairs = getattr(self, "stair_runtime", None)
+            if stairs is not None:
+                stairs.sample()
             result = super()._get_dones()
             if getattr(self, "maneuver_ready", False):
                 if (
@@ -142,6 +161,17 @@ def environment_class(base, config, *, reward_config=None):
                     retained_apply(self, config, reward_config)
                 else:
                     apply(self, config)
+                if stairs is not None:
+                    stairs.apply_reward()
+                    terminated, truncated = result
+                    timed = stairs.model.age >= stairs.model.config["episode_seconds"]
+                    terminated = terminated | stairs.model.failed
+                    truncated = torch.where(self.motion_stair_rows, timed & ~terminated, truncated)
+                    result = terminated, truncated
+                    self.rise_hold.normal_timeout.copy_(truncated)
+                    self.episode_result_snapshot[:, 0] = terminated
+                    self.episode_result_snapshot[:, 1] = truncated
+                    self.episode_result_snapshot[:, 4] = terminated | truncated
                 self.onpolicy_episodes.observe_final(result)
             return result
 

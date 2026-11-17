@@ -37,6 +37,13 @@ class MotionPlayer:
 
             self.terrain = load_atlas(plan.job.assets["terrain_scene"])
             self.ground_height = self.terrain.height
+        if plan.assets.get("stair_scene"):
+            if self.terrain is not None:
+                raise ValueError("Choose one explicitly bound collision scene")
+            from .stair_scene import load_scene
+
+            self.terrain = load_scene(plan.assets["stair_scene"])
+            self.ground_height = self.terrain.height
         self.spawn = "flat"
         self.recording = True
         self.reset_count = -1

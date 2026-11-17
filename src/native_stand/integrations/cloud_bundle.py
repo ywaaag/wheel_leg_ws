@@ -11,10 +11,14 @@ import tarfile
 from pathlib import Path
 
 from native_stand.artifacts.io import file_sha256
+from native_stand.artifacts.runtime_paths import execution_job
 from native_stand.experiments.config import load_job_config
 
 
 def inventory(jobs, source_root, *, runs=(), references=()):
+    from native_stand.artifacts.runtime_paths import RuntimePaths
+
+    mappings = [RuntimePaths.from_assets(load_job_config(path).assets) for path in jobs]
     artifacts = {}
     unresolved = []
     image_requirements = []
@@ -25,6 +29,11 @@ def inventory(jobs, source_root, *, runs=(), references=()):
     def add(path, role, expected=None, *, depth=0, expand=True):
         if path is None:
             return
+        resolved_paths = {mapping.resolve(path) for mapping in mappings} - {str(path)}
+        if len(resolved_paths) > 1:
+            raise ValueError("Cloud dependency has conflicting RuntimePaths: " + str(path))
+        if resolved_paths:
+            path = resolved_paths.pop()
         path = Path(path)
         if not path.is_absolute():
             return
@@ -71,7 +80,17 @@ def inventory(jobs, source_root, *, runs=(), references=()):
     def walk(value, role, *, depth=0):
         if isinstance(value, dict):
             if isinstance(value.get("path"), str) and value.get("sha256"):
-                add(value["path"], role, value["sha256"], depth=depth)
+                # Settled source snapshots are SHA evidence, not instructions
+                # to revive every pruned historical model mentioned inside them.
+                expand = role.rsplit("/", 1)[-1] not in (
+                    "source_run",
+                    "observed_state",
+                    "observed_budget",
+                    "old_run",
+                    "old_state",
+                    "old_budget",
+                )
+                add(value["path"], role, value["sha256"], depth=depth, expand=expand)
                 # A reference may also carry other explicitly identified inputs.
                 walk(
                     {k: v for k, v in value.items() if k not in ("path", "sha256")},
@@ -120,7 +139,7 @@ def inventory(jobs, source_root, *, runs=(), references=()):
 
     configs = []
     for config in jobs:
-        job = load_job_config(config)
+        job = execution_job(load_job_config(config))
         configs.append(dict(path=str(job.config_path), sha256=job.config_sha256, task=job.task))
         add(job.config_path, job.task + "/recipe", job.config_sha256, expand=False)
         walk(job.as_run_record()["assets"], job.task + "/assets")
@@ -133,10 +152,38 @@ def inventory(jobs, source_root, *, runs=(), references=()):
                 walk(json.loads(Path(path).read_text()), job.task + "/execution/" + name)
         add(job.initialization.checkpoint, job.task + "/initialization", job.initialization.sha256)
         if job.assets.get("branch_initialization"):
-            from native_stand.artifacts.branch_initialization import read_branch
+            from native_stand.artifacts.branch_initialization import COURSE_RECORDS, read_branch
             from native_stand.artifacts.io import read_json
+            from native_stand.artifacts.runtime_paths import RuntimePaths
 
             branch = read_branch(job.assets)
+            if branch["version"] in COURSE_RECORDS:
+                paths = RuntimePaths.from_assets(job.assets)
+                for name in (
+                    "source_run",
+                    "observed_state",
+                    "observed_budget",
+                    "output_contract",
+                    "center_binding",
+                    "source",
+                    "settlement",
+                    "allocation",
+                    "new_authorization",
+                ):
+                    reference = branch.get(name)
+                    if (
+                        isinstance(reference, dict)
+                        and "path" in reference
+                        and "sha256" in reference
+                    ):
+                        ref = paths.view(reference)
+                        add(
+                            ref["path"],
+                            job.task + "/branch/" + name,
+                            ref["sha256"],
+                            expand=name not in ("source_run", "observed_state", "observed_budget"),
+                        )
+                continue
             for name in ("selection", "settlement"):
                 ref = branch[name]
                 add(ref["path"], job.task + "/branch/" + name, ref["sha256"])
@@ -198,7 +245,7 @@ def inventory(jobs, source_root, *, runs=(), references=()):
     # The immutable runtime imports these three numerical namespaces and the
     # explicitly bound bundle. Preserve their own paths and resolved identities.
     for config in jobs:
-        job = load_job_config(config)
+        job = execution_job(load_job_config(config))
         for key in ("frozen_source_root", "frozen_bundle"):
             root = job.assets.get(key)
             if root is None:
@@ -214,6 +261,10 @@ def inventory(jobs, source_root, *, runs=(), references=()):
             for subtree in roots:
                 for path in sorted(subtree.rglob("*.py")):
                     add(path, job.task + "/" + key)
+            if key == "frozen_bundle" and (Path(root) / "transient_events.py").is_file():
+                # Events reads this numerical input relative to its own module;
+                # it is not discoverable through absolute JSON references.
+                add(Path(root) / "modal_basis.json", job.task + "/frozen_bundle/modal_basis")
         template = job.assets.get("runtime_template")
         if template is None and job.assets.get("recovery_isaac_runtime"):
             runtime = json.loads(Path(job.assets["recovery_isaac_runtime"]["path"]).read_text())

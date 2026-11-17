@@ -48,6 +48,9 @@ def apply(env, config):
         r["total"] += r["dt"].sum(-1) - old
     c = env.motion_action_command
     mode = mode_masks(c, is_flat=getattr(env, "motion_flat_terrain", None))
+    if getattr(env, "stair_runtime", None) is not None:
+        # Reuse validated tensor modes; no extra host finite-command decision.
+        r["maneuver_modes"] = mode
     ref = roll_target(c)
     p = env.standing_snapshot
     error = env.recovery_snapshot[:, 6] - c[:, 2]

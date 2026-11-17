@@ -22,11 +22,16 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 
 
 @pytest.mark.parametrize("profile", [False, True])
+@pytest.mark.parametrize("stair_boundary_stop", [False, True])
 def test_report_only_diagnostics_keep_raw_logprob_rewards_optimizer_and_RNG_identical(
-    tmp_path, profile
+    tmp_path, profile, stair_boundary_stop
 ):
     job, contract = make_job(tmp_path, retention=False)
     job.diagnostics["performance_measurement"] = profile
+    if stair_boundary_stop:
+        # Only the engine boundary is scripted. The actual production collector,
+        # GAE and both optimizer steps must finish after a mid-rollout request.
+        job.assets["stair_scene"] = {"version": "scripted_engine_boundary"}
     obs = observations(job)
     source = full_source(job, contract, obs)
     results = []
@@ -113,7 +118,11 @@ def test_report_only_diagnostics_keep_raw_logprob_rewards_optimizer_and_RNG_iden
 
         algorithm.update = capture_then_update
         outcome = adapter.update_once(
-            NS(stop_requested=lambda: False, updates_used=prior_updates), 1
+            NS(
+                stop_requested=lambda _env=env: stair_boundary_stop and _env.ticks > 0,
+                updates_used=prior_updates,
+            ),
+            1,
         )
         phases = ("rollout_seconds", "returns_seconds", "diagnostics_seconds", "learning_seconds")
         if profile:

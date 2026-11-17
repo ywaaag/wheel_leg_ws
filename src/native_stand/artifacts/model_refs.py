@@ -272,29 +272,34 @@ class ModelIndex:
         """登记或合并一条引用；同SHA不同路径各自保留。"""
 
         def change(data):
-            models = data["models"]
-            # 兼容旧版按SHA单独索引的条目：迁移到(SHA,路径)键。
-            for stale_key, row in list(models.items()):
-                if "\t" not in stale_key:
-                    moved = ModelReference(
-                        sha256=row["sha256"],
-                        path=str(Path(row["path"]).resolve()),
-                        roles=tuple(row.get("roles") or ()),
-                        run=row.get("run"),
-                        parent_sha256=row.get("parent_sha256"),
-                        reason=row.get("reason"),
-                    )
-                    models.pop(stale_key)
-                    models.setdefault(moved.key, moved.as_dict())
+            self._migrate_legacy_keys(data)
             return self._merge(data, reference)
 
         return self._change(change)
+
+    @staticmethod
+    def _migrate_legacy_keys(data):
+        # Preserve the existing register() migration for batched consumers too.
+        models = data["models"]
+        for stale_key, row in list(models.items()):
+            if "\t" not in stale_key:
+                moved = ModelReference(
+                    sha256=row["sha256"],
+                    path=str(Path(row["path"]).resolve()),
+                    roles=tuple(row.get("roles") or ()),
+                    run=row.get("run"),
+                    parent_sha256=row.get("parent_sha256"),
+                    reason=row.get("reason"),
+                )
+                models.pop(stale_key)
+                models.setdefault(moved.key, moved.as_dict())
 
     def register_many(self, references):
         """Atomically retain a verified dependency closure in the same index."""
         references = tuple(references)
 
         def change(data):
+            self._migrate_legacy_keys(data)
             return [self._merge(data, reference) for reference in references]
 
         return self._change(change)
@@ -392,10 +397,11 @@ def initialize_fixed(index, manifest, *, paths=None):
 
 def register_dependencies(index, *, consumer, references):
     """正式加载边界一次登记独立依赖；每个角色保留独立消费者。"""
+    verified = []
     for name, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("依赖SHA不同: " + name)
-        index.register(
+        verified.append(
             ModelReference(
                 ref["sha256"],
                 str(Path(ref["path"]).resolve()),
@@ -406,3 +412,5 @@ def register_dependencies(index, *, consumer, references):
                 kind=name,
             )
         )
+    if verified:
+        index.register_many(verified)
