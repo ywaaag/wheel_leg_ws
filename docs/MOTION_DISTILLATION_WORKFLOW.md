@@ -92,3 +92,15 @@ FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx
 可选损失 `loss.sensitivity.version=motion_local_response_v1` 在真实观测处监督局部响应。label阶段先按原路由和准入确定一个完整Teacher，再对该Teacher的物理标签转回Student合同后计算精确输入方向导数。方向只含gyro、q、dq和实际previous，不扰动重力单位向量、命令或模式位；使用独立固定seed生成，UNKNOWN不查询。Student训练用微小中心差分拟合导数，并沿用腿0.05rad/轮10rad/s的物理标尺；Teacher在真实状态处求导，不执行或标为成功任何虚构物理状态。配置明确权重、方向数、差分步长和Teacher批大小。
 
 方向、导数标签及其合同随原labels数据持久化，完整回合split、Adam/RNG和恢复仍走唯一BC循环。验证采用同一声明的目标损失，最终能力仍以冻结后的真实闭环判定；该选项不改变网络、观测、动作、时序或部署。未启用的旧损失路径保持原语义。
+
+四象限局部响应补教的完整自动配方为 `configs/jobs/motion050_turn_reteach_v10.json`。它把上述损失直接放进 `supervision.iteration`，从开发集68/68任务、67/68保真的闭环最佳完整BC文件初始化Actor（SHA `17aedf9f…b0ef977`）；这是新配方的Actor初始化，不继承旧Adam，也不重置旧run的累计消耗。初始数据复用已采集的988个来源，随后由同一worker采集最佳学生的新状态、补教、比较两个候选、保留最佳、冻结、独立验收和导出。训练与fit使用新seed，开发seed不变，最终seed此前未执行。
+
+```bash
+# 在包含v10配方的检出中只提交一次；已存在此run时不得重复提交。
+PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand distill \
+  --config configs/jobs/motion050_turn_reteach_v10.json \
+  --runs-root /home/kellen/wheel_leg_training_data \
+  --run-id motion050_turn_reteach_v10 --json
+```
+
+CLI只做有界启动握手；提交后不需要人或Codex轮询，也不需要手工把普通BC候选送去验收。两块无改善或空间保护触发时，worker自行保存、结算并写明终态；停止后不自动重启。普通非迭代BC配方保留给显式的有界数学诊断，不作为这项持续任务的入口。v8/v9原run及消耗保留，合并任务时只请求它们正常停止，不热改活动源码。

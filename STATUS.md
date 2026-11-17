@@ -1,3 +1,11 @@
+## Motion050局部响应完整自动补教（2026-11-17）
+
+当前接线分支`motion/turn-sensitivity-auto`，工作树`/home/kellen/wheel_leg_motion_turn_auto_ws`，从main建立并沿用已提交的`fae74eb`数学实现。新增配方`configs/jobs/motion050_turn_reteach_v10.json`直接复用原distill→owner/worker→自动BC/DAgger→选优→独立验收→部署导出，不增加launcher或watcher，不要求人或Codex反复查询。专项局部响应损失与原物理Huber在同一BC循环执行。
+
+初始化采用现有闭环最佳SHA`17aedf9f…b0ef977`，开发68/68任务、67/68保真；不将离线loss最低点当作部署最佳。复用988个已采来源，保持31D/256、050原中心、vM1 MuJoCo、V4、40/4.8Nm及原仿真时序。最终留出此前未执行，未声称本次修复已经最终验收；PPO0、实机NOT_RUN。v8/v9仅正常停止并保留保存点、部分物理证据和全部账本；他人Jump任务不操作。
+
+继承实现的portable CPU已2100 passed/31 skipped/13 warnings（233.52s），局部响应消费者51 passed；本次仅增加配方与文档，正式dry-run及架构检查另存数据根`motion050_turn_reteach_20261117/`。真实启动状态以唯一run`motion050_turn_reteach_v10/startup_handshake.json`为准，结果以`iteration/state.json`、`iteration/summary.json`为准。提交后只做一次启动握手，worker自行推进和结算。
+
 ## Motion050四象限转弯补教（2026-11-17）
 
 独立分支`motion/turn-lean-reteach`、工作树`/home/kellen/wheel_leg_motion_turn_reteach_ws`，从main `9fa9463`创建。修复原c21d66a2在+2m/s、yaw=-1rad/s稳定外倾的模型缺口；不翻转通道或符号，不改电控。固定31D/256网络、050原u2200中心、vM1 MuJoCo、V4、40/4.8Nm和原时序。
