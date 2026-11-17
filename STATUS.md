@@ -1,10 +1,10 @@
 ## Jump集成验收与冻结训练
 
-负责人：Jump会话；集成工作区 `/home/kellen/wheel_leg_jump_entry_ws`／`jump/attempt-entry`，复用原工作区，交公共负责人串行合入main。已包含stationary及collision-readback-audit有效实现；原Cylinder＋native Plane仍是当前配方，cooked guard独立显式合同。当前支持和限制见README、ARCHITECTURE及docs/JUMP_FIRST_TAKEOFF_RECIPE.md。
+负责人：Jump会话；`jump/attempt-entry`最终实现已由公共负责人串行合入main。已包含stationary及collision-readback-audit有效实现；原Cylinder＋native Plane仍是当前配方，cooked guard独立显式合同。当前支持和限制见README、ARCHITECTURE及docs/JUMP_FIRST_TAKEOFF_RECIPE.md。
 
-本轮仅CPU和dry-run；验收输出、初始/结束进程身份、源码SHA、分支祖先/引用清单及清理状态位于数据根 `integration/jump_convergence_20261117/`。完整portable由公共负责人在集成状态运行；模型稳定主动起跳/落稳/完整Jump仍未认证，不能以工程通过代替。
+本轮仅CPU和dry-run；公共集成验收与领域收尾完成。原始收据位于数据根 `history/branch_integration_20261118/jump/verification.json` 及 `integration/jump_convergence_20261117/closeout_after_cleanup_1914a35.json`。模型稳定主动起跳/落稳/完整Jump仍未认证，不能以工程通过代替。
 
-活动run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。旧first_takeoff、terminal、teaching、outcome及gpu目录仍有原run或ModelIndex源文件消费者，未完成RuntimePaths切换前保留；其他无引用祖先仅在main包含且证据保全后退役。不为清理暂停、重启或热改训练。
+活动run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。8个无消费者祖先分支/worktree已正常退役；entry、first_takeoff、terminal、teaching、outcome、gpu及stationary共7个目录仍有原run或ModelIndex消费者，未完成RuntimePaths切换前保留。entry与gpu的5条旧源码引用已按原SHA保全，旧run恢复前需映射原版本，详见同目录 `retained_historical_source_boundaries.json`。不为清理暂停、重启或热改训练。
 
 ## Motion全能力矩阵补教v2（2026-11-17）
 
