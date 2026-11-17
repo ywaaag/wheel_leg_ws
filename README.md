@@ -305,3 +305,5 @@ wheel-leg play --checkpoint /absolute/path/export/actor.pt --panel-port 8765 --n
 普通checkpoint从祖先`run.json`解析配置；部署Actor从相邻`manifest.json`自动核验Actor和来源SHA、解析来源run。
 实际加载再次核验文件身份，并核对输入/输出、PD及执行时序合同；不修改模型文件，不将Actor-only作为完整恢复。
 来源缺失或合同不一致明确拒绝，可用显式`--run`补充来源；不按网络维数猜测物理合同。
+
+腿主导低轮速Recovery的新配方、初始化变换、942D Critic、课程和验收边界见[专项说明](docs/RECOVERY_LEG_DRIVEN.md)。`configs/jobs/recovery_leg_overlap_remaining.json`为当前允许收腿转腿重叠的接续配方，旧顺序配方保留。使用原六通道确定性物理动作合同，完整起身后接稳0.5秒；不继承旧10秒保持或实机能力认证。

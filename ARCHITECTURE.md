@@ -298,3 +298,5 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维护环境/用法/支持范围，help维护参数，领域docs维护长期合同和原理。STATUS只保留简短当前负责人、阻塞及证据入口；实验过程、性能原始数据、故障栈和测试输出进入对应run或统一数据根，临时探查在/tmp。技术文档可引用稳定测量结论，不粘贴逐轮日志；已结项MIGRATION不再接收普通功能日志。新增技术文档须说明独立主题及维护位置，内部bug无公开变化时无需机械改文档。
 
 集成审阅还需记录任务分支/实际基点、提交交付范围、公共接口负责人和语义冲突、文档归属、合入后清理安排及冻结目录消费者。补丁等价不以提交SHA不同判定缺失；有独有领域实现时等待对应消费者验收，不为降低分支数盲目合入。静态检查不能自动理解同一任务、文档质量或全部活动依赖。
+
+腿主导Recovery增量：`tasks/recovery/leg_driven.py`提供几何顺序、实际1ms轮速/姿态成本、942D因果Critic后缀及训练窗口课程；复用现有Recovery backend/adapter、PhysicalActor和公共owner/worker/driver，不新增执行入口。新任务接稳0.5秒与旧own-hold10语义分开；详见`docs/RECOVERY_LEG_DRIVEN.md`。
