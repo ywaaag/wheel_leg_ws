@@ -354,10 +354,16 @@ def test_phase_counts_only_apply_to_executed_operation(operation, steps, rounds)
 def _wait_fixture_terminal(run):
     import time
 
+    from native_stand.experiments.owner import process_identity
+
     for _ in range(200):
         state = read_json(run / "state.json") or {}
         if state.get("status") in ("COMPLETED", "FAILED", "STOPPED_BOUNDED"):
-            return state
+            # The worker publishes terminal state before finishing its report.
+            # Moving the fixture root requires actual process exit as well.
+            pid = state.get("worker_pid")
+            if pid is None or process_identity(pid, str(run))["status"] != "OK":
+                return state
         time.sleep(0.05)
     raise AssertionError("bounded fixture worker did not finish")
 

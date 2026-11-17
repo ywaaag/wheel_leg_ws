@@ -8,7 +8,7 @@
 
 修复提交5bd63b4，源码保持冻结；正式run为数据根 `2026_11_17__jump_supported_attempt4096_remaining9303`，唯一worker1773931，统一CLI仅提交一次，真实RUNNING／failure=null。首更28.276秒，完整u1 SHA `34686ccaf52e0618c51dc54efff967c94067bfef11c6b42ff0b609f864996333`；4096行C快照全部请求且接受，实际PUSH采样312.955环境秒，真实主动离地未出现。双Adam175872→176128／178432→178688，固定std、5593D Critic、warmup10保留；完整学习状态与新课程generation／物理fresh-reset分别核验通过。每100保存、墙钟null、剩余9303次为唯一新分配；当前已耗取原run账本，不按此快照刷新。
 
-最终portable2238 passed／31既有skip／13warning；实际host／播放／导出43通过，追加实际消费者7通过，架构244／0、Ruff0.8.4通过。CPU/CUDA的C状态及Actor逐位一致；未改的弹簧补偿有9.54e-7Nm浮点差，PD按2e-6Nm界核对，不宣称全字段逐位。收据 `first_update_verified.json`、`first_C_state.json`，完整修改文件清单与证据在同根 `delivery.json`。看板引用复用artifact_root=`/home/kellen/wheel_leg_training_data`、上述run和startup_handshake.json。仅本机Isaac6.0.1接线证据，不外推MuJoCo、远端或硬件能力；未操作其他owner。
+最终portable首轮2238 passed／31既有skip／13warning；冻结源码并行补跑2237通过、1项监督搬迁fixture在worker最终报告前移动目录而失败，原单项复验通过；只修测试等待实际worker退出，修正后监督消费者20项通过，训练源码不动。实际host／播放／导出43通过，追加实际消费者7通过，架构244／0、Ruff0.8.4通过。CPU/CUDA的C状态及Actor逐位一致；未改的弹簧补偿有9.54e-7Nm浮点差，PD按2e-6Nm界核对，不宣称全字段逐位。收据 `first_update_verified.json`、`first_C_state.json`，完整修改文件清单与证据在同根 `delivery.json`。看板引用复用artifact_root=`/home/kellen/wheel_leg_training_data`、上述run和startup_handshake.json。仅本机Isaac6.0.1接线证据，不外推MuJoCo、远端或硬件能力；未操作其他owner。
 
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
