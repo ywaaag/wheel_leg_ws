@@ -154,9 +154,15 @@ def build_task(job: JobConfig) -> MotionTask:
     if (
         job.action.version == WIDE_OUTPUT_VERSION
         and job.algorithm == "ppo"
-        and (job.backend != "isaac" or not job.assets.get("wide_actor_admission"))
+        and (
+            job.backend != "isaac"
+            or not (
+                job.assets.get("wide_actor_admission")
+                or (job.initialization.mode == "full" and job.assets.get("branch_initialization"))
+            )
+        )
     ):
-        raise ConfigError("050/80 PPO requires explicit Isaac Actor admission")
+        raise ConfigError("050/80 PPO requires explicit Isaac Actor or complete-course admission")
     if job.action.dim != len(encoding.CHANNELS):
         raise ConfigError(f"action.dim 必须为 {len(encoding.CHANNELS)}")
     if tuple(job.action.order) != encoding.CHANNELS:
