@@ -66,7 +66,15 @@ class StairRuntime:
 
         from native_stand.simulation.terrain_geometry import primitive_bounds
 
-        helper = e.DR_geometry_support
+        helper = getattr(e, "DR_geometry_support", None)
+        if helper is None:
+            from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+            # Stair sampling precedes the first ordinary _get_dones geometry
+            # query. Build the same shared cache from actual authored colliders.
+            helper = e.DR_geometry_support = GeometryGaps(
+                e.geometry, e.body_ids, e.device, e.robot.data.body_pos_w.torch.dtype
+            )
         low, high = primitive_bounds(
             helper,
             e.robot.data.body_pos_w.torch,

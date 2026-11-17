@@ -120,7 +120,10 @@ def test_broad_narrow_has_nonzero_far_gradient_and_fine_target_resolution():
     assert (score[1:] > score[:-1]).all() and err.grad[0] < 0
 
 
-def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(monkeypatch):
+@pytest.mark.parametrize("precreated_geometry", [False, True])
+def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(
+    monkeypatch, precreated_geometry
+):
     import sys
 
     from test_terrain_geometry import inverse, rotate
@@ -182,7 +185,11 @@ def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(monk
             dr=NS(caps=torch.tensor([[40, 40, 4.8, 40, 40, 4.8]])),
         ),
         yaw=torch.tensor([99.0]),
+        geometry=geometry,
+        body_ids={name: i for i, name in enumerate(names)},
     )
+    if not precreated_geometry:
+        del e.DR_geometry_support
     e.motion_stair_readback = {}
     runtime = StairRuntime(e, configuration())
     for tick in range(105):
@@ -192,6 +199,7 @@ def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(monk
     e.motion_timing.base.tick = 105
     runtime.sample()
     assert runtime.model.contacted.all() and runtime.model.qualified.all()
+    assert e.DR_geometry_support.ids.tolist() == list(range(4))
     assert runtime.sensor_body_ids.tolist() == [2, 3, 0, 1]
     assert e.motion_stair_readback["contact_sensor_body_mapping"] == {
         names[2]: 2,
