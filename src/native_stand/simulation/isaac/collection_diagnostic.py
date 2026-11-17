@@ -6,12 +6,15 @@ from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.learning.inference import spec_for_job
 
 
+def validate_job(job):
+    """Pure admission for the implemented readback, also used before engine creation."""
+    if job.task != "motion" or job.runtime.envs != 1 or job.model.critic_input not in (877, 881):
+        raise ValueError("Motion diagnostic supports one environment and Critic877/881 only")
+
+
 def configure(session, protocol):
-    if (
-        session.cumulative_physics_steps
-        or session.num_envs != 1
-        or session.job.model.critic_input not in (877, 881)
-    ):
+    validate_job(session.job)
+    if session.cumulative_physics_steps or session.num_envs != 1:
         raise ValueError("Motion diagnostic requires a fresh single-environment session")
     e, job = session.env, session.job
     if session.output_contract is None or session.template is None:

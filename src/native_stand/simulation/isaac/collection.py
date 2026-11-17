@@ -130,6 +130,8 @@ class MotionCollectionEnv:
             "adopted": t.base.adopted.detach().clone(),
             "PD_q_dq": t.base.last_pd_sensors.detach().clone(),
         }
+        if hasattr(e, "supported_requested_physical_target"):
+            self._snapshot["requested"] = e.supported_requested_physical_target.detach().clone()
 
     def close(self):
         if self._closed:

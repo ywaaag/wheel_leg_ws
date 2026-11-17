@@ -224,6 +224,8 @@ driver只对优化、计费、任务后处理全部完成的边界补存。优�
 
 sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥有两个后端会话，不创建子进程。collection adapter复用make_environment和公共推理factory；MuJoCo adapter复用playback.create_player、同一控制循环与模型合同。实际条件/积分接触定义、原始信号及真实子步形成统一trace后调用已有diagnose。故障保留partial数据与原因；不更改评分口径，不做隐式独立能力评估。
 
+`simulation/sim2sim.py`在dry-run复用Motion collection的纯准入检查及公共playback.plan，双后端`sim2sim_live_protocol_v1`仅支持单环境Motion Critic877/881采集和绑定平地的Motion播放；Recovery/Jump诊断适配缺失时明确拒绝，不影响普通采集/播放/推理及recorded诊断。独立`recovery_motion_handoff_v1`继续分派到既有同世界交接消费者及其显式协议。实际加载Actor在同一次采集与最终重放间传递，模型/协议/源码身份在执行前落盘，资产/求解器及原生信号语义由实际消费者读回。trace保留真实owner、有效区间、采用目标及已有请求/PD信号，Student计分时间与物理活动时间分列；非Student raw和缺失信号标UNKNOWN。部分结束不填满窗口，工程错误不变成任务失败；结果不承担领域阈值、跨坐标转换或能力认证。支持矩阵及策略步末采样限制见README的sim2sim说明。
+
 ## 公共性能观测接口
 
 复用`learning/ppo/performance.py::Measurement`。driver在adapter.build前注入同一`context.measurement`和`adapter.measurement`，GenericPPO再传给ControlledPPO与环境的`set_measurement`。需覆盖构造/reset的后端可声明`Backend.make_measured_env(job, measurement)`，原单参数factory仍有效。计时不参与预算、模型状态、RNG或课程决策。
