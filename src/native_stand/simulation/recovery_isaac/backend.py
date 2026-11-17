@@ -94,7 +94,8 @@ def validate_job(job):
         else REWARD_VERSION
     )
     if (
-        job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        job.reward.version
+        in ("recovery_preentry_runaway48_physical_v8", "recovery_early_settle48_physical_v9")
         and standalone
         and standalone.get("version") == "recovery_Swing_priority_own_hold_v2"
     ):
@@ -121,6 +122,17 @@ def validate_job(job):
             raise ValueError("Old high-wheel-speed demonstrations conflict with leg-driven goal")
     if job.reward.version != expected_reward:
         raise ValueError("Explicit Isaac reward revision required")
+    if job.reward.version == "recovery_early_settle48_physical_v9":
+        from .settle_lifecycle import PARAMETERS, VERSION
+
+        if job.assets.get("reward_critic_adaptation") != {"version": VERSION, "updates": 5}:
+            raise ValueError("v9 requires separate five-update Critic adaptation")
+        ref = job.assets.get("recovery_settle_reward")
+        if not ref or file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("v9 reward recipe identity")
+        recipe = read_json(ref["path"])
+        if recipe["version"] != VERSION or recipe["parameters"] != PARAMETERS:
+            raise ValueError("v9 actual reward parameters differ from recipe")
     if job.runtime.envs < 1 or job.runtime.device != "cuda:0":
         raise ValueError("Explicit GPU0 only, no auto device fallback")
     if job.initialization.mode not in ["actor_only", "full"]:
@@ -138,7 +150,9 @@ def validate_job(job):
         raise ValueError("Frozen physical timing/PD")
     expected_caps = (
         [40.0, 40.0, 4.8, 40.0, 40.0, 4.8]
-        if leg_driven or job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        if leg_driven
+        or job.reward.version
+        in ("recovery_preentry_runaway48_physical_v8", "recovery_early_settle48_physical_v9")
         else [40.0, 40.0, 2.44694786377709, 40.0, 40.0, 2.44694786377709]
     )
     if list(c.effort_limits_nm) != expected_caps:
@@ -464,8 +478,13 @@ class IsaacRecovery:
 
             write_json(
                 self.output / "construction_failure.json",
-                dict(error=repr(exc), traceback=traceback.format_exc()),
+                dict(
+                    error=repr(exc),
+                    traceback=traceback.format_exc(),
+                    reported_before_application_shutdown=True,
+                ),
             )
+            traceback.print_exc(file=sys.__stderr__)
             try:
                 self.close()
             except BaseException as cleanup:
@@ -479,6 +498,8 @@ class IsaacRecovery:
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         template = execution_json(runtime["bindings"]["scene_spec"]["path"], job.assets)
+        # RuntimePaths maps SHA-bound files, not every directory. Derive the
+        # package root from the actual bound module, never the legacy hint.
         from .bindings import asset_module_root
 
         sys.path.insert(0, str(asset_module_root(template)))
@@ -573,9 +594,11 @@ class IsaacRecovery:
             job.assets.get("recovery_standalone_course", {}).get("version")
             == "recovery_Swing_priority_own_hold_v2"
         )
-        cfg.recovery_preentry_reward = (
-            job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        cfg.recovery_preentry_reward = job.reward.version in (
+            "recovery_preentry_runaway48_physical_v8",
+            "recovery_early_settle48_physical_v9",
         )
+        cfg.recovery_settle_reward = job.reward.version == "recovery_early_settle48_physical_v9"
         probe = job.assets.get("recovery_probe_controls")
         if probe:
             if len(probe["cases"]) != job.runtime.envs:
@@ -823,20 +846,22 @@ class IsaacRecovery:
         finally:
             self.env = None
             if self._owns_app and self.app is not None:
-                try:
-                    app = self.app
-                    import atexit
+                # Kit may call _exit even when a launcher ignores fast_shutdown.
+                # Public worker must first settle Budget/state/report/notify.
+                import atexit
 
-                    atexit.register(lambda: app.close())
-                finally:
-                    self.app = None
+                app, self.app = self.app, None
+                exit_code = 1 if sys.exc_info()[1] is not None else 0
+                atexit.register(lambda: app.close(exit_code=exit_code))
 
 
 def make_env(job, *, output=None, measurement=None):
     return IsaacRecovery(
         job,
         output=output
-        or Path(job.assets.get("recovery_execution_artifacts", "/tmp/recovery_isaac_execution")),
+        or job.assets.get("recovery_execution_artifacts")
+        or job.assets.get("recovery_execution_output")
+        or Path("/tmp/recovery_isaac_execution"),
         measurement=measurement,
     )
 

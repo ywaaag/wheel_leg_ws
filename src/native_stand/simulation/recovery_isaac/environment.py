@@ -86,6 +86,8 @@ def environment_class(
                 )
             if getattr(cfg, "recovery_preentry_reward", False):
                 from .preentry_lifecycle import Lifecycle as life_class
+            if getattr(cfg, "recovery_settle_reward", False):
+                from .settle_lifecycle import Lifecycle as life_class
             self.leg_driven = getattr(cfg, "recovery_leg_driven", None)
             if self.leg_driven:
                 from native_stand.tasks.recovery.leg_driven import Course
