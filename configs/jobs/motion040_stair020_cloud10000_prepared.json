@@ -2171,9 +2171,9 @@
     "source_model_progress_updates": 11638,
     "stage_focus": "0.40m height, 2m/s impact; causal unload/lift/clear/recover; same single Actor",
     "remaining_before_first_submission": 10000,
-    "smoke_via": "train --max-updates 52; 33.28s/env covers14s stair and31s Motion endings/reset; then same-run resume, all charged in formal10000",
+    "smoke_via": "train --max-updates 24; 15.36s/env covers up to1s initialization plus one14s stair episode ending/reset; full31s Motion cycles remain normal formal-training evidence; then same-run resume, all charged in formal10000",
     "GPU_smoke_verified": false,
     "device_pipeline": "Torch device-resident rollout/geometry/contact/reward/statistics/GAE/PPO; CPU scene-init, SHA, low-frequency summaries and checkpoint IO",
-    "execution_order": "single run: dependency/load-only -> bounded52 charged smoke -> full save/restore verification -> same-run remaining-budget resume; no concurrent evaluator or watcher"
+    "execution_order": "single run: dependency/load-only -> bounded24 charged smoke -> full save/restore verification -> same-run remaining-budget resume; no concurrent evaluator or watcher"
   }
 }

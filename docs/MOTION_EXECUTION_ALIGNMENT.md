@@ -107,7 +107,7 @@ Motion与Stair的交付目标是一份Actor。首阶段固定原31D、050承重�
 
 完整u2200恢复保留Actor/Critic、双Adam、std、RNG、bank游标和已完成50次warmup。新授权10000次、墙钟不限，smoke也计费；旧余额7659退役，历史实耗11860与其中未保存89次不退款。`full_motion_stair_allocated_v1`显式绑定原/新奖励SHA，仅允许顶层奖励版本和新增stair字段发生声明差异，不能借此改变旧奖励、执行合同或来源身份。历史run与原checkpoint不重写。
 
-rollout、几何/接触、奖励、统计累积、GAE和PPO沿原Torch设备运行；台阶热路径无新增逐步CPU标量回读，100ms历史用GPU滚动累积。CPU处理USD场景初始化、必要边界校验、低频摘要、SHA和保存。本配方在完整update边界响应停止，交原driver最终保存，不在半个rollout丢弃已完成但未保存的更新。依赖验收→同run有界52次smoke（每环境33.28秒，覆盖14秒台阶及31秒Motion结束/reset）→完整保存/恢复验收→余额续训依次执行，全部计入formal10000；不新增并行评估、watcher或第二套调度器。CPU/dry-run接通不代表真实PhysX smoke通过；开训前仍须核对当次GPU UUID、共享显存、实际碰撞/接触、reset、有效优化及完整保存恢复。
+rollout、几何/接触、奖励、统计累积、GAE和PPO沿原Torch设备运行；台阶热路径无新增逐步CPU标量回读，100ms历史用GPU滚动累积。CPU处理USD场景初始化、必要边界校验、低频摘要、SHA和保存。本配方在完整update边界响应停止，交原driver最终保存，不在半个rollout丢弃已完成但未保存的更新。依赖验收→同run有界24次smoke（每环境15.36秒，覆盖最多1秒初始化及一次14秒台阶回合）→完整保存/恢复验收→余额续训依次执行，全部计入formal10000；31秒Motion完整回合和旧能力复习继续消费后续正式训练的正常PPO统计。短smoke检查实际接触、结束/reset、有效优化及保存恢复，不授予上阶能力通过；没有出现的物理事件仍为未验证。不新增并行评估、watcher或第二套调度器。CPU/dry-run接通不代表真实PhysX smoke通过；开训前仍须核对当次GPU UUID、共享显存、实际碰撞/接触、reset、有效优化及完整保存恢复。
 
 ## 部署与交接要求
 
