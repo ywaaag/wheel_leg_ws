@@ -86,3 +86,5 @@ FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx
 专项数据须先检查Teacher在同物理配置下合格，再从当前最佳Student真实状态补教。观测准入box只根据合格的训练回合扩展，不能只扩命令范围而继续用旧box排除全部强转弯，也不能因扩box继承成功身份。保留UNKNOWN与原核心能力锚；完整回合划分train/development/holdout，新最终seed先冻结后评估。新配方仍走原 `distill`→owner/worker→BC/DAgger→配对选优，不增加独立训练入口或部署姿态修正。
 
 自动迭代提交前要求初始数据视图具备完整回合的train/development/holdout三个分区，缺失时在物理采集前拒绝。BC离线holdout与冻结候选后的闭环最终seed是不同数据；二者都不参与梯度训练，闭环最终seed不参与选优。专项补教可先用普通 `label→fit→compare` 配方复用已完成的Student采集，再把闭环验证通过的候选接回自动迭代，避免为修配方重跑同一批物理状态。
+
+当专项补齐需要保留某个已验证学生的旧行为，可显式使用 `motion_turn_retention_domain_v1`。当前可见yaw命令非零且速度／yaw幅值超出声明的旧转弯范围时选扩展Teacher，其余命令选冻结的保真Actor；模型来源、两套decoder和边界均由配方绑定。两个域互斥且覆盖同一输入，一行输出一个Teacher的完整六通道物理目标，不读取场景名、未来命令或实际速度。该路由只服务监督，部署仍是一个31D学生，不引入模式输入。旧协议继续使用原三Teacher路由；两种语义不得混称同一次续跑。
