@@ -10,6 +10,8 @@ CPU portable2262 passed／31 skip／13 warning，实际消费者35 passed；架�
 
 正式冻结提交ba38606（统计2fc0933）；统一CLI只提交一次，run为数据根 `2026_11_17__jump_stationary4096_remaining9142`，唯一worker1863463/start_ticks189306592，RUNNING／failure=null。真实首更u1完整SHA `9b59c38a5954c53c93b761f94d76c6ff3a826f99f3949c444490f75a1576cc3f`；Critic Adam256→512、Actor未提前更新、warmup1→2/10及固定std保持。首更采样+优化26.806秒、含保存77.289秒；第二次整更新25.385秒，不把首次保存或启动成本计作稳态性能。新有界统计已实际随首个151252790字节完整checkpoint保存，已消费回合不重复进入runtime整行列表。当前核对u6、本次新授权累计864／10000、余9136，精确消耗后续读run账本，不按此快照刷新。仍处warmup且真实离地0，不宣称能力进步。看板引用artifact_root=/home/kellen/wheel_leg_training_data、上述run、startup_handshake.json；与Motion1844510共享4080并已发HAPI协调消息，未操作他人任务。首更与全部文件/SHA收据见数据根jump_stationary_20261117/first_update_verified.json、running_verified.json、delivery.json。
 
+追加真实Actor接线验收：u10结束warmup，Actor/Critic各256步，258154有效Actor样本，损失有限，RUNNING／failure=null；首个Actor更新65.330秒，近期整更新约25–65秒且波动原因未隔离。此时新授权累计870／10000、余9130（账本快照）；真实离地仍0。原先u6/warmup记录是启动快照，当前以run账本和first_actor_update_verified.json为准。
+
 ## Jump起跳门禁修复（2026-11-17，长训RUNNING）
 
 旧device-terminal run正常STOPPED_BOUNDED／failure=null于u678，完整SHA `85a360d6be581be791af5d9d98de55857b4481b723704f09c22c4b8d625b050d`，旧worker1543410已退出。新10000已耗697、余9303；历史3790保留，累计4487／13790，不刷新。原源码、run与失败证据只读。
