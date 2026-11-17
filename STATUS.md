@@ -1,6 +1,6 @@
 ## Motion台阶净空检测修复
 
-负责人：Motion；分支`motion/stair050-clearance`。原stair050源码与失败run保持冻结；当前run累计38次、最新完整u25、原10000剩9962，未自动恢复。修复斜置Capsule与台阶盒体的几何误报，保留5mm门并补reset前几何快照。CPU重建、消费者回归与交付证据进入数据根`history/motion_stair_longtrain_preparation_20261117/clearance_repair/`；GPU恢复及模型上阶能力仍待验证。公共负责人串行集成，不操作Jump或其他任务。
+负责人：Motion；`874c590`几何修复已集成main。新run `motion040_stair020_local_remaining9962_v5`有界2次正常优化、完整u2保存及worker正常退出，CPU正式factory完整加载一致，warmup50未重复；状态STOPPED_BOUNDED，未自动长训。原10000累计已耗40（旧38＋新2）、剩9960，旧13次未保存消耗不退款。后续从新run完整u2同run resume前重新核验资源；u2实际GPU恢复尚未运行，模型能力未认证。旧失败/u25与新u2仍分别绑定两个冻结源码工作区，不能cleanup。最终证据：数据根`history/motion_stair_longtrain_preparation_20261117/clearance_repair/final_delivery.json`；先前零PPO探针的物理段完成与清理exit139分开保留，不用正式worker正常退出覆盖该记录。
 
 ## Jump有效蹬地配方与接续训练
 
