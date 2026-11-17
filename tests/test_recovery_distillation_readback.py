@@ -318,3 +318,41 @@ def test_recovery_C_export_rejects_nondefault_elu_instead_of_changing_math(tmp_p
     actor.mlp[1] = torch.nn.ELU(alpha=2.0)
     with pytest.raises(ValueError, match="Linear/ELU"):
         export_recovery_actor(actor, tmp_path, np.zeros((1, 31)), np.zeros((1, 6)))
+
+
+def test_verify_recovery_package_compares_physical_units_across_numeric_kernels(tmp_path):
+    import pytest
+
+    from native_stand.artifacts.io import read_json, write_json
+    from native_stand.learning.inference import InferenceSpec, build_actor
+
+    contract = dict(
+        action_version="recovery_cubic_physical_Gaussian_v2",
+        center_rad=[0.0] * 4,
+        leg_lower_rad=[-1.5] * 4,
+        leg_upper_rad=[1.5] * 4,
+    )
+    spec = InferenceSpec("recovery_physical", 31, (8,), 6, {"version": "31"}, contract)
+    actor = build_actor(spec)
+    with torch.no_grad():
+        for parameter in actor.parameters():
+            parameter.zero_()
+    source = tmp_path / "selected.pt"
+    torch.save(dict(actor=actor.state_dict(), inference_spec=spec.record()), source)
+    package = tmp_path / "package"
+    export_package(load_actor_source(source), spec, package, execution={})
+    with np.load(package / "golden.npz") as data:
+        arrays = {key: data[key].copy() for key in data.files}
+    # Simulate FP32 kernel differences in the recorded physical wheel target.
+    arrays["outputs"][:, 2] += 5e-5
+    write_npz(package / "golden.npz", arrays)
+    manifest = read_json(package / "manifest.json")
+    manifest["files"]["golden.npz"] = file_sha256(package / "golden.npz")
+    write_json(package / "manifest.json", manifest)
+    verify_package(package)
+    arrays["outputs"][:, 0] += 5e-5
+    write_npz(package / "golden.npz", arrays)
+    manifest["files"]["golden.npz"] = file_sha256(package / "golden.npz")
+    write_json(package / "manifest.json", manifest)
+    with pytest.raises(AssertionError):
+        verify_package(package)

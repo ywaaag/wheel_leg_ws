@@ -287,14 +287,18 @@ def verify_package(directory):
         path = directory / name
         if not path.resolve().is_relative_to(directory.resolve()) or file_sha256(path) != sha:
             raise ValueError("Deployment member identity differs: " + name)
+    spec = InferenceSpec.from_record(record["inference_spec"])
     model = load_model(
         directory / "actor.pt",
-        InferenceSpec.from_record(record["inference_spec"]),
+        spec,
         sha256=record["files"]["actor.pt"],
     )
     with np.load(directory / "golden.npz") as data:
         actual = model.mean(torch.from_numpy(data["inputs"])).numpy()
-        np.testing.assert_allclose(actual, data["outputs"], atol=1e-6, rtol=1e-6)
+        if spec.kind == "recovery_physical":
+            check_output_golden(actual, data["outputs"], spec.kind)
+        else:
+            np.testing.assert_allclose(actual, data["outputs"], atol=1e-6, rtol=1e-6)
     return record
 
 
