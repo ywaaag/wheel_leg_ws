@@ -28,3 +28,27 @@ def asset_module_root(template):
         if not (parent / "__init__.py").is_file():
             raise ValueError("Mapped asset package initializer missing: " + str(parent))
     return path.parents[2]
+
+
+def training_dependencies(job):
+    """The same explicit training inputs feed ModelIndex and full checkpoints."""
+    from native_stand.artifacts.runtime_paths import execution_json
+
+    refs = {
+        name: dict(ref)
+        for name, ref in job.assets.items()
+        if isinstance(ref, dict) and "path" in ref and "sha256" in ref
+    }
+    initial = job.assets.get("scene", {}).get("initial_state")
+    if initial is not None:
+        refs["scene_initial_state"] = dict(initial)
+    runtime = job.assets.get("recovery_isaac_runtime")
+    if runtime is not None:
+        refs.update(execution_json(runtime["path"], job.assets)["bindings"])
+    allocation = job.assets.get("training_allocation")
+    if allocation is not None:
+        record = execution_json(allocation["path"], job.assets)
+        for i, row in enumerate(record["prior_attempts"]):
+            for name in ("state", "budget"):
+                refs[f"prior_attempt_{i}_{name}"] = dict(row[name])
+    return refs

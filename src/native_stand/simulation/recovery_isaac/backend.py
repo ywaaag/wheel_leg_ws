@@ -52,6 +52,11 @@ SNAPSHOT = "recovery_Isaac_observable_execution_snapshot_v1"
 def validate_job(job):
     if job.task != "recovery" or job.backend != "isaac_recovery":
         raise ValueError("Explicit independent Recovery Isaac job required")
+    from native_stand.tasks.recovery.leg_driven import CRITIC_VERSION as LEG_CRITIC
+    from native_stand.tasks.recovery.leg_driven import CRITIC_WIDTH
+    from native_stand.tasks.recovery.leg_driven import VERSION as LEG_REWARD
+
+    leg_driven = job.reward.version == LEG_REWARD
     standalone = job.assets.get("recovery_standalone_course")
     if standalone:
         from native_stand.tasks.recovery.standalone_course import VERSION
@@ -70,6 +75,7 @@ def validate_job(job):
         REWARD_CRITIC_VERSION: REWARD_CRITIC_WIDTH,
         HANDOVER_CRITIC: HANDOVER_WIDTH,
         HEIGHT_CRITIC: HEIGHT_WIDTH,
+        LEG_CRITIC: CRITIC_WIDTH,
     }.get(job.model.critic_privileged_version)
     if (
         job.model.actor_input,
@@ -95,13 +101,45 @@ def validate_job(job):
         else REWARD_VERSION
     )
     if (
-        job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        job.reward.version
+        in ("recovery_preentry_runaway48_physical_v8", "recovery_early_settle48_physical_v9")
         and standalone
         and standalone.get("version") == "recovery_Swing_priority_own_hold_v2"
     ):
         expected_reward = job.reward.version
+    if leg_driven:
+        from native_stand.tasks.recovery.leg_driven import (
+            anti_prone_config,
+            course_fractions,
+            progression_config,
+        )
+
+        anti_prone_config(job.reward.fields.get("anti_prone"))
+        progress_recipe = progression_config(job.reward.fields.get("progression"))
+        course_fractions(job.curriculum.stages)
+        expected_reward = LEG_REWARD
+        if job.model.critic_privileged_version != LEG_CRITIC:
+            raise ValueError("Leg-driven task requires its actual causal Critic")
+        ref = job.assets.get("recovery_leg_driven_geometry")
+        if not ref or file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("Leg-driven geometry identity required")
+        if any(
+            job.assets.get(k) for k in ("qualified_physical_BC_anchor", "old_Recovery_action_prior")
+        ):
+            raise ValueError("Old high-wheel-speed demonstrations conflict with leg-driven goal")
     if job.reward.version != expected_reward:
         raise ValueError("Explicit Isaac reward revision required")
+    if job.reward.version == "recovery_early_settle48_physical_v9":
+        from .settle_lifecycle import PARAMETERS, VERSION
+
+        if job.assets.get("reward_critic_adaptation") != {"version": VERSION, "updates": 5}:
+            raise ValueError("v9 requires separate five-update Critic adaptation")
+        ref = job.assets.get("recovery_settle_reward")
+        if not ref or file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("v9 reward recipe identity")
+        recipe = read_json(ref["path"])
+        if recipe["version"] != VERSION or recipe["parameters"] != PARAMETERS:
+            raise ValueError("v9 actual reward parameters differ from recipe")
     if job.runtime.envs < 1 or job.runtime.device != "cuda:0":
         raise ValueError("Explicit GPU0 only, no auto device fallback")
     if job.initialization.mode not in ["actor_only", "full"]:
@@ -119,7 +157,9 @@ def validate_job(job):
         raise ValueError("Frozen physical timing/PD")
     expected_caps = (
         [40.0, 40.0, 4.8, 40.0, 40.0, 4.8]
-        if job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        if leg_driven
+        or job.reward.version
+        in ("recovery_preentry_runaway48_physical_v8", "recovery_early_settle48_physical_v9")
         else [40.0, 40.0, 2.44694786377709, 40.0, 40.0, 2.44694786377709]
     )
     if list(c.effort_limits_nm) != expected_caps:
@@ -142,7 +182,8 @@ def validate_job(job):
     if (
         job.ppo.entropy_coef != 0
         or job.ppo.critic_warmup_updates != 5
-        or (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s) != (0.02, 2.0)
+        or (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s)
+        != (0.02, 0.5 if leg_driven and progress_recipe is not None else 2.0)
     ):
         raise ValueError("Fixed physical std / five Critic-only updates")
 
@@ -155,7 +196,9 @@ def available(job):
     return (importlib.util.find_spec("isaaclab") is not None), "Isaac Lab interpreter required"
 
 
-def preflight(job, *, for_learning=False, resources=False):
+def preflight(job, *, for_learning=None, resources=False):
+    if for_learning is None:
+        for_learning = job.algorithm == "ppo"
     validate_job(job)
     from native_stand.tasks.recovery.spec import build_task
 
@@ -214,7 +257,12 @@ def preflight(job, *, for_learning=False, resources=False):
         if (
             changed != {"critic_privileged_version"}
             or contract["critic_privileged_version"]
-            not in (REWARD_CRITIC_VERSION, HANDOVER_CRITIC, HEIGHT_CRITIC)
+            not in (
+                REWARD_CRITIC_VERSION,
+                HANDOVER_CRITIC,
+                HEIGHT_CRITIC,
+                "recovery_leg_driven_causal942_v1",
+            )
             or m["source_actor_sha256"] != job.assets["recovery_initial_actor"]["sha256"]
             or m["target_contract_sha256"] != job.assets["recovery_training_contract"]["sha256"]
         ):
@@ -224,8 +272,74 @@ def preflight(job, *, for_learning=False, resources=False):
         or job.initialization.sha256 != job.assets["recovery_initial_actor"]["sha256"]
     ):
         raise ValueError("Initialization identity")
+    if job.reward.fields.get("progression") is not None:
+        allocation_ref = job.assets["training_allocation"]
+        if file_sha256(allocation_ref["path"]) != allocation_ref["sha256"]:
+            raise ValueError("Recovery allocation identity differs")
+        allocation = read_json(allocation_ref["path"])
+        charged = 0
+        for row in allocation["prior_attempts"]:
+            for name in ("state", "budget"):
+                if file_sha256(row[name]["path"]) != row[name]["sha256"]:
+                    raise ValueError("Recovery prior settlement identity differs")
+            prior_budget = read_json(row["budget"]["path"])
+            prior_state = read_json(row["state"]["path"])
+            used = sum(prior_budget["used"].values())
+            if (
+                used != row["used"]
+                or used != prior_state["updates_used"]
+                or prior_state["status"] not in ("FAILED", "STOPPED_BOUNDED", "COMPLETED")
+            ):
+                raise ValueError("Recovery prior settlement is not terminal and consistent")
+            charged += used
+        if (
+            charged != allocation["prior_updates_used"]
+            or charged + job.limits.formal_updates != allocation["authorized_total_updates"]
+            or job.limits.formal_updates != allocation["new_run_updates"]
+            or job.limits.smoke_updates != 0
+        ):
+            raise ValueError("Recovery allocation cannot refund prior updates")
+    transition_ref = job.assets.get("recovery_recipe_transition")
+    if transition_ref is not None:
+        if file_sha256(transition_ref["path"]) != transition_ref["sha256"]:
+            raise ValueError("Recovery recipe transition identity differs")
+        from native_stand.artifacts.io import json_digest
+
+        transition = read_json(transition_ref["path"])
+        if (
+            transition.get("version") != "recovery_full_recipe_transition_v1"
+            or job.initialization.mode != "full"
+            or Path(transition["source_checkpoint"]["path"]).resolve()
+            != Path(job.initialization.checkpoint).resolve()
+            or transition["source_checkpoint"]["sha256"] != job.initialization.sha256
+            or file_sha256(job.initialization.checkpoint) != job.initialization.sha256
+            or transition["to_reward_sha256"] != json_digest(job.as_run_record()["reward"])
+            or transition["to_curriculum_sha256"] != json_digest(job.as_run_record()["curriculum"])
+            or transition.get("fresh_physical_reset") is not True
+        ):
+            raise ValueError("Recovery recipe transition source/target differs")
     acceptance = read_json(job.assets["recovery_isaac_acceptance"]["path"])
-    if for_learning:
+    if for_learning and job.reward.version == "recovery_leg_driven_low_wheel_v1":
+        auth = read_json(job.assets["training_authorization"]["path"])
+        if (
+            file_sha256(job.assets["training_authorization"]["path"])
+            != job.assets["training_authorization"]["sha256"]
+        ):
+            raise ValueError("Leg-driven training authorization identity")
+        if auth.get("new_training_updates") != 10000 or auth.get("wall_s", "MISSING") is not None:
+            raise ValueError("Leg-driven explicit bounded update authorization required")
+        if not acceptance.get("CPU_leg_driven_wiring_accepted"):
+            raise ValueError("Leg-driven CPU consumer wiring not accepted")
+        if acceptance.get("actor_sha256") != job.assets["recovery_initial_actor"]["sha256"]:
+            raise ValueError("Leg-driven Actor source mismatch")
+        if (
+            acceptance.get("runtime_contract_sha256")
+            != job.assets["recovery_isaac_runtime"]["sha256"]
+        ):
+            raise ValueError("Leg-driven runtime identity mismatch")
+        if job.assets.get("recovery_probe_controls"):
+            raise ValueError("Engineering fixture controls cannot train")
+    elif for_learning:
         if acceptance.get("Isaac_PPO0_wiring_accepted") is not True:
             raise ValueError("Isaac PPO0 live wiring NOT_RUN/unaccepted; no real PPO launch")
         if acceptance.get("actor_sha256") != job.assets["recovery_initial_actor"]["sha256"]:
@@ -380,9 +494,12 @@ class IsaacRecovery:
             measurement if measurement is not None else Measurement(False, job.runtime.device)
         )
         self.env = None
+        self.output = Path(output)
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.app = None
         self._owns_app = application is None
         if application is None:
-            preflight(job, resources=True)
+            preflight(job, for_learning=False, resources=True)
             from isaaclab.app import AppLauncher
 
             from .runtime_safety import preserve_worker_signals
@@ -397,11 +514,22 @@ class IsaacRecovery:
                     }
                 ).app
         else:
-            preflight(job, resources=False)
+            preflight(job, for_learning=False, resources=False)
             self.app = application
         try:
             self._initialize(job, output)
         except BaseException as exc:
+            import traceback
+
+            write_json(
+                self.output / "construction_failure.json",
+                dict(
+                    error=repr(exc),
+                    traceback=traceback.format_exc(),
+                    reported_before_application_shutdown=True,
+                ),
+            )
+            traceback.print_exc(file=sys.__stderr__)
             try:
                 self.close()
             except BaseException as cleanup:
@@ -415,6 +543,8 @@ class IsaacRecovery:
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         template = execution_json(runtime["bindings"]["scene_spec"]["path"], job.assets)
+        # RuntimePaths maps SHA-bound files, not every directory. Derive the
+        # package root from the actual bound module, never the legacy hint.
         from .bindings import asset_module_root
 
         sys.path.insert(0, str(asset_module_root(template)))
@@ -490,6 +620,19 @@ class IsaacRecovery:
         cfg.decimation = 10
         cfg.episode_length_s = 23.0
         cfg.is_finite_horizon = True
+        from native_stand.tasks.recovery.leg_driven import VERSION as LEG_REWARD
+
+        if job.reward.version == LEG_REWARD:
+            from native_stand.tasks.recovery.leg_driven import course_fractions
+
+            cfg.recovery_leg_driven = dict(
+                geometry=read_json(job.assets["recovery_leg_driven_geometry"]["path"]),
+                gamma=job.ppo.gamma,
+                anti_prone=job.reward.fields.get("anti_prone"),
+                progression=job.reward.fields.get("progression"),
+                course_fractions=course_fractions(job.curriculum.stages),
+            )
+            cfg.episode_length_s = 6.0
         cfg.recovery_collection_cases = job.assets.get("recovery_distillation_collection_cases")
         cfg.recovery_collection = job.algorithm == "distillation"
         cfg.recovery_measurement = self.measurement
@@ -498,9 +641,11 @@ class IsaacRecovery:
             job.assets.get("recovery_standalone_course", {}).get("version")
             == "recovery_Swing_priority_own_hold_v2"
         )
-        cfg.recovery_preentry_reward = (
-            job.reward.version == "recovery_preentry_runaway48_physical_v8"
+        cfg.recovery_preentry_reward = job.reward.version in (
+            "recovery_preentry_runaway48_physical_v8",
+            "recovery_early_settle48_physical_v9",
         )
+        cfg.recovery_settle_reward = job.reward.version == "recovery_early_settle48_physical_v9"
         probe = job.assets.get("recovery_probe_controls")
         if probe:
             if len(probe["cases"]) != job.runtime.envs:
@@ -826,7 +971,8 @@ class IsaacRecovery:
         finally:
             self.env = None
             if self._owns_app and self.app is not None:
-                # Let the public worker settle state/budget before Kit exits.
+                # Kit may call _exit even when a launcher ignores fast_shutdown.
+                # Public worker must first settle Budget/state/report/notify.
                 import atexit
 
                 app, self.app = self.app, None
@@ -836,7 +982,12 @@ class IsaacRecovery:
 
 def make_env(job, *, output=None, measurement=None):
     return IsaacRecovery(
-        job, output=output or Path("/tmp/recovery_isaac_execution"), measurement=measurement
+        job,
+        output=output
+        or job.assets.get("recovery_execution_artifacts")
+        or job.assets.get("recovery_execution_output")
+        or Path("/tmp/recovery_isaac_execution"),
+        measurement=measurement,
     )
 
 
