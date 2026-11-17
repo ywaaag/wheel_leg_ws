@@ -1,3 +1,9 @@
+## Jump有效蹬地配方与接续训练
+
+负责人：Jump会话；分支`jump/effective-push`，工作区`/home/kellen/wheel_leg_jump_effort_ws`。用户已授权正常保存后重启Jump；旧stationary源码保持冻结，其他任务不动。新v3奖励在双轮支撑PUSH中支付向上速度纪录及双腿正功motor利用率，PUSH力矩／目标变化负项取消，离地高度信用翻倍；仍按腿40Nm／轮4.8Nm和原stationary物理边界执行。复用原CLI、owner、worker、driver与完整恢复，不新增训练入口。
+
+设计配置`configs/jobs/jump_effective_push_isaac_prepared.json`保持零额度。CPU验收后，从原run最终保存点完整继承学习状态，以新cohort和原授权剩额接续，不刷新10000或重跑warmup。当前运行、提交和验收收据进入数据根`jump_effective_push_20261118`；能力仍未认证。原已结项集成与冻结消费者说明如下。
+
 ## Jump集成验收与冻结训练
 
 负责人：Jump会话；`jump/attempt-entry`最终实现已由公共负责人串行合入main。已包含stationary及collision-readback-audit有效实现；原Cylinder＋native Plane仍是当前配方，cooked guard独立显式合同。当前支持和限制见README、ARCHITECTURE及docs/JUMP_FIRST_TAKEOFF_RECIPE.md。

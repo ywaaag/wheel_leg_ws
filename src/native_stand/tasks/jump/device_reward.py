@@ -188,11 +188,23 @@ class DeviceReward:
             "push_seen",
             flag("push_seen") | (push & contact & valid_event if "objective" in s else push),
         )
+        push_credit = push & contact & ~flag("has_taken_off")
+        if c.w_push_effort:
+            push_credit &= self.active & ~flag("assisted") & both & valid_event & (vz > 0)
+            increment = (
+                clip(vz.clamp_min(0) / torch.sqrt(2 * 9.81 * s["target_rise_m"])) - b["push"]
+            ).clamp_min(0)
+            tau = p["actual_motor_Nm"][:, [0, 1, 3, 4]].reshape(self.n, 2, 2)
+            dq = p["actual_dq_rad_s"][:, [0, 1, 3, 4]].reshape(self.n, 2, 2)
+            effort = torch.where((tau * dq).sum(-1) > 0, clip(tau.abs().mean(-1) / 40), 0.0)
+            terms["push_effort_progress"] = torch.where(
+                push_credit, c.w_push_effort * increment * effort.amin(-1), 0.0
+            )
         progress(
             "push",
             vz.clamp_min(0) / torch.sqrt(2 * 9.81 * s["target_rise_m"]),
             c.w_push,
-            push & contact & ~flag("has_taken_off"),
+            push_credit,
         )
         progress(
             "extension",
@@ -343,7 +355,7 @@ class DeviceReward:
         )
         relax = torch.where(
             phase == 2,
-            dt.new_tensor(0.05),
+            dt.new_tensor(c.push_cost_scale),
             torch.where(phase == 5, dt.new_tensor(1.0), dt.new_tensor(0.3)),
         )
         legs = [0, 1, 3, 4]
@@ -411,6 +423,9 @@ class DeviceReward:
             partial_scale = torch.where(s["objective"] == 2, c.complete_partial_reward_scale, 1.0)
             for name in ("takeoff", "air_rise_progress", "apex", "landing_stable"):
                 terms[name] *= partial_scale
+            if c.w_push_effort:
+                for name in ("push_progress", "push_effort_progress"):
+                    terms[name] = torch.where(valid_event, terms[name] * partial_scale, 0.0)
         course_success = success
         if "objective" in s:
             course_success = (

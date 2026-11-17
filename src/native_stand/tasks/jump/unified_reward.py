@@ -48,12 +48,9 @@ class UnifiedReward(DenseReward):
     def state_dict(self):
         result = super().state_dict()
         from .outcome import REWARD
-        from .skill_course import REWARD as SKILL_REWARD
-        from .skill_course import STATIONARY_REWARD, SkillTaskSpec
+        from .skill_course import SkillTaskSpec, config_version
 
-        skill_reward = (
-            STATIONARY_REWARD if self.config.maximum_horizontal_speed_m_s else SKILL_REWARD
-        )
+        skill_reward = config_version(self.config)
         result["version"] = (
             skill_reward
             if isinstance(self.spec, SkillTaskSpec)
@@ -67,17 +64,10 @@ class UnifiedReward(DenseReward):
     def restore(cls, value):
         data = dict(value)
         from .outcome import REWARD
-        from .skill_course import REWARD as SKILL_REWARD
-        from .skill_course import SkillTaskSpec
+        from .skill_course import SkillTaskSpec, config_version
 
         skill = "objective" in data["spec"]
-        from .skill_course import STATIONARY_REWARD
-
-        skill_reward = (
-            STATIONARY_REWARD
-            if data["config"].get("maximum_horizontal_speed_m_s")
-            else SKILL_REWARD
-        )
+        skill_reward = config_version(RewardConfig(**data["config"]))
         expected = (
             skill_reward
             if skill

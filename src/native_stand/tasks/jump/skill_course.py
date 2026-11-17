@@ -10,6 +10,8 @@ PROFILE = "jump_first_takeoff_course_v1"
 REWARD = "jump_physical_skill_events_reward_v1"
 STATIONARY = "stationary_jump_motion_limits_v1"
 STATIONARY_REWARD = "jump_stationary_skill_events_reward_v2"
+PUSH_EFFORT = "leg_motor_upward_record_v1"
+PUSH_EFFORT_REWARD = "jump_stationary_push_effort_reward_v3"
 CRITIC = "jump_isaac_skill_execution_critic_v2"
 EXPLORATION = "fixed_physical_Normal_v1"
 TAKEOFF, LANDING, COMPLETE = range(3)
@@ -55,8 +57,25 @@ def stationary(job):
     return value == STATIONARY
 
 
+def push_effort(job):
+    value = job.assets.get("jump_push_effort")
+    if value not in (None, PUSH_EFFORT):
+        raise ValueError("Unknown explicit Jump motor effort profile")
+    if value is not None and not stationary(job):
+        raise ValueError("Jump motor effort profile requires stationary skill course")
+    return value == PUSH_EFFORT
+
+
+def config_version(config):
+    if config.w_push_effort:
+        return PUSH_EFFORT_REWARD
+    return STATIONARY_REWARD if config.maximum_horizontal_speed_m_s else REWARD
+
+
 def reward_version(job):
-    return STATIONARY_REWARD if stationary(job) else REWARD
+    return (
+        PUSH_EFFORT_REWARD if push_effort(job) else STATIONARY_REWARD if stationary(job) else REWARD
+    )
 
 
 def reward_config(job=None):
@@ -98,6 +117,16 @@ def reward_config(job=None):
             w_wheel_speed=0.2,
             wheel_speed_reference_rad_s=1.0 / 0.06,
         )
+    if job is not None and push_effort(job):
+        config = replace(
+            config,
+            w_push=4.0,
+            w_push_effort=4.0,
+            push_cost_scale=0.0,
+            w_air_rise=8.0,
+            failure_cost=80.0,
+            timeout_cost=80.0,
+        )
     return config
 
 
@@ -126,7 +155,7 @@ def validate(job):
     ):
         raise ValueError("Jump skill course must progress takeoff -> landing -> complete")
     c = reward_config(job)
-    partial = c.w_takeoff + c.w_air_rise + c.w_apex
+    partial = c.w_push + c.w_push_effort + c.w_takeoff + c.w_air_rise + c.w_apex
     complete_partial = (partial + c.w_landing) * c.complete_partial_reward_scale
     terminal = min(c.failure_cost, c.timeout_cost) * math.exp(
         -c.discount_rate_s * validated_course.config.active_horizon_s

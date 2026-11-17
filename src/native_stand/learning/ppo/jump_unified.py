@@ -122,6 +122,8 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
         semantics["exploration"] = dict(
             version=skill_course.EXPLORATION, raw_std=fixed_std.tolist()
         )
+    if skill_course.push_effort(job):
+        semantics["push_effort"] = skill_course.PUSH_EFFORT
     capture = handle["capture"]
     restore = handle["restore"]
     source_supervised_updates = int(
@@ -153,7 +155,15 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
             previous = {k: v for k, v in semantics.items() if k != "controller"}
             execution = state.get("execution_state", {})
             permitted_source = state.get("jump_learning_semantics") == previous
-            if skill_course.stationary(job):
+            if skill_course.push_effort(job):
+                stationary_source = {k: v for k, v in semantics.items() if k != "push_effort"}
+                stationary_source["reward"] = skill_course.STATIONARY_REWARD
+                permitted_source = (
+                    state.get("jump_learning_semantics") == stationary_source
+                    and transition.get("source_learning_semantics") == stationary_source
+                    and transition.get("target_learning_semantics") == semantics
+                )
+            elif skill_course.stationary(job):
                 from dataclasses import replace
 
                 from native_stand.tasks.jump.outcome import ATTEMPT_PROFILE

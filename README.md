@@ -86,7 +86,7 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 | export | 原子发布完整部署目录：Actor、可选ONNX、推理架构、合同、执行参数、共享C身份、golden、来源与依赖。可搬迁读回；完整续训checkpoint另行保留 |
 | Jump | ABI4、37D raw Normal；MuJoCo CPU Critic6370D/235字段，Isaac旧5591D/226字段、首次离地5593D/228字段。通过同一owner/worker/driver执行，正常PPO回合推进课程与三类候选；尚无稳定主动跳跃能力认证。合同和配方见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
 
-原地Jump配方为 `configs/jobs/jump_stationary_local4096.json`：原Cylinder＋native Plane，实际水平COM速度≤1m/s、机体角速度范数≤1rad/s；4096×64、每100更新保存，训练墙钟null。命令检查使用 `wheel-leg train --config configs/jobs/jump_stationary_local4096.json --dry-run --json`。配方绑定已有授权和完整学习来源，不代表可重复分配额度；已有run用 `wheel-leg inspect --run RUN` 查看，续训用原 `resume`。零额度设计配置 `jump_first_takeoff_isaac_prepared.json` 及学习率对照保留，旧物理／奖励版本仅供对应冻结消费者。
+原地Jump使用原Cylinder＋native Plane，实际水平COM速度≤1m/s、机体角速度范数≤1rad/s；4096×64、每100更新保存，训练墙钟null。有效腿电机蹬地与上升纪录配方为零额度 `configs/jobs/jump_effective_push_isaac_prepared.json`，命令检查使用 `wheel-leg train --config configs/jobs/jump_effective_push_isaac_prepared.json --dry-run --json`；正式接续须绑定终态完整checkpoint与原授权剩额。原 `jump_stationary_local4096.json` 保留其v2奖励和冻结来源，不代表可重复分配额度；已有run用 `wheel-leg inspect --run RUN` 查看，续训用原 `resume`。首次离地及学习率零额度设计配置保留，旧物理／奖励版本仅供对应冻结消费者。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
