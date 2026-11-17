@@ -22,6 +22,8 @@ train和distill共用此规则；监督数据、labels和完整恢复点位于�
 
 Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：0.34m站立、低速至±3.6m/s直线跟随及斜坡速度指令验收优先，原地±2rad/s自转的平面漂移速度≤1m/s；之后推进压弯、地形及0.20～0.40m高度。平地站立/直线要求机体水平及双腿对称，压弯允许内倾及不对称，地形尽量保持机体水平。目标与当前实现缺口在矩阵中分开列明；训练窗口、固定checkpoint验证与实机成绩分别记录，当前后端支持以实际实现为准。
 
+高速双向纯自转另见[Spin能力矩阵](docs/SPIN_CAPABILITY_MATRIX.md)：0.34m平地优先，正反方向独立探索有限端点，不预设最终yaw上限。现有Spin准备起点是015合同的共同u3000，区别于Motion050 Student；矩阵区分目标、拟议门槛及当前配方，不分配新额度或启动训练。
+
 训练、sim2sim、播放与部署共同遵循[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)：Isaac和MuJoCo使用同源完整V4，不额外叠加旧弹簧／C补偿；已有015实机保留原补偿。V4表示等效响应，采集力矩扣除补偿不消除实测q／dq中的补偿影响；当前共享C播放不等于完整电控补偿链验证。采集版本绑定和新050部署边界见该说明。
 
 第二轮第一块的准备配置为`configs/jobs/motion_u1500_turn_focus_v3_prepared.json`：约36%转弯、9%地形和55%基础复习，0.34m固定高度，细化yaw阶梯并检查基础保留。完整u1500来源和准备记录通过数据根SHA引用，缺材料不能直接运行。正式CLI计划检查：`PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train --config configs/jobs/motion_u1500_turn_focus_v3_prepared.json --dry-run --json`。配置为零额度，正式提交仍被拒绝；不代表已有GPU或能力验证。具体设计和接续边界见矩阵末节。
