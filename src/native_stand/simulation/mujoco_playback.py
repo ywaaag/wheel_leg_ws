@@ -50,10 +50,12 @@ class MotionPlayer:
         if vm1:
             from .motion_vm1_plant import make_model
 
-            if self.terrain is not None:
-                raise ValueError("Historical vM1 plant only binds its flat ground")
             self.model, self.refs, self.model_metadata = make_model(
-                vm1, description=description, **construction
+                vm1,
+                description=description,
+                terrain=self.terrain,
+                scene=self.scene_config,
+                **construction,
             )
             self.loop_sites = self.model_metadata["loop_sites"]
         else:
@@ -75,7 +77,9 @@ class MotionPlayer:
         from native_stand.students.mujoco_solver import apply as apply_solver
 
         solver_refs = dict(
-            ground=mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground"),
+            ground=self.terrain.ground_ids
+            if self.terrain is not None
+            else mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground"),
             wheels=[
                 mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, n)
                 for n in ("left_wheel", "right_wheel")
@@ -291,6 +295,8 @@ class MotionPlayer:
             steps=self.execution.tick,
             resets=self.reset_count,
             adopted_command=cmd,
+            vx_world=float(velocity[3]),
+            vy_world=float(velocity[4]),
             vx=float(velocity[3:] @ flu[:, 0]),
             vy=float(velocity[3:] @ flu[:, 1]),
             yaw=float(velocity[:3] @ flu[:, 2]),

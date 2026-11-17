@@ -57,6 +57,30 @@ def validate(cfg):
             raise ValueError("Explicit score window required")
         if "turn_fidelity" in c:
             validate_turn_fidelity(c["turn_fidelity"])
+        if "capability" in c:
+            from native_stand.tasks.motion.capability_matrix import validate as validate_capability
+
+            validate_capability(c["capability"])
+        if "terrain" in c:
+            from .playback_terrain import FAMILIES
+
+            if c["terrain"] not in FAMILIES or not cfg["plant"].get("terrain_scene"):
+                raise ValueError("Explicit SHA-bound H1 terrain required")
+        if "execution_stress" in c:
+            stress = c["execution_stress"]
+            if (
+                set(stress) != {"version", "friction", "root_mass_scale", "target_ms", "wheel_ms"}
+                or stress["version"] != "motion_bounded_execution_stress_v1"
+            ):
+                raise ValueError("Explicit execution stress contract required")
+            if (
+                not 0.3 <= stress["friction"] <= 0.8
+                or not 0.8 <= stress["root_mass_scale"] <= 1.2
+                or stress["target_ms"] not in (0, 5, 10)
+                or len(stress["wheel_ms"]) != 2
+                or any(type(x) is not int or not 0 <= x <= 20 for x in stress["wheel_ms"])
+            ):
+                raise ValueError("Bounded execution stress required")
         times = []
         for row in c["commands"]:
             if len(row) != 4 or not all(
@@ -123,6 +147,10 @@ def prepare(cfg):
     from native_stand.simulation.playback import plan
 
     base = cfg["plant"]
+    if base.get("terrain_scene"):
+        from .playback_terrain import load_atlas
+
+        load_atlas(base["terrain_scene"])
     if base.get("motion_vm1_contract"):
         from .motion_vm1_plant import load_contract
 
@@ -139,6 +167,33 @@ def prepare(cfg):
     ref = cfg["actor"]
     spec = InferenceSpec.from_record(ref["inference"])
     model = load_model(ref["path"], spec, sha256=ref["sha256"])
+    if "routing_teachers" in ref:
+        from native_stand.learning.distillation.routing import (
+            ActionLabels,
+            RoutedReference,
+            Teacher,
+        )
+
+        teachers = []
+        for row in ref["routing_teachers"]:
+            teacher_spec = InferenceSpec.from_record(row["inference"])
+            teachers.append(
+                Teacher(
+                    row["name"],
+                    load_model(row["path"], teacher_spec, sha256=row["sha256"]),
+                    ActionLabels(**row["labels"]),
+                    row["priority"],
+                    {},
+                    row["qualified"],
+                    row["observation_domain"],
+                )
+            )
+        model = dataclasses.replace(
+            model,
+            actor=RoutedReference(
+                teachers, dict(kind="motion_contract", contract=spec.output_contract), spec.kind
+            ),
+        )
     for field, digest in (
         ("prefix_onnx", "prefix_sha256"),
         ("prefix_output_contract", "prefix_output_contract_sha256"),
@@ -223,9 +278,36 @@ def from_file(path, *, dry_run=False, stop_requested=None):
         termination = None
         physics = 0
         try:
+            case_plan = prepared
+            if "terrain" in case:
+                terrain_job = dataclasses.replace(
+                    prepared.job,
+                    assets={**prepared.job.assets, "terrain_scene": cfg["plant"]["terrain_scene"]},
+                )
+                case_plan = dataclasses.replace(
+                    prepared, job=terrain_job, assets={**prepared.assets, "terrain_map": True}
+                )
             core = ControlCore(binding, prepared.output_contract)
-            plant = MotionPlayer(prepared, model.source.payload, core, actor=model.actor)
+            plant = MotionPlayer(case_plan, model.source.payload, core, actor=model.actor)
             plant.recording = False
+            if "terrain" in case:
+                plant.spawn = case["terrain"]
+                # A flat-pose reset in the middle of rough ground can begin
+                # with deeply penetrating wheels. Enter from a real flat
+                # approach, rather than projecting or certifying that reset.
+                direction = next(row[1] for row in case["commands"] if row[1])
+                plant.terrain.spawns[plant.spawn][1] = 9.4 if direction < 0 else 2.6
+                plant.reset()
+            if "execution_stress" in case:
+                stress = case["execution_stress"]
+                plant.model.geom_friction[:, 0] = stress["friction"]
+                plant.model.body_mass[plant.robot_body] *= stress["root_mass_scale"]
+                plant.model.body_inertia[plant.robot_body] *= stress["root_mass_scale"]
+                plant.execution.timing.update(
+                    target_nominal_ms=stress["target_ms"],
+                    wheel_transport_nominal_ms=stress["wheel_ms"],
+                )
+                plant.mj.mj_setConst(plant.model, plant.data)
             # Same legal position reset; seed changes only a declared tiny root velocity.
             rng = np.random.default_rng(case["seed"])
             jitter = rng.uniform(-0.002, 0.002, 6)
@@ -244,6 +326,16 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                 actual_model=plant.model_metadata,
                 modal_basis_model_leg_order=MODES.tolist(),
             )
+            if "execution_stress" in case or "terrain" in case:
+                initial["case_environment"] = dict(
+                    terrain=case.get("terrain", "flat"),
+                    terrain_reset="legal standing on planar approach"
+                    if "terrain" in case
+                    else "original flat reset",
+                    execution_stress=case.get("execution_stress"),
+                    friction=plant.model.geom_friction.tolist(),
+                    robot_mass=float(plant.model.body_mass[plant.robot_body]),
+                )
             if abs(float(plant.model.opt.timestep) - 0.001) > 1e-12:
                 raise ValueError("Actual physical clock is not 1ms")
             for tick in range(round(case["duration_s"] * 1000)):
@@ -302,6 +394,8 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                                 "position_xy",
                             )
                         },
+                        vx_world=float(s["vx_world"]),
+                        vy_world=float(s["vy_world"]),
                         normal_force_N=[
                             s["normal_force_geometric_right_N"],
                             s["normal_force_geometric_left_N"],
@@ -327,6 +421,8 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                         physical_observation_age_ms=prepared.timing["actor_packet_nominal_ms"],
                     )
                 )
+                if "terrain" in case:
+                    rows[-1]["terrain"] = s["terrain"]
                 if abs(s["roll"]) > 0.5 or abs(s["pitch"]) > 0.5 or not 0.12 <= s["height"] <= 0.46:
                     termination = "attitude_or_height_boundary"
                     break

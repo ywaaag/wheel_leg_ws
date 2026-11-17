@@ -324,3 +324,11 @@ Recovery原XML MuJoCo采集由`simulation/recovery_mujoco.py`实现，通过`exe
 Recovery逐条件保留指标在`tasks/recovery/distillation_metrics.paired_retention`，匹配显式environment/case身份，教师失败不计入必须保留分母；候选选择可配置此指标。部署真实golden由CLI `export --golden`声明，源码/数据SHA在边界核验；显式六通道stack修复当前ONNX导出器对高级索引回填的非法空输入图，不改变decoder物理定义。
 
 原生Recovery软件链诊断通过同一sim2sim handoff协议的native_firmware显式配置进入；simulation/native_recovery_firmware.py加载SHA绑定的原生C编码/解码/PD/电流限幅，factory注入RecoveryMuJoCoCollection，复用冻结V4 motor响应与NET。只支持Recovery-only、不叠加软件补偿，Actor观测年龄0/20ms显式扫描。0ms不是实机无延迟认证，物理弹簧和总线/推理耗时不由源码确定。没有新增训练/播放launcher或脚本。
+
+## Motion全能力验收与分阶段补教
+
+`tasks/motion/capability_matrix.py`是纯物理样本评分，给原replication_metrics和replication_selection使用；模式限定平地对称、自转漂移/差速、内倾转弯和地形水平的不同约束。`teacher_domain.py`新显式v2仅以当前可见31D选择保留/扩展Teacher，旧合同只读保持。`experiments/iterative_supervision.py`读取SHA绑定cases里的累计stages，复用原采集、BC、选优、预算和最终导出；不新增worker/脚本入口。未覆盖阶段和来源失败不能得到accepted。
+
+H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPlayer，只把原vM1机器人的ground替换为声明的H1 atlas。机器人、V4、wheel接触参数和solver保持；这是明确地形扩展，非原平地证据继承。rough输入相同不能靠隐藏场景改变Teacher。
+
+`learning/distillation/routing.RoutedReference`复用原label的逐行Teacher选择及物理合同，注入同一MotionPlayer作为诊断Teacher。原始权重和运行previous只读，不平均六通道、不增加部署输入、不导出路由控制器。分阶段矩阵在每轮引用中绑定路由Teacher完整身份，参考命令序列与Student完全一致。

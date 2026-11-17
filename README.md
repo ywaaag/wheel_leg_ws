@@ -323,3 +323,5 @@ Recovery→015 Motion同世界切换沿`wheel-leg sim2sim`的`recovery_motion_ha
 `configs/jobs/recovery2100_motion015_handoff_posture_fast.json`保留本体感知门的历史配置，可先`--dry-run`核对SHA和预算。
 它读取编码器/IMU，不以接触真值控制交接；准备门通过不等于真实承重或硬件放行。
 旧tjb及补偿A/B配方仅供历史诊断，完整V4仿真不额外叠加015补偿；实机边界见[执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)。
+
+Motion050全能力专项补教使用`configs/jobs/motion050_full_capability_auto_v2.json`，仍经`wheel-leg distill`的原owner/worker。它把0.34m水平/对称、自转漂移与差速、斜坡速度响应、压弯、H1和其他高度接入完整矩阵，累计解锁、冻结后独立最终和通过后导出。来源失败保留并阻止accepted，详见[能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)及[自动工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。

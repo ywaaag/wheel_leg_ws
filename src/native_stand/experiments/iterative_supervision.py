@@ -169,6 +169,18 @@ def _manifest(recipe):
         raise ValueError("Unknown scenario reference Teacher")
     if not set(recipe.iteration["seeds"]["stress"]["scenarios"]) <= set(names):
         raise ValueError("Stress scenarios must be part of declared qualification")
+    if "stages" in data:
+        stage_names = [s["name"] for s in data["stages"]]
+        flattened = [c for s in data["stages"] for c in s["scenarios"]]
+        if (
+            not stage_names
+            or len(stage_names) != len(set(stage_names))
+            or len(flattened) != len(set(flattened))
+            or set(flattened) != set(names)
+        ):
+            raise ValueError("Capability stages must cover every scenario exactly once")
+        if any("capability" not in c for c in cases):
+            raise ValueError("Every staged scenario requires explicit capability acceptance")
     return cases, owners
 
 
@@ -190,6 +202,7 @@ def plan(recipe):
         seeds=cfg["seeds"],
         resources=cfg["resources"],
         automatic_export=cfg["export"],
+        capability_stages=_bound(cfg["cases"]).get("stages", []),
         lifecycle="existing owner/worker; completion events, no watcher",
         requires_manual_resume_after_stop=True,
     )
@@ -326,10 +339,20 @@ class Iteration:
         self.root = context.run_dir / "iteration"
         self.root.mkdir(parents=True, exist_ok=True)
         self.state_file = self.root / "state.json"
-        self.cases, self.owners = _manifest(self.recipe)
+        self.all_cases, self.owners = _manifest(self.recipe)
+        manifest = _bound(self.cfg["cases"])
+        self.stages = manifest.get("stages", [])
+        self.routed_reference = manifest.get("reference_policy") == "observable_teacher_router_v1"
         self.groups = {
             s: "core" if t in self.cfg["core_teachers"] else "new" for s, t in self.owners.items()
         }
+        if self.stages:
+            self.groups = {
+                c["scenario"]: "core"
+                if c["capability"]["ability"] in ("M01", "M02", "M03", "M04")
+                else "new"
+                for c in self.all_cases
+            }
         self.identity = semantic_identity(self.recipe)
         self.state = read_json(self.state_file) or dict(
             version=VERSION,
@@ -345,6 +368,7 @@ class Iteration:
         )
         if self.state["identity"] != self.identity:
             raise ValueError("Workflow semantics changed on resume")
+        self.activate_stage()
         from native_stand.artifacts.model_refs import ModelReference
 
         self.context.refs.register_many(
@@ -376,8 +400,20 @@ class Iteration:
                 best=self.state["best"],
                 capability_status=self.state["status"],
                 state=str(self.state_file),
+                matrix_stage=self.state.get("matrix_stage", 0),
+                active_scenarios=len(self.cases),
+                required_scenarios=len(self.all_cases),
             )
         )
+
+    def activate_stage(self):
+        """Expand cumulative acceptance only after all earlier abilities pass."""
+        if not self.stages:
+            self.cases = self.all_cases
+            return
+        position = self.state.setdefault("matrix_stage", 0)
+        allowed = {s for stage in self.stages[: position + 1] for s in stage["scenarios"]}
+        self.cases = [c for c in self.all_cases if c["scenario"] in allowed]
 
     def guard(self):
         if self.stop_requested():
@@ -456,12 +492,24 @@ class Iteration:
                 raise ValueError("Existing closed-loop comparison belongs to another actor/seed")
             return result
         references = {}
+        if self.routed_reference:
+            ref = {
+                **self.recipe.initial_student,
+                "inference": self.recipe.student,
+                "routing_teachers": [dataclasses.asdict(t) for t in self.recipe.teachers],
+            }
+            key = f"reference_{role}_{seed}_{age}_observable_{json_digest(cases)[:12]}"
+            references.update(self.batch(key, ref, cases, seed, role, age))
         for teacher in self.recipe.teachers:
+            if self.routed_reference:
+                break
             subset = [c for c in cases if self.owners[c["scenario"]] == teacher.name]
             if not subset:
                 continue
             ref = dict(path=teacher.path, sha256=teacher.sha256, inference=teacher.inference)
             key = f"reference_{role}_{seed}_{age}_{teacher.name}"
+            if self.stages:
+                key += "_" + json_digest(subset)[:12]
             references.update(self.batch(key, ref, subset, seed, role, age))
         student = self.batch(tag, actor, cases, seed, role, age)
         groups = {c["scenario"]: self.groups[c["scenario"]] for c in cases}
@@ -527,6 +575,68 @@ class Iteration:
                 )
             )
             sources.append(ref)
+        if self.stages:
+            # Teacher-owned train seeds add missing successful modes (notably
+            # spin) while real student failures still supply all DAgger rows.
+            anchor_sources = block_dir / "teacher_anchors.json"
+            if not anchor_sources.exists():
+                anchors = {}
+                if self.routed_reference:
+                    ref = {
+                        **self.recipe.initial_student,
+                        "inference": self.recipe.student,
+                        "routing_teachers": [dataclasses.asdict(t) for t in self.recipe.teachers],
+                    }
+                    anchors.update(
+                        self.batch(
+                            f"anchor_{block:03d}_observable",
+                            ref,
+                            self.cases,
+                            self.seed("train_start", block + 10000),
+                            "train",
+                        )
+                    )
+                for teacher in self.recipe.teachers:
+                    if self.routed_reference:
+                        break
+                    subset = [c for c in self.cases if self.owners[c["scenario"]] == teacher.name]
+                    if subset:
+                        anchors.update(
+                            self.batch(
+                                f"anchor_{block:03d}_{teacher.name}",
+                                dict(
+                                    path=teacher.path,
+                                    sha256=teacher.sha256,
+                                    inference=teacher.inference,
+                                ),
+                                subset,
+                                self.seed("train_start", block + 10000),
+                                "train",
+                            )
+                        )
+                immutable_json(anchor_sources, anchors)
+            for scenario, row in read_json(anchor_sources).items():
+                if not row.get("teacher_eligible"):
+                    continue
+                trace = Path(row["trace"])
+                sources.append(
+                    dict(
+                        path=str(trace),
+                        sha256=file_sha256(trace),
+                        collection_id=f"teacher_anchor{block}:{scenario}",
+                        states_key="observation",
+                        episode_id=0,
+                        role="train",
+                        observation_envelope=self.cfg["observation_envelopes"][
+                            self.owners[scenario]
+                        ],
+                        sampling=dict(
+                            time_key="time",
+                            eligible_key="policy_sample",
+                            windows=self.cfg["sampling"][scenario],
+                        ),
+                    )
+                )
         create_view(path, sources, previous=previous, seed=self.seed("fit_start", block))
         immutable_json(
             block_dir / "admission.json", dict(episodes=receipt, holdout_reused_for_training=False)
@@ -657,6 +767,9 @@ class Iteration:
                 PPO_updates=0,
                 hardware="NOT_RUN",
                 **fields,
+                matrix_stage=self.state.get("matrix_stage", 0),
+                required_scenarios=len(self.all_cases),
+                covered_scenarios=len(self.cases),
             ),
         )
         from native_stand.artifacts.model_refs import ModelReference
@@ -697,6 +810,8 @@ class Iteration:
         )
 
     def final(self):
+        if self.stages and self.state.get("matrix_stage", 0) != len(self.stages) - 1:
+            raise ValueError("Cannot freeze before all capability stages are covered")
         freeze = immutable_json(
             self.root / "candidate_freeze.json",
             dict(
@@ -804,20 +919,89 @@ class Iteration:
         if self.state["status"] in TERMINAL:
             return True
         if self.state["best_comparison"] is None:
-            self.comparison(
-                "baseline", self.state["best"], self.cfg["seeds"]["development"], "development"
+            tag = (
+                "baseline"
+                if not self.stages
+                else f"stage_{self.state['matrix_stage']:02d}_baseline"
             )
-            self.state["best_comparison"] = reference(self.root / "comparisons/baseline.json")
+            if self.stages:
+                from native_stand.tasks.motion.replication_selection import compare
+
+                full = self.comparison(
+                    "initial_all_capabilities",
+                    self.state["best"],
+                    self.cfg["seeds"]["development"],
+                    "development",
+                    cases=self.all_cases,
+                )
+                wanted = {c["scenario"] for c in self.cases}
+                rows = [r for r in full["rows"] if r["scenario"] in wanted]
+                active = compare(
+                    {r["scenario"]: r["student"] for r in rows},
+                    {r["scenario"]: r["teacher"] for r in rows},
+                    {s: self.groups[s] for s in wanted},
+                    self.cfg["relative_gates"],
+                )
+                active.update(
+                    actor=self.state["best"],
+                    seed=self.cfg["seeds"]["development"],
+                    role="development",
+                    actor_age_ms=None,
+                    final_feedback=False,
+                )
+                immutable_json(self.root / f"comparisons/{tag}.json", active)
+            else:
+                self.comparison(
+                    tag, self.state["best"], self.cfg["seeds"]["development"], "development"
+                )
+            self.state["best_comparison"] = reference(self.root / f"comparisons/{tag}.json")
             self.save("baseline_complete")
         while self.state["status"] != "FINAL":
             self.guard()
             comparison = _bound(self.state["best_comparison"])
+            source_gaps = [
+                dict(
+                    scenario=r["scenario"],
+                    teacher=r["teacher"].get("capability"),
+                    checks=r["checks"],
+                )
+                for r in comparison["rows"]
+                if not r["checks"]["teacher_qualified"]
+            ]
             if comparison["counts"]["teacher_qualified"] != len(self.cases):
-                self.finish("SOURCE_GAP")
-                return True
+                if not self.stages:
+                    self.finish("SOURCE_GAP", source_failures=source_gaps)
+                    return True
+                write_json(
+                    self.root / "source_gaps.json",
+                    dict(
+                        source_failures=source_gaps,
+                        acceptance_blocked=True,
+                        policy="continue useful core reteaching; never remove failed capabilities or export accepted",
+                    ),
+                )
             if comparison["all_passed"]:
+                if self.stages and self.state["matrix_stage"] + 1 < len(self.stages):
+                    self.state["matrix_stage"] += 1
+                    self.state["no_improvement"] = 0
+                    self.activate_stage()
+                    tag = f"stage_{self.state['matrix_stage']:02d}_baseline"
+                    self.comparison(
+                        tag, self.state["best"], self.cfg["seeds"]["development"], "development"
+                    )
+                    self.state["best_comparison"] = reference(self.root / f"comparisons/{tag}.json")
+                    self.save("capability_stage_unlocked")
+                    continue
                 break
             if self.state["no_improvement"] >= self.cfg["patience"]:
+                if self.stages:
+                    self.comparison(
+                        "terminal_all_capabilities",
+                        self.state["best"],
+                        self.cfg["seeds"]["development"],
+                        "development",
+                        cases=self.all_cases,
+                    )
                 immutable_json(
                     self.root / "plateau_review.json",
                     dict(
@@ -841,7 +1025,10 @@ class Iteration:
                         final_used=False,
                     ),
                 )
-                self.finish("PLATEAU_REVIEW")
+                self.finish(
+                    "SOURCE_GAP" if source_gaps else "PLATEAU_REVIEW",
+                    **(dict(source_failures=source_gaps) if source_gaps else {}),
+                )
                 return True
             if (
                 self.cfg["max_blocks"] is not None
