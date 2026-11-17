@@ -10,6 +10,16 @@ Motion负责人复用`motion/v5-weight-export`整理已完成的导出、四象�
 
 专项开发候选完整BC及部署证据见`motion050_turn_reteach_20261117/automation_v11_handoff.json`与`motion050_firmware_v5b1r8_17aedf9f_20261117/`。长期合同与用法仍见已有蒸馏工作流和能力矩阵；本轮不新增训练、物理、最终验收或固件操作。
 
+## Motion050全能力专项自动补教（2026-11-17）
+
+独立worktree `/home/kellen/wheel_leg_motion_capability_ws`，分支`motion/full-capability-reteach`，main基点9fa9463。原v11已COMPLETED/PLATEAU_REVIEW，正式stop返回already terminal，无Motion旧worker；Jump活动任务不动。用户要求完整保留0.34m站立/抗扰/抗振、直线±3.6、纯yaw±2、四象限内倾、四H1地形及其他高度。
+
+修正仅当前可见31D Teacher分工：旧vM1负责.34m站立/低速/纯yaw，u2200负责扩展；实际物理目标Huber、原050中心/256网络、vM1 MuJoCo/V4和40/4.8Nm保持。既有自动owner/worker新增显式逐场景能力门槛、累计阶段、同条件全矩阵初评和停滞全矩阵复核。111项全通过才冻结，再完整两新seed与0/30ms独立最终，任一缺口不accepted、不导出。
+
+111项：61基础/鲁棒、12压弯、8四H1双向、30其他高度。实际新自转来源24回合均通过；初步核心Teacher61项中54通过，7项低速/斜坡响应失败保持原证据，不降低门槛。仍可自动补教已定位自转退化，两块停滞形成SOURCE_GAP并阻止导出；源能力不被自动假定成功。地形复用原SHA网格和MJCF机器人，显式H1地面扩展/真实平面进入，严格按实际接触/地面高度评分。
+
+配方`configs/jobs/motion050_full_capability_auto.json`；授权正式run `motion050_full_capability_v1`，是否已启动以数据根同名run的startup_handshake.json为准。最终portable CPU2100 passed/31 skipped/13 warnings（140.48s），新增patch结构测试另验；Ruff0.8.4与架构检查通过。原v5/checkpoint/旧run/预算、主仓dirty和电控源码未变。准备、数值门槛、Teacher失败和引擎证据位于数据根`motion050_full_capability_20261117/`。
+
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 
 独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。

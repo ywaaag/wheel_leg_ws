@@ -7,6 +7,32 @@ import torch
 from native_stand.learning.inference import InferenceModel
 
 
+class RoutedReference(torch.nn.Module):
+    """Diagnostic-only closed-loop reference using the exact supervision router.
+
+    Each current input selects one complete Teacher, decodes that Teacher once
+    to physical targets, then expresses it in the Student contract. The normal
+    player executes that physical target once; deployment never exports this.
+    """
+
+    def __init__(self, teachers, student_labels, student_kind):
+        super().__init__()
+        self.teachers = teachers
+        self.student_labels = ActionLabels(**student_labels)
+        self.student_kind = student_kind
+
+    def forward(self, inputs, stochastic_output=False):
+        if stochastic_output:
+            raise ValueError("Routed reference must be deterministic")
+        states = inputs["student_actor"]
+        values, _owner, valid = label(
+            self.teachers, states, {}, self.student_labels, student_kind=self.student_kind
+        )
+        if not bool(valid.all()):
+            raise ValueError("UNKNOWN observable Teacher reference input")
+        return values
+
+
 @dataclass
 class ActionLabels:
     """A declared invertible label transform, separate from execution protection."""

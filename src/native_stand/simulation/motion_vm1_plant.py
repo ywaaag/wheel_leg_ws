@@ -36,12 +36,23 @@ def load_contract(reference):
     return contract
 
 
-def make_model(reference, *, description, mechanics, V4_contract, motor_caps):
+def make_model(
+    reference, *, description, mechanics, V4_contract, motor_caps, terrain=None, scene=None
+):
     import mujoco
 
     contract = load_contract(reference)
     xml = next(r for r in contract["members"] if r["role"] == "mjcf")
     text = Path(xml["path"]).read_text()
+    if terrain is not None:
+        tree = ET.fromstring(text)
+        world = tree.find("worldbody")
+        ground = world.find("geom[@name='ground']")
+        if ground is None or scene is None:
+            raise ValueError("Explicit vM1 ground and terrain scene required")
+        world.remove(ground)
+        terrain.author(tree, world, scene, flat_approaches=True)
+        text = ET.tostring(tree, encoding="unicode")
     assets = {
         r["asset_name"]: Path(r["path"]).read_bytes()
         for r in contract["members"]
@@ -95,4 +106,8 @@ def make_model(reference, *, description, mechanics, V4_contract, motor_caps):
             raise ValueError("vM1 closure site missing")
         pairs.append(ids)
     mujoco.mj_setConst(model, mujoco.MjData(model))
-    return model, refs, dict(version=VERSION, contract=reference, loop_sites=pairs)
+    metadata = dict(version=VERSION, contract=reference, loop_sites=pairs)
+    if terrain is not None:
+        terrain.install(model)
+        metadata["terrain_extension"] = "vM1_robot_with_SHA_bound_H1_patches_v1"
+    return model, refs, metadata
