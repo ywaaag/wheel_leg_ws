@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import numpy as np
 
-VERSION = "motion_capability_acceptance_v2"
+VERSION = "motion_capability_acceptance_v3"
+LEGACY_VERSION = "motion_capability_acceptance_v2"
 MODES = ("stand", "straight", "spin", "turn", "terrain", "height")
 LIMITS = {
     "roll_rms_rad",
@@ -36,7 +37,10 @@ LIMITS = {
 
 
 def validate(config):
-    if set(config) != {"version", "ability", "mode", "limits"} or config["version"] != VERSION:
+    if set(config) != {"version", "ability", "mode", "limits"} or config["version"] not in (
+        VERSION,
+        LEGACY_VERSION,
+    ):
         raise ValueError("Explicit Motion capability acceptance required")
     if config["mode"] not in MODES or config["ability"] not in {f"M0{i}" for i in range(1, 9)}:
         raise ValueError("Unknown Motion capability or mode")
@@ -61,11 +65,15 @@ def validate(config):
 def metrics(trace, case, summary):
     config = case["capability"]
     limits = config["limits"]
+    current = config["version"] == VERSION
     time = np.asarray(trace["time"])
     selected = (time >= case["score_window_s"][0]) & (time < case["score_window_s"][1])
     if selected.sum() < 1000:
         return dict(
-            version=VERSION, ability=config["ability"], passed=False, checks={"coverage": False}
+            version=config["version"],
+            ability=config["ability"],
+            passed=False,
+            checks={"coverage": False},
         )
 
     def take(k):
@@ -75,6 +83,12 @@ def metrics(trace, case, summary):
     q, dq = take("q")[:, [0, 1, 3, 4]], take("dq")[:, [0, 1, 3, 4]]
     mirror = q[:, :2] - q[:, 2:] * [-1, 1]
     velocity = np.hypot(vx, take("vy"))
+    world_evidence = True
+    if current and config["mode"] == "spin":
+        world_evidence = all(k in trace for k in ("vx_world", "vy_world"))
+        if world_evidence:
+            velocity = np.hypot(np.asarray(trace["vx_world"]), np.asarray(trace["vy_world"]))
+    mirror_rms = np.sqrt(np.mean(mirror**2, axis=0))
     wheel = take("dq")[:, [2, 5]]
     target_yaw = command[:, 1]
     differential = (wheel[:, 1] - wheel[:, 0]) * target_yaw > 0
@@ -84,13 +98,15 @@ def metrics(trace, case, summary):
         roll_std_rad=float(roll.std()),
         pitch_rms_rad=float(np.sqrt(np.mean(pitch**2))),
         pitch_peak_rad=float(np.abs(pitch).max()),
-        mirror_rms_rad=float(np.sqrt(np.mean(mirror**2))),
+        mirror_rms_rad=float(mirror_rms.max() if current else np.sqrt(np.mean(mirror**2))),
+        mirror_hip_rms_rad=float(mirror_rms[0]),
+        mirror_active_rms_rad=float(mirror_rms[1]),
         mirror_peak_rad=float(np.abs(mirror).max()),
         vx_mae_mps=float(np.abs(vx - command[:, 0]).mean()),
         yaw_mae_rad_s=float(np.abs(yaw - target_yaw).mean()),
         speed_rms_mps=float(np.sqrt(np.mean(velocity**2))),
         speed_peak_mps=float(velocity.max()),
-        speed_std_mps=float(vx.std()),
+        speed_std_mps=float(velocity.std() if current and config["mode"] == "spin" else vx.std()),
         dq_hf_rad_s=float(max(summary.get("dq_band10_40_RMS_rad_s") or [float("inf")])),
         dq_rms_rad_s=float(np.sqrt(np.mean(dq**2, axis=0)).max()),
         height_mae_m=float(np.abs(take("height") - command[:, 2]).mean()),
@@ -101,6 +117,8 @@ def metrics(trace, case, summary):
         "support": summary.get("dual_support_fraction", 0) > 0.6
         and summary.get("full_episode_dual_support_fraction", 0) > 0.6,
     }
+    if current and config["mode"] == "spin":
+        checks["world_velocity_evidence"] = world_evidence
     for k, threshold in limits.items():
         if k in {
             "vx_fraction",
@@ -132,6 +150,35 @@ def metrics(trace, case, summary):
             checks["ramp_peak_error_mps"] = (
                 values["ramp_peak_error_mps"] <= limits["ramp_peak_error_mps"]
             )
+    if current and "ramp_mae_mps" in limits and ramp.sum() >= 100:
+        # Every signed speed band has its own tolerance. A high-speed command
+        # must not loosen tracking around zero or in the reverse direction.
+        actual = np.asarray(trace["vx"])
+        bands = []
+        for sign in (-1, 1):
+            for low, high in zip(
+                (0.0, 0.5, 1.0, 2.0, 3.0), (0.5, 1.0, 2.0, 3.0, 3.600001), strict=True
+            ):
+                rows = ramp & (sign * full_command > low) & (sign * full_command <= high)
+                if rows.sum() < 100:
+                    continue
+                mae = float(np.abs(actual[rows] - full_command[rows]).mean())
+                tolerance = max(
+                    limits["vx_mae_mps"],
+                    limits.get("vx_fraction", 0) * float(np.abs(full_command[rows]).mean()),
+                )
+                bands.append(
+                    dict(
+                        sign=sign,
+                        speed_interval_mps=[low, high],
+                        samples=int(rows.sum()),
+                        mae_mps=mae,
+                        tolerance_mps=tolerance,
+                        passed=mae <= tolerance,
+                    )
+                )
+        values["ramp_speed_bands"] = bands
+        checks["ramp_speed_bands"] = bool(bands) and all(row["passed"] for row in bands)
     if "recovery_deadline_s" in limits:
         checks["recovery_deadline_s"] = bool(summary.get("events")) and all(
             e.get("quiet_1s_recovery_s") is not None
@@ -144,7 +191,7 @@ def metrics(trace, case, summary):
         )
         checks["terrain_fraction"] = values["terrain_fraction"] >= limits["terrain_fraction"]
     return dict(
-        version=VERSION,
+        version=config["version"],
         ability=config["ability"],
         mode=config["mode"],
         values=values,

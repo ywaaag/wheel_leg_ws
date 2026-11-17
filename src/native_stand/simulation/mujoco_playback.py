@@ -295,6 +295,8 @@ class MotionPlayer:
             steps=self.execution.tick,
             resets=self.reset_count,
             adopted_command=cmd,
+            vx_world=float(velocity[3]),
+            vy_world=float(velocity[4]),
             vx=float(velocity[3:] @ flu[:, 0]),
             vy=float(velocity[3:] @ flu[:, 1]),
             yaw=float(velocity[:3] @ flu[:, 2]),

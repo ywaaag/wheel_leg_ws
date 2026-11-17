@@ -394,6 +394,8 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                                 "position_xy",
                             )
                         },
+                        vx_world=float(s["vx_world"]),
+                        vy_world=float(s["vy_world"]),
                         normal_force_N=[
                             s["normal_force_geometric_right_N"],
                             s["normal_force_geometric_left_N"],

@@ -1,3 +1,9 @@
+## Motion全能力矩阵补教v2（2026-11-17）
+
+负责人7e855c08。工作区motion/full-capability-reteach-v2保留main105d892与已集成公共接口；旧full_capability_v1已STOPPED_BOUNDED，源码947d3a2和16轮/11360优化/13531233物理步只读保留。新配方复用统一distill/owner/worker/BC、vM1 MuJoCo/V4、31D256和原050中心，不改电控或PPO。
+
+v3评分修正镜像分关节、世界全窗自转漂移和斜坡分速度区间。Teacher职责、来源检查、配方及启动回执见数据根motion050_full_capability_v2_20261117；111条件与独立最终全过才导出。当前准备验收，新run是否启动以startup_handshake为准。
+
 ## 跨任务蒸馏与部署收敛（2026-11-17）
 
 负责人：7e855c08；公共集成：76f769e5。Recovery功能来源收敛到`recovery/motion-handoff`，保留物理监督、独立比较、真实golden、C网络及本体感知交接；不逐条合入四份旧补丁链。公共监督同时保留Motion CUDA、当前输入Teacher路由和完整BC状态。
@@ -10,15 +16,6 @@ Motion负责人复用`motion/v5-weight-export`整理已完成的导出、四象�
 
 专项开发候选完整BC及部署证据见`motion050_turn_reteach_20261117/automation_v11_handoff.json`与`motion050_firmware_v5b1r8_17aedf9f_20261117/`。长期合同与用法仍见已有蒸馏工作流和能力矩阵；本轮不新增训练、物理、最终验收或固件操作。
 
-## Motion050全能力专项自动补教（2026-11-17）
-
-独立worktree `/home/kellen/wheel_leg_motion_capability_ws`，分支`motion/full-capability-reteach`，main基点9fa9463。原v11已COMPLETED/PLATEAU_REVIEW，正式stop返回already terminal，无Motion旧worker；Jump活动任务不动。用户要求完整保留0.34m站立/抗扰/抗振、直线±3.6、纯yaw±2、四象限内倾、四H1地形及其他高度。
-
-修正仅当前可见31D Teacher分工：旧vM1负责.34m站立/低速/纯yaw，u2200负责扩展；实际物理目标Huber、原050中心/256网络、vM1 MuJoCo/V4和40/4.8Nm保持。既有自动owner/worker新增显式逐场景能力门槛、累计阶段、同条件全矩阵初评和停滞全矩阵复核。111项全通过才冻结，再完整两新seed与0/30ms独立最终，任一缺口不accepted、不导出。
-
-111项：61基础/鲁棒、12压弯、8四H1双向、30其他高度。实际新自转来源24回合均通过；初步核心Teacher61项中54通过，7项低速/斜坡响应失败保持原证据，不降低门槛。仍可自动补教已定位自转退化，两块停滞形成SOURCE_GAP并阻止导出；源能力不被自动假定成功。地形复用原SHA网格和MJCF机器人，显式H1地面扩展/真实平面进入，严格按实际接触/地面高度评分。
-
-配方`configs/jobs/motion050_full_capability_auto.json`；授权正式run `motion050_full_capability_v1`，是否已启动以数据根同名run的startup_handshake.json为准。最终portable CPU2100 passed/31 skipped/13 warnings（140.48s），新增patch结构与地形CPU测试26 passed；Ruff0.8.4与架构检查通过。原v5/checkpoint/旧run/预算、主仓dirty和电控源码未变。准备、数值门槛、Teacher失败和引擎证据位于数据根`motion050_full_capability_20261117/`。
 
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 

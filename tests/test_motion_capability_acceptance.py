@@ -186,3 +186,73 @@ def test_terrain_patch_layout_has_real_planar_approaches_without_overlapping_rou
     flat = [g for g in world.findall("geom") if g.get("name").startswith("ground_flat_")]
     assert len(flat) == 7 and all(g.get("type") == "box" for g in flat)
     assert len(world.findall("geom[@type='hfield']")) == 4
+
+
+def test_v3_mirror_checks_hip_and_active_separately_and_keeps_v2_identity():
+    trace, case, gates = flat_trace()
+    trace["q"][:, 0] = 0.08
+    legacy = summarize(trace, case, None, gates)["capability"]
+    assert legacy["checks"]["mirror_rms_rad"]
+    case["capability"]["version"] = "motion_capability_acceptance_v3"
+    result = summarize(trace, case, None, gates)["capability"]
+    assert not result["checks"]["mirror_rms_rad"]
+    assert result["values"]["mirror_hip_rms_rad"] == pytest.approx(0.08)
+    assert result["values"]["mirror_active_rms_rad"] == 0
+
+
+def test_v3_spin_checks_world_speed_during_start_and_stop():
+    trace, case, gates = flat_trace()
+    case["capability"] = capability("spin")
+    case["capability"]["version"] = "motion_capability_acceptance_v3"
+    case["capability"]["limits"].update(speed_peak_mps=1.0)
+    case["commands"] = [[0, 0, 1, 0.34]]
+    trace["command"][:] = [0, 1, 0.34]
+    trace["vx"][:] = 0
+    trace["yaw"][:] = 1
+    assert not summarize(trace, case, None, gates)["capability"]["checks"][
+        "world_velocity_evidence"
+    ]
+    trace["vx_world"] = np.zeros(6000)
+    trace["vy_world"] = np.zeros(6000)
+    assert summarize(trace, case, None, gates)["capability"]["passed"]
+    trace["vy_world"][5] = 1.01  # Outside the steady scoring window.
+    assert not summarize(trace, case, None, gates)["capability"]["checks"]["speed_peak_mps"]
+
+
+def test_v3_ramp_scores_low_speed_band_without_high_speed_dilution():
+    trace, case, gates = flat_trace()
+    case["capability"]["version"] = "motion_capability_acceptance_v3"
+    case["capability"]["limits"].update(ramp_mae_mps=0.35, ramp_peak_error_mps=0.9)
+    trace["command"][:, 0] = np.linspace(0, 3.6, 6000)
+    trace["vx"] = trace["command"][:, 0].copy()
+    trace["vx"][:800] += 0.3
+    result = summarize(trace, case, None, gates)["capability"]
+    assert result["checks"]["ramp_mae_mps"]
+    assert not result["checks"]["ramp_speed_bands"]
+
+
+def test_current_recipe_covers_core_matrix_and_routes_by_current_commands_only():
+    from pathlib import Path
+
+    from native_stand.experiments.config import load_job_config
+
+    job = load_job_config(
+        Path(__file__).parents[1] / "configs/jobs/motion050_full_capability_auto_v2.json"
+    )
+    recipe = job.supervision
+    names = set(recipe.iteration["sampling"])
+    assert len(names) == 111
+    for sign in (-1, 1):
+        for speed in (0.1, 0.25, 0.5, 1, 2, 3, 3.6):
+            assert f"straight_{sign*speed:+g}" in names
+        assert f"spin_{sign*2:+g}" in names
+    old = next(t for t in recipe.teachers if t.name == "vM1")
+    new = next(t for t in recipe.teachers if t.name == "u2200")
+    obs = torch.zeros(7, 31)
+    obs[:, 24] = 0.68
+    obs[:, 22:24] = (
+        torch.tensor([[0, 0], [0, 2], [0, -2], [0.1, 0], [-0.1, 0], [3.6, 0], [2, -1]]) / 4
+    )
+    result = mask(obs, old.observation_domain)
+    assert result.tolist() == [True, True, True, False, False, False, False]
+    assert torch.equal(mask(obs, new.observation_domain), ~result)
