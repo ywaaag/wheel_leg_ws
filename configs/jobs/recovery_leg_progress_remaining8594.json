@@ -1,7 +1,6 @@
 {
   "preset": "recovery_cubic_v2",
   "name": "recovery_leg_progress_remaining8594",
-  "source_root": "/home/kellen/wheel_leg_recovery_progress_ws/src",
   "backend": "isaac_recovery",
   "initialization": {
     "mode": "actor_only",

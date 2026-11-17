@@ -1,7 +1,6 @@
 {
   "preset": "recovery_cubic_v2",
   "name": "recovery_overlap_remaining8203",
-  "source_root": "/home/kellen/wheel_leg_recovery_overlap_ws/src",
   "backend": "isaac_recovery",
   "initialization": {
     "mode": "full",
@@ -180,7 +179,7 @@
   },
   "experiment_variables": {
     "goal": "low_wheel_speed_overlapping_shortening_and_turn",
-    "user_clarification": "\u53ef\u4ee5\u6536\u817f\u7684\u540c\u65f6\u8f6c\u817f",
+    "user_clarification": "可以收腿的同时转腿",
     "authorized_total_updates": 10000,
     "prior_updates_used": 1797,
     "remaining_updates": 8203,

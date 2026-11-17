@@ -1,6 +1,6 @@
 # Native 闭链轮腿机器人训练
 
-统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；后续开发从main建立独立分支/worktree。main已有Motion／Spin、Recovery v8，以及Jump ABI4 MuJoCo CPU链。领域分支的新Recovery v9与Jump Isaac GPU实现不自动属于main支持范围；它们按普通扩展任务独立验收。CPU工程通过不代表模型能力或所有平台认证。
+统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；后续开发从main建立独立分支/worktree。统一链支持Motion／Spin、Recovery v8/v9及显式腿主导低轮速配方，以及Jump ABI4 MuJoCo CPU链。领域分支的Jump Isaac GPU实现不自动属于main支持范围。CPU工程通过不代表模型能力或所有平台认证。
 
 ## 统一资产存储
 
@@ -76,7 +76,7 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 
 | 流程 | 正式消费者与限制 |
 |---|---|
-| PPO | CLI→dispatch→owner/worker→公共driver→任务adapter；Motion／Spin领域组件由对应负责人维护；Recovery为当前v8/909D/4.8Nm配方。Motion已有其owner绑定的Isaac远端工程运行收据；Recovery真实接续由其owner安排，不能将Motion结果外推其他任务 |
+| PPO | CLI→dispatch→owner/worker→公共driver→任务adapter；Motion／Spin领域组件由对应负责人维护；Recovery按显式v8/v9（909D、10秒保持）或腿主导配方（942D、接稳0.5秒）选择，不混能力目标。Motion已有其owner绑定的Isaac远端工程运行收据；Recovery真实接续由其owner安排，不能将Motion结果外推其他任务 |
 | BC／DAgger／补教 | `SupervisionConfig`声明Teacher集合和collect/label/fit/compare/export顺序及有界重复；同一owner/worker和BC数学循环。累计数据视图保留来源、episode划分、实际Teacher路由；holdout不回灌。`--max-rounds N`可作监督轮边界停止，resume不刷新额度 |
 | 采集 | 显式make_collection_env，按真实观测行数、owner和实际子步计费，分块持久化；未实现采样工厂的后端拒绝，不能借evaluation.envs包装器代替 |
 | 播放 | 一个GUI/headless循环，公共推理factory与模型执行合同；暂停不推进tick，Recovery physical输出不重复cubic解码 |
@@ -306,4 +306,4 @@ wheel-leg play --checkpoint /absolute/path/export/actor.pt --panel-port 8765 --n
 实际加载再次核验文件身份，并核对输入/输出、PD及执行时序合同；不修改模型文件，不将Actor-only作为完整恢复。
 来源缺失或合同不一致明确拒绝，可用显式`--run`补充来源；不按网络维数猜测物理合同。
 
-腿主导低轮速Recovery的新配方、初始化变换、942D Critic、课程和验收边界见[专项说明](docs/RECOVERY_LEG_DRIVEN.md)。`configs/jobs/recovery_leg_overlap_remaining.json`为当前允许收腿转腿重叠的接续配方，旧顺序配方保留。使用原六通道确定性物理动作合同，完整起身后接稳0.5秒；不继承旧10秒保持或实机能力认证。
+腿主导低轮速Recovery的新配方、初始化变换、942D Critic、课程和验收边界见[专项说明](docs/RECOVERY_LEG_DRIVEN.md)。先用零额度`configs/jobs/recovery_leg_overlap_prepared.json`执行train dry-run检查；历史执行配方和旧顺序语义保留，不能据此自动启动。使用原六通道确定性物理动作合同，完整起身后接稳0.5秒；不继承旧10秒保持或实机能力认证。
