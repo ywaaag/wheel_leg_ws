@@ -125,3 +125,15 @@ Teacher资格检查独立于训练：不会靠增加相同监督轮次承诺修�
 Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34m零平移命令的站立和普通自转使用vM1，有平移命令或其他高度使用u2200；各自decoder转换为物理目标，不按瞬时实际速度、未来场景或最终成绩切换。保留完整站立锚，增加自转/直线斜坡采样，学生异常状态标签仍UNKNOWN。0.34m核心全部过门后，依次累计加入四象限压弯、四H1及其他高度；未完成全部111条件、独立两新seed和0/30ms完整矩阵不得accepted或自动导出。
 
 当前配方在同一owner内自动推进，16个CPU诊断子任务、GPU标签/BC，每块8轮，保留最佳并评价offline-best/latest-full；两块停滞自动形成SOURCE_GAP或PLATEAU_REVIEW，禁止重复堆BC或自动切PPO。任务总输出、轮次和墙钟预算为null，每个物理子任务与BC块仍有输出/墙钟边界；可用盘低于2GiB时保存后STOPPED_BOUNDED，不自动删除旧run。历史已耗不退款，新域Actor初始化不冒充旧BC完整恢复。
+
+## 复刻合格Teacher能力
+
+当前复刻配方为`configs/jobs/motion050_teacher_replication_auto.json`。启动命令仍是`wheel-leg distill --config configs/jobs/motion050_teacher_replication_auto.json --runs-root /home/kellen/wheel_leg_training_data --run-id motion050_teacher_replication_v3 --json`；先用`--dry-run`核对，再只提交一次。旧全矩阵配方的绝对门槛和结果不改写。
+
+可选`supervision.iteration.teacher_selection`在原worker内先分别运行vM1、C0和u2200的同条件开发对照，再验证有限组完整闭环路由。资格集覆盖旧失败条件、低至高速、双向自转、推扰、模态与四象限转弯；完整斜坡包含加减速、零速和换向，纯自转包含起转与停转。路由只用Teacher开发结果选定，不读取Student成绩或最终seed。全部源与路由attempt沿用原诊断pool、物理账本和停止恢复；已完成回执不重跑、不重复计费。资格结果与最终选择保存在`iteration/teacher_selection.json`。
+
+`motion_replication_teacher_domain_v3`组合既有三角色：安静零命令可选C0，其余0.34m低速直线及纯自转用vM1，高速、行进转弯及其他高度用u2200。前后速度边界分别显式配置；是否启用安静C0由闭环候选决定。每个候选三域互补，选择只读取当前31D命令、gyro、重力和dq。相同输入不依赖地形名称或未来回合；每行一个完整六通道Teacher，按其decoder转换成Student050物理标签。部署仍为一个256 Actor，路由不进入固件。
+
+`relative_gates.acceptance_scope=teacher_qualified_only_v1`保留完整矩阵与原能力判据。匹配Teacher已过的条件才进入Student晋级、保真及阶段解锁；Teacher未过项逐格保留为来源缺口，Student既不必超越，也不能凭超过Teacher获得该项认证。每次比较至少75%条件须有合格来源，不能用空集或不断缩小覆盖获得通过。补教采集仅使用当前阶段有合格Teacher的条件，保留旧锚及真实Student失败状态，UNKNOWN不作成功标签；来源失败格不会让已合格能力永久卡在前一阶段。
+
+候选冻结后，两个新seed和0/30ms检查仍运行全部条件。每组明确记录其Teacher合格覆盖和来源缺口，合格项必须全部保真通过。最终产物的`ACCEPTED_LIMITED_MUJOCO`仅表示所列合格子集复刻通过；最终JSON及部署manifest的`acceptance_scope`与证据依赖明确限制，不授予Teacher未通过的H1或其他能力。Teacher选择、Student选中Actor、latest完整BC和部署包各自身份保留。

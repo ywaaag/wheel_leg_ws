@@ -667,3 +667,140 @@ def test_source_gap_does_not_prevent_useful_BC_or_allow_acceptance(tmp_path):
     assert read_json(ctx.run_dir / "iteration/source_gaps.json")["acceptance_blocked"]
     assert not read_json(ctx.run_dir / "iteration/summary.json")["capability_accepted"]
     assert not (ctx.run_dir / "iteration/candidate_freeze.json").exists()
+
+
+def test_qualified_scope_keeps_failed_teacher_rows_without_demanding_student_exceeds_them(tmp_path):
+    job = fixture_job(tmp_path)
+    scripted = ScriptedDiagnostics(latest_passes=True)
+    ctx, completed, saved = context(job, tmp_path)
+    from native_stand.experiments.iterative_supervision import Iteration
+
+    flow = Iteration(job, ctx, lambda: False, completed, saved, scripted)
+    old = flow.comparison(
+        "old", flow.state["best"], job.supervision.iteration["seeds"]["development"], "development"
+    )
+    students = {r["scenario"]: copy.deepcopy(r["student"]) for r in old["rows"]}
+    teachers = {r["scenario"]: copy.deepcopy(r["teacher"]) for r in old["rows"]}
+    groups = {r["scenario"]: "core" for r in old["rows"]}
+    teachers["two"]["teacher_eligible"] = False
+    students["two"]["teacher_eligible"] = True
+    relative = {
+        **job.supervision.iteration["relative_gates"],
+        "acceptance_scope": "teacher_qualified_only_v1",
+        "minimum_teacher_coverage_fraction": 0.5,
+    }
+    before = compare(students, teachers, groups, relative)
+    students["one"] = copy.deepcopy(teachers["one"])
+    students["two"]["teacher_eligible"] = False
+    after = compare(students, teachers, groups, relative)
+    assert after["all_passed"] and after["counts"]["required_conditions"] == 1
+    assert not next(r for r in after["rows"] if r["scenario"] == "two")["required"]
+    assert choose(before, after)["replaced"] and not choose(before, after)["core_task_loss"]
+    assert not compare(
+        students, teachers, groups, {**relative, "minimum_teacher_coverage_fraction": 0.75}
+    )["all_passed"]
+    teachers["one"]["teacher_eligible"] = False
+    empty = compare(students, teachers, groups, relative)
+    assert not empty["all_passed"] and not empty["coverage_passed"]
+    with pytest.raises(ValueError, match="qualification differs"):
+        choose(after, empty)
+
+
+def test_three_teacher_selection_reuses_receipts_and_training_skips_unqualified_sources(tmp_path):
+    from native_stand.experiments.iterative_supervision import Iteration
+
+    pytest.importorskip("onnx")
+    job = fixture_job(tmp_path, max_blocks=1, rounds=1, width=256)
+    common = dict(
+        version="motion_replication_teacher_domain_v3",
+        reference_height_m=0.34,
+        command_tolerance=1e-5,
+        core_forward_mps=1.0,
+        core_reverse_mps=1.0,
+        spin_max_yaw_rad_s=2.0,
+        quiet_c0_enabled=True,
+        quiet_gyro_rad_s=0.25,
+        quiet_leg_dq_rad_s=0.25,
+        quiet_wheel_dq_rad_s=5.0,
+        quiet_tilt_rad=0.04,
+    )
+    domains = {
+        name: dict(common, role=role)
+        for name, role in [("vM1", "core_vm1"), ("C0", "quiet_c0"), ("u2200", "new_u2200")]
+    }
+    original = job.supervision.teachers[0]
+    teachers = tuple(
+        dataclasses.replace(original, name=name, observation_domain=domain)
+        for name, domain in domains.items()
+    )
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["core_teachers"] = ["vM1", "C0"]
+    cfg["seeds"]["stress"]["scenarios"] = ["one", "two"]
+    cfg["observation_envelopes"] = {
+        name: copy.deepcopy(next(iter(cfg["observation_envelopes"].values()))) for name in domains
+    }
+    cfg["teacher_selection"] = dict(
+        version="motion_teacher_route_qualification_v1",
+        seed=5001,
+        scenarios=["one", "two"],
+        mandatory=["one"],
+        routes=[dict(name="declared", domains=domains)],
+    )
+    cfg["relative_gates"].update(
+        acceptance_scope="teacher_qualified_only_v1", minimum_teacher_coverage_fraction=0.5
+    )
+    manifest = read_json(cfg["cases"]["path"])
+    manifest["teacher_by_scenario"] = {name: "vM1" for name in ("one", "two")}
+    p = tmp_path / "qualified_cases.json"
+    write_json(p, manifest)
+    cfg["cases"] = ref(p)
+    job = dataclasses.replace(
+        job, supervision=dataclasses.replace(job.supervision, teachers=teachers, iteration=cfg)
+    )
+    ctx, complete, saved = context(job, tmp_path)
+
+    class QualifyingDiagnostics(ScriptedDiagnostics):
+        def run(self, paths, **kwargs):
+            def result(path, value):
+                cfg = read_json(path)
+                source = (
+                    Path(cfg["actor"]["path"]).name == "teacher.pt"
+                    or "routing_teachers" in cfg["actor"]
+                )
+                if source:
+                    for row in value["results"]:
+                        row["teacher_eligible"] = row["case"]["scenario"] == "one"
+                write_json(Path(cfg["output"]) / "result.json", value)
+                kwargs["on_result"](path, value)
+
+            return super().run(paths, **{**kwargs, "on_result": result})
+
+    runner = QualifyingDiagnostics(latest_passes=True)
+    flow = Iteration(job, ctx, lambda: False, complete, saved, runner)
+    assert flow.select_teacher_route()
+    receipt = read_json(flow.root / "teacher_selection.json")
+    assert set(receipt["sources"]) == {"vM1", "C0", "u2200"}
+    assert not receipt["student_scores_used"] and receipt["mandatory_passed"]
+    count = len(runner.paths)
+    physics = read_json(ctx.budget.path)["resources_used"]["physical_steps"]
+    restored = Iteration(job, ctx, lambda: False, complete, saved, runner)
+    assert restored.select_teacher_route()
+    assert len(runner.paths) == count
+    assert read_json(ctx.budget.path)["resources_used"]["physical_steps"] == physics
+    baseline = restored.comparison(
+        "qualified_baseline", restored.state["best"], cfg["seeds"]["development"], "development"
+    )
+    restored.state["best_comparison"] = ref(restored.root / "comparisons/qualified_baseline.json")
+    assert baseline["counts"]["source_gap_conditions"] == 1
+    assert [c["scenario"] for c in restored.training_cases()] == ["one"]
+    restored.block(1)
+    training = [read_json(p)["cases"] for p in runner.paths if "train_001" in p]
+    assert training and all(c["scenario"] == "one" for rows in training for c in rows)
+    assert ctx.budget.used()["distill"] == 1
+    assert restored.run()
+    final = read_json(restored.root / "independent_final.json")
+    assert final["accepted"] and final["acceptance_scope"] == "teacher_qualified_only_v1"
+    assert all(gaps == ["two"] for gaps in final["source_gaps"])
+    package = read_json(ctx.run_dir / "deployment/manifest.json")
+    assert package["execution"]["acceptance_scope"] == "teacher_qualified_only_v1"
+    assert any(Path(r["path"]).name == "independent_final.json" for r in package["dependencies"])

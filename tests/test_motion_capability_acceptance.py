@@ -256,3 +256,39 @@ def test_current_recipe_covers_core_matrix_and_routes_by_current_commands_only()
     result = mask(obs, old.observation_domain)
     assert result.tolist() == [True, True, True, False, False, False, False]
     assert torch.equal(mask(obs, new.observation_domain), ~result)
+
+
+def test_replication_three_teacher_partition_preserves_spin_and_uses_signed_commands():
+    common = dict(
+        version="motion_replication_teacher_domain_v3",
+        reference_height_m=0.34,
+        command_tolerance=1e-5,
+        core_forward_mps=0.5,
+        core_reverse_mps=1.0,
+        spin_max_yaw_rad_s=2.0,
+        quiet_c0_enabled=True,
+        quiet_gyro_rad_s=0.25,
+        quiet_leg_dq_rad_s=0.25,
+        quiet_wheel_dq_rad_s=5.0,
+        quiet_tilt_rad=0.04,
+    )
+    obs = torch.zeros(9, 31)
+    obs[:, 4] = -1
+    obs[:, 24] = 0.68
+    obs[:, 22:24] = (
+        torch.tensor([[0, 0], [0, 0], [0, 2], [0, -2], [0.5, 0], [-1, 0], [1, 0], [1, 1], [0, 0]])
+        / 4
+    )
+    obs[1, 0] = 0.4  # disturbed standing selects vM1, not quiet C0
+    obs[-1, 24] = 0.4  # another height selects u2200
+    result = []
+    for role in ("quiet_c0", "core_vm1", "new_u2200"):
+        config = dict(common, role=role)
+        validate_domain(config)
+        result.append(mask(obs, config))
+    masks = torch.stack(result)
+    assert masks.sum(0).tolist() == [1] * 9
+    assert masks.int().argmax(0).tolist() == [0, 1, 1, 1, 1, 1, 2, 2, 2]
+    disturbed = obs.clone()
+    disturbed[:, 12] = 10  # wheel speed cannot choose the high-speed command Teacher
+    assert torch.equal(mask(disturbed, dict(common, role="new_u2200")), result[2])

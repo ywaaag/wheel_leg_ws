@@ -48,7 +48,7 @@ def validate_recipe(recipe):
         "observation_envelopes",
         "export",
     }
-    if set(cfg) != required or cfg["version"] != VERSION:
+    if set(cfg) - {"teacher_selection"} != required or cfg["version"] != VERSION:
         raise ValueError("Expected explicit motion_iterative_distillation_v1 recipe")
     if (
         recipe.repetitions != 1
@@ -151,6 +151,48 @@ def validate_recipe(recipe):
             raise ValueError("Finite 31D Teacher envelope required")
     if not cfg["plant"].get("motion_vm1_contract"):
         raise ValueError("Frozen vM1 MuJoCo plant required")
+    scope = cfg["relative_gates"].get("acceptance_scope")
+    if scope is not None and (
+        scope != "teacher_qualified_only_v1"
+        or not 0 < cfg["relative_gates"].get("minimum_teacher_coverage_fraction", 0) <= 1
+    ):
+        raise ValueError("Explicit qualified-only scope and positive minimum coverage required")
+    selection = cfg.get("teacher_selection")
+    if selection is not None:
+        from native_stand.tasks.motion.teacher_domain import validate
+
+        if (
+            set(selection) != {"version", "seed", "scenarios", "mandatory", "routes"}
+            or selection["version"] != "motion_teacher_route_qualification_v1"
+        ):
+            raise ValueError("Explicit Teacher-only route qualification required")
+        if (
+            type(selection["seed"]) is not int
+            or selection["seed"] < 0
+            or selection["seed"] in values
+            or not selection["scenarios"]
+            or not set(selection["mandatory"]) <= set(selection["scenarios"])
+            or not selection["routes"]
+            or len(selection["routes"]) > 8
+            or len({r["name"] for r in selection["routes"]}) != len(selection["routes"])
+        ):
+            raise ValueError("Distinct qualification seed and bounded named routes required")
+        for route in selection["routes"]:
+            if set(route) != {"name", "domains"} or set(route["domains"]) != names:
+                raise ValueError("Each route must partition every declared Teacher")
+            for domain in route["domains"].values():
+                validate(domain)
+            domains = list(route["domains"].values())
+            if (
+                {d["role"] for d in domains} != {"quiet_c0", "core_vm1", "new_u2200"}
+                or len(domains) != 3
+                or any(d["version"] != "motion_replication_teacher_domain_v3" for d in domains)
+                or len({json_digest({k: v for k, v in d.items() if k != "role"}) for d in domains})
+                != 1
+            ):
+                raise ValueError(
+                    "Route must be one complete, mutually exclusive three-Teacher partition"
+                )
 
 
 def _bound(ref):
@@ -169,6 +211,9 @@ def _manifest(recipe):
         raise ValueError("Unknown scenario reference Teacher")
     if not set(recipe.iteration["seeds"]["stress"]["scenarios"]) <= set(names):
         raise ValueError("Stress scenarios must be part of declared qualification")
+    selection = recipe.iteration.get("teacher_selection")
+    if selection and not set(selection["scenarios"]) <= set(names):
+        raise ValueError("Teacher qualification scenarios must be declared cases")
     if "stages" in data:
         stage_names = [s["name"] for s in data["stages"]]
         flattened = [c for s in data["stages"] for c in s["scenarios"]]
@@ -205,6 +250,9 @@ def plan(recipe):
         capability_stages=_bound(cfg["cases"]).get("stages", []),
         lifecycle="existing owner/worker; completion events, no watcher",
         requires_manual_resume_after_stop=True,
+        **(
+            dict(teacher_selection=cfg["teacher_selection"]) if cfg.get("teacher_selection") else {}
+        ),
     )
 
 
@@ -527,6 +575,7 @@ class Iteration:
             *seeds["final"],
             seeds["stress"]["seed"],
             *seeds["sealed"],
+            *([self.cfg["teacher_selection"]["seed"]] if self.cfg.get("teacher_selection") else []),
         }
         value = seeds[key]
         for _ in range(number):
@@ -534,6 +583,132 @@ class Iteration:
             while value in forbidden:
                 value += 1
         return value
+
+    def select_teacher_route(self):
+        """Qualify sources and whole closed-loop routers before any Student fitting."""
+        from native_stand.artifacts.model_refs import ModelReference
+        from native_stand.tasks.motion.replication_selection import route_score, teacher_qualified
+
+        selection = self.cfg.get("teacher_selection")
+        if not selection:
+            return True
+        path = self.root / "teacher_selection.json"
+        record = read_json(path)
+        if record is None:
+            cases = [c for c in self.all_cases if c["scenario"] in selection["scenarios"]]
+            sources = {}
+            for teacher in self.recipe.teachers:
+                sources[teacher.name] = self.batch(
+                    "qualify_source_" + teacher.name,
+                    dict(path=teacher.path, sha256=teacher.sha256, inference=teacher.inference),
+                    cases,
+                    selection["seed"],
+                    "development",
+                )
+            routes = []
+            core = {s for s, group in self.groups.items() if group == "core"}
+            for route in selection["routes"]:
+                teachers = [
+                    dataclasses.replace(t, observation_domain=route["domains"][t.name])
+                    for t in self.recipe.teachers
+                ]
+                actor = {
+                    **self.recipe.initial_student,
+                    "inference": self.recipe.student,
+                    "routing_teachers": [dataclasses.asdict(t) for t in teachers],
+                }
+                rows = self.batch(
+                    "qualify_route_" + route["name"], actor, cases, selection["seed"], "development"
+                )
+                routes.append(
+                    dict(
+                        name=route["name"],
+                        score=route_score(rows, core, selection["mandatory"]),
+                        rows=rows,
+                    )
+                )
+            selected = max(routes, key=lambda r: r["score"])
+
+            def compact(rows):
+                return {
+                    name: {
+                        k: row[k]
+                        for k in (
+                            "teacher_eligible",
+                            "full_episode_dual_support_fraction",
+                            "termination",
+                            "capability",
+                            "vx_MAE_mps",
+                            "yaw_MAE_rad_s",
+                            "trace",
+                            "trace_sha256",
+                        )
+                        if k in row
+                    }
+                    for name, row in rows.items()
+                }
+
+            record = dict(
+                version=selection["version"],
+                identity=self.identity,
+                selected=selected["name"],
+                sources={name: compact(rows) for name, rows in sources.items()},
+                routes=[{**r, "rows": compact(r["rows"])} for r in routes],
+                mandatory_passed=all(
+                    teacher_qualified(selected["rows"][s]) for s in selection["mandatory"]
+                ),
+                student_scores_used=False,
+                final_feedback_used=False,
+            )
+            immutable_json(path, record)
+        if record["identity"] != self.identity:
+            raise ValueError("Teacher route qualification identity changed")
+        prior = self.state.get("teacher_route", {}).get("qualification")
+        if prior and prior["sha256"] != file_sha256(path):
+            raise ValueError("Frozen Teacher qualification changed on resume")
+        traces = {
+            row["trace"]: row["trace_sha256"]
+            for rows in [*record["sources"].values(), *[r["rows"] for r in record["routes"]]]
+            for row in rows.values()
+        }
+        self.context.refs.register_many(
+            [
+                ModelReference(
+                    file_sha256(path), str(path), ("distillation",), run=self.context.run_dir.name
+                )
+            ]
+            + [
+                ModelReference(
+                    sha,
+                    path,
+                    ("distillation",),
+                    run=self.context.run_dir.name,
+                    kind="teacher_qualification_trace",
+                )
+                for path, sha in traces.items()
+            ]
+        )
+        if not record["mandatory_passed"]:
+            self.finish("SOURCE_GAP", route_qualification=reference(path))
+            return False
+        route = next(r for r in selection["routes"] if r["name"] == record["selected"])
+        self.recipe = dataclasses.replace(
+            self.recipe,
+            teachers=tuple(
+                dataclasses.replace(t, observation_domain=route["domains"][t.name])
+                for t in self.recipe.teachers
+            ),
+        )
+        self.state["teacher_route"] = dict(name=route["name"], qualification=reference(path))
+        self.save("teacher_route_qualified")
+        return True
+
+    def training_cases(self):
+        if self.cfg["relative_gates"].get("acceptance_scope") != "teacher_qualified_only_v1":
+            return self.cases
+        comparison = _bound(self.state["best_comparison"])
+        qualified = {r["scenario"] for r in comparison["rows"] if r["checks"]["teacher_qualified"]}
+        return [c for c in self.cases if c["scenario"] in qualified]
 
     def dataset(self, block_dir, rows, block):
         from native_stand.artifacts.dataset import create_view, read_source
@@ -591,7 +766,7 @@ class Iteration:
                         self.batch(
                             f"anchor_{block:03d}_observable",
                             ref,
-                            self.cases,
+                            self.training_cases(),
                             self.seed("train_start", block + 10000),
                             "train",
                         )
@@ -599,7 +774,11 @@ class Iteration:
                 for teacher in self.recipe.teachers:
                     if self.routed_reference:
                         break
-                    subset = [c for c in self.cases if self.owners[c["scenario"]] == teacher.name]
+                    subset = [
+                        c
+                        for c in self.training_cases()
+                        if self.owners[c["scenario"]] == teacher.name
+                    ]
                     if subset:
                         anchors.update(
                             self.batch(
@@ -718,7 +897,7 @@ class Iteration:
         own = self.batch(
             f"train_{number:03d}",
             old_comparison["actor"],
-            self.cases,
+            self.training_cases(),
             self.seed("train_start", number - 1),
             "train",
         )
@@ -770,6 +949,7 @@ class Iteration:
                 matrix_stage=self.state.get("matrix_stage", 0),
                 required_scenarios=len(self.all_cases),
                 covered_scenarios=len(self.cases),
+                acceptance_scope=self.cfg["relative_gates"].get("acceptance_scope", "all_declared"),
             ),
         )
         from native_stand.artifacts.model_refs import ModelReference
@@ -821,6 +1001,11 @@ class Iteration:
                 identity=self.identity,
                 final_seeds=self.cfg["seeds"]["final"],
                 final_feedback_for_selection=False,
+                **(
+                    dict(teacher_route=self.state["teacher_route"])
+                    if self.state.get("teacher_route")
+                    else {}
+                ),
             ),
         )
         self.state["status"] = "FINAL"
@@ -852,6 +1037,11 @@ class Iteration:
                 nominal=[c["counts"] for c in comparisons[: len(self.cfg["seeds"]["final"])]],
                 stress=[c["counts"] for c in comparisons[len(self.cfg["seeds"]["final"]) :]],
                 feedback_used_for_training_or_selection=False,
+                acceptance_scope=self.cfg["relative_gates"].get("acceptance_scope", "all_declared"),
+                source_gaps=[
+                    [r["scenario"] for r in c["rows"] if not r["checks"]["teacher_qualified"]]
+                    for c in comparisons
+                ],
             ),
         )
         from native_stand.artifacts import evaluation
@@ -862,7 +1052,16 @@ class Iteration:
             conditions=[
                 dict(
                     condition=f"{c['seed']}_{c['actor_age_ms']}_{r['scenario']}",
-                    per_env=[dict(status="COMPLETED" if r["pass_retention"] else "FAILED", **r)],
+                    per_env=[
+                        dict(
+                            status="UNKNOWN"
+                            if not r.get("required", True)
+                            else "COMPLETED"
+                            if r["pass_retention"]
+                            else "FAILED",
+                            **r,
+                        )
+                    ],
                 )
                 for c in comparisons
                 for r in c["rows"]
@@ -894,8 +1093,26 @@ class Iteration:
                     timing=self.job.assets.get("delayed_execution"),
                     hardware_output="OFF",
                     C_core="rl_policy_core_v1",
+                    **(
+                        {"acceptance_scope": self.cfg["relative_gates"]["acceptance_scope"]}
+                        if "acceptance_scope" in self.cfg["relative_gates"]
+                        else {}
+                    ),
                 ),
-                dependencies=job_dependencies(self.job),
+                dependencies=job_dependencies(self.job)
+                + (
+                    [
+                        reference(self.root / "candidate_freeze.json"),
+                        reference(self.root / "independent_final.json"),
+                        *(
+                            [reference(self.root / "teacher_selection.json")]
+                            if self.cfg.get("teacher_selection")
+                            else []
+                        ),
+                    ]
+                    if "acceptance_scope" in self.cfg["relative_gates"]
+                    else []
+                ),
                 onnx=True,
                 index=self.context.refs,
             )
@@ -917,6 +1134,8 @@ class Iteration:
 
     def run(self):
         if self.state["status"] in TERMINAL:
+            return True
+        if not self.select_teacher_route():
             return True
         if self.state["best_comparison"] is None:
             tag = (
@@ -969,17 +1188,26 @@ class Iteration:
                 if not r["checks"]["teacher_qualified"]
             ]
             if comparison["counts"]["teacher_qualified"] != len(self.cases):
-                if not self.stages:
+                qualified_only = (
+                    self.cfg["relative_gates"].get("acceptance_scope")
+                    == "teacher_qualified_only_v1"
+                )
+                if not self.stages and not qualified_only:
                     self.finish("SOURCE_GAP", source_failures=source_gaps)
                     return True
                 write_json(
                     self.root / "source_gaps.json",
                     dict(
                         source_failures=source_gaps,
-                        acceptance_blocked=True,
-                        policy="continue useful core reteaching; never remove failed capabilities or export accepted",
+                        acceptance_blocked=not qualified_only,
+                        policy="qualified Teacher conditions only; source gaps remain reported"
+                        if qualified_only
+                        else "continue useful core reteaching; never remove failed capabilities or export accepted",
                     ),
                 )
+                if qualified_only and not comparison["coverage_passed"]:
+                    self.finish("SOURCE_GAP", source_failures=source_gaps)
+                    return True
             if comparison["all_passed"]:
                 if self.stages and self.state["matrix_stage"] + 1 < len(self.stages):
                     self.state["matrix_stage"] += 1
