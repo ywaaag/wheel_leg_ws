@@ -135,7 +135,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；remote以当前Git配置为准，required checks须核验托管设置。CI文件及本地检查通过不代表平台已强制阻止不合规合并；推送须在用户授权范围内执行。
 
-迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。新工作从当前main建独立分支/worktree，活动领域worktree及训练冻结版本不被rebase或热改。
+迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。独立新任务从更新后的main开始；连续交付（含bug、审阅、补测试/文档）复用原分支/worktree，在其中吸收main增量。另建工作区仅用于独立并行工作或保留活动冻结版本，正常进度说明原因即可。验收后由唯一公共集成人串行合入，检查dirty/ignored产物与实际消费者后及时worktree remove、branch -d；活动冻结目录不得rebase或热改。
 
 ## 生产路径与公共驱动器
 
@@ -171,9 +171,9 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 ## Motion／Spin领域组合
 
-Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，版本`motion_capability_matrix_v1`。涉及Motion课程、奖励/评分、播放器和部署的开发先按该矩阵核对场景约束及证据等级；0.34m基础持续保留，只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差。目标文档不表示运行实现已接通或模型已通过。
+Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，当前版本见该文档。涉及Motion课程、奖励/评分、播放器和部署的开发先按矩阵核对场景约束及证据等级；0.34m基础优先，平地直线须覆盖低速至±3.6m/s跟随及斜坡速度指令验收，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差，地形尽量保持机体水平；随后扩展0.20～0.40m高度。目标文档不表示运行实现已接通或模型已通过，当前缺口在同一矩阵内列明。
 
-配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前范围见下述v3准备配方。
+配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前实现缺口见矩阵，下述v3准备配方保留其历史身份。
 
 `tasks/motion/execution_statistics.py`累计Student有效样本的六通道执行诊断；生产adapter仅在每100更新的报告更新采集，并写入同一`diagnostics/update_*.json`的`cohort_execution_statistics`。cohort_index与同文件onpolicy.rows/阶段cohort顺序一致，用于区分命令、DR和方向。统计覆盖该更新rollout的策略步末reset前快照，非100更新窗口、非1ms积分；设备端固定形状归约，导出时统一读回。不接课程/候选评分，不改变PPO、执行缓存或保存恢复状态；原physical_control保留为最后策略步的全环境读回。
 
@@ -309,3 +309,9 @@ Jump共享C控制器的controller revision及实际源码SHA由`jump_control_sou
 Jump闭环补教复用`simulation.collection`与`experiments.supervision_flow`，`simulation.jump_teaching`仅声明监督专用命令/有效域和真实C补偿条件，不创建worker或训练循环。TeacherConfig显式observation_adapter/action_adapter将Jump37共享物理列映射Motion31、Motion无旧C补偿目标映射到Jump既有补偿执行器，转换进入标签来源与恢复identity。学生仍原raw37 direct部署输出，不新增运行时Teacher或补偿控制器。`assets.distillation_device`显式选择BC数学device，缺省CPU保持旧消费者；物理仍job.runtime.device。
 
 Jump共享C新增显式 `supported_attempt_entry_v1` 配置ID0x4a050403；请求阶段判定与控制配置由 `tasks.jump.outcome`、`simulation.jump_unified.job_controller_config` 共用，Isaac与原MuJoCo播放器接同一C实现。旧配置分支保持冻结消费者语义。CLI导出与播放计划记录实际job控制版本，不按Actor形状猜配置。新控制的完整学习初始化沿现有 `jump_physics_transition` 显式绑定来源SHA、执行身份、源／目标控制语义，物理仍fresh-reset；新学习checkpoint将controller写入原learning semantics，默认同run恢复不可越版本。
+
+## 文档与交付归属
+
+AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维护环境/用法/支持范围，help维护参数，领域docs维护长期合同和原理。STATUS只保留简短当前负责人、阻塞及证据入口；实验过程、性能原始数据、故障栈和测试输出进入对应run或统一数据根，临时探查在/tmp。技术文档可引用稳定测量结论，不粘贴逐轮日志；已结项MIGRATION不再接收普通功能日志。新增技术文档须说明独立主题及维护位置，内部bug无公开变化时无需机械改文档。
+
+集成审阅还需记录任务分支/实际基点、提交交付范围、公共接口负责人和语义冲突、文档归属、合入后清理安排及冻结目录消费者。补丁等价不以提交SHA不同判定缺失；有独有领域实现时等待对应消费者验收，不为降低分支数盲目合入。静态检查不能自动理解同一任务、文档质量或全部活动依赖。
