@@ -49,10 +49,13 @@ class UnifiedReward(DenseReward):
         result = super().state_dict()
         from .outcome import REWARD
         from .skill_course import REWARD as SKILL_REWARD
-        from .skill_course import SkillTaskSpec
+        from .skill_course import STATIONARY_REWARD, SkillTaskSpec
 
+        skill_reward = (
+            STATIONARY_REWARD if self.config.maximum_horizontal_speed_m_s else SKILL_REWARD
+        )
         result["version"] = (
-            SKILL_REWARD
+            skill_reward
             if isinstance(self.spec, SkillTaskSpec)
             else REWARD
             if not self.config.require_crouch
@@ -68,8 +71,15 @@ class UnifiedReward(DenseReward):
         from .skill_course import SkillTaskSpec
 
         skill = "objective" in data["spec"]
+        from .skill_course import STATIONARY_REWARD
+
+        skill_reward = (
+            STATIONARY_REWARD
+            if data["config"].get("maximum_horizontal_speed_m_s")
+            else SKILL_REWARD
+        )
         expected = (
-            SKILL_REWARD
+            skill_reward
             if skill
             else VERSION
             if data["config"].get("require_crouch", True)

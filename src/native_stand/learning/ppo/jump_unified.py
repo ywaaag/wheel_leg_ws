@@ -152,9 +152,29 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
             transition = job.assets.get("jump_physics_transition", {})
             previous = {k: v for k, v in semantics.items() if k != "controller"}
             execution = state.get("execution_state", {})
+            permitted_source = state.get("jump_learning_semantics") == previous
+            if skill_course.stationary(job):
+                from dataclasses import replace
+
+                from native_stand.tasks.jump.outcome import ATTEMPT_PROFILE
+
+                source_assets = dict(job.assets)
+                source_assets.pop("jump_stationary_motion", None)
+                source_assets["jump_entry_profile"] = ATTEMPT_PROFILE
+                source_semantics = dict(previous, reward=skill_course.REWARD)
+                supported_source = dict(
+                    source_semantics,
+                    controller=controller_record(replace(job, assets=source_assets)),
+                )
+                permitted_source = (
+                    state.get("jump_learning_semantics") in (source_semantics, supported_source)
+                    and transition.get("source_learning_semantics")
+                    == state.get("jump_learning_semantics")
+                    and transition.get("target_learning_semantics") == semantics
+                )
             if not (
                 attempt_entry(job)
-                and state.get("jump_learning_semantics") == previous
+                and permitted_source
                 and job.initialization.mode == "full"
                 and transition.get("source_checkpoint_sha256") == job.initialization.sha256
                 and transition.get("source_execution_identity") == execution.get("identity")

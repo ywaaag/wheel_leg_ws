@@ -148,7 +148,14 @@ class DeviceReward:
             | (p["spring_length_m"].amin(-1) < 0.155 - 1e-5)
             | (p["spring_length_m"].amax(-1) > 0.215 + 1e-5)
         )
-        fault = p["fault"].bool() | (phase == 8) | mechanical
+        horizontal_speed = torch.linalg.vector_norm(p["COM_velocity_m_s"][:, :2], dim=-1)
+        body_omega = torch.linalg.vector_norm(p["omega_rad_s"], dim=-1)
+        motion_fault = torch.zeros_like(contact)
+        if c.maximum_horizontal_speed_m_s:
+            motion_fault |= horizontal_speed > c.maximum_horizontal_speed_m_s
+        if c.maximum_body_omega_rad_s:
+            motion_fault |= body_omega > c.maximum_body_omega_rad_s
+        fault = p["fault"].bool() | (phase == 8) | mechanical | motion_fault
         valid_event = torch.ones_like(contact)
         if "objective" in s:
             valid_event = ~(fault | flag("failure_paid"))
@@ -477,6 +484,23 @@ class DeviceReward:
         )
         terms["time"] -= torch.where(balance, c.w_time * dt, 0.0)
         terms["own_completion"] = terms.pop("handover")
+        if c.w_horizontal_speed or c.w_body_omega or c.w_wheel_speed:
+            terms["horizontal_speed"] = torch.where(
+                own, -c.w_horizontal_speed * horizontal_speed.square().clamp_max(16) * dt, 0.0
+            )
+            terms["body_omega"] = torch.where(
+                own, -c.w_body_omega * body_omega.square().clamp_max(16) * dt, 0.0
+            )
+            terms["wheel_speed"] = torch.where(
+                own,
+                -c.w_wheel_speed
+                * (p["actual_dq_rad_s"][:, [2, 5]] / c.wheel_speed_reference_rad_s)
+                .square()
+                .mean(-1)
+                .clamp_max(16)
+                * dt,
+                0.0,
+            )
         total = torch.zeros_like(dt)
         for value in terms.values():
             total = total + value

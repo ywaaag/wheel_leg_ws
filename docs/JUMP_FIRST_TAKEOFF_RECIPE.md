@@ -1,5 +1,21 @@
 # Jump 首次离地课程与配方
 
+## 当前原地跳版本（2026-11-17）
+
+正式配方为 `configs/jobs/jump_stationary_local4096.json`，经原 `wheel-leg train` → owner/worker → JumpAdapter → 公共PPO driver执行。显式选择 `stationary_supported_attempt_v1`／C配置ID `0x4a050404` 和 `jump_stationary_skill_events_reward_v2`。以下旧尝试配置和初始配方说明保留来源身份，不能代替本节。
+
+- 全阶段每1ms检查**实际水平COM速度范数≤1m/s、机体三轴角速度范数≤1rad/s**。竖直起跳速度独立，不受水平速度上限限制。首次越界是普通任务失败，扣40分、拒绝同帧正事件，并保存首次终态后reset。有限步长可能产生首次越界读数；这是训练任务边界，不是伪造速度读回或实机速度控制保证。
+- 保留50ms首请求、C估计双轮支撑、30°姿态及10ms连续确认，C入口角速度改用≤1rad/s的L2范数。没有额外轮速入口门槛：轮缘速度不能替代机体速度。持续惩罚实际高轮速，不修改raw动作、±80rad/s执行保护、PD或40/4.8Nm限矩。
+- 新增全阶段持续负项：`-dt*(2*min(vxy²,16)+min(omega²,16)+0.2*min(mean((wheel_dq/(1/0.06))²),16))`。16.667rad/s仅为轮速惩罚的归一化参考，不声称等同无滑移线速度。原slip字段仍沿用轮心正下方采样近似，不能据此宣称倾斜时精确接触点滑移。
+- 越界在10ms策略步中途发生时，保留导致这次有限任务失败的Actor样本，不bootstrap；C工程故障的原无效样本规则保留。真实离地、落稳、完整成功及晋级条件不变，不奖励下蹲或仅进入PUSH。
+- 从早期完整u1重新初始化：其Actor均值参数与BC60一致，Critic、双Adam、固定std、训练RNG及已完成1次warmup完整继承。物理fresh-reset、课程新generation单独记录。高轮速退化版本和最终u161保持只读；这次模型回退不退还训练额度。
+- 4096环境×64步＝262144样本/更新；4 epochs×64 minibatches；Actor/Critic LR为6e-5／9e-5；腿/轮探索std为0.06rad／1rad/s；每100更新保存，墙钟null。原Cylinder＋原生Plane、1/5/10ms、37D Actor和5593D/228字段Critic保持。
+- 新10000额度已有19+678+161＝858次消耗，唯一待分配余额9142；加更早3790次后总已耗4648／13790。预算来源取u161正常停止账本，模型来源取早期u1，二者不混用。
+
+新版本显式启用 `cohort_sufficient_statistics_v1`。每次更新消费正常PPO结束回合，按原plant/DR/level/generation和三类候选池保留精确分母、成功、故障、balance贡献及每组最多3条示例；不再把数十万整行复制进checkpoint和共享ModelIndex。每100更新使用相同判据选模，当前累计摘要、游标、待发布窗口均可完整恢复；所有早失败仍计入分母。每更新指标保留，示例不是全量轨迹普查。产物上限3GiB、终态预留512MiB、启动磁盘门4GiB，近期2份与里程碑/引用保护沿用公共机制。
+
+原始接线、失败诊断、完整状态核验和测试收据写数据根 `jump_stationary_20261117/`。128环境1.6秒中全部环境进入PUSH但尚无真实离地，只证明新任务可尝试；4096实测和正式启动状态以同根收据及run账本为准，不由本说明宣布能力通过。
+
 2026-11-16。先完成配方工程准备；随后用户新授本机10000次不限时PPO并要求大并行，采用独立配置4096×64启动。代码在独立worktree `/home/kellen/wheel_leg_jump_first_takeoff_ws`，分支 `jump/first-takeoff-course`。复用已保存的WIP `cbdaedf`，不修改旧run、远端冻结代码、Motion或Recovery。
 
 

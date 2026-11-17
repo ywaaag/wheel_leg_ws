@@ -47,7 +47,7 @@ def schema(job, output):
 
     if skill_course.enabled(job):
         spec = skill_course.SkillTaskSpec("ground_active_jump", 6, 21, objective=0)
-        reward = UnifiedReward.start(spec, initial, skill_course.reward_config())
+        reward = UnifiedReward.start(spec, initial, skill_course.reward_config(job))
     else:
         reward = UnifiedReward.start(
             TaskSpec(kind="ground_active_jump", horizon_s=16, mass_kg=21), initial

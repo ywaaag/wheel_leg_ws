@@ -181,7 +181,8 @@ def test_explicit_entry_transition_preserves_learning_state_and_is_strict_on_res
         build_policy(new_job, obs)["restore"](bad)
 
 
-def test_playback_and_CLI_export_keep_the_actual_attempt_controller(tmp_path):
+@pytest.mark.parametrize("stationary", [False, True])
+def test_playback_and_CLI_export_keep_the_actual_attempt_controller(tmp_path, stationary):
     import json
     from dataclasses import replace
     from pathlib import Path
@@ -197,6 +198,19 @@ def test_playback_and_CLI_export_keep_the_actual_attempt_controller(tmp_path):
 
     job = small_job()
     job = replace(job, assets=dict(job.assets, jump_entry_profile=ATTEMPT_PROFILE))
+    if stationary:
+        from native_stand.tasks.jump import skill_course
+        from native_stand.tasks.jump.outcome import STATIONARY_PROFILE
+
+        job = replace(
+            job,
+            reward=replace(job.reward, version=skill_course.STATIONARY_REWARD),
+            assets=dict(
+                job.assets,
+                jump_entry_profile=STATIONARY_PROFILE,
+                jump_stationary_motion=skill_course.STATIONARY,
+            ),
+        )
     source = tmp_path / "actor.pt"
     torch.save(
         dict(
@@ -234,7 +248,7 @@ def test_playback_and_CLI_export_keep_the_actual_attempt_controller(tmp_path):
         run, source, job, dict(asset_sha256="fixture"), build_task(job).contract, {}
     )
     assert prepared.record()["jump_controller"] == controller_record(job)
-    assert job_controller_config(job).config_id == ATTEMPT_CONFIG_ID
+    assert job_controller_config(job).config_id == controller_record(job)["config_id"]
     core = [d for d in result["dependencies"] if Path(d["path"]).name == "rl_jump_core.c"]
     assert len(core) == 1 and core[0]["sha256"] == file_sha256(
         Path(__file__).parents[1] / "src/native_stand/simulation/jump_control_source/rl_jump_core.c"

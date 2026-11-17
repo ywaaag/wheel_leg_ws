@@ -78,6 +78,12 @@ class RewardConfig:
     potential_events: bool = False
     discount_rate_s: float = 0.2
     complete_partial_reward_scale: float = 1.0
+    maximum_horizontal_speed_m_s: float = 0.0
+    maximum_body_omega_rad_s: float = 0.0
+    w_horizontal_speed: float = 0.0
+    w_body_omega: float = 0.0
+    w_wheel_speed: float = 0.0
+    wheel_speed_reference_rad_s: float = 1.0
 
     def __post_init__(self):
         if any(not math.isfinite(x) or x < 0 for x in asdict(self).values()):
@@ -86,6 +92,8 @@ class RewardConfig:
             raise ValueError("reward geometry must respect the existing C guards")
         if min(self.crouch_span_m, self.airborne_dwell_s, self.stable_duration_s) <= 0:
             raise ValueError("positive progress span and dwell required")
+        if self.wheel_speed_reference_rad_s <= 0:
+            raise ValueError("positive wheel speed reference required")
         if not 0 < self.complete_partial_reward_scale <= 1:
             raise ValueError("bounded positive completion-stage partial reward scale required")
         if (
@@ -101,6 +109,20 @@ class RewardConfig:
             <= 0
         ):
             raise ValueError("positive physical tolerances and terminal costs required")
+
+
+def motion_limit_violation(packet, config):
+    if (
+        config.maximum_horizontal_speed_m_s
+        and np.linalg.norm(packet.COM_velocity_m_s[:2]) > config.maximum_horizontal_speed_m_s
+    ):
+        return "horizontal_speed_limit"
+    if (
+        config.maximum_body_omega_rad_s
+        and np.linalg.norm(packet.omega_rad_s) > config.maximum_body_omega_rad_s
+    ):
+        return "body_angular_speed_limit"
+    return None
 
 
 @dataclass(frozen=True)
@@ -303,7 +325,8 @@ class DenseReward:
             or min(p.spring_length_m) < 0.155 - 1e-5
             or max(p.spring_length_m) > 0.215 + 1e-5
         )
-        fault = p.fault or p.phase == Phase.FAULT or mechanical_fault
+        motion_fault = motion_limit_violation(p, c)
+        fault = p.fault or p.phase == Phase.FAULT or mechanical_fault or motion_fault is not None
         valid_event = not skill or not (fault or self.failure_paid)
         vz = p.COM_velocity_m_s[2]
         air = not any_contact and min(p.tire_clearance_m) > getattr(s, "takeoff_clearance_m", 0.002)
@@ -602,6 +625,22 @@ class DenseReward:
             next_events = 0.0 if terminal else self.event_potential()
             terms["progress_potential"] = (
                 math.exp(-c.discount_rate_s * p.dt_s) * next_events - previous_events
+            )
+        if p.owner == 2 and (c.w_horizontal_speed or c.w_body_omega or c.w_wheel_speed):
+            dt = p.dt_s
+            terms["horizontal_speed"] = (
+                -c.w_horizontal_speed * min(np.linalg.norm(p.COM_velocity_m_s[:2]) ** 2, 16) * dt
+            )
+            terms["body_omega"] = -c.w_body_omega * min(np.linalg.norm(p.omega_rad_s) ** 2, 16) * dt
+            terms["wheel_speed"] = (
+                -c.w_wheel_speed
+                * min(
+                    np.mean(
+                        (np.asarray(p.actual_dq_rad_s)[[2, 5]] / c.wheel_speed_reference_rad_s) ** 2
+                    ),
+                    16,
+                )
+                * dt
             )
         self.previous = p
         total = float(sum(terms.values()))

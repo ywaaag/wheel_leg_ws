@@ -301,7 +301,9 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 
 Jump共享C控制器的controller revision及实际源码SHA由`jump_control_source/manifest.json`绑定，CPU/Isaac/部署复用同一源码。新鲜支撑估计与滞回未确认的接触分类分别判定；真不可用估计仍故障，未确认分类仍阻止相关FSM事件。ABI4布局不变，物理/控制行为版本进入完整恢复身份，不能混用旧C库。
 
-首次离地配方由 `tasks.jump.skill_course` 声明takeoff／landing／complete目标，复用AdaptiveCourse和scalar/device奖励；实际reset请求携带目标，5593D/228字段Critic收录目标与净空，旧5591D与6370D消费者保持独立。`course_success`推进技能档，`success`仍用于完整Jump候选；三类候选分池。正常技能成功发生在策略步中途也保留为PPO有效样本，终态观测先冻结再reset。固定物理Normal通过原PPO factory冻结log_std；完整恢复检查分布、双Adam、课程和Critic身份，新配方用BC60 Actor-only及fresh Critic/Adam，不假装旧PPO完整恢复。具体奖励、防刷分、折扣排序与验收边界见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
+首次离地配方由 `tasks.jump.skill_course` 声明takeoff／landing／complete目标，复用AdaptiveCourse和scalar/device奖励；实际reset请求携带目标，5593D/228字段Critic收录目标与净空，旧5591D与6370D消费者保持独立。`course_success`推进技能档，`success`仍用于完整Jump候选；三类候选分池。正常技能成功发生在策略步中途也保留为PPO有效样本，终态观测先冻结再reset。固定物理Normal通过原PPO factory冻结log_std；完整恢复检查分布、双Adam、课程和Critic身份，首次配方用BC60 Actor-only及fresh Critic/Adam，不假装旧PPO完整恢复。具体奖励、防刷分、折扣排序与验收边界见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
+
+原地跳版本在同一任务模块声明水平COM／机体角速度上限与持续负项，scalar/device共用配置；速度越界是有限任务失败，其正常策略动作保留学习，C工程故障的无效规则保持。C入口只使用原部署可见传感量，不注入COM真值；播放器复用任务上限，导出记录实际控制版本。改奖励／控制仅经绑定源与目标learning/training semantics的full初始化，新课程cohort与物理fresh-reset独立，不退款。`JumpAdapter`的显式`cohort_sufficient_statistics_v1`按正常结束回合逐更新积累同域精确计数、balance贡献和有界示例；游标、累计摘要及待发布窗口随完整checkpoint恢复，原三池判据与每100保存发布不变，不新增trainer、watcher或模型索引。
 
 
 Jump闭环补教复用`simulation.collection`与`experiments.supervision_flow`，`simulation.jump_teaching`仅声明监督专用命令/有效域和真实C补偿条件，不创建worker或训练循环。TeacherConfig显式observation_adapter/action_adapter将Jump37共享物理列映射Motion31、Motion无旧C补偿目标映射到Jump既有补偿执行器，转换进入标签来源与恢复identity。学生仍原raw37 direct部署输出，不新增运行时Teacher或补偿控制器。`assets.distillation_device`显式选择BC数学device，缺省CPU保持旧消费者；物理仍job.runtime.device。

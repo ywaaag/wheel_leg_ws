@@ -26,6 +26,11 @@ class JumpPlayer:
         self.model = self.plant.model
         self.data = self.plant.data
         self.records = deque(maxlen=10000)
+        from native_stand.tasks.jump import skill_course
+
+        self.motion_limits = (
+            skill_course.reward_config(plan.job) if skill_course.stationary(plan.job) else None
+        )
         self.reset()
 
     def reset(self):
@@ -61,6 +66,15 @@ class JumpPlayer:
                 raise RuntimeError("Jump播放C拒绝raw请求")
         p.integrate_control()
         self.records.append(p.readback())
+        if self.motion_limits is not None:
+            from native_stand.tasks.jump.dense_reward import motion_limit_violation
+            from native_stand.tasks.jump.unified_reward import UnifiedPacket
+
+            failure = motion_limit_violation(
+                p.scoring_packet(self.physics_dt, packet_type=UnifiedPacket), self.motion_limits
+            )
+            if failure:
+                raise RuntimeError("Stationary Jump task violation: " + failure)
 
     def trace(self):
         return {

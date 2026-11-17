@@ -10,18 +10,25 @@ CONFIG_ID = 0x4A050402
 REQUEST_AFTER_MS = 300
 ATTEMPT_PROFILE = "supported_attempt_entry_v1"
 ATTEMPT_CONFIG_ID = 0x4A050403
+STATIONARY_PROFILE = "stationary_supported_attempt_v1"
+STATIONARY_CONFIG_ID = 0x4A050404
 
 
 def attempt_entry(job):
     profile = job.assets.get("jump_entry_profile")
-    if profile not in (None, ATTEMPT_PROFILE):
+    if profile not in (None, ATTEMPT_PROFILE, STATIONARY_PROFILE):
         raise ValueError("Unknown explicit Jump entry profile")
     if profile is not None:
         from . import skill_course
 
         if not skill_course.enabled(job):
             raise ValueError("Supported attempts require the physical Jump skill course")
-    return profile == ATTEMPT_PROFILE
+    if profile == STATIONARY_PROFILE:
+        from .skill_course import stationary
+
+        if not stationary(job):
+            raise ValueError("Stationary entry requires matching task motion limits")
+    return profile in (ATTEMPT_PROFILE, STATIONARY_PROFILE)
 
 
 def request_phase(phase, *, supported_attempt=False):
@@ -42,7 +49,7 @@ def reward_config(job=None):
     from . import skill_course
 
     if job is not None and skill_course.enabled(job):
-        return skill_course.reward_config()
+        return skill_course.reward_config(job)
     return replace(
         RewardConfig(),
         require_crouch=False,
@@ -99,4 +106,20 @@ def controller_record(job=None):
             ),
             completion="unchanged_legacy_landing_and_settle_gates",
         )
+    if job is not None and job.assets.get("jump_entry_profile") == STATIONARY_PROFILE:
+        result.update(
+            entry_profile=STATIONARY_PROFILE,
+            config_id=STATIONARY_CONFIG_ID,
+            motion_limits=dict(
+                horizontal_COM_speed_m_s=1.0,
+                body_omega_norm_rad_s=1.0,
+                vertical_takeoff_speed="independent; not horizontal drift",
+                task_violation="first1ms_violation_ends_episode_without_positive_events",
+            ),
+        )
+        result["entry"].update(
+            gyro_norm_at_most_rad_s=1.0,
+            wheel_speed_gate_rad_s=None,
+        )
+        result["entry"].pop("gyro_L1_below_rad_s")
     return result

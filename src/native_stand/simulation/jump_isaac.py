@@ -26,8 +26,13 @@ from native_stand.simulation.jump_isaac_bridge import InverseFeedback, critic_ex
 from native_stand.simulation.jump_isaac_critic import BatchCritic, RowCritic, TerminalBatch
 from native_stand.simulation.jump_response import Response
 from native_stand.simulation.jump_unified import UnifiedV4Execution
+from native_stand.tasks.jump import skill_course
 from native_stand.tasks.jump.adaptive_course import AdaptiveCourse
-from native_stand.tasks.jump.dense_reward import TaskSpec, policy_substep_reward
+from native_stand.tasks.jump.dense_reward import (
+    TaskSpec,
+    motion_limit_violation,
+    policy_substep_reward,
+)
 from native_stand.tasks.jump.geometry import CHANNELS
 from native_stand.tasks.jump.isaac_contract import CRITIC, TRAINING
 from native_stand.tasks.jump.unified import BALANCE
@@ -71,11 +76,13 @@ def validate_job(job):
         collection_commands(job)
     if job.assets.get("jump_compute") not in (None, "cuda_firmware_warp_inverse_v1"):
         raise ValueError("Explicit supported Jump compute contract required")
+    if job.assets.get("jump_statistics") not in (None, "cohort_sufficient_statistics_v1"):
+        raise ValueError("Unknown explicit Jump statistics version")
     from native_stand.tasks.jump import skill_course
     from native_stand.tasks.jump.outcome import REWARD, enabled
 
     expected_reward = (
-        skill_course.REWARD
+        skill_course.reward_version(job)
         if skill_course.enabled(job)
         else REWARD
         if enabled(job)
@@ -116,6 +123,7 @@ def validate_job(job):
 
 class IsaacJump:
     supported_attempt = False
+    stationary_motion = False
     device = "cuda:0"
     infinite_horizon = False
 
@@ -154,6 +162,7 @@ class IsaacJump:
         )
 
         self.outcome_objective = enabled(job)
+        self.stationary_motion = skill_course.stationary(job)
         self.supported_attempt = attempt_entry(job)
         controller = controller_record(job) if self.outcome_objective else None
         self.request_after_ms = controller["request_after_ms"] if controller else 1500
@@ -903,6 +912,7 @@ class IsaacJump:
             result = outcomes[i]
             r = self.requests[i]
             rew = self.rewards[i]
+            motion_failure = motion_limit_violation(rew.previous, self.reward_config)
             success = bool(
                 result["active_jump_success"]
                 if r["kind"] == "ground_active_jump"
@@ -912,6 +922,11 @@ class IsaacJump:
             # finite terminal transition has no future bootstrap and remains
             # a valid on-policy sample for the action that caused the event.
             if "objective" in r and result["course_success"]:
+                transition_valid[i] = True
+            # The sampled action caused a finite task boundary at this exact
+            # substep. Learn its failure return with no bootstrap, rather than
+            # masking every early speed violation out of Actor optimization.
+            if motion_failure and not terminal[i]["fault"]:
                 transition_valid[i] = True
             if self.teaching_commands is None:
                 self.courses[i].record(
@@ -960,6 +975,25 @@ class IsaacJump:
                     peak_tire_clearance_m=float(rew.peak_tire_clearance_m),
                 )
             )
+            if self.stationary_motion:
+                self.completed[-1].update(
+                    failure_kind=motion_failure
+                    or (
+                        "C_fault"
+                        if terminal[i]["fault"]
+                        else "physical_task_failure"
+                        if rew.failure_paid
+                        else None
+                    ),
+                    terminal_motion=dict(
+                        horizontal_speed_m_s=float(
+                            np.linalg.norm(rew.previous.COM_velocity_m_s[:2])
+                        ),
+                        body_omega_rad_s=float(np.linalg.norm(rew.previous.omega_rad_s)),
+                        vertical_speed_m_s=float(rew.previous.COM_velocity_m_s[2]),
+                        wheel_rad_s=[float(rew.previous.actual_dq_rad_s[k]) for k in (2, 5)],
+                    ),
+                )
             if not gpu:
                 phases[i] = terminal[i]["phase"]
                 owners[i] = terminal[i]["owner"]

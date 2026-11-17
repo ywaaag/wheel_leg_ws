@@ -8,6 +8,8 @@ from .dense_reward import RewardConfig, TaskSpec
 
 PROFILE = "jump_first_takeoff_course_v1"
 REWARD = "jump_physical_skill_events_reward_v1"
+STATIONARY = "stationary_jump_motion_limits_v1"
+STATIONARY_REWARD = "jump_stationary_skill_events_reward_v2"
 CRITIC = "jump_isaac_skill_execution_critic_v2"
 EXPLORATION = "fixed_physical_Normal_v1"
 TAKEOFF, LANDING, COMPLETE = range(3)
@@ -39,8 +41,26 @@ def enabled(job):
     return job.assets.get("jump_objective") == PROFILE
 
 
-def reward_config():
-    return replace(
+def stationary(job):
+    value = job.assets.get("jump_stationary_motion")
+    if value not in (None, STATIONARY):
+        raise ValueError("Unknown explicit stationary Jump motion limits")
+    if value is not None and not enabled(job):
+        raise ValueError("Stationary motion limits require the physical Jump skill course")
+    if (
+        value is not None
+        and job.assets.get("jump_entry_profile") != "stationary_supported_attempt_v1"
+    ):
+        raise ValueError("Stationary motion limits require matching C entry profile")
+    return value == STATIONARY
+
+
+def reward_version(job):
+    return STATIONARY_REWARD if stationary(job) else REWARD
+
+
+def reward_config(job=None):
+    config = replace(
         RewardConfig(),
         require_crouch=False,
         goal_gate_landing=False,
@@ -68,6 +88,18 @@ def reward_config():
         w_drift=0.05,
     )
 
+    if job is not None and stationary(job):
+        config = replace(
+            config,
+            maximum_horizontal_speed_m_s=1.0,
+            maximum_body_omega_rad_s=1.0,
+            w_horizontal_speed=2.0,
+            w_body_omega=1.0,
+            w_wheel_speed=0.2,
+            wheel_speed_reference_rad_s=1.0 / 0.06,
+        )
+    return config
+
 
 def validate(job):
     if not enabled(job):
@@ -93,7 +125,7 @@ def validate(job):
         or course.get("config", {}).get("require_landing_rehearsal", True)
     ):
         raise ValueError("Jump skill course must progress takeoff -> landing -> complete")
-    c = reward_config()
+    c = reward_config(job)
     partial = c.w_takeoff + c.w_air_rise + c.w_apex
     complete_partial = (partial + c.w_landing) * c.complete_partial_reward_scale
     terminal = min(c.failure_cost, c.timeout_cost) * math.exp(
@@ -110,7 +142,7 @@ def validate(job):
         for v in (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s)
     ):
         raise ValueError("Finite positive physical exploration std required")
-    if job.reward.version != REWARD or job.model.critic_privileged_version != CRITIC:
+    if job.reward.version != reward_version(job) or job.model.critic_privileged_version != CRITIC:
         raise ValueError("Jump skill reward and causal Critic must have distinct identities")
     if job.backend != "isaac" or (job.model.critic_input, job.observation.critic_dim) != (
         5593,

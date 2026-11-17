@@ -88,7 +88,8 @@ int RLJumpIdentity(const RLJumpConfig *c) {
          c->output_id == RL_JUMP_OUTPUT &&
          (c->config_id == RL_JUMP_CONFIG ||
           (RL_JUMP_DIRECT_V1 && (c->config_id == RL_JUMP_OUTCOME_CONFIG ||
-                                c->config_id == RL_JUMP_ATTEMPT_CONFIG))) &&
+                                c->config_id == RL_JUMP_ATTEMPT_CONFIG ||
+                                c->config_id == RL_JUMP_STATIONARY_CONFIG))) &&
          c->enabled && c->model_available && c->model_id &&
          c->model_input_id == RL_JUMP_CONTRACT &&
          c->model_output_id == RL_JUMP_OUTPUT
@@ -172,7 +173,8 @@ int RLJumpStep(RLJumpState *s, const RLJumpInput *i, const RLJumpConfig *c) {
   if (s->initialized && (age(i->now,s->last_tick)==0u || age(i->now,s->last_tick)>10u))
     return fail(s,J_STALE_INPUT,i->now);
   s->initialized=1;s->last_tick=i->now;
-  const int attempt=c->config_id==RL_JUMP_ATTEMPT_CONFIG;
+  const int stationary_limits=c->config_id==RL_JUMP_STATIONARY_CONFIG;
+  const int attempt=c->config_id==RL_JUMP_ATTEMPT_CONFIG || stationary_limits;
   const int outcome=c->config_id==RL_JUMP_OUTCOME_CONFIG || attempt;
   const int rising=i->key_down && !s->last_key;s->last_key=!!i->key_down;
   if (s->phase==J_FAULT) return -1;
@@ -222,8 +224,13 @@ int RLJumpStep(RLJumpState *s, const RLJumpInput *i, const RLJumpConfig *c) {
    * Passive landing phases may accept the still-pending first active request.
    */
   if (attempt && request_phase) {
-    const int attempt_posture=i->gravity[1]<-.8660254f &&
+    const int rate_ok=stationary_limits ?
+      i->gyro[0]*i->gyro[0]+i->gyro[1]*i->gyro[1]+i->gyro[2]*i->gyro[2]<=1.f :
       fabsf(i->gyro[0])+fabsf(i->gyro[1])+fabsf(i->gyro[2])<3.f;
+    /* Wheel spin is penalized by the task but is not body translation.
+     * Never substitute rim speed for measured horizontal COM speed, or let
+     * that proxy prevent every attempt. Truth stays outside the C/Actor ABI. */
+    const int attempt_posture=i->gravity[1]<-.8660254f && rate_ok;
     if (s->status==J_WAIT && both && attempt_posture) {
       if (!s->entry_valid) s->entry_tick=i->now;
       s->entry_valid=1;
