@@ -4,6 +4,8 @@ No episode/phase labels are inferred from a flat NPZ. torch's checkpointed
 device RNG makes sampled indices reproducible on complete resume.
 """
 
+import math
+
 import torch
 
 VERSION = "physical_anchor_full_pool_height_dq_stratified_v1"
@@ -13,8 +15,15 @@ class PhysicalAnchor:
     def __init__(self, x, y, coefficient, batch_size=512):
         if len(x) == 0 or x.shape != (len(x), 31) or y.shape != (len(x), 6):
             raise ValueError("Nonempty paired 31D/6D physical anchor")
-        if not bool(torch.isfinite(x).all() and torch.isfinite(y).all()) or coefficient < 0:
+        if (
+            not bool(torch.isfinite(x).all() and torch.isfinite(y).all())
+            or isinstance(coefficient, bool)
+            or not math.isfinite(coefficient)
+            or coefficient < 0
+        ):
             raise ValueError("Finite qualified anchor and nonnegative coefficient")
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ValueError("Positive integer physical anchor batch size")
         self.x = x
         self.y = y
         self.coefficient = coefficient

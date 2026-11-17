@@ -125,7 +125,7 @@ def test_actual_C_network_and_shared_decoder_match_physical_actor(tmp_path):
     contract = dict(
         center_rad=[-0.13, -0.15, 0.13, -0.15], leg_lower_rad=[-1.5] * 4, leg_upper_rad=[1.5] * 4
     )
-    with torch.random.fork_rng():
+    with torch.random.fork_rng(devices=[]):
         torch.manual_seed(73)
         actor = PhysicalActor(contract, hidden_dims=(16, 8, 4)).eval().requires_grad_(False)
         x = torch.randn(23, 31) * 0.2

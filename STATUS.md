@@ -83,6 +83,10 @@ portable2067 passed/31 skipped/10 warnings，消费者32通过；架构224/0、R
 
 # 当前任务
 
+## Recovery训练集成与暂停状态
+
+Recovery训练负责人在`recovery/training-integration`整理腿主导/可重叠课程与v9接续工程支持。用户暂停run `2026_11_15__recovery_overlap_remaining8203`保持STOPPED_BOUNDED，本段10次、累计1807/10000、余8193；完整u10和原冻结源码保留，当前不训练。证据入口为数据根`recovery_overlap_20261115/CONTINUE.md`；蒸馏、MuJoCo与电控交接由相应负责人维护。
+
 ## Motion原Student050远端PPO（2026-11-16按用户指令暂停）
 
 当前原run已`STOPPED_BOUNDED/failure=null`，最后有界核验worker812已退出；不自动恢复。formal实际已耗2289，加本机smoke52，本次10000已耗2341、剩7659。完整u2200（SHA `7387d0d2f9a42e450d32b35aa47a8b05bfa1de810488cf558d621530bbc6dd89`，53380558字节）、原run/预算/候选/诊断、609模块冻结源码及交付依赖已回传数据根`motion_preservation/20261116_wide050_pause/backup/`；764文件、381292321字节逐SHA一致，7个完整checkpoint已通过现有ModelIndex保护。本机完整u2200 CPU加载及生产PPO装配通过：Actor/Critic/双Adam/std一致，RNG/课程/bank游标保留，warmup_done=50。没有新增PPO或独立能力评估。

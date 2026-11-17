@@ -113,38 +113,106 @@ def test_physical_anchor_rejects_malformed(tmp_path):
 
 
 def test_prior_works_without_retention(tmp_path):
-    """无retention时prior仍进入损失（B3：不得因retention缺失提前返回）。"""
-    calls = {"n": 0}
+    """The formal factory must consume prior configuration without a BC anchor."""
+    import dataclasses
 
-    class FakePrior:
-        last = {"used": True}
+    from test_recovery_continuation import fixture
 
-        def __call__(self, actor, batch, valid):
-            calls["n"] += 1
-            return torch.tensor(0.5)
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.learning.ppo.networks import StudentNetwork
+    from native_stand.learning.ppo.recovery_cubic import build_policy
 
-    # 直接构造PhysicalRetentionPPO的闭包行为：通过assemble太重，这里用最小桩
-    # 用真实的类构造路径验证：assemble(retention=None, action_prior=FakePrior())
-    # 的actor_auxiliary_loss必须调用prior
-    import torch as _t
+    _, context, io = fixture(tmp_path)
+    teacher = StudentNetwork(
+        actor=True, input_dim=31, output_dim=6, hidden_dims=(8,), init_std=torch.ones(6)
+    )
+    path = tmp_path / "prior.pt"
+    torch.save(dict(actor=teacher.state_dict()), path)
+    job = dataclasses.replace(
+        context.job,
+        assets=dict(
+            context.job.assets,
+            old_Recovery_action_prior=dict(
+                path=str(path),
+                sha256=file_sha256(path),
+                coefficient=0.0025,
+                max_rows=1,
+                actor_hidden_dims=[8],
+            ),
+        ),
+    )
+    obs = io.observations()
+    obs["student_critic"][:, 863] = 0.4
+    handle = build_policy(job, obs)
+    ppo = handle["ppo"]
+    loss = ppo.actor_auxiliary_loss(
+        SimpleNamespace(observations=obs), torch.ones(2, dtype=torch.bool)
+    )
+    assert loss.requires_grad and bool(torch.isfinite(loss))
+    assert ppo.action_prior_readback["rows"] == 1
+    assert ppo.action_prior_readback["coefficient"] == 0.0025
+    assert handle["capture"]({"updates": 1})["action_prior_total_queried_rows"] == 1
 
-    class _Batch:
-        actions = _t.zeros(4, 6)
-        old_actions_log_prob = _t.zeros(4, 1)
 
-    valid = _t.ones(4, dtype=_t.bool)
-    # 手工复现actor_auxiliary_loss的独立结构（源码级行为已由源码审查+集成测试覆盖）
-    # 这里验证assemble签名接受retention=None且prior对象被消费：
-    losses = []
-    retention = None
-    action_prior = FakePrior()
-    # 模拟修复后的分支逻辑
-    if retention is not None:
-        raise AssertionError("retention应为None")
-    prior_loss = action_prior(None, None, valid)
-    if prior_loss is not None:
-        losses.append(prior_loss)
-    assert calls["n"] == 1 and losses
+def test_formal_factory_uses_full_bc_pool_and_checkpointed_sampling(tmp_path, monkeypatch):
+    import dataclasses
+
+    import numpy as np
+    from test_recovery_continuation import fixture
+
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.learning.ppo.recovery_cubic import build_policy
+
+    _, context, io = fixture(tmp_path)
+    x = torch.randn(600, 31)
+    x[:, 25:31] = torch.tensor([0, 1, 0, 1, 0, 0])
+    path = tmp_path / "full_pool.npz"
+    np.savez(path, observation=x.numpy(), physical_target=np.zeros((600, 6), dtype=np.float32))
+    job = dataclasses.replace(
+        context.job,
+        assets=dict(
+            context.job.assets,
+            qualified_physical_BC_anchor=dict(
+                path=str(path),
+                sha256=file_sha256(path),
+                coefficient=0.1,
+                sampling="full_pool_height_dq_stratified",
+                batch_size=19,
+            ),
+        ),
+    )
+    calls = []
+    original = PhysicalAnchor.__call__
+
+    def observe(anchor):
+        result = original(anchor)
+        calls.append((len(anchor.x), len(result[0]), anchor.last_indices.clone()))
+        return result
+
+    monkeypatch.setattr(PhysicalAnchor, "__call__", observe)
+    obs = io.observations()
+    handle = build_policy(job, obs)
+    before = handle["capture"]({"updates": 0})
+    loss = handle["ppo"].actor_auxiliary_loss(None, None)
+    assert loss.requires_grad and bool(torch.isfinite(loss))
+    assert calls[0][:2] == (600, 19)
+    handle["restore"](before)
+    repeated = handle["ppo"].actor_auxiliary_loss(None, None)
+    assert torch.equal(loss, repeated) and torch.equal(calls[0][2], calls[1][2])
+
+
+@pytest.mark.parametrize("coefficient,batch", [(float("nan"), 1), (-0.1, 1), (0.1, 0)])
+def test_invalid_anchor_sampling_is_rejected_before_optimization(coefficient, batch):
+    with pytest.raises(ValueError):
+        PhysicalAnchor(torch.zeros(2, 31), torch.zeros(2, 6), coefficient, batch)
+
+
+@pytest.mark.parametrize("coefficient,rows", [(float("nan"), 1), (-0.1, 1), (0.1, 0)])
+def test_invalid_prior_sampling_is_rejected_before_teacher_query(coefficient, rows):
+    from native_stand.learning.ppo.recovery_action_prior import ActionPrior
+
+    with pytest.raises(ValueError):
+        ActionPrior(None, coefficient=coefficient, max_rows=rows)
 
 
 def test_zero_coefficient_prior_short_circuit(tmp_path):

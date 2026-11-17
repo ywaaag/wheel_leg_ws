@@ -303,6 +303,16 @@ AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维�
 
 集成审阅还需记录任务分支/实际基点、提交交付范围、公共接口负责人和语义冲突、文档归属、合入后清理安排及冻结目录消费者。补丁等价不以提交SHA不同判定缺失；有独有领域实现时等待对应消费者验收，不为降低分支数盲目合入。静态检查不能自动理解同一任务、文档质量或全部活动依赖。
 
+## Recovery训练支持
+
+`tasks/recovery/leg_driven.py`负责可配置的顺序/重叠阶段、1ms真实运动成本、942D因果Critic与窗口课程；`legacy_reward.py`保留v7及v9接稳数学。`recovery_isaac`适配实际PhysX、V4与执行读回，`RecoveryAdapter`组合公共PhysicalPPO/driver与领域候选，不复制生命周期。v8/v9的10秒保持与腿主导接稳0.5秒目标独立；完整合同见[Recovery训练合同](docs/RECOVERY_LEG_DRIVEN.md)。
+
+新run完整初始化保留学习状态而从新物理世界/新证据窗口开始；跨配方比较域需显式SHA迁移记录。同run恢复保留未发布窗口、课程/DR RNG、游标、CUDA RNG与warmup，v9独立Critic适应不重复；PhysX隐藏现场不承诺逐位恢复。
+
+`recovery_isaac.bindings.training_dependencies`集中声明Recovery实际资产、初态、runtime源码与结算依赖；worker沿ModelIndex登记，adapter沿同一声明写required_dependencies，公共save保留领域声明。任务特有的依赖与奖励条件不扩散成公共生命周期分支。构造异常先保存首因，owned Kit延至worker结算后关闭；HAPI可选sender失败不改训练结果。
+
+## Recovery监督与部署支持
+
 Recovery监督扩展：`learning/distillation/objective.py`负责显式物理Huber和回合/阶段采样质量；`tasks/recovery/distillation_metrics.py`只计算真实首回合指标。`supervision_flow`复用collector、现有Recovery环境和owner预算，显式选择教师/学生行为策略、固定更新数fit与有界闭环compare；环境在worker内复用并在finally关闭。compare不向数据聚合回灌。部署模块接收带SHA和行号的真实golden来源，复用C核心核对三次decoder。未新增scripts工具或训练进程创建点。
 
 Recovery collector通过显式collection/validation cases区分采集与评分；case只覆盖原有reset参数与具名队列时序，不新增延迟阶段。PhysicalActor.decode_mean复用同一三次解码，collector记录归一化network mean与原始物理动作、执行目标及力矩；训练/播放/导出仍调用原PhysicalActor前向。
