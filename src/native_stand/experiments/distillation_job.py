@@ -17,11 +17,11 @@ from typing import Any
 
 from native_stand.artifacts.checkpoint import file_sha256
 from native_stand.artifacts.io import read_json, write_json
+from native_stand.artifacts.runtime_paths import resolve_runs_root
 from native_stand.learning.distillation.loop import run_distillation
 
 from .budget import Budget
 from .config import JobConfig
-from .owner import RUNS_ROOT
 from .state import RunStateStore
 
 REQUIRED = (
@@ -87,7 +87,7 @@ def submit_distillation(
     dataset: str | Path,
     teacher: str | Path,
     rounds: int,
-    runs_root: str | Path = RUNS_ROOT,
+    runs_root: str | Path | None = None,
     run_id: str | None = None,
     batch_size: int = 256,
     learning_rate: float = 1e-3,
@@ -101,6 +101,7 @@ def submit_distillation(
     """提交蒸馏run：owner启动worker，训练在worker内进行；返回提交回执。"""
     from native_stand.experiments import owner
 
+    runs_root = resolve_runs_root(runs_root)
     distill_job, _config = build_config(
         job,
         dataset=dataset,
@@ -192,8 +193,10 @@ def run_distillation_worker(
         context.startup_stage("distill")
 
         limits, used = budget.limits(), budget.used()
-        remaining = int(limits["distill"]) - int(used["distill"])
-        if remaining <= 0 and job.supervision is None:
+        remaining = (
+            None if limits["distill"] is None else int(limits["distill"]) - int(used["distill"])
+        )
+        if remaining is not None and remaining <= 0 and job.supervision is None:
             raise ValueError("蒸馏轮次额度已用尽；不刷新额度")
 
         # 训练前一次性核对输入身份；不一致在optimizer step前拒绝。
@@ -211,6 +214,7 @@ def run_distillation_worker(
             context.refs.path, cfg["dataset"], roles=("distillation",), run=directory.name
         )
         registered = (store.read().get("latest_model") or {}).get("checkpoint")
+        iterative = job.supervision is not None and job.supervision.iteration is not None
         if job.supervision is not None:
             if used["distill"] > 0:
                 if not registered:
@@ -289,7 +293,17 @@ def run_distillation_worker(
             )
 
         flow_complete = True
-        if job.supervision is not None and not stop_requested():
+        if iterative and not stop_requested():
+            from .iterative_supervision import execute
+
+            flow_complete = execute(
+                job,
+                context,
+                stop_requested=stop_requested,
+                on_round_complete=on_round_complete,
+                on_round_saved=on_round_saved,
+            )
+        elif job.supervision is not None and not stop_requested():
             from .supervision_flow import execute
 
             _, flow_complete = execute(
@@ -304,7 +318,7 @@ def run_distillation_worker(
                     attempt_id, output, physical_steps=count
                 ),
             )
-        elif remaining > 0 and not stop_requested():
+        elif remaining is not None and remaining > 0 and not stop_requested():
             run_distillation(
                 job,
                 dataset_path=cfg["dataset"],
@@ -332,13 +346,22 @@ def run_distillation_worker(
         settled = True
         state = store.read()
         if rounds_done > 0 and state.get("latest_model"):
-            best_file = _newest_best(directory)
+            selected = state.get("selected_model") or {}
+            best_file = (
+                Path(selected["checkpoint"]) if iterative and selected else _newest_best(directory)
+            )
             store.update(
                 rounds_used=rounds_done,
                 best_actor=_identity(best_file) if best_file else None,
                 algorithm="distillation",
             )
         store.terminal(status, failure=None, writer_pid=os.getpid())
+        from native_stand.artifacts.report import write_report
+
+        try:
+            write_report(directory)
+        except Exception as report_exc:
+            write_json(directory / "report_error.json", dict(error=repr(report_exc)))
         return 0
     except BaseException as exc:
         failure = repr(exc)
@@ -394,9 +417,16 @@ def _precheck_resume(run_dir: Path) -> tuple[JobConfig, dict[str, Any], int, dic
     if running:
         raise ValueError("预算中仍有RUNNING attempt；不能重复启动")
     limits, used = budget.limits(), budget.used()
-    remaining = int(limits["distill"]) - int(used["distill"])
-    if remaining <= 0 and job.supervision is None:
+    remaining = None if limits["distill"] is None else int(limits["distill"]) - int(used["distill"])
+    if remaining is not None and remaining <= 0 and job.supervision is None:
         raise ValueError("蒸馏轮次额度已用尽；不刷新额度")
+    if job.supervision is not None and job.supervision.iteration is not None:
+        from .iterative_supervision import resume_preflight
+
+        ref = resume_preflight(job, run_dir, used["distill"], record["logical_run_id"])
+        if ref:
+            RunStateStore(run_dir).update(allow_foreign=True, latest_model=ref)
+        return job, job.supervision.record(), remaining, ref
     if used["distill"] == 0 and not (state.get("latest_model") or {}).get("checkpoint"):
         # 0轮恢复：按run内配置与seed初始化，继续原额度；不要求checkpoint。
         return job, (job.experiment_variables or {}).get("distill") or {}, remaining, None

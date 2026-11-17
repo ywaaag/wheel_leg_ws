@@ -45,8 +45,8 @@ def export_package(
     if index is not None:
         from .model_refs import ModelReference
 
-        for ref in [dict(path=str(source.path), sha256=source.sha256), *dependencies]:
-            index.register(
+        index.register_many(
+            [
                 ModelReference(
                     ref["sha256"],
                     ref["path"],
@@ -54,7 +54,13 @@ def export_package(
                     run=str(output),
                     kind="deployment_dependency",
                 )
-            )
+                for ref in [
+                    dict(path=str(source.path), sha256=source.sha256),
+                    *dependencies,
+                    *([golden] if golden is not None else []),
+                ]
+            ]
+        )
         for name in ("actor.pt", "manifest.json"):
             file = output / name
             index.register_output(
@@ -100,6 +106,13 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
     model = from_source(source, spec)
     output.mkdir(parents=True)
     if golden is not None:
+        indices = golden.get("indices")
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or any(type(i) is not int or i < 0 for i in indices)
+        ):
+            raise ValueError("Golden requires nonnegative explicit source row indices")
         if file_sha256(golden["path"]) != golden["sha256"]:
             raise ValueError("Real golden dataset SHA differs")
         import numpy as np
@@ -182,9 +195,15 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             from native_stand.simulation.control_core import build
         else:
             raise ValueError("Unsupported deployment C ABI")
-        c_build = build(output / "control.so")
+        options = {}
+        if (
+            execution["C_core"] == "rl_policy_core_v1"
+            and (output / "control_core_source" / "manifest.json").is_file()
+        ):
+            options["source"] = output / "control_core_source"
+        c_build = build(output / "control.so", **options)
     C_decoder_error = None
-    if c_build and spec.kind == "recovery_physical":
+    if c_build and execution["C_core"] == "rl_policy_core_v1" and spec.kind == "recovery_physical":
         import numpy as np
 
         from native_stand.simulation.control_core import ControlCore
@@ -199,7 +218,7 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         np.testing.assert_allclose(decoded, y.numpy(), atol=2e-5, rtol=1e-6)
         C_decoder_error = float(np.abs(decoded - y.numpy()).max())
     C_actor = None
-    if c_build and spec.kind == "recovery_physical":
+    if c_build and execution["C_core"] == "rl_policy_core_v1" and spec.kind == "recovery_physical":
         from .c_actor import export_recovery_actor
 
         C_actor = export_recovery_actor(
@@ -207,10 +226,11 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             output,
             x.numpy(),
             y.numpy(),
-            core_source=output / "control_core_source"
-            if (output / "control_core_source" / "manifest.json").exists()
-            else None,
+            core_source=c_build["source"],
         )
+    if c_build and execution["C_core"] == "rl_policy_core_v1":
+        shutil.copytree(c_build["source"], output / "control_source")
+        c_build = dict(c_build, path="control.so", source="control_source")
     record = dict(
         version=VERSION,
         source=dict(path=str(source.path), sha256=source.sha256),
@@ -219,6 +239,16 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         decoder_in_actor=spec.kind == "recovery_physical",
         execution=execution,
         golden_source=golden,
+        golden_contract=dict(
+            origin="source_dataset_rows" if golden is not None else "synthetic_numeric_probe",
+            input_space="normalized_actor_observation",
+            output_space="physical_target" if spec.kind == "recovery_physical" else "policy_raw",
+            channel_order="model_left_hip_active_wheel_right_hip_active_wheel",
+            physical_units=["rad", "rad", "rad/s", "rad", "rad", "rad/s"]
+            if spec.kind == "recovery_physical"
+            else None,
+            provenance="SHA-bound dataset reference; producer qualification remains external",
+        ),
         C_host_build=c_build,
         dependencies=copied,
         checks=dict(
@@ -266,6 +296,19 @@ def verify_package(directory):
         actual = model.mean(torch.from_numpy(data["inputs"])).numpy()
         np.testing.assert_allclose(actual, data["outputs"], atol=1e-6, rtol=1e-6)
     return record
+
+
+def control_binding(directory):
+    """Resolve the packaged shared-C identity after export or relocation."""
+    directory = Path(directory).resolve()
+    record = verify_package(directory)
+    binding = record.get("C_host_build")
+    if record["execution"].get("C_core") != "rl_policy_core_v1" or not binding:
+        raise ValueError("Packaged policy-core C binding required")
+    library, source = ((directory / binding[k]).resolve() for k in ("path", "source"))
+    if not library.is_relative_to(directory) or not source.is_relative_to(directory):
+        raise ValueError("Shared C binding must stay inside its package")
+    return dict(binding, path=str(library), source=str(source))
 
 
 def job_dependencies(job):
@@ -326,4 +369,14 @@ def job_dependencies(job):
             raise ValueError("No bound deployment mechanical description for this USD")
         for name, ref in bindings["bindings"].items():
             result.append(dict(path=ref["path"], sha256=ref["sha256"], role=name))
+    if job.assets.get("motion_vm1_contract"):
+        ref = job.assets["motion_vm1_contract"]
+        contract = paths.read(ref["path"])
+        if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
+            raise ValueError("vM1 deployment reference contract SHA differs")
+        result.append(dict(**ref, role="motion_vm1_contract"))
+        result.extend(
+            dict(path=r["path"], sha256=r["sha256"], role="motion_vm1_" + r["role"])
+            for r in contract["members"]
+        )
     return [{**ref, "path": paths.resolve(ref["path"])} for ref in result]

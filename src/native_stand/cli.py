@@ -15,6 +15,7 @@ from typing import Any
 
 from native_stand.artifacts.checkpoint import load_full
 from native_stand.artifacts.io import read_json
+from native_stand.artifacts.runtime_paths import resolve_runs_root
 from native_stand.experiments.config import (
     ConfigError,
     JobConfig,
@@ -22,8 +23,8 @@ from native_stand.experiments.config import (
     load_job_config,
     with_initialization,
 )
-from native_stand.experiments.owner import RUNS_ROOT, submit
 from native_stand.experiments.owner import inspect as inspect_run
+from native_stand.experiments.owner import submit
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -57,7 +58,10 @@ def _run_dir(run_id: str) -> Path:
     path = Path(run_id)
     if path.is_dir():
         return path
-    candidate = RUNS_ROOT / run_id
+    try:
+        candidate = resolve_runs_root() / run_id
+    except ValueError as exc:
+        raise CommandError(str(exc), EXIT_INVALID) from exc
     if candidate.is_dir():
         return candidate
     raise CommandError(f"找不到run: {run_id}", EXIT_INVALID)
@@ -118,12 +122,18 @@ def cmd_train(args) -> int:
         purpose=args.purpose or job.name,
         run_id=args.run_id,
         wait_s=args.wait_seconds,
-        runs_root=args.runs_root or RUNS_ROOT,
+        runs_root=resolve_runs_root(args.runs_root),
         max_updates=getattr(args, "max_updates", None),
     )
     reported = handshake.get("worker_reported") or {}
     payload = {
         "action": "submitted",
+        "dashboard": {
+            "artifact_root": str(Path(handshake["run"]).parent),
+            "run": handshake["run"],
+            "identity_record": "startup_handshake.json",
+            "discovery": "refresh dashboard authorized root; no training resubmission",
+        },
         "run": handshake["run"],
         "worker_pid": handshake["worker_pid"],
         "worker_identity": handshake["worker_identity"].get("status"),
@@ -147,6 +157,64 @@ def cmd_train(args) -> int:
         return EXIT_FAILED
     if handshake.get("worker_started") is False:
         return EXIT_FAILED
+    return EXIT_OK
+
+
+def cmd_dashboard(args):
+    """Only serving explicitly allowed artifacts; dry-run does not open files or sockets."""
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "operation": "dashboard",
+                    "roots": args.root,
+                    "host": args.host,
+                    "port": args.port,
+                    "read_only": True,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return EXIT_OK
+    from native_stand.integrations.dashboard import serve
+
+    remote = None
+    if args.remote_motion:
+        import getpass
+
+        from native_stand.integrations.remote_dashboard import RemoteSource
+
+        password = (
+            getpass.getpass("远端SSH密码（留空使用key/agent；仅当前进程内存）：")
+            if args.remote_password_prompt
+            else None
+        )
+        if not all(
+            (
+                args.remote_host,
+                args.remote_port,
+                args.remote_user,
+                args.remote_root,
+                args.remote_fingerprint,
+            )
+        ):
+            raise CommandError("远端读取需要显式host/port/user/root/fingerprint", EXIT_INVALID)
+        remote = RemoteSource(
+            host=args.remote_host,
+            port=args.remote_port,
+            username=args.remote_user,
+            root=args.remote_root,
+            fingerprint=args.remote_fingerprint,
+            password=password,
+        )
+    serve(
+        args.root,
+        host=args.host,
+        port=args.port,
+        tensorboard_url=args.tensorboard_url,
+        public_host=args.public_host,
+        remote=remote,
+    )
     return EXIT_OK
 
 
@@ -302,7 +370,15 @@ def cmd_export(args) -> int:
     if not checkpoint.is_file():
         raise CommandError(f"模型文件不存在: {checkpoint}", EXIT_INVALID)
     record = read_json(run_dir / "run.json", {}) or {}
-    output = Path(args.output) if args.output else run_dir / "exports" / checkpoint.stem
+    output = (
+        Path(args.output)
+        if args.output
+        else (
+            None
+            if args.dry_run
+            else resolve_runs_root() / "exports" / run_dir.name / checkpoint.stem
+        )
+    )
     if args.dry_run:
         _emit(
             args,
@@ -460,7 +536,11 @@ def cmd_distill(args) -> int:
     job = _config(args)
     require_supported(job, "distill")
     if job.supervision is not None:
-        if args.max_rounds is not None and not 0 < args.max_rounds <= job.supervision.rounds:
+        if args.max_rounds is not None and (
+            args.max_rounds <= 0
+            or job.supervision.rounds is not None
+            and args.max_rounds > job.supervision.rounds
+        ):
             raise CommandError("--max-rounds必须在本配方监督额度内", EXIT_INVALID)
         if args.dry_run:
             _emit(
@@ -475,11 +555,16 @@ def cmd_distill(args) -> int:
 
         result = submit(
             dataclasses.replace(job, algorithm="distillation"),
-            runs_root=args.runs_root or RUNS_ROOT,
+            runs_root=resolve_runs_root(args.runs_root),
             run_id=args.run_id,
             purpose="distillation",
             distill_rounds=job.supervision.rounds,
             stop_request=dict(after_round=args.max_rounds) if args.max_rounds is not None else None,
+        )
+        result["dashboard"] = dict(
+            artifact_root=str(Path(result["run"]).parent),
+            run=result["run"],
+            identity_record="startup_handshake.json",
         )
         _emit(args, result, text="监督流程已提交")
         return EXIT_OK
@@ -504,7 +589,7 @@ def cmd_distill(args) -> int:
         dataset=args.dataset,
         teacher=args.teacher,
         rounds=args.rounds,
-        runs_root=getattr(args, "runs_root", None) or RUNS_ROOT,
+        runs_root=resolve_runs_root(getattr(args, "runs_root", None)),
         run_id=args.run_id,
         batch_size=args.batch_size,
         learning_rate=getattr(args, "learning_rate", 1e-3),
@@ -542,6 +627,21 @@ def cmd_diagnose(args) -> int:
             text=f"诊断: 状态 {state.get('status')} 失败 {state.get('failure')}",
         )
         return EXIT_OK
+    if args.config and read_json(args.config).get("version") in (
+        "motion_replication_probe_v1",
+        "motion_replication_probe_v2",
+    ):
+        from native_stand.simulation.motion_replication_probe import from_file
+
+        result = from_file(args.config, dry_run=args.dry_run)
+        _emit(args, result, text="Motion有界复刻诊断；逐条件结果与真实1ms证据")
+        return EXIT_OK
+    if args.config and read_json(args.config).get("version") == "motion_support_probe_v1":
+        from native_stand.simulation.motion_support_probe import from_file
+
+        result = from_file(args.config, dry_run=args.dry_run)
+        _emit(args, result, text="Motion承重/包络诊断；不是能力认证或训练")
+        return EXIT_OK
     job = _config(args)
     payload = {
         "action": "diagnose-plan",
@@ -561,7 +661,7 @@ def cmd_play(args):
     from native_stand.simulation.playback import plan, run
 
     prepared = plan(
-        _run_dir(args.run),
+        _run_dir(args.run) if args.run else None,
         args.checkpoint,
         path_mapping=args.path_mapping,
         checkpoint_sha256=args.checkpoint_sha256,
@@ -710,7 +810,9 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--config", type=Path, required=True)
     train.add_argument("--dry-run", action="store_true", help="只解析与估算，不创建run")
     train.add_argument("--run-id", default=None)
-    train.add_argument("--runs-root", default=None, help="新run输出根目录；不迁移现有任务")
+    train.add_argument(
+        "--runs-root", default=None, help="新run输出根；默认读取WHEEL_LEG_DATA_ROOT；不迁移现有任务"
+    )
     train.add_argument("--purpose", default=None)
     train.add_argument("--wait-seconds", type=float, default=30.0)
     train.add_argument(
@@ -746,8 +848,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sim2sim.set_defaults(func=cmd_sim2sim)
 
-    distill = sub.add_parser("distill", help="同接口策略蒸馏", parents=[json_flag])
-    distill.add_argument("--config", type=Path, required=True)
+    distill = sub.add_parser("distill", help="策略蒸馏与最佳学生自动迭代", parents=[json_flag])
+    distill.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="监督配方；supervision.iteration启用自动采集/选优/冻结验收/导出",
+    )
     distill.add_argument("--dataset", default=None, help="状态数据集npz：states、episodes")
     distill.add_argument("--teacher", default=None, help="固定Teacher的完整checkpoint")
     distill.add_argument("--rounds", type=int, default=200)
@@ -755,7 +862,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-rounds", type=int, default=None, help="本次执行在累计监督轮边界停止，不改变总额度"
     )
     distill.add_argument("--run-id", default=None)
-    distill.add_argument("--runs-root", default=None, help="运行根目录（默认runs/）")
+    distill.add_argument(
+        "--runs-root", default=None, help="运行输出根；默认读取WHEEL_LEG_DATA_ROOT"
+    )
     distill.add_argument("--batch-size", type=int, default=256)
     distill.add_argument("--learning-rate", type=float, default=1e-3)
     distill.add_argument("--validation-fraction", type=float, default=0.2)
@@ -769,7 +878,12 @@ def build_parser() -> argparse.ArgumentParser:
     distill.set_defaults(func=cmd_distill)
 
     diagnose = sub.add_parser("diagnose", help="有界诊断", parents=[json_flag])
-    diagnose.add_argument("--config", type=Path, default=None)
+    diagnose.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Job配置；或motion_support_probe_v1固定Actor有界MuJoCo承重/包络诊断协议",
+    )
     diagnose.add_argument("--run", default=None)
     diagnose.add_argument("--dry-run", action="store_true")
     diagnose.set_defaults(func=cmd_diagnose)
@@ -796,6 +910,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export.set_defaults(func=cmd_export)
 
+    dashboard = sub.add_parser(
+        "dashboard", help="只读训练与能力看板（不启动引擎）", parents=[json_flag]
+    )
+    dashboard.add_argument(
+        "--root",
+        action="append",
+        required=True,
+        help="允许读取的run目录或直接包含run的目录；可重复",
+    )
+    dashboard.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
+    dashboard.add_argument("--port", type=int, default=8765)
+    dashboard.add_argument("--dry-run", action="store_true")
+    dashboard.add_argument("--tensorboard-url", help="可选本机已存在TensorBoard链接；不启动进程")
+    dashboard.add_argument(
+        "--public-host", help="显式允许反向代理的IPv4 Host；服务仍只绑定loopback"
+    )
+    dashboard.add_argument(
+        "--remote-motion", action="store_true", help="启用明确Motion远端只读源；仅页面手动采集"
+    )
+    dashboard.add_argument("--remote-port", type=int, default=None)
+    dashboard.add_argument("--remote-host", help="本次明确授权的SSH地址")
+    dashboard.add_argument("--remote-user", help="SSH用户名")
+    dashboard.add_argument("--remote-root", help="唯一允许读取的远端run目录")
+    dashboard.add_argument("--remote-fingerprint", help="已独立核对的ED25519 SHA256主机指纹")
+    dashboard.add_argument(
+        "--remote-password-prompt",
+        action="store_true",
+        help="后端getpass私密输入；不落盘，不传浏览器",
+    )
+    dashboard.set_defaults(func=cmd_dashboard)
+
     inspect = sub.add_parser("inspect", help="只读查看run", parents=[json_flag])
     inspect.add_argument("--run", required=True)
     inspect.set_defaults(func=cmd_inspect)
@@ -803,7 +948,7 @@ def build_parser() -> argparse.ArgumentParser:
     play = sub.add_parser(
         "play", help="统一MuJoCo播放（GUI/headless同一控制循环）", parents=[json_flag]
     )
-    play.add_argument("--run", required=True)
+    play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
     play.add_argument("--checkpoint", required=True)
     play.add_argument("--headless", action="store_true")
     play.add_argument("--steps", type=int, default=None)

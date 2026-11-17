@@ -31,6 +31,7 @@ from native_stand.artifacts.io import (
     write_json_new,
 )
 from native_stand.artifacts.retention import read_inventory, write_inventory
+from native_stand.artifacts.runtime_paths import resolve_runs_root
 
 from .budget import Budget
 from .config import JobConfig
@@ -38,8 +39,82 @@ from .plan import build_plan
 from .state import RunStateStore, write_stop_request
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-RUNS_ROOT = PROJECT_ROOT / "runs"
+
 WORKER_MODULE = "native_stand.experiments.worker"
+
+
+def _replication_task(path, stop_file):
+    """A bounded diagnostic child; no training lifecycle or model registry."""
+    from native_stand.simulation.motion_replication_probe import from_file
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    import torch
+
+    torch.set_num_threads(1)
+    process_file = Path(path).with_suffix(".process.json")
+    record = dict(
+        pid=os.getpid(), start_ticks=process_state(os.getpid())["start_ticks"], finished=False
+    )
+    write_json(process_file, record)
+
+    def requested():
+        request = read_json(stop_file) or {}
+        if not request:
+            return False
+        after = request.get("after_round")
+        return (
+            after is None
+            or read_json(Path(stop_file).parent / "budget.json")["used"]["distill"] >= after
+        )
+
+    try:
+        return from_file(path, stop_requested=requested)
+    finally:
+        write_json(process_file, {**record, "finished": True})
+
+
+class DiagnosticPool:
+    """Fixed parallelism, completion events and explicit stop; never polls run state."""
+
+    def __init__(self, workers):
+        from concurrent.futures import ProcessPoolExecutor
+        from multiprocessing import get_context
+
+        self.workers = workers
+        self.executor = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+
+    def run(self, paths, *, stop_requested, stop_file, on_result):
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        pending = iter(paths)
+        active = {}
+
+        def fill():
+            while len(active) < self.workers and not stop_requested():
+                path = next(pending, None)
+                if path is None:
+                    break
+                active[self.executor.submit(_replication_task, str(path), str(stop_file))] = path
+
+        fill()
+        error = None
+        while active:
+            finished, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in finished:
+                path = active.pop(future)
+                try:
+                    result = future.result()
+                except BaseException as exc:
+                    result = read_json(Path(read_json(path)["output"]) / "progress.json", {})
+                    error = error or exc
+                on_result(path, result)
+            if error is None:
+                fill()
+        if error is not None:
+            raise error
+
+    def close(self):
+        self.executor.shutdown(wait=True, cancel_futures=True)
 
 
 def experiment_run_id(purpose: str, *, now: datetime | None = None) -> str:
@@ -96,14 +171,15 @@ def run_paths(run_dir: str | Path) -> dict[str, Path]:
 def create_run(
     job: JobConfig,
     *,
-    runs_root: str | Path = RUNS_ROOT,
+    runs_root: str | Path | None = None,
     purpose: str | None = None,
     run_id: str | None = None,
 ) -> Path:
     """创建新run目录与run.json；不创建预算、不启动worker。"""
+    runs_root = resolve_runs_root(runs_root)
     identifier = run_id or experiment_run_id(purpose or job.name)
     directory = Path(runs_root) / identifier
-    if Path(runs_root).resolve() == RUNS_ROOT.resolve() or job.assets.get("path_mapping"):
+    if job.assets.get("path_mapping"):
         from native_stand.artifacts.model_refs import ModelIndex, initialize_fixed
         from native_stand.artifacts.runtime_paths import RuntimePaths
 
@@ -157,7 +233,7 @@ def create_run(
 def submit(
     job: JobConfig,
     *,
-    runs_root: str | Path = RUNS_ROOT,
+    runs_root: str | Path | None = None,
     run_id: str | None = None,
     purpose: str | None = None,
     wait_s: float = 30.0,
@@ -170,10 +246,19 @@ def submit(
 
     返回SUBMITTED回执；formal是否已经开始由worker事件决定，不在这里假定。
     """
+    runs_root = resolve_runs_root(runs_root)
     if not 0 <= wait_s <= 600:
         raise ValueError("握手等待必须在0..600秒")
     if max_updates is not None and (type(max_updates) is not int or max_updates <= 0):
         raise ValueError("max_updates必须为正整数")
+    is_distillation = distill_rounds is not None or job.algorithm == "distillation"
+    iterative = job.supervision is not None and job.supervision.iteration is not None
+    if is_distillation and distill_rounds is None and not iterative:
+        raise ValueError(
+            "Only an explicit iterative supervision recipe may have unlimited BC rounds"
+        )
+    if iterative and device is not None and device != job.runtime.device:
+        raise ValueError("Iterative supervision device must match its frozen runtime configuration")
     # preflight与实际执行使用同一个解析结果；只在配置边界判断一次。
     from native_stand.simulation import dispatch
 
@@ -191,13 +276,14 @@ def submit(
         module.preflight(job)
     directory = create_run(job, runs_root=runs_root, purpose=purpose, run_id=run_id)
     run_paths(directory)
-    if distill_rounds is not None:
+    if is_distillation:
         # BC不继承PPO可执行额度：smoke/formal为0，总额度只在distill。
         Budget.create(
             directory / "budget.json",
             smoke_updates=0,
             formal_updates=0,
             distill_rounds=distill_rounds,
+            distillation=True,
         )
     else:
         Budget.create(
@@ -209,9 +295,7 @@ def submit(
         )
     store = RunStateStore(directory)
     first_stage = (
-        "distill"
-        if distill_rounds is not None
-        else ("smoke" if job.limits.smoke_updates else "formal")
+        "distill" if is_distillation else ("smoke" if job.limits.smoke_updates else "formal")
     )
     store.create(
         run_id=directory.name,
@@ -247,11 +331,20 @@ def submit(
     environment["PYTHONPATH"] = (
         str(job.source_root) + os.pathsep + environment.get("PYTHONPATH", "")
     )
+    if job.supervision is not None and job.supervision.iteration is not None:
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            environment[name] = "1"
     device_name = device or job.runtime.device
     # CPU作业不得把可见性改回某块GPU。
     environment["CUDA_VISIBLE_DEVICES"] = (
         "" if device_name.startswith("cpu") else device_name.split(":")[-1]
     )
+    if (
+        job.supervision is not None
+        and job.supervision.iteration is not None
+        and not device_name.startswith("cpu")
+    ):
+        environment["CUDA_VISIBLE_DEVICES"] = job.assets["physical_gpu_uuid"]
     log = (directory / "worker.log").open("x")
     try:
         child = subprocess.Popen(
@@ -540,7 +633,11 @@ def resume_run(
     algorithm = record["config"].get("algorithm") or "ppo"
     candidates = ("distill",) if algorithm == "distillation" else ("smoke", "formal")
     stage = next(
-        (name for name in candidates if int(used.get(name, 0)) < int(limits.get(name, 0))),
+        (
+            name
+            for name in candidates
+            if limits.get(name, 0) is None or int(used.get(name, 0)) < int(limits.get(name, 0))
+        ),
         None,
     )
     if stage is None and algorithm == "distillation":
@@ -552,6 +649,10 @@ def resume_run(
             and flow["phase_cursor"] < len(recipe["phases"]) * recipe.get("repetitions", 1)
         ):
             stage = "distill"  # Finish committed, already charged fit/export; no fresh rounds.
+    if algorithm == "distillation" and (record["config"].get("supervision") or {}).get("iteration"):
+        from .iterative_supervision import pending
+
+        stage = "distill" if pending(directory) else None
     if stage is None:
         return {
             "run": str(directory),
@@ -595,11 +696,20 @@ def resume_run(
     environment["PYTHONPATH"] = (
         str(job.source_root) + os.pathsep + environment.get("PYTHONPATH", "")
     )
+    if job.supervision is not None and job.supervision.iteration is not None:
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            environment[name] = "1"
     device_name = device or job.runtime.device
     # CPU作业不得把可见性改回某块GPU。
     environment["CUDA_VISIBLE_DEVICES"] = (
         "" if device_name.startswith("cpu") else device_name.split(":")[-1]
     )
+    if (
+        job.supervision is not None
+        and job.supervision.iteration is not None
+        and not device_name.startswith("cpu")
+    ):
+        environment["CUDA_VISIBLE_DEVICES"] = job.assets["physical_gpu_uuid"]
     suffix = _next_attempt_suffix(directory, stage)
     previous_stop = directory / "stop_request.json"
     if previous_stop.exists():

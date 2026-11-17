@@ -229,3 +229,92 @@ def test_actual_collector_separates_recovery_mean_and_raw_target(tmp_path, monke
         np.testing.assert_allclose(raw["trace_raw_action"][:, [0, 1, 3, 4]], 0.24375, atol=1e-6)
         np.testing.assert_allclose(raw["trace_raw_action"][:, [2, 5]], 50.0, atol=1e-5)
     assert env.closed
+
+
+def test_recovery_package_can_move_and_rebuild_bound_C_without_source_worktree(tmp_path):
+    import shutil
+
+    from native_stand.artifacts.deployment import control_binding
+    from native_stand.artifacts.io import json_digest, read_json, write_json
+    from native_stand.learning.inference import InferenceSpec, build_actor, load_model
+    from native_stand.simulation.control_core import SOURCE, ControlCore, build
+
+    contract = dict(
+        action_version="recovery_cubic_physical_Gaussian_v2",
+        center_rad=[-0.13, -0.15, 0.13, -0.15],
+        leg_lower_rad=[-1.5] * 4,
+        leg_upper_rad=[1.5] * 4,
+    )
+    spec = InferenceSpec("recovery_physical", 31, (16, 8), 6, {"version": "31"}, contract)
+    checkpoint = tmp_path / "selected.pt"
+    torch.save(dict(actor=build_actor(spec).state_dict(), inference_spec=spec.record()), checkpoint)
+    x = np.zeros((3, 31), np.float32)
+    x[:, 24] = 0.68
+    data = tmp_path / "observations.npz"
+    write_npz(data, dict(states=x))
+    output = tmp_path / "export"
+    bound = tmp_path / "bound_core"
+    shutil.copytree(SOURCE, bound)
+    code = bound / "rl_policy_core.c"
+    code.write_text(code.read_text() + "\n/* Bound deployment source fixture. */\n")
+    source_manifest = read_json(bound / "manifest.json")
+    source_manifest["files"][code.name] = file_sha256(code)
+    write_json(bound / "manifest.json", source_manifest)
+    dependencies = [
+        dict(path=str(bound / name), sha256=file_sha256(bound / name), role=role)
+        for name, role in [
+            ("manifest.json", "C_manifest"),
+            *((name, "C_source") for name in source_manifest["files"]),
+        ]
+    ]
+    record = export_package(
+        load_actor_source(checkpoint),
+        spec,
+        output,
+        execution={"C_core": "rl_policy_core_v1"},
+        golden=dict(path=str(data), sha256=file_sha256(data), indices=[0, 2]),
+        dependencies=dependencies,
+        onnx=True,
+    )
+    assert record["golden_contract"]["physical_units"][2] == "rad/s"
+    assert record["golden_contract"]["origin"] == "source_dataset_rows"
+    assert record["checks"]["C_actor"]["ARM"] == "NOT_RUN"
+    assert record["C_host_build"]["source_sha256"] == json_digest(source_manifest)
+    moved = tmp_path / "moved"
+    output.rename(moved)
+    binding = control_binding(moved)
+    assert binding["source"] == str(moved / "control_source")
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    shutil.copytree(moved / "control_source", standalone / "core")
+    for name in ("recovery_actor.c", "recovery_actor.h"):
+        shutil.copyfile(moved / name, standalone / name)
+    rebuilt = build(
+        standalone / "network.so",
+        source=standalone / "core",
+        additional_sources=(standalone / "recovery_actor.c",),
+    )
+    core = ControlCore(rebuilt, contract)
+    model = load_model(moved / "actor.pt", spec, sha256=record["files"]["actor.pt"])
+    np.testing.assert_allclose(
+        core.decode(np.zeros(6), 0.34), np.array([-0.13, -0.15, 0, 0.13, -0.15, 0]), atol=1e-6
+    )
+    array = np.ctypeslib.ndpointer(dtype=np.float32, ndim=1, flags="C_CONTIGUOUS")
+    core.lib.RecoveryActorPhysical.argtypes = [array, array, array]
+    mean, physical = np.empty(6, np.float32), np.empty(6, np.float32)
+    assert core.lib.RecoveryActorPhysical(x[0], mean, physical) == 0
+    expected = model.mean(torch.from_numpy(x[:1])).numpy()[0]
+    np.testing.assert_allclose(physical, expected, rtol=1e-5, atol=2e-5)
+
+
+def test_recovery_C_export_rejects_nondefault_elu_instead_of_changing_math(tmp_path):
+    import pytest
+
+    from native_stand.artifacts.c_actor import export_recovery_actor
+    from native_stand.learning.ppo.recovery_cubic import PhysicalActor
+
+    contract = dict(center_rad=[0.0] * 4, leg_lower_rad=[-1.5] * 4, leg_upper_rad=[1.5] * 4)
+    actor = PhysicalActor(contract, hidden_dims=(8,))
+    actor.mlp[1] = torch.nn.ELU(alpha=2.0)
+    with pytest.raises(ValueError, match="Linear/ELU"):
+        export_recovery_actor(actor, tmp_path, np.zeros((1, 31)), np.zeros((1, 6)))

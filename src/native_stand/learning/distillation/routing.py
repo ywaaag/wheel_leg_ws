@@ -17,16 +17,34 @@ class ActionLabels:
     lower: tuple = ()
     upper: tuple = ()
     contract: dict | None = None
+    support_shift: dict | None = None
+
+    def __post_init__(self):
+        if self.kind == "motion_support_teacher":
+            from native_stand.tasks.motion.action_contract import ActionDecoder
+            from native_stand.tasks.motion.support_teacher import validate
+
+            validate(self.support_shift)
+            ActionDecoder.from_contract(self.contract)
+        elif self.support_shift is not None:
+            raise ValueError("Support shift only belongs to explicit Motion Teacher labels")
 
     def physical(self, raw, observation=None):
-        if self.kind == "motion_contract":
+        if self.kind in ("motion_contract", "motion_support_teacher"):
             from native_stand.tasks.motion.action_contract import ActionDecoder
 
             if observation is None:
                 raise ValueError("Motion labels require actual height command")
-            return ActionDecoder.from_contract(self.contract).decode(raw, observation[:, 24] * 0.5)[
-                "requested_target"
-            ]
+            result = ActionDecoder.from_contract(self.contract).decode(
+                raw, observation[:, 24] * 0.5
+            )["requested_target"]
+            if self.kind == "motion_support_teacher":
+                from native_stand.tasks.motion.support_teacher import tensor_shift
+
+                result[:, [0, 1, 3, 4]] += tensor_shift(
+                    observation[:, 24] * 0.5, self.support_shift
+                )
+            return result
         if self.kind == "physical":
             return raw
         if self.kind == "affine":
@@ -47,7 +65,7 @@ class ActionLabels:
 
             decoder = ActionDecoder.from_contract(self.contract)
             center = self.physical(torch.zeros_like(physical), observation)
-            return (physical - center) / physical.new_tensor(
+            converted = (physical - center) / physical.new_tensor(
                 [
                     decoder.leg_scale,
                     decoder.leg_scale,
@@ -57,6 +75,9 @@ class ActionLabels:
                     decoder.wheel_scale,
                 ]
             )
+            if bool((converted.abs() > 1 + 1e-6).any()):
+                raise ValueError("Teacher physical target outside Student Motion contract")
+            return converted
         if self.kind == "physical":
             return physical
         if self.kind == "affine":
@@ -89,9 +110,22 @@ class Teacher:
     priority: int
     conditions: dict
     qualified: bool = True
+    observation_domain: dict | None = None
 
-    def eligible(self, conditions, count, device):
+    def __post_init__(self):
+        if self.observation_domain is not None:
+            from native_stand.tasks.motion.teacher_domain import validate
+
+            validate(self.observation_domain)
+
+    def eligible(self, conditions, count, device, observation=None):
         mask = torch.full((count,), self.qualified, dtype=torch.bool, device=device)
+        if self.observation_domain is not None:
+            from native_stand.tasks.motion.teacher_domain import mask as domain_mask
+
+            if observation is None or observation.shape != (count, 31):
+                raise ValueError("Observable Motion domain requires actual31D input")
+            mask &= domain_mask(observation, self.observation_domain)
         for key, wanted in self.conditions.items():
             if key not in conditions:
                 raise ValueError("Missing Teacher routing condition: " + key)
@@ -111,14 +145,25 @@ class Teacher:
         return mask
 
 
-def label(teachers, observation, conditions, student_codec, *, student_kind=None):
+def label(teachers, observation, conditions, student_codec, *, student_kind=None, row_valid=None):
     """No Teacher writes owner/previous/FIFO; uncovered rows remain unlabelled."""
     if observation.ndim != 2 or not bool(torch.isfinite(observation).all()):
         raise ValueError("Finite Teacher observations required")
     labels = observation.new_full((len(observation), 6), float("nan"))
     owner = torch.full((len(observation),), -1, dtype=torch.long, device=observation.device)
+    admitted = (
+        torch.ones(len(observation), dtype=torch.bool, device=observation.device)
+        if row_valid is None
+        else torch.as_tensor(row_valid, dtype=torch.bool, device=observation.device)
+    )
+    if admitted.shape != (len(observation),):
+        raise ValueError("Teacher admission mask shape differs")
     for index, teacher in sorted(enumerate(teachers), key=lambda row: -row[1].priority):
-        mask = (owner < 0) & teacher.eligible(conditions, len(observation), observation.device)
+        mask = (
+            admitted
+            & (owner < 0)
+            & teacher.eligible(conditions, len(observation), observation.device, observation)
+        )
         if bool(mask.any()):
             selected = observation[mask]
             device = next(teacher.model.actor.parameters()).device

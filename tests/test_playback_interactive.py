@@ -95,6 +95,7 @@ def test_atlas_rotation_keeps_actual_grid_vertices_and_boundary_rejects():
 
 def test_legacy_wheel_cap_is_rejected_before_engine(tmp_path):
     import json
+
     from test_motion_production_integration import make_job
 
     job, _ = make_job(tmp_path, retention=False)
@@ -109,6 +110,7 @@ def test_legacy_wheel_cap_is_rejected_before_engine(tmp_path):
 def test_explicit_http_binding_uses_same_command_owner():
     import json
     import urllib.request
+
     from native_stand.simulation.playback_panel import start
     from native_stand.students.motion_panel import stop
 
@@ -133,6 +135,7 @@ def test_explicit_http_binding_uses_same_command_owner():
 
 def test_served_page_includes_packaged_keyboard_and_memory_charts():
     import urllib.request
+
     from native_stand.simulation.playback_panel import start
     from native_stand.students.motion_panel import stop
 
@@ -147,3 +150,39 @@ def test_served_page_includes_packaged_keyboard_and_memory_charts():
         assert "localStorage" not in html and "sessionStorage" not in html
     finally:
         stop(server)
+
+
+def test_keyboard_focus_guard_excludes_editors_but_not_action_buttons():
+    script = (
+        Path(__file__).resolve().parents[1] / "src/native_stand/simulation/playback_panel.js"
+    ).read_text()
+    guard = script.split("function editable(element) {", 1)[1].split("function positive", 1)[0]
+    assert "'INPUT','SELECT','TEXTAREA'" in guard
+    assert "BUTTON" not in guard
+
+
+def test_model_only_resolution_checks_deployment_identity(tmp_path):
+    import json
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation.playback import resolve_model_run
+
+    run = tmp_path / "run"
+    (run / "checkpoints").mkdir(parents=True)
+    (run / "run.json").write_text("{}")
+    source = run / "checkpoints/source.pt"
+    source.write_bytes(b"source")
+    assert resolve_model_run(source)[:2] == (run, source)
+    export = tmp_path / "export"
+    export.mkdir()
+    actor = export / "actor.pt"
+    actor.write_bytes(b"actor")
+    manifest = {
+        "version": "wheel_leg_deployment_v1",
+        "files": {"actor.pt": file_sha256(actor)},
+        "source": {"path": str(source), "sha256": file_sha256(source)},
+    }
+    (export / "manifest.json").write_text(json.dumps(manifest))
+    assert resolve_model_run(actor)[:2] == (run, actor)
+    actor.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SHA"):
+        resolve_model_run(actor)

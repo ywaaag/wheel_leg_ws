@@ -21,6 +21,21 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
   → integrations/hapi.py                   可选通知
 ```
 
+自动迭代蒸馏从同一worker分派，具体调用链为：
+
+```text
+wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
+  → experiments/owner.py → experiments/worker.py → experiments/distillation_job.py
+  → experiments/iterative_supervision.py
+      → owner.DiagnosticPool → simulation/motion_replication_probe.py → 公共MotionPlayer
+      → experiments/supervision_flow.py → learning/distillation/{routing,loop}.py
+      → tasks/motion/replication_selection.py
+      → 冻结候选 → 独立最终验收 → artifacts/deployment.py、c_weights.py
+      → simulation/deployment_golden.py → 公共评估索引、报告和ModelIndex
+```
+
+`supervision.iteration`选择自动跨块编排；普通监督仍使用原有有序phase流程。两者共用BC数学循环、预算、停止恢复和产物协议。用法与能力边界见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
+
 ## 模块职责
 
 | 模块 | 职责 | 不做什么 |
@@ -28,11 +43,16 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 | `cli.py` | 参数、帮助、展示、退出码 | 不实现训练、不写状态文件 |
 | `experiments/config.py` | preset 加显式覆盖、严格校验、路径解析 | 不读运行状态 |
 | `experiments/plan.py` | 只读估算与计划 | 不创建文件 |
-| `experiments/owner.py` | run 生命周期、进程身份、停止请求 | 不训练 |
+| `experiments/owner.py` | run 生命周期、进程身份、停止请求、唯一worker及有界诊断池创建 | 不训练 |
 | `experiments/worker.py` | 阶段执行、计费、终态、报告 | 不解析CLI |
+| `experiments/distillation_job.py` | 在公共worker中分派普通监督或自动迭代，并接预算与保存回调 | 不另建生命周期 |
+| `experiments/supervision_flow.py` | 有序collect/label/fit/compare/export及同块完整恢复 | 不复制BC数学循环 |
+| `experiments/iterative_supervision.py` | 最佳学生补教、开发选优、停滞停止、冻结最终与自动导出 | 不用最终集选模、不实现PPO |
+| `experiments/diagnostic_batch.py` | 有界诊断attempt、部分证据与可恢复回执 | 不创建进程、不退款或重造物理状态 |
 | `experiments/budget.py` | 单文件预算账本，attempt 级记账 | 不存配置副本 |
 | `experiments/state.py` | `state.json` 单写入者协议 | 不从曲线反推消耗 |
 | `tasks/motion` | 31D 输入编码、6D 解码、支撑中心、语义记录 | 不做项目健康检查 |
+| `tasks/motion/replication_selection.py` | 配对条件校验、核心能力保护与固定优先级选优的纯计算 | 不读写文件、不创建任务 |
 | `tasks/recovery` | 起身门槛、保持时间、进入条件 | 不复用 Motion 动作版本 |
 | `learning/ppo` | 显式隐层构造、受控PPO装配、warmup 语义 | 不读状态文件 |
 | `learning/distillation` | Teacher路由、单位转换、确定性BC数学循环 | 不创建worker、不消费holdout补教 |
@@ -54,11 +74,23 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 
 ## 关键不变量
 
-- `action` 与 `observation` 的尺度分别校验：输入 1.5 rad / 100 rad/s；输出按显式动作版本为0.15 rad / 40或80 rad/s，当前Motion／Spin配方为80，不能随输出改输入。
+- `action` 与 `observation` 的尺度分别校验：输入 1.5 rad / 100 rad/s；输出按显式动作版本为腿0.15或0.50 rad / 轮40或80 rad/s，当前Motion／Spin配方为80，不能随输出改输入。
 - `previous` 只由实际采用目标换算（`tasks/motion/encoding.py::previous_from_adopted`）。
 - 完整恢复状态必须包含 Actor、Critic、optimizer、std、RNG、计数与课程状态；Actor-only 导出不能替代。
 - Critic-only warmup 次数来自配置；完整恢复的 formal 不重复 warmup。
 - 保存策略只清理本run中未选中、未引用的中间 checkpoint。
+
+## Motion跨后端执行口径
+
+训练、sim2sim、播放器和部署负责人先读[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)。当前Isaac和MuJoCo使用同源完整V4与NET分路，不额外叠旧弹簧／C补偿；已有015实机保留原补偿。采集与拟合的等效边界、尚未绑定的原CSV／烧录身份及完整电控验证要求在该文档集中维护。
+
+复用`simulation/isaac`、`v4_response.py`、`playback_execution.py`与`control_core.py`现有消费者。共享C编码／解码／PD不等于完整`RLControlExecute`补偿链，Isaac张量执行也不等于每个子步直接调用C固件。本次说明不新增执行模式、接口或生命周期。
+
+## 实机反馈与版本追溯
+
+[实机版本反馈](docs/HARDWARE_FEEDBACK.md)集中记录用户提供的Motion／Recovery实机观察，字段包括类型、版本／拍摄日期、新增功能、存在问题、电控Git哈希、效果视频、数据效果.csv和备注。拍摄日期与Git日期分开，用户观察、原因假设、仿真成绩和主机测试分别标识；未提供的固件身份、视频或CSV保持UNKNOWN／未提供，不由最新分支反推。
+
+该文档是领域证据入口，不是模型注册表、执行配置或硬件放行开关。原始附件沿用统一数据根与已有资产引用机制；ModelIndex仍负责模型引用，能力矩阵仍负责目标和验收，执行口径仍负责V4／实机合同。正式源码不读取反馈文档来改变策略、评分或控制，新增反馈不创建训练入口或生命周期。
 
 ## 历史实现与保护
 
@@ -83,7 +115,7 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 | 新技能、奖励、课程、终止 | `tasks`；任务声明在`tasks/registry.py`，任务内课程/统计 | 接任务定义、观测/奖励/结束摘要及实际adapter |
 | 网络、损失、算法 | `learning`；`learning/policies/factory.py`与PPO装配 | PPO/BC数学循环不同，复用owner/worker/driver/预算与恢复 |
 | 后端、场景/地形、时序/执行 | `simulation`；`dispatch.py`能力选择、backend factory、`scenes.py` | 当前任务环境实际消费并读回，不只注册名称 |
-| 多Teacher、聚合、补教 | `experiments/supervision_flow.py`、`learning/distillation/routing.py`、`artifacts/dataset.py` | 原collect/label/fit流程、数据/episode/split身份，不另建监督worker |
+| 多Teacher、聚合、补教 | `experiments/supervision_flow.py`、`iterative_supervision.py`、`learning/distillation/routing.py`、`artifacts/dataset.py` | 原collect/label/fit流程、数据/episode/split身份；配置选择自动跨块编排，不另建监督worker |
 | 播放、sim2sim、部署 | `learning/inference.py`公共推理factory，`simulation/playback.py`与`simulation/sim2sim.py` | 任务合同/执行适配，复用唯一GUI/headless循环与部署golden |
 | 模型/数据、恢复与保留 | `artifacts`；`ModelIndex`、`RuntimePaths`、LoadedSource/checkpoint/handoff | 唯一引用权威与加载边界；预算不随路径搬迁重置 |
 
@@ -101,9 +133,9 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 
 ## 集成门槛
 
-按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；当前没有remote或required checks，CI文件存在不代表合并已被平台阻止。未来配置远端后再设置required checks，本次不新增远端或push。
+按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；remote以当前Git配置为准，required checks须核验托管设置。CI文件及本地检查通过不代表平台已强制阻止不合规合并；推送须在用户授权范围内执行。
 
-迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。新工作从当前main建独立分支/worktree，活动领域worktree及训练冻结版本不被rebase或热改。
+迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。独立新任务从更新后的main开始；连续交付（含bug、审阅、补测试/文档）复用原分支/worktree，在其中吸收main增量。另建工作区仅用于独立并行工作或保留活动冻结版本，正常进度说明原因即可。验收后由唯一公共集成人串行合入，检查dirty/ignored产物与实际消费者后及时worktree remove、branch -d；活动冻结目录不得rebase或热改。
 
 ## 生产路径与公共驱动器
 
@@ -139,9 +171,9 @@ wheel-leg / python -m native_stand          cli.py：参数、展示、退出码
 
 ## Motion／Spin领域组合
 
-Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，版本`motion_capability_matrix_v1`。涉及Motion课程、奖励/评分、播放器和部署的开发先按该矩阵核对场景约束及证据等级；0.34m基础持续保留，只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差。目标文档不表示运行实现已接通或模型已通过。
+Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，当前版本见该文档。涉及Motion课程、奖励/评分、播放器和部署的开发先按矩阵核对场景约束及证据等级；0.34m基础优先，平地直线须覆盖低速至±3.6m/s跟随及斜坡速度指令验收，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差，地形尽量保持机体水平；随后扩展0.20～0.40m高度。目标文档不表示运行实现已接通或模型已通过，当前缺口在同一矩阵内列明。
 
-配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前范围见下述v3准备配方。
+配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前实现缺口见矩阵，下述v3准备配方保留其历史身份。
 
 `tasks/motion/execution_statistics.py`累计Student有效样本的六通道执行诊断；生产adapter仅在每100更新的报告更新采集，并写入同一`diagnostics/update_*.json`的`cohort_execution_statistics`。cohort_index与同文件onpolicy.rows/阶段cohort顺序一致，用于区分命令、DR和方向。统计覆盖该更新rollout的策略步末reset前快照，非100更新窗口、非1ms积分；设备端固定形状归约，导出时统一读回。不接课程/候选评分，不改变PPO、执行缓存或保存恢复状态；原physical_control保留为最后策略步的全环境读回。
 
@@ -171,6 +203,18 @@ Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CA
 
 ## 故障保存边界与诊断编排
 
+低高度补教复用`ActionLabels(kind="motion_support_teacher")`：原Teacher仍以自身推理/输出合同加载，`tasks/motion/support_teacher.py`只对其解码后的四腿物理目标施加显式、镜像、按命令高度分段线性的示范偏移。`support_shift`包含版本、0.20～0.40m节点、四腿rad偏移及研究证据SHA；不改变轮目标、输入或执行缓存，不能作为Student逆解合同。监督preflight在提交前构造标签codec并校验声明；Teacher SHA与偏移共同进入既有supervision语义身份，恢复时拒绝变化。
+
+诊断协议的`teacher_support_shift`使用同一纯计算模块的NumPy版本，供明确干预的Teacher采集；Torch监督与NumPy采集有数值对照。Student训练/播放不带该示范偏移，使用自身Motion动作合同直接输出。新数据通过原dataset/supervision累计，保留真实physical_episode_keys与角色，Student补教只增加训练回合，不将开发/留出变为训练。BC轮数、完整状态、停止恢复仍由公共owner/worker管理。
+
+`wheel-leg diagnose --config`识别显式`motion_support_probe_v1`协议，调用`simulation/motion_support_probe.py`，复用`playback.plan/create_player`和MotionPlayer的共享C/V4执行。逐case只注入实例级物理目标变换，保留原Actor、原始解码目标和实际采用目标，不改冻结合同。支持15～40秒case、总墙钟及输出边界；中心候选仅来自完整、稳态、双支撑的静止片段并校验平地对称目标。±0.30/±0.50仅表示旧raw的显式诊断干预，不代表正式新动作合同、蒸馏完成或能力认证；不接owner/PPO、不消费在线更新。
+
+Motion新增显式`motion_multiheight020_support_center_050_80_v1`，腿±0.50rad、轮±80rad/s，沿用0.20～0.40m分段中心与1.5rad/100rad/s输入尺度。与旧015合同各自校验；共享C结构ABI不变，新增center_kind=5只接受0.50/80表中心，旧kind拒绝0.50。源码manifest另记扩展摘要，不修改冻结副本。`ActionLabels.motion_contract`经Teacher物理目标反解Student标签，越包络拒绝；BC候选及完整BC状态保存Student输出与时序，统一推理/播放器/部署直接消费。监督蒸馏、播放/导出沿既有入口。Isaac PPO通过`artifacts/motion_actor_admission.py`在来源边界核验新授权、旧结算、唯一分配、BC Actor/合同和课程；`actor_initialization`新建Critic/双Adam/RNG/课程，生产adapter登记依赖、使用真实050解码与扩展高度质量。来源bank绑定同一050合同，物理误差诊断按声明尺度换算；不改变固定来源KL归约或PPO采样分布。同run完整恢复保留原Actor准入身份、warmup与bank游标，不重复初始化；不得拿BC状态冒充完整PPO恢复。
+
+有界诊断扩展至最多64case，可显式`terrain_map=true`并为case声明`spawn`，复用既有平地＋四H1地图及合法reset。轨迹保留实际前动作31D observation供离线监督，原始与采用目标分开；未知或未启用地图的地形拒绝。完整episode划分、Teacher标签与BC训练仍交给公共supervision/dataset/owner，诊断本身不训练。
+
+低高度探查可通过case的`center_delta_start_height_m`声明按命令高度渐进施加的中心偏移；原始C目标和干预后采用目标分别记录，初始高站姿无偏移。它只扩展诊断实例参数，不进入训练/部署或覆盖正式中心。研究可在产物中另行声明受载筛选门槛，不能覆盖原严格中心候选标记，未达目标高度的数据不能标定为目标高度平衡。
+
 driver只对优化、计费、任务后处理全部完成的边界补存。优化完成收据只证明应计费，不证明当前课程/执行现场可恢复；半完成rollout不得用旧update号发布新物理现场。保存失败保留上一有效引用，cleanup错误附注在primary异常上供worker结算。普通resume不放宽计数一致校验。
 
 sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥有两个后端会话，不创建子进程。collection adapter复用make_environment和公共推理factory；MuJoCo adapter复用playback.create_player、同一控制循环与模型合同。实际条件/积分接触定义、原始信号及真实子步形成统一trace后调用已有diagnose。故障保留partial数据与原因；不更改评分口径，不做隐式独立能力评估。
@@ -198,6 +242,62 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 网页展示与键盘适配位于`simulation/playback_panel.html/.js`，由现有`start()`内联加载为同一页面；
 JS作为package data打包。借鉴历史Motion面板的焦点保护、物理按键和有界曲线，不搬入其斜坡、手柄或技能仲裁。
 键盘/数值/按钮通过同一个串行命令队列接既有HTTP owner，不直接调用物理、不引入第二个控制循环。
+
+
+Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复用SplitCourse v3的targets/focus_weights与既有height-first时序，不新增课程版本、执行器或训练入口。10%高度、28%转弯、7%rough、55%基础；职责和语义见能力矩阵末节。`artifacts.branch_initialization.CONTINUED_COURSE`在现有完整来源/分配校验中支持真实终态后的剩余额度接续，复用生产adapter依赖登记和公共预算；不更改同run恢复合同，不热改活动冻结源码。
+
+### 只读看板扩展
+
+`cli.dashboard → integrations.dashboard → artifacts.dashboard.Catalog`。HTTP服务仅绑定loopback，固定路由和opaque证据ID，不暴露文件目录、命令执行或训练控制。标准库读取不导入训练或物理依赖。领域通过纯计算展示适配器消费既有诊断，不重新评分；首个适配为 `tasks.motion.dashboard.training_windows`。新增领域提供目标说明、条件身份和已有判定；未提供的列保持UNKNOWN。不得从key猜测DR/地形或由部分指标推导已掌握。训练、固定模型和实机证据不得混排；后台采集/独立评估不属于看板。
+
+看板远端源由 `integrations.remote_dashboard.RemoteSource` 管理一次显式OpenSSH读取，固定 `remote_probe.collect` 只读探针由远端系统Python执行，不是训练入口或远端agent。传输校验后在私有临时目录形成派生视图，继续经 `artifacts.dashboard.Catalog` 和领域适配解析；原远端文件不改。连接身份由运行参数提供，密码仅后端内存，known_hosts加显式指纹双校验。HTTP只允许显式刷新与连接元数据修改，不提供shell/任意文件接口；无watcher、自动重连或训练控制。
+
+训练发现复用既有run与startup_handshake作为唯一登记事实，不新增registry：CLI提交结果附带看板产物根和身份记录提示。远端probe仅发现授权runs根的直接子目录（或单个run），汇总后仍交给同一Catalog/领域适配；资源单次读取、总传输有界。显示或采集失败不重提训练、不改预算。
+
+## 存储边界
+
+`artifacts/runtime_paths.py::resolve_runs_root`在写入边界解析显式runs-root或WHEEL_LEG_DATA_ROOT，不在模块导入时绑定源码目录。owner创建run并记录同一根目录的models.json，PPO与监督均复用；resume遵循原run记录。export默认使用数据根，不回写源码run。显式导出/诊断/导入目标由调用者选择已确认数据盘，测试可用/tmp。
+
+`integrations/cloud_bundle.py::adopt_local_dependencies`接收明确保留集合，逐文件核验来源/目标、拒绝冲突，复用已有内容；只对显式不可变文件硬链接，可变文件复制。ModelIndex保护先于派生映射发布，故障重试重新核SHA；该接口不扫描历史、不删除原件。回执不是第二套资产保护索引，删除仍以唯一ModelIndex及实际消费者为准。RuntimePaths读取派生映射，原配置/spec和模型不改写。
+
+### 固定Motion复刻诊断
+
+后续Motion蒸馏固定使用`motion_vm1_mujoco_v1`。`simulation.motion_vm1_plant`只构造vM1原MJCF机械模型并恢复已核验的历史运行时覆盖；仍由公共`MotionPlayer.step`/`PlaybackExecution`执行唯一物理循环、共享C编码解码/PD、完整V4和运输时序。轮电机保留原传动比，ctrl/forcerange按gear换算，不能把关节Nm直接当电机ctrl。原几何、惯量、关节身份和网格有SHA，不从网络维度猜兼容。
+
+参考必须同时绑定原MJCF（SHA `663e121ef9aed4bfab09ff0d3d98321b7ce77d80b63584235e4da691bd3aebf3`）、全部网格、原来源实现和实际编译读回。原XML为implicitfast/Newton、2mm margin；历史`build_model`随后运行`apply_current_plant`及`closure_contact_tight_v1`，所以最终闭链solref=.002/1、solimp=.9999/.9999/.001/.5/2，轮地solref=.002/1、solimp=.999/.9999/.0001/.5/2，300/100迭代、容差1e-12/1e-8；滑动摩擦.5，扭转/滚动摩擦0。不能只读取原XML的.008柔顺值就称vM1实际配置。当前腿40/轮4.8Nm是既定部署合同，历史轮2.44695Nm另列，不静默复原或提高限矩。
+
+新正式协议`motion_replication_probe_v2`强制显式`plant.motion_vm1_contract={path,sha256}`，输出实际model、gear、solver与时序身份。Teacher与Student同一配置，31D输入/previous语义、各自输出decoder及050原u2200中心不受物理参考选择影响。验收目标是保留MuJoCo中Teacher合格能力，无需超越Teacher；双轮各>2N的1kHz承重比例严格>0.60，跟踪、扰后恢复、HF和漂移逐项报告。Isaac和实机证据分别记录，不以该参考宣称跨引擎或硬件等价。
+
+v1诊断与USD生成模型保留供既有冻结消费者和明确标注的诊断对照；`motion_vm1_contact_20261109_v1`是曾仅复制原XML局部参数的探索配置，未复现完整vM1调用链，不能用于后续正式蒸馏。新配方不得继续选它。数据、模型和全部原始证据仍进统一数据根及同一ModelIndex，无第二套索引。
+
+提速复用同一BC循环的显式runtime.device：CPU MuJoCo按独立物理回合并行；大Teacher批量标注与BC可在已核验的本机CUDA设备上运行。保存额外包含CUDA RNG和optimization_device，同run恢复禁止偷偷换设备，Adam/RNG/rounds仍由原owner/worker结算。单回合策略推理可留CPU，避免小batch设备往返；基准报告实测吞吐。portable测试保持CPU且不调用CUDA或物理积分。
+
+多Teacher标签不能依赖Student看不到的整回合未来场景。`TeacherConfig.observation_domain`显式`motion_observable_teacher_domain_v1`→`tasks.motion.teacher_domain`，只从当前31D的命令、gyro/gravity、真实dq判定互斥角色：0.34m零命令且安静才用C0；其余0.34m直行≤1m/s用vM1；其他已准入的高度/高速/转弯命令用u2200。具体阈值由新配方冻结。推扰后的瞬时速度/dq不能把零命令误切为高速Teacher。相同31D输入必须选同一个完整六通道Teacher，不传未来case标签，不按关节拼动作，不在部署增加路由。原静态conditions保留供语义确实不同的既有消费者；当前多Teacher配方不再以隐藏episode身份路由。
+
+`cli diagnose`显式`motion_replication_probe_v1`→`simulation.motion_replication_probe`→公共`playback.plan`/`learning.inference`/`MotionPlayer.step`。与旧承重中心探查不同，此协议保留每个Actor自身decoder、不做raw重标或中心干预；共同物理执行条件绑定，允许命令时间序列、显式root速度增量、单位四腿模态外扰。外扰在公共step中与NET分路相加，力矩上限不变。逐1ms真实接触力、q/dq、命令/previous/目标/PD/motor/NET/外扰进入数据根，`tasks.motion.replication_metrics`只算离线窗口/带通/恢复指标。诊断没有训练生命周期；状态及完整episode身份交给现有dataset/supervision，多Teacher与BC继续由原owner/worker管理。不同于sim2sim双后端对照，不构造第二套物理积分器或模型索引。
+
+DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_box_v1`、完整输入的有限lower/upper）。`artifacts.dataset.read_source`在采样前合并原transition_valid和范围准入；`supervision_flow`把准入mask传给既有`routing.label`。不合格行保留样本/回合身份，owner=-1、标签NaN，不查询Teacher、不做物理逆变换、不训练。观测box是已声明的保守适用域，不能当作Teacher在所有box内状态成功的证明；来源轨迹与固定余量由配方/证据绑定。该机制不增加Student输入、部署路由或控制器。
+
+监督新增可选`loss=motion_physical_huber`，仍由同一BC循环优化/开发比较；mean差乘Student自身腿/轮包络后按显式rad/rad/s标尺归一化，不重复解码。默认MSE配方不变。公共dataset引用可声明有时间列与eligible列的互不重叠窗口配额，按每个物理episode取原样本、保留角色/原sample_id；静态condition_values仅为有来源的场景标签，不能覆盖实测condition列。采样和损失进入原监督身份，不新建训练或数据生命周期。
+
+## 自动迭代蒸馏
+
+`supervision.iteration=motion_iterative_distillation_v1` 由 `wheel-leg distill` 接入现有owner/worker与 `distillation_job`。`experiments/iterative_supervision.py` 仅组织跨块采集、原 `supervision_flow`、配对开发选优、停滞停止及冻结最终；不实现另一套BC或生命周期。每块fresh Adam与同块完整恢复明确分开，累计global rounds写原Budget，null蒸馏额度只用于显式迭代作业。
+
+有界MuJoCo并行池只在 `experiments/owner.py` 创建，由同一worker持有；通过future完成事件推进，无run状态watcher。`diagnostic_batch.py` 保存诊断attempt、部分结果及绝对物理计数回执，Budget原锁内幂等结算，停止恢复不重跑完整回合。硬杀计数不确定时拒绝静默重算。
+
+配对判定在纯计算 `tasks/motion/replication_selection.py`，同时核对初态/实际执行读回、核心任务不丢、固定核心优先rank及严格>60%评分窗/整回合承重；最终集只在候选冻结后消费。最终结果写公共evaluation索引、report及唯一ModelIndex，不新增registry。
+
+导出沿 `artifacts.deployment.export_package`；`artifacts/c_weights.py` 仅序列化明确256网络并生成C模板副本，`simulation/deployment_golden.py` 复用共享C和任务decoder做真实状态PT/ONNX/C/PD/配置头数值核对。正式模块不依赖日期脚本或电控工具脚本，源模板及电控代码不改。新工具脚本为0。用户入口和能力边界见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
+
+`playback.resolve_model_run`为播放入口的来源解析边界：祖先run或部署manifest来源，复用既有SHA与模型加载器。
+不创建新registry/播放器，不反序列化模型做dry-run。部署载荷缺少的顶层标签只在内存视图中由已核验manifest提供，推理/执行合同仍严格比对。
+
+## 文档与交付归属
+
+AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维护环境/用法/支持范围，help维护参数，领域docs维护长期合同和原理。STATUS只保留简短当前负责人、阻塞及证据入口；实验过程、性能原始数据、故障栈和测试输出进入对应run或统一数据根，临时探查在/tmp。技术文档可引用稳定测量结论，不粘贴逐轮日志；已结项MIGRATION不再接收普通功能日志。新增技术文档须说明独立主题及维护位置，内部bug无公开变化时无需机械改文档。
+
+集成审阅还需记录任务分支/实际基点、提交交付范围、公共接口负责人和语义冲突、文档归属、合入后清理安排及冻结目录消费者。补丁等价不以提交SHA不同判定缺失；有独有领域实现时等待对应消费者验收，不为降低分支数盲目合入。静态检查不能自动理解同一任务、文档质量或全部活动依赖。
 
 Recovery监督扩展：`learning/distillation/objective.py`负责显式物理Huber和回合/阶段采样质量；`tasks/recovery/distillation_metrics.py`只计算真实首回合指标。`supervision_flow`复用collector、现有Recovery环境和owner预算，显式选择教师/学生行为策略、固定更新数fit与有界闭环compare；环境在worker内复用并在finally关闭。compare不向数据聚合回灌。部署模块接收带SHA和行号的真实golden来源，复用C核心核对三次decoder。未新增scripts工具或训练进程创建点。
 

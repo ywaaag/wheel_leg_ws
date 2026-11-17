@@ -35,9 +35,19 @@ def build_report(run_dir: str | Path, *, metrics_tail: int = 5, state_snapshot=N
     ]
     if state.get("failure"):
         lines.append(f"- 失败: {state['failure']}")
+    if config.get("algorithm") == "distillation":
+        budget = read_json(directory / "budget.json", {})
+        used = budget.get("resources_used", {})
+        lines.extend(
+            [
+                f"- 已耗监督轮次: {state.get('rounds_used', 0)}；优化步: {used.get('supervised_updates', 0)}；物理步: {used.get('physical_steps', 0)}",
+                f"- 自动流程状态: {state.get('capability_status', '无自动迭代')}；详细终态: iteration/summary.json",
+            ]
+        )
     lines.append("")
     lines.append("## 评估")
-    for kind, entry in sorted((evaluations.get("evaluations") or {}).items()):
+    for entry in evaluations.get("evaluations") or []:
+        kind = entry["kind"]
         path = Path(entry["path"])
         summary = summarize(read_json(path, {})) if path.is_file() else {"status": "MISSING"}
         lines.append(

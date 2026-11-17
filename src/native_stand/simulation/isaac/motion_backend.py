@@ -77,7 +77,10 @@ def validate_job(job):
             branch = read_branch(job.assets)
             if branch is None or branch["branch"] != configuration["branch"]:
                 raise ValueError("新目标分支必须显式绑定选择与停止结算")
-            from native_stand.artifacts.branch_initialization import ALLOCATED_COURSE, PREPARATION
+            from native_stand.artifacts.branch_initialization import (
+                COURSE_RECORDS,
+                PREPARATION,
+            )
 
             if branch["version"] == PREPARATION and (
                 job.limits.smoke_updates
@@ -85,7 +88,7 @@ def validate_job(job):
                 or job.assets.get("preparation_only") is not True
             ):
                 raise ValueError("课程准备尚未结算接续，只允许零额度CPU准备")
-            if branch["version"] in (PREPARATION, ALLOCATED_COURSE):
+            if branch["version"] in COURSE_RECORDS:
                 from native_stand.artifacts.io import json_digest
 
                 if json_digest(configuration) != branch["target_course_sha256"]:
@@ -136,7 +139,9 @@ def validate_job(job):
     from native_stand.tasks.motion.scale_corrections import validate_configuration
 
     validate_configuration(
-        job.reward.fields["scale_corrections"], wheel_scale_rad_s=job.action.wheel_scale_rad_s
+        job.reward.fields["scale_corrections"],
+        wheel_scale_rad_s=job.action.wheel_scale_rad_s,
+        leg_scale_rad=job.action.leg_scale_rad,
     )
     return True
 
@@ -514,13 +519,31 @@ class MotionProductionAdapter:
             references["branch_initialization"] = paths.view(
                 self.job.assets["branch_initialization"]
             )
-            from native_stand.artifacts.branch_initialization import ALLOCATED_COURSE, PREPARATION
+            from native_stand.artifacts.branch_initialization import (
+                ALLOCATED_COURSE,
+                CONTINUED_COURSE,
+                COURSE_RECORDS,
+            )
+            from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
 
-            if branch["version"] in (PREPARATION, ALLOCATED_COURSE):
+            if branch["version"] == ACTOR_GRANT:
+                for key in (
+                    "source",
+                    "output_contract",
+                    "authorization",
+                    "settlement",
+                    "allocation",
+                ):
+                    references["branch_" + key] = paths.view(branch[key])
+            elif branch["version"] in COURSE_RECORDS:
                 for key in ("source_run", "observed_state", "observed_budget", "output_contract"):
                     references["branch_" + key] = paths.view(branch[key])
-                if branch["version"] == ALLOCATED_COURSE:
-                    for key in ("allocation", "new_authorization", "settlement"):
+                if branch["version"] in (ALLOCATED_COURSE, CONTINUED_COURSE):
+                    for key in (
+                        "allocation",
+                        "settlement",
+                        *(("new_authorization",) if branch.get("new_authorization") else ()),
+                    ):
                         references["branch_" + key] = paths.view(branch[key])
             else:
                 for key in ("selection", "settlement"):
@@ -528,9 +551,10 @@ class MotionProductionAdapter:
                 settlement = paths.read(branch["settlement"]["path"])
                 for key in ("selected_checkpoint", "final_checkpoint"):
                     references[key] = {k: settlement[key][k] for k in ("path", "sha256")}
-            references["source_center_binding"] = paths.view(
-                branch["selection_record"]["source_center_binding"]
-            )
+            if branch["version"] != ACTOR_GRANT:
+                references["source_center_binding"] = paths.view(
+                    branch["selection_record"]["source_center_binding"]
+                )
         register_dependencies(
             self.context.refs, consumer=self.context.run_dir.name, references=references
         )
@@ -1414,8 +1438,13 @@ def _validate_source_mode(job):
         raise ValueError("Isaac只支持明确来源的Motion full或actor_only初始化")
     if job.initialization.mode == "actor_only":
         c0 = job.action.version == "motion_multiheight_support_center_015_80_v1"
-        if not c0:
-            raise ValueError("actor_only新初始化必须绑定C0输出合同")
+        wide = job.action.version == "motion_multiheight020_support_center_050_80_v1"
+        if not c0 and not wide:
+            raise ValueError("actor_only初始化必须绑定显式C0或050输出合同")
+        if wide:
+            from native_stand.artifacts.motion_actor_admission import read_admission
+
+            read_admission(job)
 
 
 def _resolve_source(job, resume_from):
@@ -1442,7 +1471,7 @@ def _resolve_source(job, resume_from):
     source = loader(path)
     if job.initialization.sha256 and source.sha256 != job.initialization.sha256:
         raise ValueError("初始化来源SHA与声明不一致")
-    if job.assets.get("branch_initialization"):
+    if job.assets.get("branch_initialization") and not job.assets.get("wide_actor_admission"):
         from native_stand.artifacts.branch_initialization import validate_source
         from native_stand.tasks.motion.branch_state import prepare_branch_source
 

@@ -1,0 +1,80 @@
+# Motion050 自动迭代蒸馏
+
+正式入口仍为 `wheel-leg distill`。`supervision.iteration` 启用已有 owner/worker 内的自动流程，不另起 supervisor、watcher 或日期 trainer。提交完成一次启动握手后即可退出终端；推进任务不依赖人或 Codex 查询状态。
+
+本流程支持 Motion `31→256→128→64→6`、050输出合同及原u2200支撑中心。固定物理参考为 `motion_vm1_mujoco_v1`，完整V4、腿PD40/2、轮Kv0.2、腿40/轮4.8Nm。仿真保留已声明的20/5/7/11ms时序，不叠实机弹簧软件补偿。实机适配另行验收。
+
+完整目标及用户确认的数值门槛见[Motion能力矩阵](MOTION_CAPABILITY_MATRIX.md)。新目标要求0.34m低速至±3.6m/s跟随及斜坡速度指令验收、平地水平/镜像门槛、原地±2rad/s自转与平面漂移≤1m/s；压弯允许内倾，地形允许不对称，其他高度随后扩展。本页模板与历史run仍使用各自冻结的case和评分门槛，不因目标文档更新而自动满足新矩阵；新配方须逐项接入覆盖、评分和选模。
+
+## 启动
+
+本机完整配方为 `configs/jobs/motion050_iterative_auto.json`。它从已经验收的Actor `c21d66a2…546c87d` 初始化，保留原合法训练数据和Teacher锚，使用新的开发/最终seed。启动新版本不会回灌原最终验收集。该配方是新任务模板，本次自动化实现不等于已重新执行56场景全量长任务。
+
+```bash
+cd /home/kellen/wheel_leg_refactor_ws
+export PYTHONPATH=src
+PY=/home/kellen/anaconda3/envs/issaclab/bin/python
+"$PY" -B -m native_stand distill \
+  --config configs/jobs/motion050_iterative_auto.json \
+  --dry-run --json
+
+# 首次启动，只提交一次；run-id必须尚不存在。
+"$PY" -B -m native_stand distill \
+  --config configs/jobs/motion050_iterative_auto.json \
+  --runs-root /home/kellen/wheel_leg_training_data \
+  --run-id motion050_auto_001 --json
+```
+
+配置绑定本机GPU UUID。CUDA BC使用逻辑 `cuda:0`，owner按明确UUID设置可见性；设备不符就拒绝，不自动换GPU。CPU运行时显式把 `runtime.device` 改为 `cpu`。迁移机器时先核对持久盘、RuntimePaths、输入SHA、CPU亲和性和GPU UUID，再创建新配置。
+
+CLI回执包含 `run`、`worker_pid`、`startup_handshake.json` 和 `dashboard.artifact_root/run/identity_record`。不能因为看板尚未显示而再次提交。
+
+## 自动推进与选优
+
+1. 在固定新开发seed下，同初态、命令、事件、实际solver、V4、PD及延迟运行Teacher和当前最佳学生。Teacher适用范围缺口结束为 `SOURCE_GAP`。
+2. 若开发集已经全部通过，直接冻结并进入最终验收；无需为了凑轮数继续训练。
+3. 否则，让当前最佳学生独立闭环采集新的train seed。保留实际前动作31D、真实dq和实际previous，按完整episode累计，保留Teacher复习锚。
+4. 原Teacher只读取学生真实状态，按当前可见31D互斥路由。观测box外保留UNKNOWN；不查询、不训练，也不继承Teacher原回合成功身份。
+5. 复用原 `label→fit→compare` 和唯一BC数学循环。示例每块固定8轮、batch128、学习率1e-4；跨块从最佳Actor建立fresh Adam/RNG，块内停止恢复保留完整Adam/RNG/split。腿/轮物理Huber标尺为0.05rad/10rad/s。
+6. 每块分别评估离线最低loss的Actor和完整latest。选择顺序为核心任务、核心保真、新任务、新保真；禁止新增核心任务丢失，同分保留原最佳。离线loss不能单独替换闭环最佳。
+7. 连续两块无改善，写 `plateau_review.json` 并结束为 `PLATEAU_REVIEW`，供审查覆盖、Teacher适用性、物理误差、时序与选点；不自动重复同样BC，也不切PPO。
+8. 开发集全部通过后，先写不可改选的 `candidate_freeze.json`，再执行至少两个独立最终seed和0/30ms观测年龄应力。最终结果不能回流本候选训练、选点或调门槛。
+9. 最终通过后自动导出PT、ONNX、单条输入ONNX、C权重副本、050中心/PD配置头、共享C、真实状态golden和SHA清单。ARM、固件补偿/交接和实机仍标 `NOT_RUN`。
+
+承重按1kHz双轮分别>2N统计，评分窗与整回合均须严格>60%。HF为明确评分窗内去均值矩形FFT 10–40Hz。相对跟踪、全频dq、HF和受扰恢复使用冻结配方门槛。教师自身慢漂和未准入任务分别报告，不要求学生凭蒸馏超越教师。
+
+C权重导出在正式 `artifacts.c_weights` 内按FP32输出行优先W、bias顺序序列化，仅生成现有X-CUBE-AI模板的新副本；绑定原256转换工具的身份和布局，正式源码不反向调用工具脚本。数值核对包括PT/ONNX、C数组回读推理、Torch/C物理解码、PD/限矩、previous编码以及配置头host编译。电控仓库及原模板保持只读。
+
+## 资源、停止与恢复
+
+任务级 `max_blocks=null`、总轮次/墙钟/空间 `null` 表示不限额，实际消耗始终累计。每块仍有有限BC轮次、物理步、墙钟、输出上限和最小可用磁盘。16个CPU MuJoCo子任务各用1个BLAS/OMP线程；大Teacher批量标签及BC用绑定GPU。owner只等待子任务完成事件，不周期查询run文件推进流程。
+
+```bash
+# 下面的查询是可选的，不是推进条件。
+"$PY" -B -m native_stand inspect \
+  --run /home/kellen/wheel_leg_training_data/motion050_auto_001 --json
+
+# 正常停止：已有owner发停止请求，物理子任务和BC在安全边界退出。
+"$PY" -B -m native_stand stop \
+  --run /home/kellen/wheel_leg_training_data/motion050_auto_001
+
+# 仅对未完成且已经停止的同一run显式续跑；不刷新额度。
+"$PY" -B -m native_stand resume \
+  --run /home/kellen/wheel_leg_training_data/motion050_auto_001 --json
+```
+
+普通停止保留完整BC边界，已完成的诊断不重跑、不重复计费。未完成的物理episode保留原始部分数据，后续使用新attempt身份从合法reset重跑，原已耗步数仍记账。硬杀导致最终物理计数不确定、或已计费轮次没有完整保存时拒绝自动续跑，保留故障供审查；不退款或补造恢复点。任务终态后不允许用最终反馈继续训练同一候选。
+
+无需重新启动的主要产物：
+
+| 位置 | 内容 |
+|---|---|
+| `state.json`、`budget.json`、`worker.log`、`report.md` | 公共状态、累计消耗、日志、人类报告 |
+| `iteration/state.json`、`iteration/summary.json` | 自动流程位置、最佳模型、能力终态 |
+| `iteration/block_NNN/` | 数据视图、UNKNOWN准入记录、冻结块配置、完整BC状态、两个候选的选优证据 |
+| `iteration/diagnostics/`、`iteration/comparisons/` | 各有界物理attempt、原始轨迹和配对对照 |
+| `iteration/candidate_freeze.json`、`iteration/independent_final.json` | 冻结身份及独立最终结果 |
+| `evaluations/index.json` | 复用公共独立评估索引，直接供看板与报告消费 |
+| `deployment/`、`iteration/deployment_review/` | 正式部署包、C权重、050配置头和真实状态golden |
+
+`COMPLETED` 表示流程执行结束。能力终态另分 `ACCEPTED_LIMITED_MUJOCO`、`NOT_ACCEPTED`、`PLATEAU_REVIEW`、`BLOCK_LIMIT`、`SOURCE_GAP`。只有前者表示规定参考和样本内复刻通过，不代表全DR、Isaac或实机。

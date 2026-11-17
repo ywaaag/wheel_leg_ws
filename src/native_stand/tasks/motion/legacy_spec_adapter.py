@@ -54,7 +54,9 @@ def build_environment_spec(template, source, job, *, stage_builder):
     if source["critic_privileged_version"] != job.model.critic_privileged_version:
         raise ValueError("来源Critic语义与声明不同")
     config = validate_configuration(
-        job.reward.fields["scale_corrections"], wheel_scale_rad_s=job.action.wheel_scale_rad_s
+        job.reward.fields["scale_corrections"],
+        wheel_scale_rad_s=job.action.wheel_scale_rad_s,
+        leg_scale_rad=job.action.leg_scale_rad,
     )
     spec = {name: copy.deepcopy(template[name]) for name in ENVIRONMENT_FIELDS if name in template}
     control = template["control"]
@@ -85,8 +87,12 @@ def build_environment_spec(template, source, job, *, stage_builder):
         source_actor_sha256=job.initialization.sha256,
         warmup_updates_per_phase=0,
         no_independent_evaluation=True,
-        critic=f"full same-semantic{job.model.critic_input} resume",
-        optimizer="full split Adam resume",
+        critic=(
+            f"fresh {job.model.critic_input} Critic with configured warmup"
+            if source.get("initialization_record", {}).get("mode") == "actor_only"
+            else f"full same-semantic{job.model.critic_input} resume"
+        ),
+        optimizer=("fresh split Adam" if "optimizer" not in source else "full split Adam resume"),
         scale_corrections=dict(config),
         scale_correction_version=VERSION,
     )

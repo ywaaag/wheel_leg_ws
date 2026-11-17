@@ -32,18 +32,22 @@ def _atomic_save_latest(path: Path, state: dict[str, Any]) -> str:
     return file_sha256(path)
 
 
-def _rng_snapshot() -> dict:
+def _rng_snapshot(device=None) -> dict:
     """Python / NumPy / Torch 三路RNG状态；恢复时按同样顺序还原。"""
     import random
 
     import numpy as np
     import torch
 
-    return {
+    result = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch": torch.get_rng_state(),
     }
+    if device is not None and str(device).startswith("cuda"):
+        result["cuda_device"] = torch.device(device).index or 0
+        result["cuda"] = torch.cuda.get_rng_state(device)
+    return result
 
 
 def restore_rng(snapshot: dict) -> None:
@@ -55,10 +59,26 @@ def restore_rng(snapshot: dict) -> None:
     random.setstate(snapshot["python"])
     np.random.set_state(snapshot["numpy"])
     torch.set_rng_state(snapshot["torch"])
+    if "cuda" in snapshot:
+        torch.cuda.set_rng_state(snapshot["cuda"], snapshot["cuda_device"])
 
 
 class DistillationError(ValueError):
     """蒸馏输入或状态不合法。"""
+
+
+def supervised_loss(prediction, labels, *, config=None, output_contract=None):
+    """Same-contract mean differences map exactly to physical target errors."""
+    import torch
+
+    if config is None:
+        return torch.nn.functional.mse_loss(prediction, labels)
+    if config["kind"] != "motion_physical_huber" or output_contract is None:
+        raise DistillationError("Explicit Motion physical loss contract required")
+    leg = output_contract["leg_halfwidth_rad"] / config["leg_scale_rad"]
+    wheel = output_contract["wheel_halfwidth_rad_s"] / config["wheel_scale_rad_s"]
+    errors = (prediction - labels) * prediction.new_tensor([leg, leg, wheel, leg, leg, wheel])
+    return torch.nn.functional.smooth_l1_loss(errors, torch.zeros_like(errors))
 
 
 LABEL_KEYS = ("teacher_sha256", "input_version", "action_version", "action_units", "action_dim")
@@ -239,7 +259,7 @@ def run_distillation(
         start_round = int(resume_state.get("round") or 0)
     elif prepared is not None and "split" in prepared:
         split = prepared["split"]
-        start_round = 0
+        start_round = int(prepared.get("round_base", 0))
     else:
         split = split_by_episode(
             data["episodes"],
@@ -248,7 +268,14 @@ def run_distillation(
             seed=job.runtime.seed if seed is None else seed,
         )
         start_round = 0
-    states = torch.as_tensor(data["states"])
+    device = torch.device(job.runtime.device)
+    if device.type not in ("cpu", "cuda"):
+        raise DistillationError("BC requires an explicit CPU or CUDA device")
+    if resume_state is not None and resume_state.get("optimization_device", "cpu") != str(device):
+        raise DistillationError("Full BC continuation requires the saved optimization device")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    states = torch.as_tensor(data["states"], device=device)
     torch.manual_seed(job.runtime.seed if seed is None else seed)
     if prepared is None:
         teacher, student = build_teacher_student(
@@ -267,9 +294,12 @@ def run_distillation(
         # 恢复顺序：先RNG、再权重与Adam、最后shuffle generator，保证下一轮一致。
         student.load_state_dict(resume_state["student"], strict=True)
         optimizer_state = resume_state["optimizer"]
+    student.to(device)
+    if teacher is not None:
+        teacher.to(device)
     if data["teacher_actions"] is not None:
         # 预计算标签：必须与声明Teacher、动作语义、形状一致。
-        labels = torch.as_tensor(data["teacher_actions"])
+        labels = torch.as_tensor(data["teacher_actions"], device=device)
         if tuple(labels.shape) != (len(data["states"]), job.action.dim):
             raise DistillationError("预计算teacher_actions形状与作业动作维数不一致")
         label_source = "dataset"
@@ -287,7 +317,7 @@ def run_distillation(
 
     def rows(episodes) -> torch.Tensor:
         flat = [position for episode in episodes for position in index_of[episode]]
-        return torch.tensor(flat, dtype=torch.long)
+        return torch.tensor(flat, dtype=torch.long, device=device)
 
     train_index = rows(split.train)
     validation_index = rows(split.validation)
@@ -302,18 +332,23 @@ def run_distillation(
         if data.get("phases") is None:
             raise DistillationError("Missing actual Recovery sampling phases")
         weights = sampling_weights(
-            torch.as_tensor(data["episodes"])[train_index],
-            torch.as_tensor(data["phases"])[train_index],
+            torch.as_tensor(data["episodes"])[train_index.cpu()],
+            torch.as_tensor(data["phases"])[train_index.cpu()],
             objective["phase_weights"],
         )
 
-    def criterion(prediction, target):
-        return per_row_loss(prediction, target, objective).mean()
+    def loss_for(prediction, target):
+        if objective is not None:
+            return per_row_loss(prediction, target, objective).mean()
+        return supervised_loss(
+            prediction,
+            target,
+            config=prepared.get("loss") if prepared is not None else None,
+            output_contract=prepared["student_spec"]["output_contract"]
+            if prepared is not None
+            else None,
+        )
 
-    device = job.runtime.device if objective is not None else "cpu"
-    student.to(device)
-    states = states.to(device)
-    labels = labels.to(device)
     student.train()
     optimizer = torch.optim.Adam(
         [p for p in student.parameters() if p.requires_grad], lr=learning_rate
@@ -344,10 +379,23 @@ def run_distillation(
         raise DistillationError("留出集为空，无法给出留出结论")
 
     comparison_history = list((resume_state or {}).get("comparison_history", []))
+    # Persist the Student's own execution semantics, never the Teacher decoder.
+    # These fields let the normal player consume BC output without a repacked model.
+    execution_metadata = {}
+    if prepared is not None and job.task == "motion":
+        execution_metadata = dict(
+            interface_version=job.model.interface,
+            action_version=job.action.version,
+            output_contract=prepared["student_spec"]["output_contract"],
+            execution_timing=job.assets.get("delayed_execution"),
+            network_architecture=dict(
+                actor_hidden_dims=list(prepared["student_spec"]["hidden_dims"])
+            ),
+        )
     if prepared is not None and prepared.get("new_comparison_domain"):
         with torch.no_grad():
             incumbent_loss = float(
-                criterion(
+                loss_for(
                     student({"student_actor": states[validation_index]}, stochastic_output=False),
                     labels[validation_index],
                 )
@@ -366,15 +414,17 @@ def run_distillation(
             round=start_round,
             state={k: v.detach().clone() for k, v in student.state_dict().items()},
             optimizer=copy.deepcopy(optimizer.state_dict()),
-            rng=_rng_snapshot(),
+            rng=_rng_snapshot(device),
         )
 
     def _snapshot(round_value: int) -> dict[str, Any]:
         """完整可恢复快照：Student/Adam/RNG/shuffle/固定split/累计round/best/history。"""
         weights = {key: value.detach().clone() for key, value in student.state_dict().items()}
         return {
+            **execution_metadata,
             "objective": objective,
             "student": weights,
+            "optimization_device": str(device),
             "actor": weights,
             "inference_spec": prepared["student_spec"] if prepared is not None else None,
             "artifact_type": "bc_full",
@@ -385,7 +435,7 @@ def run_distillation(
             "split": split.as_record(),
             "seed": int(job.runtime.seed if seed is None else seed),
             "fractions": {"validation": validation_fraction, "holdout": holdout_fraction},
-            "rng": _rng_snapshot(),
+            "rng": _rng_snapshot(device),
             "shuffle_rng": generator.get_state(),
             "best": {
                 "round": best["round"],
@@ -416,13 +466,13 @@ def run_distillation(
             )
             if weights is not None
             else torch.randperm(len(train_index), generator=generator)
-        )
+        ).to(device)
         total = 0.0
         batches = 0
         for start in range(0, len(order), batch_size):
             index = train_index[order[start : start + batch_size]]
             prediction = student({"student_actor": states[index]}, stochastic_output=False)
-            loss = criterion(prediction, labels[index])
+            loss = loss_for(prediction, labels[index])
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -430,7 +480,7 @@ def run_distillation(
             batches += 1
         with torch.no_grad():
             validation = float(
-                criterion(
+                loss_for(
                     student({"student_actor": states[validation_index]}, stochastic_output=False),
                     labels[validation_index],
                 )
@@ -450,7 +500,7 @@ def run_distillation(
                     key: value.detach().clone() for key, value in student.state_dict().items()
                 },
                 "optimizer": copy.deepcopy(optimizer.state_dict()),
-                "rng": _rng_snapshot(),
+                "rng": _rng_snapshot(device),
                 "shuffle_rng": generator.get_state(),
             }
         if on_round_complete is not None:
@@ -484,6 +534,7 @@ def run_distillation(
     candidate = directory / "student_actor.pt"
     torch.save(
         {
+            **execution_metadata,
             "actor": best["state"],
             "inference_spec": prepared["student_spec"] if prepared is not None else None,
             "round": best["round"],

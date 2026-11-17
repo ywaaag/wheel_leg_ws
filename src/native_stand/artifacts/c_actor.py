@@ -14,7 +14,16 @@ def export_recovery_actor(actor, directory, inputs, expected, *, core_source=Non
 
     directory = Path(directory)
     layers = list(actor.mlp)
-    if any(not isinstance(m, torch.nn.Linear | torch.nn.ELU) for m in layers):
+    if (
+        not layers
+        or len(layers) % 2 != 1
+        or any(
+            not isinstance(m, torch.nn.Linear if i % 2 == 0 else torch.nn.ELU)
+            or isinstance(m, torch.nn.ELU)
+            and m.alpha != 1.0
+            for i, m in enumerate(layers)
+        )
+    ):
         raise ValueError("C Actor export requires explicit Linear/ELU layers")
     linear = [m for m in layers if isinstance(m, torch.nn.Linear)]
     if len(linear) != len([m for m in layers if isinstance(m, torch.nn.ELU)]) + 1:

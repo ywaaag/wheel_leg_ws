@@ -1,44 +1,150 @@
+## 跨任务蒸馏与部署收敛（2026-11-17）
+
+负责人：7e855c08；公共集成：76f769e5。Recovery功能来源收敛到`recovery/motion-handoff`，保留物理监督、独立比较、真实golden、C网络及本体感知交接；不逐条合入四份旧补丁链。公共监督同时保留Motion CUDA、当前输入Teacher路由和完整BC状态。
+
+本轮仅CPU/dry-run，不新增训练、物理诊断或烧录。旧distill/delay/mujoco目录被原run与恢复记录引用；incumbent-retention仍被发布源码回执引用，未完成消费者切换前保留。提交与验收输出在数据根`history/distillation_deployment_closeout_20261117/`；main由公共负责人串行集成。
+
+## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
+
+独立worktree `/home/kellen/wheel_leg_motion_workflow_ws`、分支 `motion/automated-distillation`，从当前main `0baa131`建立并合入既有冻结蒸馏工具。实现版本 `1c87853`（初版465cff0）；统一 `distill`→原owner/worker→自动采集最佳学生→原label/BC→offline best及latest闭环选优→停滞停止→先冻结再独立最终→PT/ONNX/C/golden导出。没有外部watcher，不依赖人或Codex轮询推进；未新增PPO、Isaac或电控修改。
+
+正式配方 `configs/jobs/motion050_iterative_auto.json` 从原已验收c21d66a2 Actor初始化，固定vM1 MuJoCo、050原中心、31D和腿40/轮4.8Nm，使用新的开发/最终seed。任务额度null、每块固定8轮和有限墙钟/物理/空间，连续两块无改善自动形成诊断终态；最终反馈不回流。原run、Actor、完整BC及112回合最终证据保持只读。
+
+最终portable2076 passed/31 skipped/13 warnings（142.47s），架构229/0、Ruff0.8.4通过，公开CLI help/dry-run通过。三条真实MuJoCo工程smoke均完成，共120000物理步、3轮/3次真实BC优化：identity以同一冻结Actor配对，自动冻结/两新seed/0及30ms/导出全部走通（60000步、0BC）；CPU扰动Actor采集并优化1轮，候选未改善，正确以BLOCK_LIMIT结项（30000步）；CUDA在1轮/18000步正常停止后经正式resume至2轮/30000步，Adam step=2、split和CUDA RNG保存/加载，旧诊断未重复计费。后两条故意工程扰动Actor不作为部署能力候选。
+
+真实8状态PT/ONNX最大误差1.79e-7，C权重回读1.19e-7、C解码7.45e-8、PD3.82e-6Nm，编码/配置头误差0；既有256转换工具dry-run确认49734参数/198936B、C数组完全一致。Torch与nvidia-smi UUID前缀差异已修复并用同一4080验证，未切GPU。原c21d66a2 Actor及原审阅包SHA不变；未重新执行56场景全量长任务，无本任务活动worker。
+
+证据位于数据根 `motion_workflow_automation_20261116/REPORT.md`、`cuda_resumed_verification.json`及三条CLI启动回执；用户入口、状态/日志/停止恢复及支持边界见 `docs/MOTION_DISTILLATION_WORKFLOW.md`。
+
+按用户要求，经 `integration/motion-distillation-workflow` 从main集成 `motion/automated-distillation`（122e329）。正式调用链、模块职责与扩展位置已纳入ARCHITECTURE，README及AGENTS接入工作流导航，启动示例使用主仓路径。普通监督、有界手动诊断及冻结历史配置保留供原消费者，自动迭代由显式配置选择，不新增launcher、watcher或模型索引。本次只合并代码与文档，不重训或改写原Actor、run、预算及验收材料；原主仓dirty保持，不推送。
+
+本次集成复核：portable CPU 2076 passed/31 skipped/13 warnings（139.67s），文档导航专项1 passed；架构229/0、Ruff0.8.4 check及228文件format通过。正式配方dry-run明确`writes=false`、`starts_engine=false`、PPO更新0；相对122e329只改5份当前文档，源码、测试与配方一致。核验清单及日志位于数据根 `motion_workflow_automation_20261116/integration_main_v1/`。
+
+## Motion050最佳学生反复蒸馏（2026-11-16，本轮结项）
+
+固定vM1 MuJoCo、050原u2200中心和31D，小模型31→256→128→64→6。用户授权CPU/GPU不限额，正式CLI复用既有owner/worker/BC/ModelIndex，新增仅六个configs/jobs配方；src与前交付逐文件一致。新阶段6块48轮/158752监督步，连旧78轮/185794步；新实际22933117物理步，连旧43889720，失败不退款。所有6训练run与260诊断块终态，无本任务活动worker。
+
+从原最佳8890532c…e8f9e7逐轮采自身真实状态/DAgger并复习原Teacher锚，按固定新开发6112701核心优先保留最佳。两块无改善后没有重复同样BC，先检查已存在完整latest8：第六块round8开发56/56任务与保真，通过同一排名选中；原离线最佳loss round7保留原身份。冻结后新seed6113901/6113902均56/56任务、56/56保真（核心33/33、新能力23/23），0/30ms年龄应力各3/3。有限同条件MuJoCo复刻accepted，不代表全DR/Isaac/实机；Teacher不合格的急停/自转等仍缺口。
+
+全部112个名义回合评分窗双轮各>2N承重最低76.2571%、整回合最低84.4100%，严格>60%；核心评分窗100%，整回合最低95.2875%。60秒站立学生漂移约-.208m/s，Teacher约-.203，绝对.15目标只报告。完整证据数据根motion_multiteacher050_iterative_20261116/REPORT.md、independent_final_comparison.json、terminal_accounting.json；旧final55份SHA复核不变，不回灌。
+
+冻结完整BC e6b452e2b936e0688063cb17249a3c31b78b8904af03b9efe4ce86ba7e0bed15（motion050_iterative_06_bc8/supervision/phase_001_fit/distillation_latest.pt，Adam/RNG保留）；正式导出Actor c21d66a2cd9af0b6d7452bc8dc4c32c3f13cc83d50173cfb14bfdab79546c87d（export_candidate_v1/actor.pt），权重完全相同。完整源未裁剪。C权重/050原中心配置头/共享C/96+128真实状态单条golden完成，PT/ONNX最大误差3.28e-7、C解码1.49e-7、PD7.63e-6，头编译解码误差0。
+
+portable2067 passed/31 skipped/10 warnings，消费者32通过；架构224/0、Ruff0.8.4规定范围与dry-run通过。PPO0、Isaac0、远端0、电控改写0、刷板0、外部通知0；实机最新信息/015补偿一次的适配边界保持，ARM时延/内存与实机NOT_RUN。当前分支motion/multiteacher050-iterative，无remote/推送；主main原dirty与其他owner任务保持。
+
+## Motion050多Teacher蒸馏（2026-11-16，本轮结项）
+
+本轮执行完成，候选NOT_ACCEPTED，不替换原vM1或现用部署模型。最终源码执行版本e21fe60，分支motion/multiteacher050-final；数据根motion_multiteacher050_20261116的REPORT.md/CONTINUE.md、independent_final_comparison.json、terminal_accounting.json是完整交付入口。没有活动本任务worker；PPO0、Isaac0、远端0、电控改写0、刷板0、外部通知0。
+
+冻结Actor SHA8890532c241d63e5caa17696e6329b8de285fbfbe20ec96b23ddd3a540e8f9e7，31→256→128→64→6、050原u2200中心。两个新seed各56条件，任务均50/56、保真均43/56；vM1核心任务均33/33，保真30/33、31/33；新能力保真13/23、12/23。核心评分窗承重均100%，整回合最低95.2%，严格超过60%。主要差距是-.5m/s跟踪、后向速度推扰恢复时间，以及±3.6m/s、.20m与部分转弯/高度质量。0/30ms Actor物理观测年龄各3个应力均通过，不称全DR。
+
+正式BC三块6/12/12轮、27042优化步；静态整回合Teacher隐藏未来冲突已在第三块修复，仅按当前31D互斥选择Teacher；未知适用域68309行拒绝标签，未继承成功。52个最终块全部终态，实际4549565步；连同旧探索共176块、20956603步，失败消耗全部保留。最终证据不回灌本候选、不调门或换选中点，后续新版本须另设新开发/留出。
+
+固定vM1 MuJoCo参考motion_vm1_mujoco_v1已写入AGENTS/ARCHITECTURE/README，合同SHA9ae012adbeb675aa3c44930f830aa12ef05279486a00be013cfe95f1c173c6c0。原MJCF/网格加历史closure_contact_tight_v1，不是裸XML柔顺；当前轮4.8Nm与历史2.44695Nm差异另列。CPU独立MuJoCo回合并行、CUDA批量Teacher/BC，仍走统一CLI/owner/worker/ModelIndex。
+
+官方export_candidate_v1保留PT/ONNX/全部依赖/共享C源码；数据根另有256 C权重副本、050中心配置头、96+128条真实状态单条golden，最大PT/ONNX误差2.24e-7、C解码1.49e-7、PD6.68e-6，头文件编译解码误差0。板端050适配、ARM时延/内存与补偿后实机验收NOT_RUN；原015不能只换权重运行。完整BC恢复点与部署Actor分开，原Teacher/旧失败/账本只读。
+
+最终portable2067 passed/31 skipped/10 warnings，导出消费者49 passed、路由81 passed、真实CUDA保存恢复数值核验通过；架构224/0、Ruff0.8.4规定范围与dry-run通过。仓库无remote，未推送。主仓原dirty STATUS与未跟踪文档未修改。
+
+## 实机反馈文档登记（2026-11-15）
+
+按用户提供记录整理Motion vM0（1106/e8658ce）、vM1（1110/4ba73bc）、vM2（1112/786a2c5）及Recovery vR0（1115/烧录哈希未提供），统一入口docs/HARDWARE_FEEDBACK.md，README与ARCHITECTURE已接导航及职责边界。三份Motion提交身份已核对；视频仅飞书占位、CSV未提供。vM1的11月15日震荡／LQR不震荡复测、vR0断电与新满电电池对照、交接未知及两项用户候选办法均保留，欠压未确诊。不更改模型／电控、训练或原始证据。
+
+## 授权磁盘清理（2026-11-15）
+
+本轮按冻结清单逐文件清理374项：失败监督导出临时目录内6份与发布包逐SHA一致的二进制副本（700478372B），以及368份未打开、未跟踪、未登记依赖的pytest/Ruff缓存（7076602B）。共逻辑707554974B，删除时预计解除实际分配块708861952B；现场df净增502816768B（活动训练继续写盘，不能将预计块数当df净增）。未删除任何正式checkpoint、昨天的大模型、Teacher、World Model、训练数据/轨迹、原始矩阵、账本或源码。
+
+644份正式模型路径全保留，49份重点/昨天大模型SHA全部一致，8份完整状态CPU载荷字段核验通过；ModelIndex/RuntimePaths无本次新增悬空引用，22项资产/引用CPU测试通过。Recovery PID275020/start_ticks170596894及Jump PID288628/start_ticks170740409为此次核验身份，结束复核一致，不代表持续监控。没有向训练进程发信号、重启或改代码；清理器自身中断后按持久化删除索引恢复并完成意图结算。
+
+旧1.795GB移交tar仍有当前恢复说明及路径映射消费者，保留；两个Motion保全包及用途未核清历史产物跳过。所有正式模型保留，不按update或大小猜价值。清单/逐文件SHA、inode、分配块、删除索引及前后验证在数据根`history/storage_cleanup_20261115/`；新输出根仍按`--runs-root`/`WHEEL_LEG_DATA_ROOT`规则，不增加清理系统或自动删除。
+
+## 统一数据根接管（2026-11-15）
+
+本轮资产收尾在`integration/asset-storage`完成：新run输出根改为显式`--runs-root`优先、否则`WHEEL_LEG_DATA_ROOT`；缺少时真实写入拒绝，dry-run不创建目录。PPO/BC共用数据根models.json，resume不改原run。部署默认输出到数据根exports，显式诊断/导入/导出路径由owner选数据盘。
+
+数据根`history/asset_storage_20261115/`保存逐文件plan/receipt、派生RuntimePaths映射、保护进程快照、旧Git状态及1490份未提交小型源码/配置/文档实际内容（33035843B）。接管2715项、逻辑2281711832B：复用1895项、不可变硬链接5项、复制815项，新增实际分配45481984B；包含Motion4500、World Model best/对照等8个重点模型CPU加载。另将1795502080B既有依赖包接管至`archives/motion_recovery_prepare.tar`并只移除源码仓该原文件名；同盘硬链接不释放本体空间。旧仓模型原件未移除。所有新目标及源码历史复用唯一ModelIndex登记消费者，不解除原角色。
+
+四份派生Motion/Spin/Recovery/Jump准备配置解析、dispatch、CLI dry-run通过，独立子进程禁止读取旧仓仍通过；不表示活动Recovery当前交接、最新Jump领域实现或新训练授权。旧STATUS两项来源缺失继续UNAVAILABLE，旧142份数据及失效候选不补认证。旧仓2792个>1MiB大型文件与worktree未证明切换的产物保持原位；不能宣称完全脱离旧目录。快照发现Recovery/Jump活动worker，其源码、run、预算和模型未操作。
+
+本轮针对性43 passed；portable2051 passed/31既有skip/10warning（137.98s）；架构220/0，Ruff0.8.4 CI范围check/219文件format通过。未运行真实训练、物理积分、GUI、GPU、远端或真实模型清理。完整回执位于数据根，普通功能不续写迁移报告。
+
+看板自动发现增量：正式train提交结果返回已有产物根/run/启动握手引用；本地刷新和远端显式刷新可发现授权runs目录直接子run，最多20个/14MiB、资源单次采集。无新增registry或watcher，不提交训练；当前运行看板仍使用此前单run授权，扩大远端root须明确配置。
+
+公共看板远端只读接入：运行时显式host/port/user/run-root/已核验指纹，密码仅后端getpass内存；OpenSSH严格known_hosts并额外校验ED25519指纹。页面默认手动采集，可选页面存活期间120秒刷新；无远端agent、watcher或训练控制。真实只读快照确认Motion RUNNING/2079已耗更新、worker1485/start_ticks401486752身份匹配，容器14核quota/50GiB，GPU4090；均为采集时快照，不代表持续核验。读取失败保留旧缓存。Jump/Recovery远端目录未接入。针对性39通过、portable2015通过/31既有skip/10warning，架构217/0、Ruff0.8.4通过；实际IP浏览器资源与曲线验证通过。源码未写死平台地址或端口，下一次更换需显式配置和私密输入。
+
+<!-- dashboard-current -->
+公共只读看板：独立分支 `feature/read-only-dashboard` 接通统一CLI、标准产物读取、HTTP和网页。Motion训练窗口已接入；Jump/Recovery提供通用状态与曲线，能力适配未支持；实机适配未支持。仅CPU/脚本fixture验收，不改变活动训练；初版针对性23通过，portable 1999通过/31既有skip，架构215/0、Ruff 0.8.4通过；浏览器验证曲线、筛选、比较和证据入口。未将训练窗口当作固定模型证书。看板后续修复：中文结构化卡片/表格与八组SVG曲线，默认选有指标的最近任务；移除跨run读取限额导致的后续任务饥饿，大state只读256KiB完整顶层摘要，共享大索引单独报错。原始JSON仅折叠展示。本次增量针对性26通过、portable 2002通过/31既有skip/10warning；真实IP浏览器验证Motion 7图、Recovery 5图、Jump 6图，缺指标留空，默认展开JSON为0。
+
 # 当前任务
 
-## 集成电控恢复Recovery2100（2026-11-15）
+## Motion原Student050远端PPO（2026-11-16按用户指令暂停）
 
-用户要求将旧tjb换回此前2100蒸馏256小模型。电控仅从ddb5045恢复Recovery C/H和三次解码，保留e2591e9两阶段015补偿与后续安全/队列/previous/20ms交接逻辑，Motion权重不变。128真实golden误差mean4.2934e-7、物理目标2.2888e-5，解码一次逐位核对；主机9/9与ARM通过，Flash640316B/DTCM82624B。仿真未修改/未新跑，既有同一Actor完整V4独立控制与20ms交接均6/7。未刷机；本固件实机能力待验证。以下旧tjb描述为对应历史版本。
+当前原run已`STOPPED_BOUNDED/failure=null`，最后有界核验worker812已退出；不自动恢复。formal实际已耗2289，加本机smoke52，本次10000已耗2341、剩7659。完整u2200（SHA `7387d0d2f9a42e450d32b35aa47a8b05bfa1de810488cf558d621530bbc6dd89`，53380558字节）、原run/预算/候选/诊断、609模块冻结源码及交付依赖已回传数据根`motion_preservation/20261116_wide050_pause/backup/`；764文件、381292321字节逐SHA一致，7个完整checkpoint已通过现有ModelIndex保护。本机完整u2200 CPU加载及生产PPO装配通过：Actor/Critic/双Adam/std一致，RNG/课程/bank游标保留，warmup_done=50。没有新增PPO或独立能力评估。
 
-## 实机Recovery/Motion统一015补偿（2026-11-15）
+用户随后要求精简，本机本次正式长训模型仅保留完整u2200（恢复来源）与u50（Actor未更新的基线），合计85181189字节。通过现有ModelIndex引用锁和retention入口删除备份中u1/u500/u1000/u2000/u2100，并删除启动目录同SHA的u1重复副本，共6文件、277198650逻辑字节；原始7份清单是清理前历史。原run/预算/课程证据与必要Teacher/bank不变，其余757份原备份逐SHA仍一致。收据为上述数据目录`model_prune_20261116.json`及`model_prune_duplicate_20261116.json`；远端、独立smoke和其他领域模型未操作。
 
-按用户明确要求，仅集成电控feature/rl-supported015-recovery2100将Recovery也接入原015补偿，和Motion共用同一5ms计算/保持路径，交接不切换/不叠加，最终腿40Nm、轮4.8Nm。原仅Motion补偿模式标记移除，网络仍旧tjb，previous/队列/decoder/交接门不改。主机9/9通过、工具3通过/6外部模型缺失跳过；ARM构建Flash499708B、DTCM82624B。V4仿真未修改/未重跑，未刷机；以下历史报告中的Recovery不补偿指对应旧提交。
+停止保存存在缺口：停止请求在rollout中途被`simulation/isaac/motion_backend.py:828`发现，公共`simulation/driver.py:169`的incomplete分支直接返回最后保存点，未调用最终保存；因此u2201～2289共89次已耗更新没有落盘，不能冒称完整保存u2289或退款。普通同run resume会被`experiments/worker.py:138`的计数一致性校验拒绝；用户下次复训前须完成显式模型/消耗差额接续，并在新版本修复停止边界，不能热改或重写原checkpoint。完整收据、逐文件SHA、CPU核验、结算与恢复限制见上述目录`CONTINUE.md`、`settlement.json`。备份完成后的SSH31193连接被拒，未据此推断服务器状态；原件未删除。
 
-## 旧tjb原生软件链V4诊断（2026-11-15）
+以下保留原启动及配方历史，不能按启动快照重新train。
 
-只读c94bb9f原生C快照，复用sim2sim/RecoveryMuJoCoCollection/V4与显式factory。28回合125080子步/90.876秒：当前0/7；原生previous/10msPD/电流8192加40/2轮.2为0/7，最长接稳2.684秒；原生60/2轮1且额外Actor年龄0与20ms均0/7，0.94–3.36/0.59–0.86秒倾倒。全部是抬升后倾倒，非闭链故障。完整portable2016通过/31跳过（150.16秒），架构/Ruff通过。原生软件补偿+真实弹簧尚无独立物理模型，完整V4不额外叠加补偿；不是完整原生实机认证。两条电控分支未修改。详见docs/TJB_NATIVE_CONFIGURATION_DIAGNOSIS.md。
+执行口径已集中到[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)：Isaac训练与MuJoCo验证／播放均使用同源完整V4，不额外叠旧弹簧／C补偿；已有015实机保留原软件补偿。辨识分支`c8d9636`确认发送补偿后力矩、反馈记录扣除补偿，V4主要拟合目标到q／dq；原CSV与当时烧录身份／通道布局尚未完整绑定，不宣称全高度／负载／饱和等价。新050部署需自身解码、中心及网络适配。此前文档统一未改执行配置；本次按已准备配方和用户明确指令拉起长训。
 
-## Motion接管补偿修复与V4复测（2026-11-15）
+用户明确选用原Student `258aae9d`，授权完成接线/smoke并新授10000次在线更新、训练墙钟不限；GPU已由用户开启，并于本日明确授权启动。旧累计在线9519与104轮BC保留，旧7219余额退役。52次本机smoke实际COMPLETED，全部计入新额度，formal分配9948；正式历史基数9571、累计上限19519，不退款故障或回退消耗。两个初期0更新失败与账本保留。不建watcher、不持续轮询；原准备配置不再重复train。
 
-电控仅修改feature/rl-supported015-recovery2100，普通feature/rl-motion31-supported015保持只读参考。Motion目标实际运输/PD采用后恢复015补偿，Recovery不启用；真实C主机9/9套通过。正式sim2sim完整V4无额外补偿复测：旧tjb Recovery-only与本体20ms交接均0/7、全部0.49–1.21秒交接前失败；Motion直接站立2/2保持12.984/12.982秒。完整portable2012通过/31跳过（149.33秒），架构与Ruff0.8.4通过。结果及验证边界见docs/MOTION_SPRING_FIX_RECHECK.md。
+实际run为远端`/root/gpufree-data/wheel_leg_motion/runs/motion_wide050_cloud_formal9948`。2026-11-15 13:44:44（Asia/Shanghai）有界启动快照：RUNNING／formal，已用6次、1572864样本、failure=null；本轮总消耗52+6=58，剩9942。worker PID812／start_ticks404984722，冻结源码609模块、SHA `b876ea3166af8185e7a42bc97f0f3eb46c4220fc045c63a62f29859210428af6`。本次SSH端口31193；14核／50GiB、4090 UUID `GPU-0401c8e7-4db1-eeb9-a747-79564b3c1366`、CUDA映射0，未操作其他owner。以上为启动快照，不代表持续监控；已存在run须inspect，不能重新提交。
 
-## 旧tjb_recover与015弹簧补偿历史敏感性A/B（2026-11-15）
+首个真实更新262144条有效／非零奖励样本，Critic16次Adam、Actor0次，属于已声明的50次Critic warmup，包含在formal9948中。完整u1已保存且回传本机，SHA `ba81288ebc1991060ee111bdcf6cac3f1354ffd2690ab95f51ac2e32b7df4c61`；Actor均值权重与原Student一致、探索std按声明重设、warmup_done=1、Critic Adam／RNG／课程／计数和050输出合同核验通过。本机启动收据位于数据根`motion_wide050_ppo_ready_20261115/cloud_start_20261115/`；CLI看板交接复用artifact_root=`/root/gpufree-data/wheel_leg_motion/runs`、上述run和`startup_handshake.json`，见该目录`dashboard_handoff.json`。
 
-本段为历史附加力矩敏感性试验，不能据此否定实机015补偿；后续常规V4对照均不额外加补偿。复用正式sim2sim和同一电控C补偿/几何，Recovery7组×4方案及Motion站立2组×2方案完成，最终r2无额外被动弹簧。旧Recovery加/不加均0/7，加补偿更早失败；Motion无补偿2/2保持10秒，有补偿2/2仍支撑但站高降至约.30m，未通过原高度保持。电控固件默认未改。结果、V4未认证真实弹簧边界、旧r1时序错误与修正见docs/SPRING_COMPENSATION_AB.md；数据根spring_ab_final_evidence。相关25项通过、Ruff/架构通过，完整portable两项问题修后针对性通过，未宣称全量重跑通过。
+启动前首次提交因准备包漏`candidate/configs/model_refs.json`在创建run／worker／预算前失败，0新增更新；已补原SHA清单和受保护u1600的精确RuntimePaths映射，失败收据保留，未改冻结Python源码或训练语义。真实解码及checkpoint均为050／80；旧`MotorLimits.as_dict()`仍静态报告`action_scales=[.15,80]`（`tasks/motion/execution_limits.py:39`），这是限矩诊断元数据残留，不能据此认定当前解码回到015。应在后续新版本按动作合同修正诊断，当前运行源码未热改。
 
-## 本体感知自动交接试验版（2026-11-13）
+050/80 PPO复用统一CLI/owner/worker/生产Motion adapter/受控PPO，新增内容绑定Actor准入记录（Actor/合同、课程、旧结算、新授权、唯一分配、smoke结算），无新训练循环。原Student的中心表不变，不采用实验Student及新.24中心。Actor-only只导入均值权重，显式重设物理探索std .02rad/2rad/s（raw .04/.025），新881D Critic/双Adam/RNG/课程；50次Critic warmup计费。同run完整恢复保留原Actor准入、warmup、bank游标，不重复初始化。
 
-用户指定机器人本体感知，电控015集成默认安全→使能先Recovery再自动接Motion。新pose gate不读取groundtruth高度/支撑；纯编码器构型+IMU+新鲜度持续200ms。posture200ms_r2七组中6组0.60–0.94s接管后保持12秒以上，另1组交接前失败，实际157180子步/90.11s。portable2011通过/31skip，架构与Ruff通过。固件hex/bin、操作和限制在独立电控仓firmware/recovery2100_motion015；本体门不证明触地，未实机输出。
+来源保护改为原Student同050合同，3000条train-only bank覆盖0/.34及±3.6/.34命令；不把bank送入PPO rollout/GAE。合格名义on-policy与bank仍按原每命令归约和.5混合；rough/事件/接触柔顺/新DR和转弯不被旧名义标签拉回。奖励、KL系数、PD、限矩、V4、真实dq、输入尺度和延迟不变。课程复用55%基础、28%转弯、7%H1、10%高度，起始容易档与新确认。固定模型能力不足与工程smoke分别记录。
 
+启动前工程证据：本机共享4080（UUID e704e7d4…）128env×64实际52次，前50 Actor保持、Critic更新，后2 Actor真实优化，完整u1/u50/u52及最终保存可装配恢复，首轮8192有效/非零奖励样本，真实结束/reset；其他owner未操作。本机执行冻结于v2 worktree，修复/交付版本独立，未热改。远端准备时为CPU模式0.5核/2GiB，Actor/新Critic/双Adam/78cohort/3000 bank与2432 SDK文件SHA通过；本次4096env远端PhysX首更已核验，长期吞吐和能力尚未验收。原START/delivery/REPORT保留准备时身份，本次GPU绑定、清单补齐和真实启动结果以`cloud_start_20261115/`收据为准，不扫描端口、不重复提交。
 
-## Recovery2100→015 Motion交接（2026-11-13）
+正式配方`configs/jobs/motion_original_student050_ppo10000.json`，源码/当前文档/相关消费者齐全。针对性55 passed，portable2042 passed/31既有skip/10warning，架构220/0、Ruff0.8.4 check及219文件format通过。后续真实状态以run账本为准，未将smoke或CPU就绪当成全矩阵通过。
 
-本任务在`recovery/motion-handoff`复用正式`wheel-leg sim2sim`、公共推理/ControlCore/RecoveryMuJoCoCollection，不新增训练生命周期。电控基于015最新`786a2c5`，独立分支`feature/rl-supported015-recovery2100`，使用原31D Motion。7个development Swing条件×3方案实际471540个子步；Recovery-only、100ms、200ms均6/7保持10秒，共同失败在交接前且trace相同。优先200ms，成功条件0.61–0.95s交接。新模块portable2011通过/31既有skip；能力仍限已测development条件，非硬件放行。原始证据：数据根`recovery_motion_handoff/firmware_motion015_swing7_r4_evidence/REPORT.md`。实机高度/双轮支撑证据生产者尚未验证，缺证据不得自动交接。
+## Motion转弯支撑与0.24m短补教（2026-11-15）
 
+用户授权新数据短补教，不启动PPO。本机CPU复用正式distill/owner/worker与既有物理标签、conditions多Teacher路由，完成2×12=24轮BC；原80轮保留，累计104轮。本阶段PPO2781/10000、剩7219不变。数据从70097增至92497条，新增反馈仅train；旧数据仅复用train，开发/留出整回合隔离，原留出文件保持SHA不变。训练源码未改，源摘要`8cc73b303053d5590ff35c1cb65716a72895389dac96b85889e591b9dc143b34`已归档。
 
+0.24m训练条件示范选择.07rad镜像偏移，用真实adopted PD目标拟合新.24输出中心；Student不带运行时Teacher偏移。第二块仅按新train条件的方向支撑表现选择冻结u2200或原Student标签，各自015/050解码后反解新050。输入、PD、限矩、真实dq、V4与延迟不变，不加转弯对称投影。每块新BC Adam，非完整PPO恢复。
 
-## Recovery2100教师行为保留与部署收尾（2026-11-13）
+第二块开发17/17完整、相对保留15/17；低020/024及基础5项保留。后退负yaw采样双支撑由原Student.691提高至.935，但前进负/正yaw由.972/.952降至.940/.894，未通过原硬门，原Student仍为正式起点。第二块按开发排序冻结为诊断用实验候选，最终新留出Student17/17完成，相对14项通过、2项未过、1项UNKNOWN（旧Teacher波浪回合提前终止）；.2425m站立/前后高度MAE由9.18～9.50mm降至1.61～1.98mm，但三个目标转弯仍未全保住。留出不改变替换决定、不追加训练。精确训练条件复放：.20站立实际.200124m、.24实际.238322m，raw腿均值最大绝对值.01459/.03493；.34前后实际+3.463/-3.637m/s、自转+2.012/-2.029rad/s；自转双支撑偏低仍待解决。不是完整能力矩阵、DR、PhysX或实机通过。
 
-冻结源码840d3d1的MuJoCo r2完成40轮/2000次优化、3,680,000个0.5ms子步。开发同条件教师通过6个Swing、学生保留6/6，教师通过7个10秒保持、学生保留7/7；最终留出教师通过5个Swing、学生5/5，保持6/6，另外两组为共同失败，不强求小模型解决教师边界。原run在ONNX导出非法空输入Add处FAILED，未伪造终态，训练/最终候选/原始证据保持只读。
+正式复现配方`configs/jobs/motion_turn_height_short_bc12.json`，证据、原启动握手看板引用、模型及完整BC恢复点位于数据根`motion_turn_height_short_20261115/`（REPORT/delivery/CONTINUE/PLAY）。050 PPO入口仍拒绝。新增仅配方与文档，无新训练入口或框架。消费者34 passed（5.36s），portable2037 passed/31既有skip/10warning（141.47s），架构219/0、Ruff0.8.4通过。
 
-从当前main 2a1730a另建`recovery/2100-incumbent-retention`版本处理：显式通道stack与旧PyTorch输出逐元素相同，修复ONNX图；正式export支持真实golden，C源码按原名可搬迁重编译；未来补教使用已发布候选，选模按教师成功条件保留率，不用教师失败条件上的额外成功抵消能力损失。当前只做CPU/导出修复，无新增训练或物理；部署结果以run内交付报告为准。
+## Motion低高度受载补教（2026-11-14）
 
+用户授权反复蒸馏/补教，保留0.34m高速、自转、转弯与地形。本机CPU沿统一distill/owner/worker/supervision完成3×16=48轮BC，10848次监督Adam step；前轮32轮保留，合计80轮，PPO新增0，本阶段2781/10000、剩7219保持。每块为新数据与Actor初始化、新BC Adam；不冒充跨块完整优化器恢复。
 
-## Recovery2100 MuJoCo起身蒸馏（2026-11-13）
+原u2200 Teacher按自身015合同解码后，显式高度分段物理示范偏移补低高度平衡；Torch标签与NumPy采集共用任务模块。Student不带运行时示范偏移，仅自身050/80输出合同；0.20/0.22中心取训练站立实际adopted PD目标拟合，输入、真实dq、PD、限矩、V4与延迟不变。新增Teacher标签preflight在owner提交前拒绝非法声明。050 PPO继续显式拒绝。
+
+仅train条件反馈补教，开发/留出整回合隔离。第三块第9轮Actor按预声明开发闭环规则选定，SHA `258aae9d904fc3718ddc7938a556c523ff75228a0a7f2707f72b2162d9930d98`；开发22/22完整且相对筛选22/22，完整BC恢复点第16轮另存。精确训练条件复放0.20m实际0.199962m、双支撑100%、腿raw均值最大绝对值0.01429；0.22m实际0.223691m。约0.24m仍近1cm高度偏差；自转双支撑、欠转及地形欠速均不能因模仿保真判定能力通过。
+
+正式配方`configs/jobs/motion_low_support_reteach_bc16.json`复用preset；公共看板的原startup_handshake交接见数据根`motion_low_support_reteach_20261114/dashboard_handoff.json`，不另建登记表。冻结后43个留出回合全部完成，相对筛选40/43；三个转弯双支撑相对下降5.8/8.8/10.8个百分点，继续列为缺口。两个低站立留出高度MAE为0.485/4.479mm，均满足本轮门槛。完整模型/BC/导出SHA、源码快照和继续起点见同目录REPORT、delivery及PLAY。固定模型MuJoCo标称证据与训练窗口分开；完整DR/扰动、PhysX、实机不授予通过。集成CPU portable2037 passed/31既有skip/10warning（137.83秒），架构219/0，Ruff0.8.4 check/218文件format通过。旧冻结源码、预算、原模型和其他任务保持。
+
+## Motion物理目标蒸馏与受载中心（2026-11-14）
+
+用户授权停训、蒸馏并保全模型。以已回传完整u2200为冻结Teacher，本机CPU经公共distill/owner/worker/supervision实际完成8+24=32轮BC、2600次监督Adam step，PPO新增0；原阶段2781/10000、剩7219保持。首个缺wheel身份的初始化attempt消耗0，原失败与结算保留。Actor结构不缩小，050/80显式合同与Teacher015各自解码物理标签；输入、PD、限矩、V4、真实dq和延迟不变。原完整模型、BC恢复状态、候选和ONNX均保留在数据根`motion_distill_wide_20261114/`及原729文件保全包。
+
+93个Teacher回合＋31个Student训练条件回合聚合48205条真实前动作输入，开发/留出不补教。第二块第23轮按开发损失选为候选，SHA `c35ad9897917cecd8b2d16eeefd1dfdd55cb7d5e47df20c7a85c74b46ce6457b`；完整BC最新24轮。开发闭环31/31完成、相对保真筛选30/31；冻结后留出31/31完成、筛选28/31。留出正自转姿态/速度及两转弯双支撑仍有退化，不授予全矩阵、完整DR、PhysX或实机通过。
+
+训练站立片段形成0.34/0.36/0.40m镜像PD中心，重标物理标签后蒸馏；留出0.345/0.364/0.396m站立四腿raw均值最大绝对值约0.03。原0.20m误差未被该候选解决。另用显式低高度渐进PD偏移研究，0.18rad组在0.20m命令下实际0.200265m、双支撑100%、vx约-0.06198m/s；镜像PD目标候选见`height020_loaded_center_proposal.json`。满足用户0.15漂移死区研究门槛，未满足原0.05严格标记；尚未纳入冻结Student，不能直接换表或当作已学会。
+
+正式配方`configs/jobs/motion_u2200_wide050_recenter_bc24.json`复用preset与公共监督；当前050只支持BC/播放/导出，PPO入口显式拒绝，须另做来源保护及Actor初始化接续。完整证据、失败/owner字段纠正、源码602模块快照、支持边界和命令见数据根REPORT/delivery/PLAY。最终portable2002 passed/31既有skip/10warning（130.78秒），架构213/0、Ruff0.8.4通过；Actor/完整BC状态/episode划分/导出包和SHA核验见`final_artifact_verification.json`。没有自动重启远端或操作其他任务。
+
+## Motion受载中心与输出包络诊断（2026-11-14）
+
+独立`motion/loaded-center-scale-study`复用统一diagnose与MotionPlayer/C/V4，加入固定Actor、有界case、显式物理目标干预及原目标/实际目标记录，不改冻结训练合同。u2000本机平地MuJoCo对照：原0.20m命令稳态高度约0.22418m；旧raw直接按0.30/0.50rad重解码分别7.35/0.84秒触及姿态/高度边界，尚未到低高度评分，不能当新Student性能。没有合格受载中心候选，未改中心或正式scale。原始结果及蒸馏准备见数据根`motion_loaded_center_scale_20261114/`。
+
+用户授权停止Motion、蒸馏并回传模型。重连30548成功后核实原worker1485不存在、state陈旧RUNNING/2281；公共stop request-only记录，保留原状态后owner.reconcile结算FAILED（worker exited without terminal state）。本阶段已用500+2281=2781、剩7219，保存u2200与账本相差81次不退款；没有正常退出最终保存，不重启。保全回传与SHA核验以数据根`motion_preservation/20261114_height_stop/verification.json`为准。当前尚未启动BC或产生新Student。
+
+## Motion少量变高度接续（2026-11-13）
+
+用户要求当前加入0.20～0.40m站立与平地运动。独立`motion/height-small-dose`分支准备10%变高度、28%转弯、7%地形和55%基础复习；六目标高度0.20/0.24/0.28/0.32/0.36/0.40m，各自站立/±0.25m/s，复用原rate-limited高度优先时序及SplitCourse。不改PPO/奖励/KL/执行合同。新增完整课程接续记录只结转原10000授权的实际剩余，累计上限16738不变，真实停止点与云端结果以数据根`motion_height_small_dose_20261113/`收据为准；旧远端Motion已通过公共stop request-only正常STOPPED_BOUNDED于500，failure=null，完整u500 SHA `1ad4a858baebffa1a0cad2e989c57e054934940372a593be9842f4a7e6801e89`；保存点差额0。本授权剩余9500，历史累计7238、模型进度7097，累计上限16738保持。远端新冻结`candidate_revisions/motion_height_small_dose_v2/src`599模块摘要`c408dc029ae2036dd9233f5d98e3f8d54b88e67a6a6710b6ac21d3521460c81e`，配置`height_small_dose_v2_20261113/cloud_config.json`；78cohort/407高度槽位，最小11槽。完整PPO双Adam CPU装配与dry-run通过；首版预检曾拒绝重复877→881路径，修正并保留拒绝现场，新run `motion_height_small_dose_remaining9500`唯一提交成功，worker1485身份OK，启动快照RUNNING/0更新/failure=null，首个PPO更新尚未确认，未新增watcher。最终相关54 passed（6.62s），portable1988 passed/31既有skip/10warning（131.70s），架构212/0、Ruff0.8.4 CI范围check/format通过。
+
 
 ## Motion网页前端与键盘（2026-11-13）
 
@@ -75,14 +181,6 @@ Motion/Recovery轮限矩仅接受4.8 N·m；求解器profile显式选择，非Ph
 GPU由用户手动开启并通知，无持续监测、watcher或自动启动。共享资源仍做UUID/显存与活动任务核验，不停止其他任务或自动换卡。授权/结算/分配在数据根`motion_authorization_20261113/`，真实旧终态在`motion_cloud10000_20261113/round2_handoff_20261113/`。此处为接线记录，真实远端CPU与部署结果以收据为准；没有GPU前不能宣称物理、PPO或实际能力验证已通过。
 
 部署及CPU_READY已核验：远端`candidate_revisions/motion_turn_focus_v3_10000/src`共598模块，摘要`3dd6cd7f87f76c94da103198f8310c56938f39b3a57bb0b6c6b627e2933e474d`与本机一致；完整u1500实际PPO装配的Actor/Critic/双Adam一致、warmup50保留，2432个SDK文件及物理资产/V4和15项引用SHA通过。远端`round2_handoff_20261113/cloud_config.json`正式dry-run通过，无GPU预检准确拒绝，未创建新run或worker、真实PPO0。`environment.sh`仅设置环境，`START.txt`给出唯一正式CLI，不创建监测器。远端收据已回传数据根。本机相关86 passed（7.68s），portable1967 passed/31既有skip/10warning（144.97s），架构209/0、固定Ruff0.8.4 check/format通过。精确命令、改动SHA、部署身份和边界见数据根`motion_authorization_20261113/delivery.json`。
-
-
-## Recovery2100 MuJoCo起身蒸馏（2026-11-13）
-
-蒸馏/电控负责人在独立`recovery/2100-mujoco-rise`分支，从main `12c8be4`复用已有监督owner/worker、物理Huber、episode划分、停止恢复和部署。教师固定2100 SHA `5aec83df…d12a9`。本轮优先复刻起身，慢速漂移单报，不强求解决教师较硬接触缺口。原延迟扩展已正常STOPPED_BOUNDED、failure=null，累计20轮/1000优化、13,479,680物理步保留。原15组只作回归；误建offline r1在标签前失败、优化0，数据隔离。
-
-新增原XML MuJoCo collection factory及配置，通过显式SHA绑定模型/版本/V4/执行器接线，未复制训练生命周期。三航向旧学生快速MuJoCo基线3/3起身、3/3保持；正式adapter教师smoke1/1起身/100Hz和原始1kHz保持通过、实际46,000子步。它们是有限固定条件证据，不是新学生最终泛化验收。新配方计划8条件Teacher采集→20轮BC→开发比较→Student采集补教→20轮→开发/冻结候选→最终检查→部署。启动与能力结果写对应run，不把提交称完成。
-
 
 ## Motion转弯重点配方准备（2026-11-13）
 
@@ -311,17 +409,3 @@ r10/r11的实际故障已定位为rough穿透检测位置错误：lower-leg的�
 - 当前活动 run：[run.json](runs/2026_11_5-21_21__motion442_scale_corrected_resume9546/run.json)、[state.json](runs/2026_11_5-21_21__motion442_scale_corrected_resume9546/state.json)、[budget](runs/2026_11_5-21_21__motion442_scale_corrected_resume9546/budget.json)
 - 前段 run：[spec](configs/experiments/2026_11_5-16_51__motion_smoke12_supported015_dqgain_formal9988/spec.json)、`formal/supervisor_terminal.json`、`formal/terminal_report.json`、`formal/completion_error.json`
 - 重构范围与验证：[迁移报告](docs/MIGRATION_20261105.md)
-
-## Recovery 2100 小模型蒸馏（2026-11-13，独立任务）
-
-电控/蒸馏会话在 `/home/kellen/wheel_leg_distill_ws`、`recovery/2100-distillation` 负责；基点main `299b8dc`。教师2100 SHA `5aec83df…d12a9` 已匹配，不混其他教师。用户明确总预算不限、CPU/GPU可用；原Recovery训练与MuJoCo GUI仍由原owner管理，不停止、不接管。
-
-正式run为 `/home/kellen/wheel_leg_training_data/2026_11_13__recovery2100_small256_distillation_r3`，执行源码冻结于 `4332ef8`。首次真实教师采集588800帧/5888000物理子步；首个50更新窗口保存停止后，沿同run实际恢复到20round/1000次监督更新，PPO0。当前进入闭环比较；后续补教、最终检查与导出由同一owner继续，能力尚未accepted。首批离线腿/轮目标MAE为0.0074195rad/0.434851rad/s；这不是闭环结果。精确当前状态、账本与首批证据见run的 `state.json`、`budget.json`、`engineering_first_batch.json`。r1/r2在物理前失败，证据保留。
-
-31D/256-128-64/Recovery物理三次输出，128环境，三批各1000次监督更新、两次学生真实状态补教、开发与最终独立延迟比较，执行块7200s/8GiB，每round保存。最终CPU portable1944通过/31历史skip；相关41项通过，架构211/0、Ruff0.8.4 check/format通过。真实previous和C三次decoder核对见数据根 `recovery2100_distillation_engineering`；22项精确改动清单为该目录 `implementation_manifest.json`。来源/合同与正式入口见 `docs/RECOVERY2100_DISTILLATION.md`。公共main与其他活动任务冻结源码未更改。
-
-### Recovery延迟补教接续（本会话）
-
-r3首轮比较显示学生在长延迟条件明显失败，已由本owner经统一stop请求停止，终态STOPPED_BOUNDED/failure=null；仍20round/1000监督更新，实际物理累计12340480子步。原数据/源码只读。开发教师起身与10秒保持100%，学生52.08%/61.72%；源数据只有目标4～9ms及轮6～8/10～12ms，未覆盖失效15ms/11,15ms。
-
-新版本在`/home/kellen/wheel_leg_distill_delay_ws` / `recovery/2100-delay-dagger`，基点当前main fc29da3，准备完整BC交接至数据根`recovery2100_delay_block2`，保留原逻辑身份、消耗与Adam，不裁成Actor初始化。新学生采集显式覆盖四组延迟并保留名义/DR锚；评估数据不回灌。相关42项CPU与portable1945/31历史skip通过；架构211/0，Ruff0.8.4 check/format通过。未启动新worker前不称接续成功；正式入口和详细边界见原蒸馏说明。

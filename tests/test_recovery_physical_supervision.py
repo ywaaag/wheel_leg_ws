@@ -39,6 +39,30 @@ def test_physical_units_equal_penalty_and_episode_phase_mass():
         sampling_weights([0], [10], OBJECTIVE["phase_weights"])
 
 
+def test_additive_schema_preserves_Recovery_and_Motion_BC_identity(tmp_path):
+    from native_stand.artifacts.io import identified_digest
+    from native_stand.experiments.supervision import SupervisionConfig, semantic_identity
+
+    recipe = supervision_job(tmp_path).supervision
+    motion_record = dataclasses.asdict(recipe)
+    for key in ("objective", "selection_metrics", "iteration"):
+        motion_record.pop(key)
+    for phase in motion_record["phases"]:
+        phase.pop("policy")
+        phase.pop("final")
+    for teacher in motion_record["teachers"]:
+        teacher.pop("observation_domain")
+    assert semantic_identity(recipe) == identified_digest(motion_record)
+    recovery_record = dict(motion_record, objective=OBJECTIVE)
+    recovery_record.pop("loss")
+    recovery_record["student"] = {**recovery_record["student"], "kind": "recovery_physical"}
+    recovery_record["student_labels"] = {"kind": "physical"}
+    recovery_record["phases"] = [dataclasses.asdict(p) for p in recipe.phases]
+    assert semantic_identity(SupervisionConfig.from_record(recovery_record)) == identified_digest(
+        recovery_record
+    )
+
+
 def test_teacher_collection_fixed_updates_physical_labels_unknown_and_resume(tmp_path):
     base = supervision_job(tmp_path)
     contract = dict(

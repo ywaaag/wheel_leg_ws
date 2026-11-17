@@ -2,9 +2,27 @@
 
 统一入口为 `wheel-leg`，源码在 `src/native_stand`。公共重构迁移已按本地tag `refactor-migration-v1`（`1cc65e1`）验收结项；后续开发从main建立独立分支/worktree。main已有Motion／Spin、Recovery v8，以及Jump ABI4 MuJoCo CPU链。领域分支的新Recovery v9与Jump Isaac GPU实现不自动属于main支持范围；它们按普通扩展任务独立验收。CPU工程通过不代表模型能力或所有平台认证。
 
+## 统一资产存储
+
+源码主仓只保存源码、自研C/H、构建、测试、CI、配方和小型契约。模型、数据、部署包、USD/网格、冻结依赖和证据保存在数据根。旧仓是历史来源，不清空、不重写原始spec或checkpoint。
+
+新run输出优先级为 `--runs-root` > `WHEEL_LEG_DATA_ROOT`；两者都没有时真实提交拒绝，dry-run仍只读。环境变量在调用时解析，不受worktree或cwd影响。本机使用现有数据根及其中的`models.json`，不要为每个worktree另建索引；远端显式指定已确认的持久盘，不默认写系统盘。resume继续使用原run记录，不因环境变量改变而搬迁或刷新预算。
+
+```bash
+export WHEEL_LEG_DATA_ROOT=/home/kellen/wheel_leg_training_data
+PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train --config CONFIG.json --dry-run
+# 正式提交仍须由唯一owner在原授权范围内执行；不要因迁移自行去掉dry-run。
+```
+
+train和distill共用此规则；监督数据、labels和完整恢复点位于该run。export默认输出`$WHEEL_LEG_DATA_ROOT/exports/<run>/<checkpoint>`，也可显式指定数据盘上的`--output`；sim2sim、部署和导入等显式输出应同样选数据盘，测试使用/tmp。历史run中的原有输出不自动搬迁。
+
+本批逐文件接管、ModelIndex消费者登记、错误SHA/冲突拒绝和派生映射复用`cloud_bundle.adopt_local_dependencies`及RuntimePaths，不新增registry。回执在数据根`history/asset_storage_20261115/`：`receipt.json`、`runtime_paths.json`、`source_history.json`和`cpu_model_load.json`。派生运行配置引用映射文件及其SHA；不修改原配置。硬链接不是独立备份；只有确认不可变文件可使用，可变记录逐文件复制。原路径仍有消费者或身份不明时保留，不执行真实清理。
+
 ## 主仓与本地依赖
 
-Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：0.34m基础优先，转弯、地形和0.20～0.40m高度逐级扩展。它描述最终目标，当前准备配方的实现范围单独列明；训练窗口、固定checkpoint验证与实机成绩分别记录，当前后端支持仍以实际实现为准。
+Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：0.34m站立、低速至±3.6m/s直线跟随及斜坡速度指令验收优先，原地±2rad/s自转的平面漂移速度≤1m/s；之后推进压弯、地形及0.20～0.40m高度。平地站立/直线要求机体水平及双腿对称，压弯允许内倾及不对称，地形尽量保持机体水平。目标与当前实现缺口在矩阵中分开列明；训练窗口、固定checkpoint验证与实机成绩分别记录，当前后端支持以实际实现为准。
+
+训练、sim2sim、播放与部署共同遵循[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)：Isaac和MuJoCo使用同源完整V4，不额外叠加旧弹簧／C补偿；已有015实机保留原补偿。V4表示等效响应，采集力矩扣除补偿不消除实测q／dq中的补偿影响；当前共享C播放不等于完整电控补偿链验证。采集版本绑定和新050部署边界见该说明。
 
 第二轮第一块的准备配置为`configs/jobs/motion_u1500_turn_focus_v3_prepared.json`：约36%转弯、9%地形和55%基础复习，0.34m固定高度，细化yaw阶梯并检查基础保留。完整u1500来源和准备记录通过数据根SHA引用，缺材料不能直接运行。正式CLI计划检查：`PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train --config configs/jobs/motion_u1500_turn_focus_v3_prepared.json --dry-run --json`。配置为零额度，正式提交仍被拒绝；不代表已有GPU或能力验证。具体设计和接续边界见矩阵末节。
 
@@ -18,12 +36,16 @@ Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](do
 
 ```bash
 PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand cloud-plan \
-  --manifest artifacts/cloud_handoff/dependencies_current.json \
-  --dependency-archive artifacts/cloud_handoff/motion_recovery_prepare.tar \
+  --manifest /home/kellen/wheel_leg_training_data/bundle_manifest.json \
+  --dependency-archive /home/kellen/wheel_leg_training_data/archives/motion_recovery_prepare.tar \
   --restore-dependencies /home/kellen/wheel_leg_training_data --dry-run
 ```
 
 确认manifest与包身份后去掉dry-run只恢复依赖，不建run、预留额度或训练。原始spec/checkpoint不改；派生配置显式加入assets.path_mapping的path/SHA，source_root指向本次检出的src。新领域增量所需但旧包未含的依赖仍需其独立SHA清单，不能冒充已全部脱离旧目录。干净clone使用自己的PYTHONPATH=src，不借旧仓editable install；不要重装共享训练环境。
+
+## 实机版本反馈
+
+[Motion／Recovery实机版本反馈](docs/HARDWARE_FEEDBACK.md)记录vM0、vM1、vM2和vR0的拍摄日期、功能、问题、Git版本及视频／CSV证据状态。记录包含用户实测反馈与尚未确认的原因；仿真、CPU测试和实机成绩分别保留，缺失的烧录身份不按日期猜测。其职责和已有模型／资产机制的关系见[架构说明](ARCHITECTURE.md#实机反馈与版本追溯)。
 
 ## 迁移前历史文档
 
@@ -116,7 +138,29 @@ PPO更新、监督round、实际监督优化步和物理子步分别记账。com
 
 在已确认持久盘解包后，按manifest逐条生成`runtime_path_mapping_v1.files`，将每个原path映射到解包根/archive_path；候选源码旧根可用prefixes映射。派生配置只加入assets.path_mapping(path/SHA)、实际source_root和执行资源，不改原始文件。GPU UUID、CUDA映射、输出runs-root与缓存必须按新机器实际填写，不照抄本机授权。保留指定IsaacSim6.2/IsaacLab3镜像、PhysX、uv及LD_LIBRARY_PATH。顺序为环境身份→持久盘/依赖SHA→dry-run→单链有界工程运行→保存恢复→分段计时；本侧不连接、上传或启动。
 
+## Motion原Student050 PPO接续
+
+新作业复用`wheel-leg train`→owner/worker→生产Motion adapter→受控PPO。原Student SHA `258aae9d904fc3718ddc7938a556c523ff75228a0a7f2707f72b2162d9930d98`是唯一Actor来源；其原支撑中心原样绑定，不采用短补教实验Student或新0.24m中心。正式配方`configs/jobs/motion_original_student050_ppo10000.json`使用preset加显式覆盖。
+
+`wide_actor_admission`与`branch_initialization`引用同一内容绑定记录，明确Actor/输出合同、课程、新授权、旧结算和唯一run分配；不复制生命周期。Actor-only不导入旧Critic、BC Adam、旧RNG或旧课程确认；新建881D Critic、双Adam和课程，先50次Critic-only warmup并计入在线额度。输入不变，探索腿.02rad/轮2rad/s对应raw std .04/.025。来源KL使用同合同冻结Actor和train-only bank，bank不进入PPO rollout/GAE；rough、新DR、事件和新转弯不套旧名义标签。完整PPO保存含双Adam、RNG、warmup、冻结Teacher、bank游标和课程；同run恢复不再执行Actor初始化或重复warmup。
+
+新授权10000次在线更新、训练墙钟不限，旧累计9519次与BC104轮保留、旧7219余额退役。smoke和formal共用该授权分配；真实消耗以run预算为准。GPU由用户开启并通知后核对实际UUID/显存/共享资源，再使用数据根`motion_wide050_ppo_ready_20261115/START.txt`中的唯一正式命令。先`wheel-leg train --config CONFIG --dry-run --json`审阅；必须显式`--run-id`匹配分配，不能因看板未显示重新train。已有run改用公共inspect/resume；不新增watcher或自动GPU探测。
+
 ## Motion MuJoCo网页交互播放
+
+固定Actor承重与腿包络对照使用`wheel-leg diagnose --config PROTOCOL.json --dry-run --json`检查，再去掉`--dry-run`执行有界headless诊断。协议版本为`motion_support_probe_v1`，必须显式声明`run`、`checkpoint`、`checkpoint_sha256`、`path_mapping`、`solver_profile`、新建`output`、`wall_s`（最多1800秒）、`max_output_bytes`（最多512MiB）及`cases`。每个case给出唯一`name`、`height_m`（0.20～0.40）、`vx_mps`、`yaw_rad_s`、`leg_scale_rad`（0.15/0.30/0.50）、`duration_s`（15～40）及`mapping=rescale_source_raw`；可选`center_delta_rad`是四腿偏移。复用原播放器物理循环及高度优先命令，输出原始目标、实际目标和承重统计。放大旧Actor raw是诊断干预，不可当作兼容迁移或已通过的新模型；MuJoCo结果不等同PhysX能力。
+
+最多64个case；`terrain_map=true`允许case声明`spawn=flat`或四种H1名称，使用既有单地图reset。轨迹含每个策略动作真正采用的前动作`observation`，可按完整回合进入公共蒸馏数据流程。
+
+低高度中心研究可显式给`center_delta_start_height_m`（高于该case目标且不超过0.40m）：四腿`center_delta_rad`从该命令高度开始线性增至目标高度处的完整偏移，初始高站姿不施加偏移。这是声明的开环诊断干预，不是自动补偿或已训练能力；省略该字段仍是全程固定偏移。
+
+Motion的`motion_multiheight020_support_center_050_80_v1`是独立±0.50rad/±80rad/s输出合同，输入归一化和原分段支撑中心保持。经`wheel-leg distill --config CONFIG --dry-run`审阅、去掉`--dry-run`提交公共监督配方；配方的Teacher/Student分别声明自身`motion_contract`标签变换，先还原物理目标再反解Student标签。越包络拒绝，不能直接放大旧raw。BC候选可通过同一`wheel-leg play`及部署导出消费；完整BC恢复使用原run的`resume`。050合同的Isaac PPO仅接受显式`wide_actor_admission`绑定的BC Actor初始化，或同run完整PPO恢复；不能将Actor候选或BC状态当成完整PPO恢复点。模仿误差与闭环能力必须分别验证。
+
+低高度受载补教可显式声明Teacher标签`kind=motion_support_teacher`、原`contract`和`support_shift`。后者字段为`version=motion_height_support_teacher_v1`、递增`height_m`（覆盖0.20～0.40m）、每节点四腿`offset_rad`（镜像、绝对值≤0.35rad）和`evidence_sha256`。Teacher先按原合同解码，再加偏移；Student仍使用`motion_contract`反解。采集Teacher时，在有界诊断协议声明同一`teacher_support_shift`，轮目标不变；Student播放/采集必须省略此字段，避免重复施加。受载示范与真实模型能力分别记录，不把工程偏移当作Student已学会。
+
+可复用配方为`configs/jobs/motion_low_support_reteach_bc16.json`（preset加显式覆盖）：绑定本机数据根中的Teacher、完整episode划分数据、上一块Actor及输出合同SHA，每块16轮BC、新Adam；先`wheel-leg distill --config configs/jobs/motion_low_support_reteach_bc16.json --dry-run --json`审阅。它是已完成第3块的复现实验配方，不是继续执行指令，也不刷新PPO额度。后续补教须使用新的训练数据/版本；开发及留出不能回流本候选训练。
+
+转弯支撑与0.24m短补教配方为`configs/jobs/motion_turn_height_short_bc12.json`，复用同一监督入口及已有conditions路由。各冻结Teacher按自身输出合同生成物理标签；Teacher选择依据仅来自训练条件，路由不进入Student执行。该配方绑定既有数据与Actor SHA，是单块12轮BC复现配置，不自动开启PPO或刷新额度；新数据补教需新run，既有开发/留出保持独立。
 
 正式链为 `wheel-leg play` → `simulation.playback.plan/create_player/run_loop` →
 `MotionPlayer` → 公共推理factory、共享C编码/解码/PD及`PlaybackExecution`完整V4。
@@ -179,87 +223,99 @@ Newton迭代300；它改变约束柔度，不是硬件标定，接触材质/PD/�
 点击“启用键盘控制”，将焦点移出输入框后：W/S或↑/↓前后，A/D或←/→转向，支持组合。
 键盘速度在页面单独设置；按住发送设定值，松开对应方向归零，正反同时按下互相抵消，无额外斜坡。
 Space停止，Esc停止并暂停，R归零并重置；键盘不自动解除暂停。
-输入框、下拉框、按钮焦点及Ctrl/Alt/Meta组合不被运动按键抢占。
+输入框、下拉框及Ctrl/Alt/Meta组合不被运动按键抢占；点击“继续”等按钮后可直接使用运动按键。
 失焦、切换标签页或关闭键盘控制会释放本页正在按住的方向并尝试发送零命令；
 彻底断网时浏览器无法保证送达，服务器仍保持最后收到的命令，不伪称断网自动停车。
 数值/按钮与键盘复用同一串行`/command`请求队列，避免松键请求超越按下请求；不重复后台发送静态命令。
 曲线最多300点、最近30秒，reset清空；缺失信号留空，不补零，不写浏览器存储或文件。
 
-Recovery 2100 小模型蒸馏使用 `configs/jobs/recovery2100_distillation.json`：复用监督生命周期，固定2100教师、三次物理输出、按回合/阶段均衡的归一化Huber、学生真实闭环补教和独立延迟比较。运行前先 `wheel-leg distill --config configs/jobs/recovery2100_distillation.json --dry-run`。参数、来源、预算与部署边界见 [蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)。
 
-Recovery 2100 小模型蒸馏当前使用 `configs/jobs/recovery2100_delay_dagger.json`（长延迟学生补教）；初始 `recovery2100_distillation.json`仅保留首轮复现。当前配方：复用监督生命周期，固定2100教师、三次物理输出、按回合/阶段均衡的归一化Huber、学生真实闭环补教和独立延迟比较。运行前先 `wheel-leg distill --config configs/jobs/recovery2100_delay_dagger.json --dry-run`。参数、来源、预算与部署边界见 [蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)。
+少量高度训练准备配置：`configs/jobs/motion_height_small_dose_prepared.json`。使用原v3课程将10%总样本分给0.20～0.40m六个离散高度的站立与±0.25m/s平地运动，先变高再运动，55%基础复习保留。准备配置零额度，实际切换需最终完整停止点及剩余额度SHA分配；详情见Motion能力矩阵“少量变高度并行训练”。不新增授权，不把准备配置或高度输出范围称为已掌握能力。
 
-Recovery 2100 起身小模型：`wheel-leg distill --config configs/jobs/recovery2100_mujoco_rise.json --dry-run`。正式采集复用原XML MuJoCo模型快照、完整V4与统一owner/worker；起身优先，慢速漂移单独记录。配置依赖本机SHA绑定资源，使用前核对可用性。接口与数据边界见[蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)。
-
-真实状态导出可用 `wheel-leg export --run RUN --checkpoint CHECKPOINT --output PACKAGE --onnx --golden GOLDEN.json`，golden JSON声明states NPZ的path/SHA/indices。Recovery ONNX与C完整网络直接输出物理目标，decoder只执行一次；C源码在包内按原名保存，可独立重编译。
-
-## Recovery → supported015 Motion 仿真探查
-
-统一入口：`wheel-leg sim2sim` → `simulation.sim2sim.from_file` → `simulation.recovery_motion_handoff`。
-复用 `RecoveryMuJoCoCollection` 原 XML、公共推理 factory、C control_core 解码器及 SHA 绑定 C gate，不创建训练 worker。
+### 只读训练与能力看板
 
 ```bash
-PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -m native_stand sim2sim \
-  --config configs/jobs/recovery2100_motion015_handoff_multicase.json --dry-run --json
-# 实际运行时去掉 --dry-run，并指定不存在的 --output 目录。
+PYTHONPATH=src python -m native_stand dashboard --root /path/to/runs --dry-run
+PYTHONPATH=src python -m native_stand dashboard --root /path/to/runs --port 8765
 ```
 
-现有 `recovery2100_motion015_handoff_probe.json` 保留单 case 六 variant 对照。
-新增 multicase 配置使用同一 31D supported015 Motion（腿 C0_poly5(height)+0.15×mean、轮80×mean），不是旧31D Motion。
-输入腿位置/previous仍按1.5rad，previous轮目标按100rad/s；命令为高度0.34m、零速度/零yaw。
-`gate_source/gate_header` 绑定 supported015-recovery2100 路径及 finite 配置校验后的 SHA（source 192289e0…、header 4f861000…），本模块不修改电控。
+打开 `http://127.0.0.1:8765`。`--root` 可重复，指定单个 run 或直接包含 run 的目录；不是任意文件浏览器。远端可在远端运行同一命令，再自行 SSH 端口转发；本命令不连接远端。默认手动刷新，可显式开启页面内30秒刷新。没有训练控制、评估或删除接口，也不启动 TensorBoard。
 
-multicase 覆盖源配置全部7个 development Swing 条件（nominal、yaw+90°、DR0.25×yaw−90°、DR0.25、DR0.5×yaw±90°、DR1.0）× Recovery-only/100ms/200ms dwell，共21回合，每回合13s。
-100/200ms是gate条件连续满足的持续时间，不是通信延迟。
-DR仅采用既有reset-only子集，具体启用范围见 `tasks/recovery/cubic_randomization.py`；覆盖既有7条件矩阵，不宣称DR×yaw全组合或最终留出验收。
-保留模型通道顺序，不交换网络数组。
+状态和消耗读取 run/state/budget；曲线直接读取 JSONL，不要求 events。RUNNING 不代表进程已核验。训练窗口、固定模型评估、实机证据分别显示；缺失值为 UNKNOWN，不生成能力排名。Motion展示已有 maneuver 训练窗口；Jump/Recovery通用状态和曲线可读，领域能力适配暂不支持。固定模型展示已有评估索引并核对SHA；实机适配尚未支持。读取限制为最近2000条指标、100份诊断，每root最多50个run，普通文件读取上限4MiB；大state仅解析前256KiB的完整顶层摘要字段，不宣称整体校验通过；共享索引超限单独报错，不阻塞其他任务；截断边界和读取错误不代表任务失败。不同评分域不直接比较，训练窗口不是保存点的固定成绩。
 
-切换使用同一世界，不重置状态、previous、PD或运输队列；Motion影子输出不写执行缓存。
-Motion观察沿用Recovery测量编码，保持命令槽22:25=[0,0,.68]，仅替换技能槽25:28为[1,0,0]，由既有C解码器产生supported015物理目标。
-门槛高度/倾角/支撑/腿速度来自1kHz物理轨迹；角速度使用该策略步收到的Actor观测范数，在10个1ms样本内保持。
-因此本探查不是电控完整采样时相或传感链等价证明。
+若已有 TensorBoard 服务，可显式传 `--tensorboard-url http://127.0.0.1:6006` 提供跳转；只检测已有事件目录，不转换、不写入原run。TensorBoard自身使用方式参见[官方文档](https://www.tensorflow.org/tensorboard/get_started)。目标矩阵从现有Motion文档读取；不包含该文档的安装显示不支持。旧诊断缺少明确窗口计数身份时，样本计数显示UNKNOWN，原始值保留在证据中。评分阈值或条件未产出时不猜测，比较显示证据不足。
 
-预算在dry-run校验完整计划：最多546000个0.5ms子步、900s墙钟、1GiB空间。
-执行前按不可分割的10ms调用预留20子步；异常按引擎报告的实际子步记账。
-墙钟从输出建立后开始，含编译/模型加载，逐策略步检查；不抢占执行中的原生调用，最坏超时量取决于单调用/关闭/文件写入耗时，不承诺硬实时截止。
-空间在计划中采用保守原始数组上界及16MiB编译/元数据余量，并在每回合轨迹写入前检查当前目录和未压缩数组大小；不是文件系统配额。
-回合达到truncated立即结束，避免下一步自动reset后拼接证据。
+Tailscale IP入口可用TCP转发：看板增加 `--public-host <本机Tailscale IPv4>`，仍只监听127.0.0.1；管理员显式执行 `sudo tailscale serve --bg --tcp=80 tcp://127.0.0.1:18765` 后，通过该Tailscale IP访问。HTTP Serve按域名路由，不能替代此IP入口。只对tailnet提供服务，不使用Funnel、不开放公网；其他Host仍拒绝。
 
-输出包含protocol/plan、逐回合trace.npz与SHA、episodes.json、terminal.json。
-原始轨迹区分network_mean、requested、adopted、motor、NET、owner及1kHz物理状态；记录实际延迟与真实子步数。
-Motion hold10仅计切换后连续质量窗口：高度0.34±0.02m、pitch/roll≤0.18rad、双支撑>2N、闭链误差≤0.005。
-Recovery-only单独写`recovery_only_hold10`，绝不计入`post_switch_hold10`。
-未切换或窗口不足不能当作Motion通过；故障、速度漂移和HP10 RMS另报。hold10仅说明存在连续质量窗口，不包含速度上限，不等于整回合无故障或完整能力accepted。
-旧Motion失败对照保留原配置与原输出身份，不重新跑或覆盖；此路径保留用于历史对照。
+看板首页优先选择有指标的最近任务，提供中文摘要卡片和奖励、loss、KL、耗时、梯度、优化步数、LR、Torch显存八组SVG曲线；曲线可悬停看原值，缺指标明确留空。完整身份和原始JSON置于折叠证据区，不默认堆放。领域/任务可筛选；训练矩阵默认展示最近窗口。网页改版后刷新整个页面（Ctrl+F5），页面内“刷新数据”只更新产物。
 
-CPU测试用脚本I/O引擎替身贯穿正式分派，验证预算、异常记账、完整/不足窗口、基线与连续切换；真实闭环结果另存数据根，不写入旧run。
+### 远程算力平台只读接入
 
-015普通ChassisTask仍为5ms；RecoverySession由电控负责人接1ms motor callback，以承载5/7/11ms运输。仿真使用既有1ms执行，不验证硬件callback实际调用。
-015 raw current limit为16384；本配置没有使用8192包络。仿真轮限矩4.8N·m低于提供的理论换算4.8939N·m，物理电流/力矩标定仍UNKNOWN，不能据此证明硬件限矩等价。
+每次开启都显式传连接资料，没有源码默认地址、端口或密码：
 
-`firmware_motion015_contract_r1/actor.pt` 是原supported015模型的输入合同元数据更正版，原产物只读。全部权重张量相同，128组随机输入推理最大差0；更名不改变编码或模型输出。原模型与新模型SHA及核验记录位于同目录verification.json。
-电控实际支撑证据与实际高度生产者尚缺，仿真直接读取物理真值不能代替生产传感证据；本轮不构成硬件交接放行。
+```bash
+PYTHONPATH=src python -m native_stand dashboard --root /path/to/local/runs \
+  --remote-motion --remote-host HOST --remote-port PORT --remote-user USER \
+  --remote-root /explicit/authorized/run --remote-fingerprint SHA256:VERIFIED_FINGERPRINT \
+  --remote-password-prompt
+```
 
-### 本体感知Recovery→Motion交接
+密码由后端 `getpass` 输入，仅当前进程内存，不在argv、配置、日志或网页中；不传prompt选项时使用现有SSH key/agent。下一次更换服务器或密码，重新启动**看板后端**输入新资料，不涉及训练。网页允许显式编辑host/port/user/已核验指纹；run允许目录仅由后端启动参数指定，不开放任意路径输入。修改连接后旧快照保留并标过期。已有known_hosts严格校验且额外核对ED25519指纹；新端口需先核对主机密钥再登记，绝不自动接受。OpenSSH/pexpect读取固定stdlib探针，不使用SFTP/scp，不安装远端agent；远端需系统python3，不依赖训练Python。
 
-`configs/jobs/recovery2100_motion015_handoff_posture.json`使用同一电控C的编码器/IMU姿态与构型准备门，不读取地面高度或法向力作为交接条件。准备门要求直立锥0.10rad、角速度≤1rad/s、腿速度≤3rad/s、四腿相对Motion0.34m中心误差≤0.50rad，连续200ms后检查Motion目标连续性。它不是触地证明，悬空直立也可能通过。默认真实电控配置与操作见独立015集成仓中的Recovery2100交接说明。
+点击“刷新远端快照”才连接；页面普通刷新只读缓存，不持续SSH轮询。采集总时限45秒、传输上限18MiB，文件白名单与SHA校验，最近5份诊断、20份有界评估、JSONL尾部最多2MiB。过大的候选/索引显示读取限制，不下载checkpoint、不自动hash模型。连接拒绝、认证失败、超时、主机身份问题与训练状态分别报告；失败不覆盖上次成功快照。
 
-7个development Swing条件中6个在0.60–0.94秒交接并连续保持12.06–12.40秒，另一个在交接前失败。数据根`recovery_motion_handoff/posture200ms_r2`保留原始证据；r1的窄门未交接证据保持只读。观测时序差异与硬件标定仍须实测，不作为实机认证。
+资源是瞬时快照：GPU整卡/compute进程显存与Torch指标分开；容器CPU配额取cgroup，affinity不是quota；GPU宿主PID不能直接当容器PID。缺启动身份start_ticks时进程保持UNKNOWN。没有启动/停止/恢复/清理/任意远端命令接口。Jump/Recovery远端路径未授权时不接入。
 
-### 仿真与实机的弹簧补偿口径
+连接地址、端口、用户名和指纹均为本次运行资料，不写死在源码；不能把上一次GPU、PID或机器配额当成当前事实。网页连接资料只保存到当前后端内存，密码变更仍在后端私密重新输入。默认手动采集；可显式开启“页面打开期间每120秒采集远端”，关闭页面即停止，无独立watcher。快照超过300秒标过期；普通本地刷新不触发SSH。已有看板systemd服务不自动存储远端密码，后台自动重启不会凭空恢复凭据。
 
-完整V4训练、评估与sim2sim不额外添加软件弹簧补偿。实机015 Motion保留原补偿；本集成电控40e1b8b在Motion目标实际采用后恢复同一补偿。后续已按用户明确要求将集成Recovery也接入同一015补偿路径；两阶段共用5ms补偿、交接不重复添加，最终腿限矩40Nm。该实机软件方案尚未通过真实电机验证，不由V4仿真不加补偿自动证明。电控软件也是软件，因此避免统称“软件层面都不需要补偿”。
+### 新训练自动出现在看板
 
-如果V4采集系统当时包含软件补偿＋真实弹簧，其整体等效响应可解释这种路径差异；当前尚缺采集开关确证，不能宣称完整实机等效已认证。下面原A/B属于历史附加力矩敏感性诊断，不是当前仿真执行建议。
+不需要另一套登记表。正式 `wheel-leg train` 已写入 `run.json` 和 `startup_handshake.json`，提交JSON现在返回 `dashboard.artifact_root/run/identity_record`，Codex应把该run及其身份交付给用户；看板登记失败不改变训练提交或预算，禁止重复提交训练来修复显示。
 
-### 015软件弹簧补偿历史A/B
+本地看板 `--root /authorized/runs` 在每次页面数据刷新时发现直接子目录的新run。远端 `--remote-root` 可以指定单个run，或由用户明确授权的**runs目录**；点击“刷新远端快照”后自动发现直接子run，不递归扫描磁盘、不扫描端口。最多20个run（按产物文件更新时间选择最近项，不作为训练时间轴）、总传输14MiB；资源只采一次。新run继续复用原SSH连接资料与私密凭据，不加载checkpoint。下次更换平台重新配置连接；远端根目录只在后端参数中授权，网页不能自行扩大范围。页面自动刷新默认关闭。
 
-`configs/jobs/tjb_recover_motion015_spring_comparison.json`经正式`wheel-leg sim2sim`比较旧tjb_recover在当前PD40/2/.2、40/4.8Nm下有无015补偿；`configs/jobs/motion015_spring_standing_comparison.json`另比较015 Motion从站立启动。两者仅仿真，不默认改电控固件。
+固定Motion同条件复刻诊断使用`wheel-leg diagnose --config PROTOCOL.json [--dry-run]`，协议版本`motion_replication_probe_v1`。它复用现有MuJoCo播放器，显式有限case/墙钟/积分步/输出空间，保留各Actor合同与1ms证据；不改中心、模型或电控。源Actor、公共plant、命令/事件、完整episode角色和评分门槛均须明示，能力结论以逐条件指标为准。
 
-variant的`spring_compensation=true`启用SHA绑定的电控`RLControlCompensateSpring`和`getPhi`。补偿按5ms更新并保持，仅补偿项保持，V4原电机响应仍1ms变化；按真实网络→电机顺序/符号换算，相加后腿限40Nm，轮不变。保持相同V4 NET/地面/随机种子，未额外添加被动弹簧模型。
+后续正式Motion蒸馏使用`motion_replication_probe_v2`与`motion_vm1_mujoco_v1`参考合同，`plant.motion_vm1_contract`必须显式提供path/SHA。它绑定vM1原MJCF/网格和历史运行时覆盖；Teacher与Student共用MuJoCo参考，1kHz双轮各>2N承重比例严格>60%，目标为复刻Teacher。完整物理定义与传动比见ARCHITECTURE；既有v1冻结证据保留。仅复制原XML柔顺值的`motion_vm1_contact_20261109_v1`是探索对照，不是完整vM1参考。
 
-当前V4 NET是拟合负载而非经实机认证的明确被动弹簧。此试验比较“在原仿真上附加015补偿命令”的效果，不能等同于有真实弹簧实车的补偿辨识。C依赖SHA、原始物理轨迹、实际消耗、饱和与补偿量随run保存。
+`wheel-leg export`的policy-core C主机库与对应源码以包内相对身份保存；搬迁后由`artifacts.deployment.control_binding()`解析，不依赖临时构建目录。实际ARM时序/内存与电控验收仍须单独完成。
 
-[015补偿A/B结果、调用链和仿真边界](docs/SPRING_COMPENSATION_AB.md)。
+离线监督使用`runtime.device=cpu`或`cuda:0`，同一`wheel-leg distill → owner/worker → supervision_flow → BC loop`。CUDA保存RNG/设备身份，完整resume沿用原设备；MuJoCo仍是CPU逐回合积分。资源授权与物理GPU UUID在每次正式提交前核验。
 
-[015补偿A/B有效性修正：不能据此否定实机补偿](docs/SPRING_AB_VALIDITY_REVIEW.md)。
+当前多Teacher配方使用Teacher的`observation_domain`，版本`motion_observable_teacher_domain_v1`。C0安静、vM1核心、u2200新命令三个角色只读取当前31D并互斥；不会按回合未来用途给相同输入冲突标签。该字段进入监督身份与label_provenance，旧conditions接口保留给原冻结任务。
+
+承重统计使用每步`mj_contactForce`法向力，包含正距离margin接触的求解器承重；额外保存`positive_gap_normal_force_N`供审计。旧触碰布尔值仍表示距离≤0，不能代替承重力。结果记录读回版本与post-step/forward时点；旧统计结果不覆盖，跨版本比较应重评分或重新同条件验证。
+
+学生状态补教可在dataset来源引用中声明`observation_envelope={version:teacher_observation_box_v1,lower:[...],upper:[...]}`。向量长度必须等于输入维度；范围外及无效transition保留为UNKNOWN，监督循环在Teacher查询前跳过。范围由有资格来源和固定余量给出，不能继承Teacher原回合的成功身份。
+
+诊断协议可显式指定`actor_packet_age_ms`为0、20或30；只同时改变Actor物理包与腿包年龄，目标5ms、轮7/11ms和V4保持。缺省使用冻结名义值；结果与每回合initial_state记录实际时序。应力条件分别评分，不能当作全DR或实机人为延迟授权。
+
+历史探索对照`motion_vm1_contact_20261109_v1`仅保留给已冻结的v1消费者：implicitfast/Newton、100/50迭代、接触solref .008/1、2mm margin、闭链solref .008/1。它只复制原XML局部参数，未复现完整vM1运行时配置；新蒸馏配方必须使用上面的v2固定参考，不能继续选它。门槛`support_fraction_comparison=gt`表示严格大于指定比例，当前双轮法向力各>2N的1kHz比例须>0.60；旧0.90协议保持原身份。
+
+## Motion050 自动迭代蒸馏
+
+本仓库main已接入自动工作流，正式入口为 `wheel-leg distill --config configs/jobs/motion050_iterative_auto.json --dry-run --json`。正式提交一次后，原owner/worker自动采集最佳学生状态、补教、比较offline best/latest、保留最佳、停滞审查、冻结最终验收和部署候选导出，无需外部轮询。支持范围、资源约束及停止恢复见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)，模块职责与调用链见[架构](ARCHITECTURE.md#自动迭代蒸馏)。
+
+播放可省略`--run`与`--checkpoint-sha256`：
+
+```bash
+wheel-leg play --checkpoint /absolute/path/export/actor.pt --panel-port 8765 --no-save
+```
+
+普通checkpoint从祖先`run.json`解析配置；部署Actor从相邻`manifest.json`自动核验Actor和来源SHA、解析来源run。
+实际加载再次核验文件身份，并核对输入/输出、PD及执行时序合同；不修改模型文件，不将Actor-only作为完整恢复。
+来源缺失或合同不一致明确拒绝，可用显式`--run`补充来源；不按网络维数猜测物理合同。
+
+## Recovery监督与部署
+
+`wheel-leg distill --config configs/jobs/recovery2100_mujoco_rise.json --dry-run`核对原XML MuJoCo起身蒸馏计划。
+复用公共owner/worker、Teacher路由、episode划分、BC与停止恢复；唯一Teacher为固定SHA的2100，31D学生使用Recovery三次绝对腿目标和轮100×mean。
+Isaac初轮和delay DAgger配方保留为历史复现配置。来源、选模与部署边界见[Recovery蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)。
+
+`wheel-leg export --run RUN --checkpoint CHECKPOINT --output PACKAGE --onnx --golden GOLDEN.json`使用SHA绑定NPZ的`states`和显式行号。
+Recovery PT/ONNX输出物理目标；`recovery_actor.c/.h`提供mean和一次三次解码，均使用包内共享C源码。主机核对与ARM、实机验证分别记录。
+
+Recovery→015 Motion同世界切换沿`wheel-leg sim2sim`的`recovery_motion_handoff_v1`协议进入；
+`configs/jobs/recovery2100_motion015_handoff_posture_fast.json`保留本体感知门的历史配置，可先`--dry-run`核对SHA和预算。
+它读取编码器/IMU，不以接触真值控制交接；准备门通过不等于真实承重或硬件放行。
+旧tjb及补偿A/B配方仅供历史诊断，完整V4仿真不额外叠加015补偿；实机边界见[执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)。
