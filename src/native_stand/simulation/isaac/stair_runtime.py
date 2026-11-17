@@ -297,6 +297,27 @@ def environment_class(base):
                 self.stair_runtime.reset(chosen)
             return result
 
+        def _get_dones(self):
+            result = super()._get_dones()
+            if getattr(self, "student_fault_diagnostics_enabled", False) and hasattr(
+                self, "_stair_geometry_values"
+            ):
+                from native_stand.students.motion_runtime_reduction import diagnostic_snapshot
+
+                # _get_dones is before automatic reset. Later observations and
+                # resets may query geometry again; keep this independent copy.
+                self.student_stair_geometry_data = diagnostic_snapshot(
+                    self,
+                    {
+                        **self._stair_geometry_values,
+                        "body_positions_w": self.robot.data.body_pos_w.torch,
+                        "body_quaternions_xyzw_w": self.robot.data.body_quat_w.torch,
+                        "net_contact_forces_w": self.sensor.data.net_forces_w.torch,
+                    },
+                    slot="_stair_geometry_fault_buffers",
+                )
+            return result
+
         def _geometry_gaps(self):
             gaps, chassis = super()._geometry_gaps()
             if getattr(self, "stair_runtime", None) is None:
@@ -304,8 +325,8 @@ def environment_class(base):
             low, high = self.stair_runtime.bounds()
             origin = self.scene.env_origins
             edge = self.motion_stair_edges
-            # Conservative primitive projection separation, not a claim of a
-            # complete collision audit. Both riser and top are retained.
+            # Include closest Capsule/box features, retaining both riser and top.
+            # Other primitive projections remain a conservative clearance proxy.
             from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
             from native_stand.simulation.terrain_geometry import primitive_box_gaps
@@ -325,6 +346,13 @@ def environment_class(base):
             )
             actual = torch.minimum(low[..., 2] - origin[:, None, 2], box)
             gaps = torch.where(self.motion_stair_rows[:, None], actual, gaps)
+            self._stair_geometry_values = {
+                "box_lower_w": bottom,
+                "box_upper_w": top,
+                "floor_z_w": origin[:, 2],
+                "stair_rows": self.motion_stair_rows,
+                "gaps_m": gaps,
+            }
             return gaps, gaps[:, self.DR_geometry_support.chassis].amin(-1)
 
     return StairEnvironment

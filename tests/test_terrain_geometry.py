@@ -22,6 +22,87 @@ def inverse(q, value):
     return rotate(torch.cat((-q[..., :3], q[..., 3:]), -1), value)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_saved_stair_lower_leg_has_positive_separating_axis(dtype):
+    from native_stand.simulation.terrain_geometry import primitive_box_gaps
+
+    # CPU USD FK of the u38 failure pose, translated to the step edge. Original
+    # four-axis proxy: -5.927042mm. Closest segment/box separation: +38.889968mm.
+    matrix = torch.eye(4, dtype=dtype)
+    matrix[:3, :3] = torch.tensor(
+        [
+            [0.9936917295808874, 0.04385646098253727, 0.1032151025414015],
+            [-0.07905796202340332, 0.9267136335793829, 0.3673577003123845],
+            [-0.07953983406602606, -0.37320028425523044, 0.9243348758045239],
+        ],
+        dtype=dtype,
+    )
+    helper = GeometryGaps(
+        [(dict(body="robot", type="Capsule", radius=0.022, height=0.251283, axis="Z"), 0, matrix)],
+        {},
+        "cpu",
+        dtype,
+    )
+    center = torch.tensor(
+        [[[0.5056930184554, -0.01614223883625, 0.18424926348639525]]], dtype=dtype
+    )
+    q = center.new_tensor([[[0, 0, 0, 1]]])
+    lower, upper = center.new_tensor([[-2.5, 0, 0]]), center.new_tensor([[2.5, 5, 0.06]])
+    gap = primitive_box_gaps(helper, center, q, lower, upper, inverse, rotate)
+    assert gap.item() == pytest.approx(0.03888996778716054, abs=2e-7)
+
+
+@pytest.mark.parametrize(
+    "start,end,distance",
+    [
+        ((0, -0.1, 0.2), (0, 0.1, 0.6), 0.2 / 5**0.5),
+        ((0, 0.1, 0.6), (0, -0.1, 0.2), 0.2 / 5**0.5),
+        ((0, -0.1, 0.2), (0, -0.1, 0.2), 0.1),
+        ((0, 0.1, 0.1), (0, 0.1, 0.1), 0.0),
+        ((-2, -0.1, 0.1), (2, -0.1, 0.1), 0.1),
+        ((0, -0.1, 0.1), (0, 0.1, 0.1), 0.0),
+        ((0, -0.1, 0.3), (0, -0.2, 0.4), 0.02**0.5),
+    ],
+)
+def test_segment_box_closest_features_include_endpoints_parallel_and_interior(start, end, distance):
+    from native_stand.simulation.terrain_geometry import _closest_segment_box_point
+
+    a, b = (torch.tensor([[v]], dtype=torch.float64) for v in (start, end))
+    lower, upper = a.new_tensor([[[-2.5, 0, 0]]]), a.new_tensor([[[2.5, 5, 0.2]]])
+    point = _closest_segment_box_point(a, b, lower, upper)
+    gap = (point - point.clamp(lower, upper)).norm(dim=-1)
+    assert gap.item() == pytest.approx(distance, abs=1e-12)
+
+
+@pytest.mark.parametrize("height", [0.1, 0.4])
+def test_capsule_real_box_penetration_still_fails_same_five_mm_guard(height):
+    from native_stand.simulation.terrain_geometry import primitive_box_gaps
+
+    helper = GeometryGaps(
+        [
+            (
+                dict(body="robot", type="Capsule", radius=0.022, height=height, axis="Z"),
+                0,
+                torch.eye(4, dtype=torch.float64),
+            )
+        ],
+        {},
+        "cpu",
+        torch.float64,
+    )
+    center = torch.tensor([[[0.0, 0.1, 0.1]]], dtype=torch.float64)
+    gap = primitive_box_gaps(
+        helper,
+        center,
+        center.new_tensor([[[0, 0, 0, 1]]]),
+        center.new_tensor([[-2.5, 0, 0]]),
+        center.new_tensor([[2.5, 5, 0.2]]),
+        inverse,
+        rotate,
+    )
+    assert gap.item() < -0.005
+
+
 def test_all_primitive_support_z_matches_existing_plane_guard_with_transforms():
     rng = torch.Generator().manual_seed(441)
     geometry = []
