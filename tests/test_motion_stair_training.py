@@ -120,6 +120,92 @@ def test_broad_narrow_has_nonzero_far_gradient_and_fine_target_resolution():
     assert (score[1:] > score[:-1]).all() and err.grad[0] < 0
 
 
+def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(monkeypatch):
+    import sys
+
+    from test_terrain_geometry import inverse, rotate
+
+    from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+    # Substitute only the SDK math import/physical buffers. The production
+    # StairRuntime, geometry, contact classification and history all execute.
+    monkeypatch.setitem(
+        sys.modules, "isaaclab.utils.math", NS(quat_apply=rotate, quat_apply_inverse=inverse)
+    )
+    names = ["robot", "left_wheel", "right_wheel", "guide_wheel_lower_front"]
+    positions = torch.tensor(
+        [[[0, 4.4, 0.4], [-0.15, 3.0, 0.06], [0.15, 3.0, 0.06], [0, 4.5, 0.10]]],
+        dtype=torch.float32,
+    )
+    q = torch.tensor([2**-0.5, 0, 0, 2**-0.5]).expand(1, 4, 4).clone()
+    geometry = [
+        (dict(body=name, type="Sphere", radius=0.06), i, torch.eye(4))
+        for i, name in enumerate(names)
+    ]
+    data = NS(
+        body_pos_w=NS(torch=positions),
+        body_quat_w=NS(torch=q),
+        root_pos_w=NS(torch=positions[:, 0]),
+        root_quat_w=NS(torch=q[:, 0]),
+        root_lin_vel_w=NS(torch=torch.tensor([[0.0, 2.0, 0.0]])),
+        root_ang_vel_w=NS(torch=torch.tensor([[0.0, 0.0, 0.25]])),
+        joint_pos=NS(torch=torch.zeros(1, 6)),
+    )
+    forces = torch.zeros(1, 4, 3)
+    forces[:, [0, 3], 2] = 30
+    e = NS(
+        num_envs=1,
+        device="cpu",
+        stage_spec={"commands": [[2, 0]]},
+        robot=NS(data=data, body_names=names),
+        sensor=NS(
+            body_names=[names[2], names[3], names[0], names[1]],
+            data=NS(net_forces_w=NS(torch=forces)),
+        ),
+        recovery_config={"contacts": {"allowed_candidate": names}},
+        wheel_body_ids=[1, 2],
+        wheel_sensor_ids=[3, 0],
+        DR_geometry_support=GeometryGaps(geometry, {}, "cpu", torch.float32),
+        motion_stair_edges=torch.tensor([4.5]),
+        motion_stair_rise=torch.tensor([0.2]),
+        scene=NS(env_origins=torch.zeros(1, 3)),
+        student_actor_valid=torch.tensor([True]),
+        motion_stair_rows=torch.tensor([True]),
+        motion_flat_terrain=torch.tensor([False]),
+        motion_action_command=torch.tensor([[2.0, 0.0, 0.4]]),
+        target_xy=torch.tensor([[2.0, 0.0]]),
+        maneuver_goal_height=torch.tensor([0.4]),
+        rise_hold=NS(episode=NS(steps=torch.tensor([800]))),
+        ids=list(range(6)),
+        motion_timing=NS(
+            base=NS(tick=0, motor_actual=torch.zeros(1, 6)),
+            dr=NS(caps=torch.tensor([[40, 40, 4.8, 40, 40, 4.8]])),
+        ),
+        yaw=torch.tensor([99.0]),
+    )
+    e.motion_stair_readback = {}
+    runtime = StairRuntime(e, configuration())
+    for tick in range(105):
+        e.motion_timing.base.tick = tick
+        runtime.sample()
+    forces[:, 1, 1] = -10  # sensor1 is the near-edge guide, robot body1 is far away
+    e.motion_timing.base.tick = 105
+    runtime.sample()
+    assert runtime.model.contacted.all() and runtime.model.qualified.all()
+    assert runtime.sensor_body_ids.tolist() == [2, 3, 0, 1]
+    assert e.motion_stair_readback["contact_sensor_body_mapping"] == {
+        names[2]: 2,
+        names[3]: 3,
+        names[0]: 0,
+        names[1]: 1,
+    }
+    torch.testing.assert_close(runtime.model.final["yaw"], torch.tensor([0.25]))
+    assert runtime.model.final["angles"].abs().max() < 1e-6
+    before = runtime.model.age.clone()
+    runtime.sample()  # same physical tick cannot be double-counted at _get_dones
+    torch.testing.assert_close(runtime.model.age, before)
+
+
 def test_command_schedule_never_changes_contract_and_wait_is_observed_command_only():
     age = torch.tensor([3.0, 5.0, 7.0, 11.0, 13.0])
     target = torch.ones(5, 2) * torch.tensor([2.0, 0.0])

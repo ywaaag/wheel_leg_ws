@@ -102,6 +102,13 @@ class StairRuntime:
                 dtype=torch.long,
             )
             self.chassis = torch.tensor([names.index("robot")], device=e.device, dtype=torch.long)
+            sensor_body_ids = [e.robot.body_names.index(name) for name in names]
+            self.sensor_body_ids = torch.tensor(sensor_body_ids, device=e.device, dtype=torch.long)
+            readback = getattr(e, "motion_stair_readback", None)
+            if readback is not None:
+                readback["contact_sensor_body_mapping"] = dict(
+                    zip(names, sensor_body_ids, strict=True)
+                )
             self.wheel_shapes = torch.tensor(
                 [int((helper.ids == b).nonzero(as_tuple=True)[0][0]) for b in e.wheel_body_ids],
                 device=e.device,
@@ -131,7 +138,7 @@ class StairRuntime:
             & (low[..., 1] <= edge[:, None] + 0.08)
             & (low[..., 2] < origin[:, None, 2] + e.motion_stair_rise[:, None])
         ).any(-1)
-        contact_centers = data.body_pos_w.torch[:, :, 1]
+        contact_centers = data.body_pos_w.torch[:, self.sensor_body_ids, 1]
         bodies_near = (contact_centers - edge[:, None]).abs() < 0.4
         riser = near & (((-forces[..., 1]).clamp_min(0) * bodies_near).sum(-1) > 5)
         upper = torch.where(
