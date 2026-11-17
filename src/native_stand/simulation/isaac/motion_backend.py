@@ -1378,6 +1378,17 @@ class MotionProductionAdapter:
             closure_fault_m=env.cfg.closure_fault_m,
             severe_penetration_m=env.recovery_config["initialization"]["severe_penetration_m"],
         )
+        geometry = getattr(env, "student_stair_geometry_data", None)
+        if geometry is not None:
+            detail["stair_geometry"] = {
+                "version": "motion_stair_pre_reset_geometry_v1",
+                "values": {key: selected(value) for key, value in geometry.items()},
+                "body_names": list(env.robot.body_names),
+                "joint_names": list(env.robot.joint_names),
+                "contact_sensor_body_names": list(env.sensor.body_names),
+                "colliders": [{**shape, "body_index": body} for shape, body, _ in env.geometry],
+                "scope": "post-physics/pre-reset authored geometry and net contact forces; not solver contact pairs or separations",
+            }
         write_json(self.context.run_dir / "runtime_fault_detail.json", detail)
 
     def physical_readback(self):

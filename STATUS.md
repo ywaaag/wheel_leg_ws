@@ -1,3 +1,7 @@
+## Motion台阶净空检测修复
+
+负责人：Motion；分支`motion/stair050-clearance`。原stair050源码与失败run保持冻结；当前run累计38次、最新完整u25、原10000剩9962，未自动恢复。修复斜置Capsule与台阶盒体的几何误报，保留5mm门并补reset前几何快照。CPU重建、消费者回归与交付证据进入数据根`history/motion_stair_longtrain_preparation_20261117/clearance_repair/`；GPU恢复及模型上阶能力仍待验证。公共负责人串行集成，不操作Jump或其他任务。
+
 ## Jump有效蹬地配方与接续训练
 
 负责人：Jump会话；分支`jump/effective-push`，工作区`/home/kellen/wheel_leg_jump_effort_ws`。用户已授权正常保存后重启Jump；旧stationary源码保持冻结，其他任务不动。新v3奖励在双轮支撑PUSH中支付向上速度纪录及双腿正功motor利用率，PUSH力矩／目标变化负项取消，离地高度信用翻倍；仍按腿40Nm／轮4.8Nm和原stationary物理边界执行。复用原CLI、owner、worker、driver与完整恢复，不新增训练入口。

@@ -39,30 +39,14 @@ def primitive_bounds(helper, positions, quaternions, quat_inverse, quat_apply):
     return center - extent, center + extent
 
 
-def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_inverse, quat_apply):
-    """Conservative separation, with a corner axis to avoid false wheel edge faults.
-
-    Axis projections alone treat a tangent wheel at a step corner as penetrating
-    its AABB. The center-to-nearest-box axis is exact for that circular section.
-    Remaining conservative cases are identified as a proxy, never a collision certificate.
-    """
-    low, high = primitive_bounds(helper, positions, quaternions, quat_inverse, quat_apply)
-    center = (low + high) / 2
-    box_low, box_high = lower[:, None], upper[:, None]
-    axes = torch.maximum(box_low - high, low - box_high).amax(-1)
-    nearest = torch.maximum(box_low, torch.minimum(center, box_high))
-    direction = center - nearest
-    distance = direction.norm(dim=-1)
-    normal = direction / distance.clamp_min(1e-12)[..., None]
-    local = quat_inverse(quaternions[:, helper.ids], normal)
-    normal = torch.einsum("nsi,sij->nsj", local, helper.rotation)
+def _projection_radius(helper, normal):
     axial = (
-        normal.gather(-1, helper.axis[None, :, None].expand(len(center), -1, 1)).squeeze(-1).abs()
+        normal.gather(-1, helper.axis[None, :, None].expand(len(normal), -1, 1)).squeeze(-1).abs()
     )
     radial = normal.masked_fill(torch.nn.functional.one_hot(helper.axis, 3).bool()[None], 0).norm(
         dim=-1
     )
-    extent = torch.where(
+    return torch.where(
         helper.kind == 0,
         normal.abs().sum(-1) * helper.size,
         torch.where(
@@ -72,8 +56,82 @@ def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_invers
             + torch.where(helper.kind == 2, normal.norm(dim=-1), radial) * helper.radius,
         ),
     )
-    corner = distance - extent
-    return torch.where(distance > 1e-8, torch.maximum(axes, corner), axes)
+
+
+def _closest_segment_box_point(start, end, lower, upper):
+    """Minimize squared segment/AABB distance on its at most seven quadratic pieces.
+
+    Each coordinate changes its active face only at a box-plane crossing. Include
+    both endpoints, then minimize on every interval. Fixed-shape tensor operations
+    keep this on the caller's device; no iterative solver or host readback.
+    """
+    delta = end - start
+    divisor = torch.where(delta != 0, delta, 1)
+    crossings = torch.cat(((lower - start) / divisor, (upper - start) / divisor), -1)
+    times = (
+        torch.cat(
+            (
+                torch.zeros_like(crossings[..., :1]),
+                crossings.clamp(0, 1),
+                torch.ones_like(crossings[..., :1]),
+            ),
+            -1,
+        )
+        .sort(-1)
+        .values
+    )
+    left, right = times[..., :-1], times[..., 1:]
+    middle = start[..., None, :] + ((left + right) / 2)[..., None] * delta[..., None, :]
+    nearest = torch.maximum(lower[..., None, :], torch.minimum(middle, upper[..., None, :]))
+    active_delta = delta[..., None, :] * (
+        (middle < lower[..., None, :]) | (middle > upper[..., None, :])
+    )
+    numerator = (active_delta * (nearest - start[..., None, :])).sum(-1)
+    denominator = active_delta.square().sum(-1).clamp_min(torch.finfo(start.dtype).tiny)
+    t = torch.maximum(left, torch.minimum(numerator / denominator, right))
+    points = start[..., None, :] + t[..., None] * delta[..., None, :]
+    distances = (
+        (points - torch.maximum(lower[..., None, :], torch.minimum(points, upper[..., None, :])))
+        .square()
+        .sum(-1)
+    )
+    best = distances.argmin(-1, keepdim=True)
+    return start + t.gather(-1, best) * delta
+
+
+def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_inverse, quat_apply):
+    """Conservative separating projections, including Capsule/box closest features.
+
+    A Capsule's center-to-box axis can falsely overlap a step even while its
+    entire segment is clear. Its closest segment/box pair supplies a separating
+    axis as well. Positive gaps certify separation on the authored primitives;
+    remaining negative proxies are not solver contact penetration measurements.
+    """
+    low, high = primitive_bounds(helper, positions, quaternions, quat_inverse, quat_apply)
+    center = (low + high) / 2
+    box_low, box_high = lower[:, None], upper[:, None]
+    axes = torch.maximum(box_low - high, low - box_high).amax(-1)
+    q = quaternions[:, helper.ids]
+
+    def separation(point):
+        nearest = torch.maximum(box_low, torch.minimum(point, box_high))
+        direction = point - nearest
+        distance = direction.norm(dim=-1)
+        normal = direction / distance.clamp_min(1e-12)[..., None]
+        local = torch.einsum("nsi,sij->nsj", quat_inverse(q, normal), helper.rotation)
+        # Evaluate actual primitive and box supports, not just point distance.
+        extent = _projection_radius(helper, local)
+        box_support = torch.where(normal >= 0, box_high, box_low)
+        gap = ((center - box_support) * normal).sum(-1) - extent
+        return torch.where(distance > 1e-8, gap, axes)
+
+    gap = torch.maximum(axes, separation(center))
+    axis = helper.rotation.gather(2, helper.axis[:, None, None].expand(-1, 3, 1)).squeeze(-1)
+    half_segment = quat_apply(q, (axis * helper.height[:, None]).expand(len(q), -1, -1))
+    closest = _closest_segment_box_point(
+        center - half_segment, center + half_segment, box_low, box_high
+    )
+    return torch.where(helper.kind == 2, torch.maximum(gap, separation(closest)), gap)
 
 
 def vertical_support_points(helper, positions, quaternions, quat_inverse, quat_apply):

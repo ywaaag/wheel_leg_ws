@@ -714,6 +714,84 @@ def test_sphere_step_corner_tangency_is_not_false_penetration():
     assert gaps.abs().max() < 1e-10
 
 
+def test_stair_pre_reset_geometry_reaches_runtime_fault_report(monkeypatch, tmp_path):
+    import sys
+
+    from test_terrain_geometry import inverse, rotate
+
+    from native_stand.artifacts.io import read_json
+    from native_stand.simulation.isaac.motion_backend import MotionProductionAdapter
+    from native_stand.simulation.isaac.stair_runtime import environment_class
+    from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+    monkeypatch.setitem(
+        sys.modules, "isaaclab.utils.math", NS(quat_apply=rotate, quat_apply_inverse=inverse)
+    )
+
+    class Base:
+        def _geometry_gaps(self):
+            return self.DR_geometry_support.measure(
+                self.robot.data.body_pos_w.torch, self.robot.data.body_quat_w.torch, inverse, 0
+            )
+
+        def _get_dones(self):
+            gaps, _ = self._geometry_gaps()
+            self.recovery_snapshot[:, 4] = gaps.amin(-1) < -0.005
+            self.recovery_snapshot[:, 14] = gaps.amin(-1)
+            return self.recovery_snapshot[:, 4].bool(), torch.zeros(3, dtype=torch.bool)
+
+    e = environment_class(Base)()
+    e.num_envs, e.device = 3, "cpu"
+    e.stage_spec = {"commands": [[2, 0]]}
+    matrix = torch.eye(4)
+    # Segment direction [0,1,2]/sqrt(5), with a closest point inside the segment.
+    matrix[:3, :3] = torch.tensor(
+        [[1, 0, 0], [0, 2 / 5**0.5, 1 / 5**0.5], [0, -1 / 5**0.5, 2 / 5**0.5]]
+    )
+    e.geometry = [
+        (dict(body="robot", type="Capsule", radius=0.02, height=0.2 * 5**0.5, axis="Z"), 0, matrix)
+    ]
+    e.DR_geometry_support = GeometryGaps(e.geometry, {}, "cpu", torch.float32)
+    positions = torch.tensor([[[0, 4.5, 0.4]], [[0, 4.6, 0.15]], [[0, 4.6, 0.4]]])
+    e.robot = NS(
+        body_names=["robot"],
+        joint_names=["leg"],
+        data=NS(
+            body_pos_w=NS(torch=positions),
+            body_quat_w=NS(torch=torch.tensor([0.0, 0.0, 0.0, 1.0]).expand(3, 1, 4)),
+        ),
+    )
+    e.sensor = NS(body_names=["robot"], data=NS(net_forces_w=NS(torch=torch.ones(3, 1, 3))))
+    e.scene = NS(env_origins=torch.zeros(3, 3))
+    e.motion_stair_rows = torch.tensor([True, True, False])
+    e.motion_stair_edges, e.motion_stair_rise = torch.full((3,), 4.5), torch.full((3,), 0.2)
+    e.motion_timing = NS(base=NS(tick=9520), tick=9520)
+    e.recovery_snapshot = torch.zeros(3, 32)
+    e.student_fault_diagnostics_enabled = True
+    e.stair_runtime = StairRuntime(e, configuration())
+    terminated, _ = e._get_dones()
+    assert terminated.tolist() == [False, True, False]
+    assert e.recovery_snapshot[0, 14].item() == pytest.approx(0.2 / 5**0.5 - 0.02, abs=1e-6)
+    # An automatic reset and a subsequent observation may change live poses and
+    # query geometry again. Neither may overwrite the captured fault-time pose.
+    positions.add_(100)
+    e.sensor.data.net_forces_w.torch.zero_()
+    e._geometry_gaps()
+    e.cfg = NS(closure_fault_m=0.005)
+    e.recovery_config = {"initialization": {"severe_penetration_m": 0.005}}
+    adapter = MotionProductionAdapter()
+    adapter.env, adapter.context = e, NS(run_dir=tmp_path, updates_used=38)
+    adapter.record_runtime_fault()
+    saved = read_json(tmp_path / "runtime_fault_detail.json")
+    assert saved["rows"] == [1]
+    geometry = saved["stair_geometry"]
+    assert geometry["body_names"] == ["robot"] and geometry["joint_names"] == ["leg"]
+    assert geometry["values"]["body_positions_w"][0][0] == pytest.approx([0, 4.6, 0.15])
+    assert geometry["values"]["net_contact_forces_w"] == [[[1, 1, 1]]]
+    assert geometry["values"]["gaps_m"][0][0] < -saved["severe_penetration_m"]
+    assert geometry["colliders"][0]["body_index"] == 0
+
+
 @pytest.mark.parametrize("terminated", [False, True])
 def test_stair_completed_statistics_pass_through_actual_export_and_restore(terminated):
     from test_motion_window_accounting import environment
