@@ -128,6 +128,16 @@ PPO更新、监督round、实际监督优化步和物理子步分别记账。com
 
 采集factory必须实现configure_diagnostic(protocol)实际条件读回及step.extras.diagnostic的q/dq/motor/NET/state。每步terminated/truncated、actual_physics_steps与故障如实保留；短步故障不按10ms计费。输出包含有SHA的统一NPZ、实际读回及诊断JSON，不宣称PhysX/MuJoCo等价。timing采用physics_ms／PD_ms／policy_ms、actor_packet_ms／actor_leg_packet_ms、target_ms、wheel_transport_ms／wheel_tau_ms；初态声明kind=model_bound_reset和seed，实际初态另记录。MuJoCo侧只支持已声明平地，rough拒绝；V4逐端核对同一SHA。两引擎严格先close再创建下一引擎，没有Popen或独立监督生命周期。未知后端或未提供实际读回时在执行前拒绝；支持范围以实际adapter为准。
 
+当前live诊断支持范围如下。播放器或训练后端可用，不等于该任务已提供sim2sim诊断适配。
+
+| 任务 | collection端点 | MuJoCo playback端点 |
+| --- | --- | --- |
+| Motion | production Motion，单环境，Critic877/881；其他版本在dry-run拒绝 | 单环境、绑定平地；转发显式`path_mapping`及`solver_profile`，保留资产/求解器身份 |
+| Recovery | 尚无诊断条件及状态读回适配，拒绝 | 尚无sim2sim任务结束与状态适配，拒绝 |
+| Jump | 尚无诊断条件及状态读回适配，拒绝 | 尚无sim2sim任务结束与状态适配，拒绝 |
+
+live结果绑定开始时实际加载的Actor与源码/协议身份，结束重放复用该Actor；不重新加载可能被替换的模型路径。NPZ保留实际子步、区间起止、control_owner、Student mean、采用目标、命令和终止标记，已提供的请求目标/PD/previous同时保留，缺项显式列出。owner=0为Student、1为Teacher、2为初始化；非Student的实际raw未提供时记UNKNOWN，不用影子mean冒充执行动作。指标仅统计Student有效区间，实际活动时间与Student评分时间分别报告；提前终止、短步和工程错误保留部分轨迹，不补足请求窗口。历史recorded轨迹缺owner时只可读回原始统计，覆盖结论为UNKNOWN。`COMPLETE`只表示诊断窗口覆盖，不授予任务能力；MuJoCo播放器无领域成功/失败判定时明确UNKNOWN。两后端原生state布局在actual_conditions中分别说明，不直接宣称坐标、接触或物理等价。当前采样为策略步末，不能作为1kHz承重或10–40Hz振荡认证。`steps`、`wall_s`及`max_output_bytes`沿既有协议逐端点约束；诊断不参与PPO课程晋级。
+
 ## 故障与恢复操作
 
 完整优化成功先按真实更新计费；任务后处理完成后才是可补存完整状态边界。rollout/后处理失败不发布当前半完成状态；保存失败不重试覆盖最后有效点。清理异常不得掩盖原始工程故障。若最新有效模型早于已耗额度，普通resume继续拒绝计数不符，需显式的新attempt/分支交接记录模型进度与已耗差异，不退款、不补造缺失更新。旧失败run和账本只读保留。

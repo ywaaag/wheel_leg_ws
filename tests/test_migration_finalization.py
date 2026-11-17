@@ -232,9 +232,21 @@ def test_playback_diagnostic_reads_last_actual_force_not_previous_policy_record(
     from types import SimpleNamespace
 
     data = SimpleNamespace(time=0.0, qpos=np.zeros(13), qvel=np.zeros(12))
-    execution = SimpleNamespace(motor=np.zeros(6), NET=np.zeros(6))
+    execution = SimpleNamespace(
+        motor=np.zeros(6),
+        NET=np.zeros(6),
+        requested=np.zeros(6),
+        raw_PD=np.zeros(6),
+        core=SimpleNamespace(adopted=np.zeros(6)),
+    )
     record = dict(
-        motor=np.full(6, -99), NET=np.full(6, -99), observation=np.zeros(31), raw=np.zeros(6)
+        motor=np.full(6, -99),
+        NET=np.full(6, -99),
+        observation=np.zeros(31),
+        raw=np.zeros(6),
+        command=np.zeros(3),
+        previous=np.zeros(6),
+        owner="Student",
     )
 
     def step(controls):
@@ -391,7 +403,14 @@ def test_primary_engine_error_survives_cleanup_error(tmp_path):
 def protocol(tmp_path):
     spec, path = model_file(tmp_path)
     config_path = tmp_path / "job.json"
-    _cpu_job(tmp_path, runtime={"envs": 1})
+    _cpu_job(
+        tmp_path,
+        backend="isaac",
+        runtime={"envs": 1},
+        model={"critic_input": 877},
+        observation={"critic_dim": 877},
+        assets={"runtime_template": str(tmp_path / "template.json")},
+    )
     return dict(
         version="sim2sim_live_protocol_v1",
         model=dict(path=str(path), sha256=file_sha256(path), inference_spec=spec.record()),
@@ -449,9 +468,13 @@ def test_live_sim2sim_formal_cli_sequential_collection_to_diagnostics(
                 truncated=[False],
                 extras=dict(
                     actual_physics_steps=[10],
+                    control_owner=[0],
                     diagnostic={
-                        key: torch.full((1, 6 if key != "state" else 13), float(self.tick))
-                        for key in ("q", "dq", "motor", "NET", "state")
+                        key: torch.full(
+                            (1, 13 if key == "state" else 3 if key == "command" else 6),
+                            float(self.tick),
+                        )
+                        for key in ("q", "dq", "motor", "NET", "state", "adopted", "command")
                     },
                 ),
             )
@@ -482,6 +505,8 @@ def test_live_condition_conflict_closes_without_step(tmp_path, monkeypatch):
     closed = []
 
     class IO:
+        physics_dt = 0.001
+
         def __init__(self, *args):
             self.actual = {key: config[key] for key in sim2sim.REQUIRED[1:-1]}
             self.actual.update(
@@ -522,8 +547,10 @@ def test_live_short_fault_retains_actual_substeps_and_unknown_coverage(tmp_path,
                 truncated=[False],
                 extras=dict(
                     actual_physics_steps=[2],
+                    control_owner=[0],
                     diagnostic={
-                        key: torch.zeros(1, 6) for key in ("q", "dq", "motor", "NET", "state")
+                        key: torch.zeros(1, 13 if key == "state" else 3 if key == "command" else 6)
+                        for key in ("q", "dq", "motor", "NET", "state", "adopted", "command")
                     },
                 ),
             )
