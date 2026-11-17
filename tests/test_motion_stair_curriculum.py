@@ -279,3 +279,68 @@ def test_cli_dry_run_consumes_stair_configuration_without_player_or_output(
     assert result["PPO_updates"] == 0 and not result["writes"] and not result["starts_engine"]
     assert result["stair_curriculum"]["single_actor"] and not result["training_ready"]
     assert not (tmp_path / "never_created").exists()
+
+
+@pytest.mark.parametrize("kind", ["flat", "stair", "H1"])
+def test_shared_vm1_factory_keeps_explicit_flat_stair_and_H1_geometry(tmp_path, monkeypatch, kind):
+    """Construct actual MuJoCo models; never integrate or start a viewer."""
+    from types import SimpleNamespace
+
+    import mujoco
+
+    from native_stand.artifacts.io import write_json
+
+    from native_stand.simulation import motion_vm1_plant
+    from native_stand.simulation.playback_terrain import Atlas
+    from native_stand.tasks.motion.encoding import CHANNELS
+
+    root = ET.Element("mujoco")
+    world = ET.SubElement(root, "worldbody")
+    ET.SubElement(world, "geom", name="ground", type="plane", size="10 10 .1")
+    actuators = ET.SubElement(root, "actuator")
+    for i, name in enumerate(CHANNELS):
+        body = ET.SubElement(world, "body", name="body_" + name, pos=f"{i} 0 1")
+        ET.SubElement(body, "joint", name=name, type="hinge")
+        ET.SubElement(body, "geom", type="sphere", size=".1", mass="1")
+        ET.SubElement(actuators, "motor", joint=name)
+    xml = tmp_path / "reference.xml"
+    xml.write_text(ET.tostring(root, encoding="unicode"))
+    digest = file_sha256(xml)
+    monkeypatch.setattr(motion_vm1_plant, "XML_SHA", digest)
+    contract = tmp_path / "reference.json"
+    write_json(contract, dict(
+        version=motion_vm1_plant.VERSION,
+        solver_profile="closure_contact_tight_v1",
+        members=[dict(role="mjcf", asset_name="reference.xml", path=str(xml), sha256=digest)],
+    ))
+    terrain = None
+    if kind == "stair":
+        terrain = load_scene(scene(tmp_path))
+    elif kind == "H1":
+        terrain = Atlas([np.zeros((151, 301), np.float32) for _ in range(4)], 0.02)
+    mechanics = dict(joint_names=list(CHANNELS))
+    for field in ("armature", "damping", "friction_loss_Nm"):
+        mechanics[field] = dict.fromkeys(CHANNELS, 0.0)
+    model, _refs, metadata = motion_vm1_plant.make_model(
+        dict(path=str(contract), sha256=file_sha256(contract)),
+        description=dict(joints=[dict(name=n, limited=False) for n in CHANNELS]),
+        mechanics=mechanics,
+        V4_contract=dict(sides={s: dict(body_changes=[]) for s in ("L", "R")}),
+        motor_caps=[40, 40, 4.8, 40, 40, 4.8],
+        terrain=terrain,
+        scene=SimpleNamespace(friction=0.5),
+    )
+    names = {mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, i) for i in range(model.ngeom)}
+    ground = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
+    assert ground >= 0
+    assert model.geom_type[ground] == (mujoco.mjtGeom.mjGEOM_HFIELD if kind == "H1" else mujoco.mjtGeom.mjGEOM_PLANE)
+    assert ("motion_stair020" in names) == (kind == "stair")
+    assert model.nhfield == (4 if kind == "H1" else 0)
+    if kind == "stair":
+        assert metadata["effective_version"] == "motion_vm1_stair020_overlay_v1"
+    elif kind == "H1":
+        assert metadata["terrain_extension"] == "vM1_robot_with_SHA_bound_H1_patches_v1"
+    else:
+        assert "effective_version" not in metadata and "terrain_extension" not in metadata
+    np.testing.assert_allclose(model.actuator_ctrlrange[:, 1], [40, 40, 4.8, 40, 40, 4.8])
+    assert file_sha256(xml) == digest
