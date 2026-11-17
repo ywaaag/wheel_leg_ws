@@ -1,38 +1,8 @@
-## Motion050指定v5权重电控导出（2026-11-17）
+## Motion／Spin分支收敛（2026-11-17）
 
-用户指定将v5第1块第8轮（完整BC SHA`17aedf9f…b0ef977`）部署到现有050电控分支。独立工具工作树`/home/kellen/wheel_leg_motion_export_weights_ws`复用正式CLI export、C权重与真实状态golden模块；修复CLI因`100`/`100.0`JSON表示不同误拒同一输入尺度的问题。保留checkpoint已声明推理合同，并与run重建合同逐值核对；真实尺度或结构变化仍拒绝。原完整BC、所有run及活动v11冻结源码不改写。
+Motion负责人复用`motion/v5-weight-export`整理已完成的导出、四象限压弯、可见输入Teacher路由和局部响应监督；其中已包含五条转弯中间分支，交公共负责人串行集成，不重复合并。`motion/full-capability-reteach`由原负责人继续保管，活动源码及未提交修改不动。Spin不启动、不分配新额度。当前模型引用、原始结果、CPU验收与工作区依赖清单见数据根`history/motion_branch_closeout_20261117/`；训练与能力状态以各run为准。
 
-电控目标`feature/rl-motion31-supported050-multiteacher`远端基点`e9462df`；当前31/256/128/64/6、050原u2200中心、0.50/80及PD/限矩/补偿/时序与v5相容。只替换运行C权重数组，模型身份、32条golden与文档同步。正式Actor SHA`61f46e03…54fba79b`，198936B C blob SHA`7fce0a98…803f3a`；开发68任务/67保真，独立最终和实机NOT_RUN，不授予自动流程accepted。272真实输入对照、原固件C解码/PD/编码、401高度中心及ARM ELF/BIN权重绑定通过。证据与固件在数据根`motion050_firmware_v5b1r8_17aedf9f_20261117/`。不启动/停止训练或刷板。
-
-导出消费者26 passed，portable CPU2109 passed/31 skipped/13 warnings（254.56s），架构230/0及Ruff0.8.4通过。电控8组C主机回归与12项Python工具检查通过，2项既有25D来源检查skip；272真实输入权重回读最大误差3.50e-7，实际固件decoder/PD/编码误差0，ARM FLASH434716B/DTCMRAM129536B与原050一致。1562份其他运行源码SHA不变，C数组之外的模板文本不变；板端时延/实机/独立最终NOT_RUN。
-
-## Motion050姿态反馈专项自动补教（2026-11-17）
-
-独立工作树`/home/kellen/wheel_leg_motion_turn_gravity_ws`、分支`motion/turn-gravity-response`从main建立并沿用`d5f9f1d`。v10已自动结项`PLATEAU_REVIEW`：两块16轮、30648次监督优化、11232000物理步、2614.95s；最佳仍为SHA`17aedf9f…b0ef977`，开发68/68任务、67/68保真，剩余`turn_-1_-0.5`全频dq。最终留出未执行，没有部署候选导出。
-
-停滞审查已确认该命令约1.4万有效监督行、新采800/800准入；物理目标误差较小，但姿态切向反馈仍有差异，闭环低频波动根因尚未完全确定。新配方`configs/jobs/motion050_turn_reteach_v11.json`复用1124来源与同一闭环最佳，学习率降至1e-6，原BC物理Huber加入版本化重力切向监督。只扩展已有learning数学模块，不增加worker/launcher/watcher；保持31D/256、050原中心、vM1 MuJoCo、V4、40/4.8Nm和原仿真时序。下一块真实采集完整覆盖缓转弯进入/稳态/退出，68条件门槛不变，两块无改善自行停止；只有全过后才冻结、独立验收与导出。
-
-诊断证据位于数据根`motion050_turn_reteach_20261117/plateau_feedback_audit_v11.json`；新run预定`motion050_turn_reteach_v11`，是否已启动以其`startup_handshake.json`为准。本轮不修改v10及历史run、Actor、电控或主仓原dirty；PPO0、实机NOT_RUN。提交后只做一次有界启动握手，不持续轮询。
-
-提交前portable CPU2106 passed/31 skipped/13 warnings（144.15s），含v2实际自动worker消费者的UNKNOWN、停滞停止及最终不回流测试；局部BC完整Adam恢复与无中断逐值一致。140条真实Student观测的Teacher自响应损失1.25e-8，Student梯度有效且原观测/RNG不变。架构230/0、Ruff0.8.4 check及231文件format、正式CLI dry-run通过；这些是工程与数学证据，不代表新闭环能力已通过。配置不变量和提交接续见数据根`automation_v11_handoff.json`。
-
-## Motion050局部响应完整自动补教（2026-11-17）
-
-当前接线分支`motion/turn-sensitivity-auto`，工作树`/home/kellen/wheel_leg_motion_turn_auto_ws`，从main建立并沿用已提交的`fae74eb`数学实现。新增配方`configs/jobs/motion050_turn_reteach_v10.json`直接复用原distill→owner/worker→自动BC/DAgger→选优→独立验收→部署导出，不增加launcher或watcher，不要求人或Codex反复查询。专项局部响应损失与原物理Huber在同一BC循环执行。
-
-初始化采用现有闭环最佳SHA`17aedf9f…b0ef977`，开发68/68任务、67/68保真；不将离线loss最低点当作部署最佳。复用988个已采来源，保持31D/256、050原中心、vM1 MuJoCo、V4、40/4.8Nm及原仿真时序。最终留出此前未执行，未声称本次修复已经最终验收；PPO0、实机NOT_RUN。v8/v9仅正常停止并保留保存点、部分物理证据和全部账本；他人Jump任务不操作。
-
-继承实现的portable CPU已2100 passed/31 skipped/13 warnings（233.52s），局部响应消费者51 passed；本次仅增加配方与文档，正式dry-run及架构检查另存数据根`motion050_turn_reteach_20261117/`。真实启动状态以唯一run`motion050_turn_reteach_v10/startup_handshake.json`为准，结果以`iteration/state.json`、`iteration/summary.json`为准。提交后只做一次启动握手，worker自行推进和结算。
-
-## Motion050四象限转弯补教（2026-11-17）
-
-独立分支`motion/turn-lean-reteach`、工作树`/home/kellen/wheel_leg_motion_turn_reteach_ws`，从main `9fa9463`创建。修复原c21d66a2在+2m/s、yaw=-1rad/s稳定外倾的模型缺口；不翻转通道或符号，不改电控。固定31D/256网络、050原u2200中心、vM1 MuJoCo、V4、40/4.8Nm和原时序。
-
-正式诊断与配对选优新增显式`motion_signed_bank_v1`病例合同，检查内倾、真实行进/yaw方向和yaw响应增益；未声明的冻结病例语义不变。旧u2200观测box命令yaw只有±.5，不能准入±1强转弯；新box只由合格Teacher训练轨迹扩展，保留UNKNOWN。新Teacher 24个独立train/development回合全部资格通过，最低评分窗双支撑63.52%、整回合65.628%；原审计与最终证据只读。
-
-配方`configs/jobs/motion050_turn_reteach_v1.json`复用正式distill→owner/worker→BC/DAgger自动流程，原56条件加12强转弯／邻域条件，260个源保留核心锚；任务额度null，每块8轮，连续两块无改善自动审查。最终独立seed先冻结后执行；不要求超越失败Teacher。本任务证据根`/home/kellen/wheel_leg_training_data/motion050_turn_reteach_20261117/`，实际训练终态与能力以新run为准。
-
-提交前相关消费者32 passed，portable2087 passed/31 skipped/13 warnings（157.34s），架构229/0、Ruff0.8.4通过，CLI dry-run通过。尚未选出新部署候选，未修改或覆盖旧Actor／原电控分支，PPO0、实机NOT_RUN。
+专项开发候选完整BC及部署证据见`motion050_turn_reteach_20261117/automation_v11_handoff.json`与`motion050_firmware_v5b1r8_17aedf9f_20261117/`。长期合同与用法仍见已有蒸馏工作流和能力矩阵；本轮不新增训练、物理、最终验收或固件操作。
 
 ## Motion050自动蒸馏工作流（2026-11-16，已纳入main）
 

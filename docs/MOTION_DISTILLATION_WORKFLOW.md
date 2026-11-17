@@ -95,18 +95,12 @@ FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx
 
 方向、导数标签及其合同随原labels数据持久化，完整回合split、Adam/RNG和恢复仍走唯一BC循环。验证采用同一声明的目标损失，最终能力仍以冻结后的真实闭环判定；该选项不改变网络、观测、动作、时序或部署。未启用的旧损失路径保持原语义。
 
-四象限局部响应补教的完整自动配方为 `configs/jobs/motion050_turn_reteach_v10.json`。它把上述损失直接放进 `supervision.iteration`，从开发集68/68任务、67/68保真的闭环最佳完整BC文件初始化Actor（SHA `17aedf9f…b0ef977`）；这是新配方的Actor初始化，不继承旧Adam，也不重置旧run的累计消耗。初始数据复用已采集的988个来源，随后由同一worker采集最佳学生的新状态、补教、比较两个候选、保留最佳、冻结、独立验收和导出。训练与fit使用新seed，开发seed不变，最终seed此前未执行。
+局部响应可直接配置在`supervision.iteration`中，沿用最佳Student采集、label/BC、双候选配对选优、冻结、独立最终和导出。已有`motion050_turn_reteach_v10.json`与`motion050_turn_reteach_v11.json`分别保留v1/v2损失及来源身份；它们是已执行的专项配方，不表示完整能力矩阵覆盖或可重复提交同一run。
 
-```bash
-# 在包含v10配方的检出中只提交一次；已存在此run时不得重复提交。
-PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand distill \
-  --config configs/jobs/motion050_turn_reteach_v10.json \
-  --runs-root /home/kellen/wheel_leg_training_data \
-  --run-id motion050_turn_reteach_v10 --json
-```
-
-CLI只做有界启动握手；提交后不需要人或Codex轮询，也不需要手工把普通BC候选送去验收。两块无改善或空间保护触发时，worker自行保存、结算并写明终态；停止后不自动重启。普通非迭代BC配方保留给显式的有界数学诊断，不作为这项持续任务的入口。v8/v9原run及消耗保留，合并任务时只请求它们正常停止，不热改活动源码。
+新任务的Actor初始化与同run完整BC恢复分开：前者只导入显式选中的Actor，按新配方建立Adam/RNG；后者保留原Adam/RNG/split及全部消耗。CLI只做一次有界启动握手；两块无改善或资源边界触发时，原worker保存、结算并结束，不依赖人或Codex轮询，不自动重启或切PPO。普通非迭代BC配方继续供显式有界监督流程使用。
 
 `motion_local_response_gravity_tangent_v2`在原损失中增加姿态反馈监督：前两个方向是当前重力向量球面的正交切向，剩余方向仍只含gyro、q、dq和实际previous。Teacher在实际观测求切向导数；Student的正负微扰重新投影到原重力向量长度，命令和模式位不变。不监督径向的虚假重力缩放，也不执行这些微扰状态。方向、标签和显式版本沿用原provenance与完整BC恢复协议；v1冻结消费者保持原方向与RNG语义。
 
-v10在两块16轮后自动进入`PLATEAU_REVIEW`，保留68/68任务、67/68保真的最佳Actor。停滞审查显示剩余后退缓转弯样本有效，并非UNKNOWN漏标；Teacher的姿态反馈切向导数与Student仍有差异，但该证据不等于已确定闭环波动根因。后续配方`configs/jobs/motion050_turn_reteach_v11.json`从同一闭环最佳初始化，复用v10聚合的1124个来源，改用v2四方向监督、学习率1e-6，并在下一次真实采集中完整覆盖缓转弯的进入、稳态与退出。每块8轮、68条件选优、两块无改善停止、独立最终与导出均复用同一自动流程；门槛、物理配置、Teacher路由与最终seed不变。最终seed尚未使用，不因本次诊断回灌。
+专项模型选择、累计消耗及逐轮结果保存在数据根`motion050_turn_reteach_20261117/`的`automation_v10_handoff.json`、`automation_v11_handoff.json`和各run的`iteration/state.json`／`iteration/comparisons/`。已导出开发候选的合同、权重及golden见`motion050_firmware_v5b1r8_17aedf9f_20261117/`；开发通过、完整BC保存、部署包生成和独立能力验收各有独立身份，不能互相授予通过。
+
+CLI `export`保留checkpoint绑定的`inference_spec`数值表示。与run重建的推理合同逐值相同（例如100与100.0）时使用原声明；网络结构、输入归一化、输出包络或中心不同仍拒绝，底层模型SHA及部署包身份检查不放宽。该数值身份处理不修改权重、原合同或完整恢复状态。
