@@ -36,7 +36,7 @@ def load_contract(reference):
     return contract
 
 
-def make_model(reference, *, description, mechanics, V4_contract, motor_caps):
+def make_model(reference, *, description, mechanics, V4_contract, motor_caps, terrain=None):
     import mujoco
 
     contract = load_contract(reference)
@@ -47,7 +47,17 @@ def make_model(reference, *, description, mechanics, V4_contract, motor_caps):
         for r in contract["members"]
         if r["role"] == "mesh"
     }
+    if terrain is not None:
+        from .stair_scene import SingleStair
+
+        if not isinstance(terrain, SingleStair):
+            raise ValueError("vM1 only supports the explicit static stair overlay")
+        tree = ET.fromstring(text)
+        terrain.author(tree, tree.find("worldbody"), None)
+        text = ET.tostring(tree, encoding="unicode")
     model = mujoco.MjModel.from_xml_string(text, assets=assets)
+    if terrain is not None:
+        terrain.install(model)
     refs = {
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j): j
         for j in range(model.njnt)
@@ -95,4 +105,12 @@ def make_model(reference, *, description, mechanics, V4_contract, motor_caps):
             raise ValueError("vM1 closure site missing")
         pairs.append(ids)
     mujoco.mj_setConst(model, mujoco.MjData(model))
-    return model, refs, dict(version=VERSION, contract=reference, loop_sites=pairs)
+    metadata = dict(version=VERSION, contract=reference, loop_sites=pairs)
+    if terrain is not None:
+        metadata.update(
+            effective_version="motion_vm1_stair020_overlay_v1",
+            terrain_overlay=terrain.config,
+            geometry_scope="vM1 reference robot plus first source stair box; not PhysX equivalence",
+            collision_audit="solver active pairs only; full mechanical audit remains required",
+        )
+    return model, refs, metadata

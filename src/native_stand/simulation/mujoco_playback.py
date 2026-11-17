@@ -37,6 +37,13 @@ class MotionPlayer:
 
             self.terrain = load_atlas(plan.job.assets["terrain_scene"])
             self.ground_height = self.terrain.height
+        if plan.assets.get("stair_scene"):
+            if self.terrain is not None:
+                raise ValueError("Choose one explicitly bound collision scene")
+            from .stair_scene import load_scene
+
+            self.terrain = load_scene(plan.assets["stair_scene"])
+            self.ground_height = self.terrain.height
         self.spawn = "flat"
         self.recording = True
         self.reset_count = -1
@@ -50,10 +57,13 @@ class MotionPlayer:
         if vm1:
             from .motion_vm1_plant import make_model
 
-            if self.terrain is not None:
+            if self.terrain is not None and not plan.assets.get("stair_scene"):
                 raise ValueError("Historical vM1 plant only binds its flat ground")
             self.model, self.refs, self.model_metadata = make_model(
-                vm1, description=description, **construction
+                vm1,
+                description=description,
+                **construction,
+                **({"terrain": self.terrain} if plan.assets.get("stair_scene") else {}),
             )
             self.loop_sites = self.model_metadata["loop_sites"]
         else:
