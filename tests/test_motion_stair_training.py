@@ -20,6 +20,7 @@ from native_stand.simulation.isaac.stair_scene import StairSurface
 from native_stand.tasks.motion.branch_state import confirmation_execution_identity
 from native_stand.tasks.motion.course_strategy import resolve
 from native_stand.tasks.motion.stair_course import QUALIFIED_RISES, QUALIFIED_VERSION, RISES
+from native_stand.tasks.motion.stair_course import SUPPORT_VERSION as SUPPORT_COURSE
 from native_stand.tasks.motion.stair_course import configuration as course_configuration
 from native_stand.tasks.motion.stair_learning import (
     PHASED_VERSION,
@@ -27,6 +28,7 @@ from native_stand.tasks.motion.stair_learning import (
     configuration,
     wide_narrow,
 )
+from native_stand.tasks.motion.stair_learning import SUPPORT_VERSION as SUPPORT_REWARD
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 
@@ -988,7 +990,7 @@ def test_actual_reward_consumer_keeps_precontact_tracking_and_HF_once():
     assert env.student_reward_result["dt"][0, 1] == -0.01
 
 
-def qualified_runtime(n):
+def qualified_runtime(n, reward_version=PHASED_VERSION, phase=None):
     env = NS(
         num_envs=n,
         device="cpu",
@@ -1000,7 +1002,9 @@ def qualified_runtime(n):
         standing_snapshot=torch.zeros(n, 10),
         command_index=torch.arange(n),
     )
-    runtime = StairRuntime(env, configuration(PHASED_VERSION))
+    if phase:
+        env.stage_spec["stair_support_phase"] = {"name": phase}
+    runtime = StairRuntime(env, configuration(reward_version))
     state = physical(n)
     state.update(
         rise=torch.full((n,), 0.02),
@@ -1012,6 +1016,110 @@ def qualified_runtime(n):
         planar_speed=state["speed"].clone(),
     )
     return runtime, state
+
+
+def test_stair_pair_kernel_separates_riser_from_real_tread_support():
+    wp = pytest.importorskip("warp")
+
+    from native_stand.simulation.isaac.stair_contacts import _stair_pair_loads
+
+    def array(data, dtype):
+        return wp.array(data, dtype=dtype, device="cpu")
+
+    result = wp.zeros((3, 3), dtype=wp.float32, device="cpu")
+    wp.launch(
+        _stair_pair_loads,
+        dim=3,
+        inputs=[
+            array([[40.0], [30.0], [60.0], [80.0], [90.0]], wp.float32),
+            array(
+                [(0, 4.5, 0.1), (0, 4.59, 0.2), (0, 4.5, 0.2), (0, 4.59, 0.2), (3, 4.59, 0.2)],
+                wp.vec3,
+            ),
+            array([(0, -1, 0), (0, 0, 1), (0, -0.8, 0.6), (0, 0, 1), (0, 0, 1)], wp.vec3),
+            array([[0.0], [0.0], [0.0], [0.02], [0.0]], wp.float32),
+            array([[3], [2], [1]], wp.uint32),
+            array([[0], [3], [5]], wp.uint32),
+            array([0, 0, 0], wp.int32),
+            array([2, 0, 1], wp.int32),
+            array([(0, 0, 0)], wp.vec3),
+            array([4.5], wp.float32),
+            array([0.2], wp.float32),
+            0.7,
+            0.008,
+            0.005,
+        ],
+        outputs=[result],
+        device="cpu",
+    )
+    torch.testing.assert_close(
+        wp.to_torch(result), torch.tensor([[0, 0, 0], [0, 0, -1], [30, 88, 130.0]])
+    )
+
+
+def test_20cm_support_milestone_needs_sustained_load_and_is_not_full_success():
+    runtime, x = qualified_runtime(4, SUPPORT_REWARD, "acquire_support")
+    model, active = runtime.model, runtime.env.motion_stair_rows
+    x.update(
+        rise=x["rise"].fill_(0.2),
+        step_contact=torch.zeros_like(active),
+        guide_top_N=torch.zeros(4),
+        chassis_top_N=torch.zeros(4),
+        invalid_contact_buffer=torch.zeros_like(active),
+    )
+    for _ in range(100):
+        model.observe(x, active)
+    x["riser_contact"].fill_(True)
+    x["step_contact"].fill_(True)
+    model.observe(x, active)
+    assert model.qualified.all()
+    x["riser_contact"].fill_(False)
+    x["guide_top_N"][:] = torch.tensor([30.0, 500.0, 30.0, 30.0])
+    x["wheel_force"].fill_(10.0)
+    x["wheel_bottom"][:2] = 0.15
+    x["wheel_bottom"][3] = 0.15
+    x["invalid_contact_buffer"][3] = True
+    for tick in range(20):
+        if tick:
+            x["guide_top_N"][1] = 0
+        model.observe(x, active)
+    assert model.support_seen.tolist() == [True, False, True, False]
+    assert model.support_acquired.tolist() == [True, False, False, False]
+    terminated, _ = runtime.finish(torch.zeros_like(active), torch.zeros_like(active))
+    assert terminated.tolist() == [True, False, False, True]
+    assert not model.counted_success.any()
+    assert model.counted_milestone.tolist() == [True, False, False, False]
+    assert model.reward()[0] >= 3
+    assert not model.reward().any()
+    runtime.model.reset(torch.tensor([0]))
+    assert not model.support_seen[0] and model.support_seen[2]
+
+
+def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass():
+    from test_motion_spin_branches import report
+
+    cfg = course_configuration("a" * 64, SUPPORT_COURSE)
+    strategy = resolve(SUPPORT_COURSE)
+    historical = course_configuration("b" * 64, QUALIFIED_VERSION)
+    old = resolve(QUALIFIED_VERSION).initial_state({"branch_course": historical})
+    old["levels"].update(stair020=6, turn_fp=2)
+    old["stair_nominal_mastered"] = True
+    state = strategy.implementation.initial_state(cfg, old)
+    assert state["levels"]["turn_fp"] == 2 and not state["stair_nominal_mastered"]
+    for i, expected in enumerate(
+        ("acquire_support", "transfer_to_main_wheels", "full_single_step")
+    ):
+        stage = strategy.stage_config(state["stage"], 2560, state=state)
+        assert stage["stair_rise_m"] == 0.2 and stage["stair_support_phase"]["name"] == expected
+        assert stage["stair_full_target"] is (i == 2)
+        for w in (1, 2):
+            frame = report(state, "motion")
+            for row, profile in zip(frame["rows"], stage["identified_profiles"], strict=True):
+                row["profile"] = profile
+            state, decision = strategy.advance(state, frame, (2 * i + w) * 100, envs=2560)
+            stage = strategy.stage_config(state["stage"], 2560, state=state)
+        assert state["levels"]["stair020"] == min(i + 1, 2)
+        assert decision["full20cm_accepted"] is (i == 2)
 
 
 def test_qualified_stair_rejects_bad_entry_and_reports_reasons():
@@ -1188,7 +1296,9 @@ def test_qualified_stair_keeps_old_levels_and_uses_a_two_window_foundation_gate(
     assert not state["stair_nominal_mastered"] and state["levels"]["turn_fp"] == 2
 
 
-@pytest.mark.parametrize("reward_version", [configuration()["version"], PHASED_VERSION])
+@pytest.mark.parametrize(
+    "reward_version", [configuration()["version"], PHASED_VERSION, SUPPORT_REWARD]
+)
 def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semantics(
     tmp_path,
     monkeypatch,
@@ -1306,10 +1416,14 @@ def allocated(tmp_path, *, reward_version=configuration()["version"]):
             "original_online_limit": 15152,
         },
     )
+    course_version = {PHASED_VERSION: QUALIFIED_VERSION, SUPPORT_REWARD: SUPPORT_COURSE}.get(
+        reward_version
+    )
+    execution = confirmation_execution_identity(job)
     cfg = (
-        course_configuration(confirmation_execution_identity(job), QUALIFIED_VERSION)
-        if reward_version == PHASED_VERSION
-        else course_configuration(confirmation_execution_identity(job))
+        course_configuration(execution, course_version)
+        if course_version
+        else course_configuration(execution)
     )
     job = replace(
         job,

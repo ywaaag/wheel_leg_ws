@@ -8,6 +8,8 @@ import torch
 
 VERSION = "motion040_stair_broad_narrow_reward_v1"
 PHASED_VERSION = "motion040_stair_qualified_progress_reward_v2"
+SUPPORT_VERSION = "motion040_stair_supported_transfer_reward_v3"
+PHASED_VERSIONS = (PHASED_VERSION, SUPPORT_VERSION)
 
 
 def configuration(version=VERSION):
@@ -58,9 +60,9 @@ def configuration(version=VERSION):
     )
     if version == VERSION:
         return base
-    if version != PHASED_VERSION:
+    if version not in PHASED_VERSIONS:
         raise ValueError("Unknown stair reward version")
-    return dict(
+    phased = dict(
         {
             **base,
             "version": PHASED_VERSION,
@@ -85,6 +87,24 @@ def configuration(version=VERSION):
         task_horizon_s=10.5,
         force_cost="log1p squared guide force ratio, integrated at physical dt",
     )
+    if version == SUPPORT_VERSION:
+        phased.update(
+            version=version,
+            progress="causal stair-pair support, unloading, clearance, upper main-wheel support and recovery",
+            contact_bonus=0.0,
+            contact_geometry=dict(normal_min=0.7, point_margin_m=0.008, separation_m=0.005),
+            support_transfer=dict(
+                load_N=15.0,
+                dwell_ms=20,
+                unload_fraction=0.25,
+                approach_to_top_m=0.08,
+                lift_error_widths_m=[0.08, 0.02],
+                support_weight=2.0,
+                milestone_bonus=3.0,
+            ),
+        )
+        phased["crossing"]["wheel_start_m"] = -0.27
+    return phased
 
 
 def wide_narrow(error, widths, mix=0.25):
@@ -308,6 +328,19 @@ class QualifiedStairLearning(StairLearning):
         self.entry_checks = torch.zeros((self.ring.shape[0], n, 2), dtype=torch.bool, device=device)
         self.entry_counts = torch.zeros((n, 2), dtype=torch.int32, device=device)
         self.elapsed_ticks = torch.zeros(n, dtype=torch.int32, device=device)
+        self.transfer = config.get("support_transfer")
+        if self.transfer is not None:
+            self.support_age = torch.zeros_like(self.elapsed_ticks)
+            self.upper_age = torch.zeros_like(self.elapsed_ticks)
+            self.support_best = torch.zeros_like(self.age)
+            self.peak_guide_top = torch.zeros_like(self.age)
+            self.peak_chassis_top = torch.zeros_like(self.age)
+            self.riser_seen = torch.zeros_like(self.contacted)
+            self.invalid_contact_seen = torch.zeros_like(self.contacted)
+            self.support_seen = torch.zeros_like(self.contacted)
+            self.support_acquired = torch.zeros_like(self.contacted)
+            self.transfer_done = torch.zeros_like(self.contacted)
+            self.counted_milestone = torch.zeros_like(self.contacted)
 
     def reset(self, ids):
         super().reset(ids)
@@ -328,6 +361,21 @@ class QualifiedStairLearning(StairLearning):
         ):
             values[ids] = 0
         self.entry_checks[:, ids] = False
+        if self.transfer is not None:
+            for values in (
+                self.support_age,
+                self.upper_age,
+                self.support_best,
+                self.peak_guide_top,
+                self.peak_chassis_top,
+                self.riser_seen,
+                self.invalid_contact_seen,
+                self.support_seen,
+                self.support_acquired,
+                self.transfer_done,
+                self.counted_milestone,
+            ):
+                values[ids] = 0
 
     def observe(self, x, active):
         c = self.config
@@ -336,7 +384,8 @@ class QualifiedStairLearning(StairLearning):
         self.elapsed_ticks += active
         self.age.copy_(self.elapsed_ticks * dt)
         self.drive_started |= active & x["drive_commanded"]
-        seen = active & ~self.contacted & x["riser_contact"]
+        hit = x["riser_contact"] if self.transfer is None else x["step_contact"]
+        seen = active & ~self.contacted & hit
         ready = self.history == c["precontact_window_ms"]
         admissible = self.entry_counts == c["precontact_window_ms"]
         in_time = self.drive_started & ~x["approach_deadline"]
@@ -396,7 +445,7 @@ class QualifiedStairLearning(StairLearning):
         floor_tolerance = (0.25 * x["rise"]).clamp_max(c["wheel_bottom_tolerance_m"])
         lift = (min_bottom / (x["rise"] + 0.02)).clamp(0, 1)
         unloading = (1 - x["wheel_force"].mean(-1) / self.impact_force.clamp_min(2)).clamp(0, 1)
-        unloading = unloading * lift * wide_narrow(x["wheel_effort"], c["widths"]["unload"])
+        unloading_merit = unloading * lift * wide_narrow(x["wheel_effort"], c["widths"]["unload"])
         crossing = c["crossing"]
         wheels = (
             (min_rear - crossing["wheel_start_m"]) / (c["clearance_m"] - crossing["wheel_start_m"])
@@ -414,9 +463,15 @@ class QualifiedStairLearning(StairLearning):
         self.supported_upper |= engaged & clear & upper
         angles = x["angles"]
         height_error = height - x["rise"] - 0.40
-        self.airborne = torch.where(
-            engaged & (x["wheel_force"] <= 2).all(-1), self.airborne + dt, 0
-        )
+        unsupported = (x["wheel_force"] <= 2).all(-1)
+        if self.transfer is not None:
+            top_load = x["guide_top_N"] + x["chassis_top_N"]
+            supported = top_load >= self.transfer["load_N"]
+            unsupported &= ~supported
+            wheels *= wide_narrow(
+                (x["rise"] - min_bottom).clamp_min(0), self.transfer["lift_error_widths_m"]
+            )
+        self.airborne = torch.where(engaged & unsupported, self.airborne + dt, 0)
         unsafe = active & (
             (angles[:, 0].abs() >= c["contact_pitch_limit_rad"])
             | (angles[:, 1].abs() > c["roll_limit_rad"])
@@ -426,6 +481,10 @@ class QualifiedStairLearning(StairLearning):
             | (x["forbidden_force"] > c["forbidden_force_limit_N"])
             | (self.airborne > c["maximum_airborne_s"])
         )
+        if self.transfer is not None:
+            invalid = active & x["invalid_contact_buffer"]
+            self.invalid_contact_seen |= invalid
+            unsafe |= invalid
         good = (
             engaged
             & ~unsafe
@@ -461,11 +520,13 @@ class QualifiedStairLearning(StairLearning):
         self.failed |= failed
         self.event += qualified_now * ~unsafe * c["contact_bonus"] + failed * c["failure_cost"]
 
-        progress = torch.stack((unloading, lift, wheels), -1)
+        progress = torch.stack((unloading_merit, lift, wheels), -1)
         body = body * wheels
         self.best.copy_(torch.where(qualified_now[:, None], progress, self.best))
         self.body_best.copy_(torch.where(qualified_now, body, self.body_best))
         progressing = engaged & ~failed
+        if self.transfer is not None:
+            self._observe_transfer(x, active, progressing, supported, unloading, clear & upper)
         progress *= progressing[:, None]
         body *= progressing
         self.event += ((progress - self.best).clamp_min(0) * self.progress_weights).sum(-1)
@@ -498,15 +559,49 @@ class QualifiedStairLearning(StairLearning):
         )
         self.final = x
 
-    def finalize(self, base_terminated):
+    def _observe_transfer(self, x, active, progressing, supported, unloading, upper):
+        rule = self.transfer
+        self.riser_seen |= active & x["riser_contact"]
+        self.peak_guide_top = torch.maximum(self.peak_guide_top, x["guide_top_N"] * active)
+        self.peak_chassis_top = torch.maximum(self.peak_chassis_top, x["chassis_top_N"] * active)
+        self.support_age = torch.where(progressing & supported, self.support_age + 1, 0)
+        self.upper_age = torch.where(progressing & upper, self.upper_age + 1, 0)
+        confirmed = self.support_age >= rule["dwell_ms"]
+        self.support_seen |= confirmed
+        lifted = x["wheel_bottom"].amin(-1) >= x["rise"] - rule["approach_to_top_m"]
+        self.support_acquired |= confirmed & lifted & (unloading >= rule["unload_fraction"])
+        self.transfer_done |= self.upper_age >= rule["dwell_ms"]
+        merit = (self.support_age / rule["dwell_ms"]).clamp_max(1)
+        self.event += (merit - self.support_best).clamp_min(0) * rule["support_weight"]
+        self.support_best = torch.maximum(self.support_best, merit)
+
+    def finalize(self, base_terminated, *, phase=None):
         self.counted_success.copy_(self.success & ~self.failed & ~base_terminated)
         self.task_completed &= ~base_terminated
+        if self.transfer is not None:
+            milestone = {
+                "acquire_support": self.support_acquired,
+                "transfer_to_main_wheels": self.transfer_done,
+                "full_single_step": self.counted_success,
+            }[phase]
+            self.counted_milestone.copy_(
+                milestone & ~self.failed & ~base_terminated & ~self.counted_success
+            )
+            return self.counted_success | self.counted_milestone
         return self.counted_success
 
     def reward(self):
         new_success = self.counted_success & ~self.sent
         self.sent |= new_success
         result = self.event + self.density_integral + new_success * self.config["success_bonus"]
+        if self.transfer is not None:
+            new_milestone = self.counted_milestone & ~self.sent
+            self.sent |= new_milestone
+            result += new_milestone * self.transfer["milestone_bonus"]
         self.event.zero_()
         self.density_integral.zero_()
         return result
+
+
+class SupportedStairLearning(QualifiedStairLearning):
+    version = SUPPORT_VERSION

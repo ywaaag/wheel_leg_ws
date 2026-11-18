@@ -375,12 +375,14 @@ def episode_class(base_class, *, version=VERSION):
                     rows[-1].update(
                         stair_rise_m=stage["stair_rise_m"],
                         stair_target_speed_mps=2.0,
-                        full20cm=stage["stair_rise_m"] == 0.2,
+                        full20cm=stage.get("stair_full_target", stage["stair_rise_m"] == 0.2),
                         **{
                             name: value if count else None
                             for name, value in zip(stair_runtime.extra_fields, values, strict=True)
                         },
                     )
+                    if "stair_support_phase" in stage:
+                        rows[-1]["stair_support_phase"] = stage["stair_support_phase"]["name"]
             stair_runtime = getattr(self.env, "stair_runtime", None)
             if stair_runtime is not None:
                 stair_runtime.extra_count.zero_()

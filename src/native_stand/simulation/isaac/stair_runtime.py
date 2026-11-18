@@ -8,9 +8,11 @@ import math
 import torch
 
 from native_stand.tasks.motion.stair_learning import (
-    PHASED_VERSION,
+    PHASED_VERSIONS,
+    SUPPORT_VERSION,
     QualifiedStairLearning,
     StairLearning,
+    SupportedStairLearning,
     configuration,
     wide_narrow,
 )
@@ -36,6 +38,16 @@ QUALIFIED_FIELDS = (
     "body_edge_progress",
     "stable_hold_progress",
     "safety_or_external_end_fraction",
+)
+SUPPORT_FIELDS = (
+    "riser_pair_fraction",
+    "guide_or_chassis_support_fraction",
+    "support_acquisition_pass_fraction",
+    "main_wheel_transfer_pass_fraction",
+    "mean_peak_guide_top_N",
+    "mean_peak_chassis_top_N",
+    "support_dwell_progress",
+    "stair_contact_buffer_invalid_fraction",
 )
 
 
@@ -66,9 +78,20 @@ def command_program(age, target, goals, stair, wait, *, timing=None, foundation=
 class StairRuntime:
     def __init__(self, env, config):
         self.env = env
-        self.phased = config["version"] == PHASED_VERSION
-        learning = QualifiedStairLearning if self.phased else StairLearning
+        self.phased = config["version"] in PHASED_VERSIONS
+        learning = (
+            SupportedStairLearning
+            if config["version"] == SUPPORT_VERSION
+            else (QualifiedStairLearning if self.phased else StairLearning)
+        )
         self.model = learning(env.num_envs, env.device, config)
+        support = env.stage_spec.get("stair_support_phase")
+        self.support_phase = support["name"] if support else None
+        self.contact_pairs = None
+        if bool(support) != (config.get("contact_geometry") is not None):
+            raise ValueError(
+                "Stair support stages and actual contact pairs must be enabled together"
+            )
         self.last_tick = -1
         n = env.num_envs
         self.wait = torch.zeros(n, device=env.device)
@@ -95,6 +118,8 @@ class StairRuntime:
         self.flat_drift = torch.zeros(n, device=env.device)
         self.extra_count = torch.zeros(len(env.stage_spec["commands"]), device=env.device)
         self.extra_fields = STAIR_FIELDS + (QUALIFIED_FIELDS if self.phased else ())
+        if self.support_phase is not None:
+            self.extra_fields += SUPPORT_FIELDS
         self.extra_sums = torch.zeros(
             len(env.stage_spec["commands"]), len(self.extra_fields), device=env.device
         )
@@ -265,6 +290,21 @@ class StairRuntime:
             forbidden_force=force(self.forbidden),
             wheel_effort=(e.motion_timing.base.motor_actual[:, [2, 5]].abs() / caps).mean(-1),
         )
+        if self.support_phase is not None:
+            if self.contact_pairs is None:
+                from .stair_contacts import StairContactPairs
+
+                self.contact_pairs = StairContactPairs(e, self.model.config["contact_geometry"])
+            top, wall, pair = self.contact_pairs.read()
+            minimum = self.model.config["contact_force_N"]
+            x.update(
+                step_contact=pair.sum(-1) > minimum,
+                riser_contact=wall.sum(-1) > minimum,
+                guide_top_N=top[:, self.guide].sum(-1),
+                chassis_top_N=top[:, self.chassis].sum(-1),
+                upper_force=top[:, e.wheel_sensor_ids],
+                invalid_contact_buffer=(pair < 0).any(-1),
+            )
         if self.phased:
             command = e.motion_action_command[:, 0]
             x.update(
@@ -301,7 +341,9 @@ class StairRuntime:
 
     def finish(self, terminated, truncated):
         if self.phased:
-            success = self.model.finalize(terminated | self.env.recovery_snapshot[:, 4].bool())
+            success = self.model.finalize(
+                terminated | self.env.recovery_snapshot[:, 4].bool(), phase=self.support_phase
+            )
             terminated = terminated | self.model.failed | success
             truncated = truncated & ~self.env.motion_stair_rows
         else:
@@ -316,6 +358,8 @@ class StairRuntime:
         stair = e.motion_stair_rows[ids]
         if self.phased:
             done_good = model.counted_success[ids]
+            if self.support_phase is not None:
+                done_good = done_good | model.counted_milestone[ids]
             done_full = done_good | (
                 model.task_completed[ids] & ~e.recovery_snapshot[ids, 4].bool()
             )
@@ -349,13 +393,14 @@ class StairRuntime:
         index = e.command_index[ids]
         weight = stair.to(model.age.dtype)
         self.extra_count.index_add_(0, index, weight)
+        full_stage = self.support_phase in (None, "full_single_step")
         values = (
             model.qualified[ids],
             model.best[ids, 0],
             model.best[ids, 1],
             model.best[ids, 2],
             model.peak_guide[ids],
-            done_good,
+            done_good & full_stage,
         )
         if self.phased:
             history, speed, height, timing = model.approach_checks[ids].unbind(-1)
@@ -373,6 +418,17 @@ class StairRuntime:
                 model.body_best[ids],
                 model.hold_best[ids],
                 ~done_full,
+            )
+        if self.support_phase is not None:
+            values += (
+                model.riser_seen[ids],
+                model.support_seen[ids],
+                model.support_acquired[ids],
+                model.transfer_done[ids],
+                model.peak_guide_top[ids],
+                model.peak_chassis_top[ids],
+                model.support_best[ids],
+                model.invalid_contact_seen[ids],
             )
         self.extra_sums.index_add_(0, index, torch.stack(values, -1) * weight[:, None])
         return full, quality, passed

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 from .split_course import STAIR_QUALIFIED_VERSION as QUALIFIED_VERSION
+from .split_course import STAIR_SUPPORT_VERSION as SUPPORT_VERSION
 from .split_course import STAIR_VERSION as VERSION
-from .split_course import SplitCourse
+from .split_course import STAIR_VERSIONS, SplitCourse
 
 RISES = (0.06, 0.10, 0.14, 0.18, 0.20)
 QUALIFIED_RISES = (0.02, 0.04, *RISES)
+SUPPORT_PHASES = ("acquire_support", "transfer_to_main_wheels", "full_single_step")
 
 
 def configuration(execution_sha256, version=VERSION):
     from .split_course import DR_PROGRESSION
 
-    if version not in (VERSION, QUALIFIED_VERSION):
+    if version not in STAIR_VERSIONS:
         raise ValueError("Unknown stair course version")
-    phased = version == QUALIFIED_VERSION
+    phased = version != VERSION
     rises = QUALIFIED_RISES if phased else RISES
+    if version == SUPPORT_VERSION:
+        rises = (0.20,) * len(SUPPORT_PHASES)
     targets = dict(
         stair020=[[2.0, 0.0, 0.4] for _ in rises],
         stair_approach_cruise=[[2.0, 0.0, 0.4]],
@@ -115,10 +119,17 @@ def configuration(execution_sha256, version=VERSION):
             brake_ramp_s=1.0,
             brake_jitter_s=0.35,
         )
-        result["stair_foundation_promotion"] = dict(
-            max_target_rise_m=0.06,
-            nominal_anchors=["clean_standing", "anchor_forward_-1", "anchor_backward_-1"],
-        )
+        anchors = ["clean_standing", "anchor_forward_-1", "anchor_backward_-1"]
+        if version == SUPPORT_VERSION:
+            result["stair_support_phases"] = [
+                dict(name=name, spawn_forward_offset_m=offset)
+                for name, offset in zip(SUPPORT_PHASES, (0.75, 0.75, 0.0), strict=True)
+            ]
+            result["stair_foundation_promotion"] = dict(nominal_anchors=anchors)
+        else:
+            result["stair_foundation_promotion"] = dict(
+                max_target_rise_m=0.06, nominal_anchors=anchors
+            )
     return result
 
 
@@ -129,10 +140,21 @@ class StairCourse(SplitCourse):
     def rise(self, state):
         return state["configuration"]["stair_rises_m"][state["levels"]["stair020"]]
 
+    def support_phase(self, state):
+        if self.VERSION == SUPPORT_VERSION:
+            return state["configuration"]["stair_support_phases"][state["levels"]["stair020"]]
+
+    def full_target(self, state):
+        phase = self.support_phase(state)
+        return self.rise(state) == 0.20 and (phase is None or phase["name"] == SUPPORT_PHASES[-1])
+
     def initial_state(self, configuration, previous=None):
         result = super().initial_state(configuration, previous)
         result["stair_nominal_mastered"] = False
-        if self.VERSION == QUALIFIED_VERSION and previous and previous.get("version") == VERSION:
+        prior_version = previous.get("version") if previous else None
+        if (self.VERSION == QUALIFIED_VERSION and prior_version == VERSION) or (
+            self.VERSION == SUPPORT_VERSION and prior_version in STAIR_VERSIONS
+        ):
             old = previous["configuration"]
             for axis, target in configuration["targets"].items():
                 if axis != "stair020" and old["targets"].get(axis) == target:
@@ -163,9 +185,11 @@ class StairCourse(SplitCourse):
         condition = result["stair020"]["conditions"]
         condition["stair_rise_m"] = self.rise(state)
         condition["stair_DR_unlocked"] = state.get("stair_nominal_mastered", False)
-        if self.VERSION == QUALIFIED_VERSION:
+        if self.VERSION != VERSION:
             config = state["configuration"]
             condition["stair_foundation_promotion"] = config["stair_foundation_promotion"]
+            if (phase := self.support_phase(state)) is not None:
+                condition["stair_support_phase"] = phase
             for axis in ("stair020", "stair_approach_cruise", "stair_approach_stand"):
                 entry = result[axis]
                 entry["conditions"]["stair_approach_timing"] = config["stair_approach_timing"]
@@ -182,17 +206,25 @@ class StairCourse(SplitCourse):
             stair_rise_m=self.rise(state),
             stair_nominal_mastered=state.get("stair_nominal_mastered", False),
         )
-        if self.VERSION == QUALIFIED_VERSION:
+        if self.VERSION != VERSION:
             result["stair_approach_timing"] = state["configuration"]["stair_approach_timing"]
+        if (phase := self.support_phase(state)) is not None:
+            result.update(stair_support_phase=phase, stair_full_target=self.full_target(state))
         return result
 
     def promotion_allowed(self, axis, state, retention, base_rows):
         cfg = state["configuration"]
         foundation = cfg.get("stair_foundation_promotion")
         if (
-            self.VERSION == QUALIFIED_VERSION
-            and axis == "stair020"
-            and self.rise(state) < foundation["max_target_rise_m"]
+            axis == "stair020"
+            and foundation
+            and (
+                (
+                    self.VERSION == QUALIFIED_VERSION
+                    and self.rise(state) < foundation["max_target_rise_m"]
+                )
+                or (self.VERSION == SUPPORT_VERSION and not self.full_target(state))
+            )
         ):
             by_name = {r["purpose"]: r for r in base_rows if r["profile"] < 0}
             limits = cfg["retention_gate"]
@@ -208,8 +240,8 @@ class StairCourse(SplitCourse):
     def advance(self, state, report, update, *, envs, families=()):
         result, decision = super().advance(state, report, update, envs=envs, families=families)
         if (
-            self.VERSION == QUALIFIED_VERSION
-            and self.rise(result) < 0.20
+            self.VERSION != VERSION
+            and not self.full_target(result)
             and result["stair_nominal_mastered"]
         ):
             result["stair_nominal_mastered"] = False
@@ -218,7 +250,7 @@ class StairCourse(SplitCourse):
                 "cohort_keys"
             ]
         if (
-            self.rise(state) == 0.20
+            self.full_target(state)
             and state["streaks"]["stair020"] >= 1
             and state["confirmation_conditions"]["stair020"]
             == self._conditions(state, envs)["stair020"]
@@ -228,9 +260,7 @@ class StairCourse(SplitCourse):
             and not result.get("stair_nominal_mastered", False)
         ):
             result["stair_nominal_mastered"] = True
-            result["stage"] = (
-                state["stage"] + 1 if self.VERSION == QUALIFIED_VERSION else result["stage"] + 1
-            )
+            result["stage"] = state["stage"] + 1 if self.VERSION != VERSION else result["stage"] + 1
             result["stage_started_update"] = update
             result["streaks"]["stair020"] = 0
             self._rebind_confirmations(result, envs=envs)

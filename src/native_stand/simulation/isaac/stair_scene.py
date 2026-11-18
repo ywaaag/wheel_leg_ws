@@ -170,6 +170,11 @@ def setup(env, config):
         collision="exact static triangle boxes plus finite approach slab; per-environment inverted groups; not a heightfield",
         Actor_terrain_oracle=False,
     )
+    if (phase := env.stage_spec.get("stair_support_phase")) is not None:
+        env.motion_stair_readback.update(
+            source_selection="first box only; 20cm rise and original 5m by 5m horizontal top",
+            support_phase=phase,
+        )
 
 
 def reset_position(env, ids):
@@ -184,6 +189,11 @@ def reset_position(env, ids):
     counter = env.motion_timing.dr.episodes[ids] + 1
     jitter = noise(counter, ids, 2, 24801)
     pose[:, 0] = env.scene.env_origins[ids, 0] + 0.15 * jitter[:, 0]
-    pose[:, 1] = env.scene.env_origins[ids, 1] + 0.30 * jitter[:, 1]
+    phase = env.stage_spec.get("stair_support_phase", {})
+    pose[:, 1] = (
+        env.scene.env_origins[ids, 1]
+        + phase.get("spawn_forward_offset_m", 0.0)
+        + 0.30 * jitter[:, 1]
+    )
     env.robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids.to(torch.int32))
     env._motion_reset_epoch = getattr(env, "_motion_reset_epoch", 0) + 1
