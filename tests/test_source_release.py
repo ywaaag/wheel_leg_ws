@@ -253,9 +253,17 @@ def test_owner_ppo_release_bounded_save_resume_without_developer_source(
     assert record["source"]["release"]["content_sha256"] == expected.name
     checkpoint = load_full(first["latest_model"]["checkpoint"])
     assert checkpoint["source_identity"]["release"]["content_sha256"] == expected.name
-    assert any(
-        row["kind"] == "source_release" for row in ModelIndex(tmp_path / "runs/models.json").rows()
+    index = ModelIndex(tmp_path / "runs/models.json")
+    source = next(row for row in index.rows() if row["kind"] == "source_release")
+    outputs = [row for row in index.rows() if row.get("kind") == "checkpoint"]
+    assert any(source["key"] in row.get("dependencies", []) for row in outputs)
+    from native_stand.simulation.control_core import build
+
+    built = build(
+        tmp_path / "core.so", source=released / "native_stand/simulation/control_core_source"
     )
+    assert built["path"] == str(tmp_path / "core.so")
+    assert source_release.verify(expected)
     # Break the original checkout completely before the same-run full resume.
     (real_repo / "src/native_stand/experiments/worker.py").write_text(
         "raise RuntimeError('developer source must not run')"
@@ -358,3 +366,28 @@ def test_changed_config_rejected_before_publication_or_run(repo, tmp_path):
         submit(job, runs_root=tmp_path / "runs", wait_s=0)
     assert not (tmp_path / "runs").exists()
     assert not (tmp_path / "releases").exists()
+
+
+def test_formal_cli_dry_run_does_not_publish_or_create_run(repo, tmp_path, capsys):
+    from native_stand.cli import main
+
+    job = fixture_job(repo, tmp_path)
+    assert (
+        main(
+            [
+                "train",
+                "--config",
+                str(job.config_path),
+                "--runs-root",
+                str(tmp_path / "runs"),
+                "--dry-run",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["source_release"]["status"] == "READY"
+    assert result["writes"] is False and result["starts_engine"] is False
+    assert not (tmp_path / "releases").exists()
+    assert not (tmp_path / "runs").exists()

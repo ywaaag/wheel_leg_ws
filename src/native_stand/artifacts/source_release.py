@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import replace
@@ -149,6 +150,7 @@ def verify(root, *, expected=None):
             raise ValueError("源码发布文件路径越界")
         if (
             path.is_symlink()
+            or bool(path.stat().st_mode & stat.S_IXUSR) != identity["executable"]
             or path.stat().st_size != identity["size"]
             or file_sha256(path) != identity["sha256"]
         ):

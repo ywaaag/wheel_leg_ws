@@ -237,7 +237,7 @@ def create_run(
                     path=release["path"],
                     sha256=release["sha256"],
                     roles=("initialization",),
-                    run=record["logical_run_id"],
+                    run=directory.name,
                     kind="source_release",
                     reason="Immutable runtime source and its complete file manifest",
                 )
