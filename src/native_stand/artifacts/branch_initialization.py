@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 from .io import file_sha256, json_digest, read_json
 from .runtime_paths import RuntimePaths
 
@@ -201,10 +203,13 @@ def validate_source(job, loaded):
             != original["assets"]["original_online_limit"]
         ):
             raise ValueError("课程接续不能改变累计授权上限")
+        stair_continuation = (
+            record["version"] in (PREPARATION, CONTINUED_COURSE) and "reward_transition" in record
+        )
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
-            if key == "reward" and record["version"] == ALLOCATED_STAIR_COURSE:
-                import copy
-
+            if key == "reward" and (
+                record["version"] == ALLOCATED_STAIR_COURSE or stair_continuation
+            ):
                 transition = record["reward_transition"]
                 expected = copy.deepcopy(original["reward"])
                 expected["version"] = transition["target_version"]
@@ -214,6 +219,19 @@ def validate_source(job, loaded):
                     or json_digest(current["reward"]) != transition["target_sha256"]
                     or expected != current["reward"]
                     or not job.assets.get("stair_scene")
+                    or (
+                        stair_continuation
+                        and (
+                            original["reward"]["fields"].get("stair", {}).get("version")
+                            != transition.get("source_version")
+                            or transition.get("source_version") is None
+                            or original["reward"]["version"] != transition["source_version"]
+                            or transition["source_version"] == transition["target_version"]
+                            or expected["fields"]["stair"].get("version")
+                            != transition["target_version"]
+                            or original["assets"].get("stair_scene") != job.assets["stair_scene"]
+                        )
+                    )
                 ):
                     raise ValueError("显式Stair奖励接续身份或允许差异不一致")
                 continue
@@ -233,6 +251,7 @@ def validate_source(job, loaded):
             "wheel_identification_sha256",
             "motion_execution_optimization",
             "framework_dependency",
+            *(("frozen_source_root", "frozen_bundle", "modal_basis") if stair_continuation else ()),
         ):
             if original["assets"].get(key) != job.assets.get(key):
                 raise ValueError("课程准备不得改变来源执行或保护: " + key)

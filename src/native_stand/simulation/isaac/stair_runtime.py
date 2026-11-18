@@ -7,13 +7,53 @@ import math
 
 import torch
 
-from native_stand.tasks.motion.stair_learning import StairLearning, configuration, wide_narrow
+from native_stand.tasks.motion.stair_learning import (
+    PHASED_VERSION,
+    QualifiedStairLearning,
+    StairLearning,
+    configuration,
+    wide_narrow,
+)
+
+STAIR_FIELDS = (
+    "impact_qualified_fraction",
+    "unloading_progress",
+    "lift_progress",
+    "edge_progress",
+    "mean_peak_guide_force_N",
+    "full_stair_pass_fraction",
+)
+QUALIFIED_FIELDS = (
+    "contact_fraction",
+    "precontact_history_missing_fraction",
+    "precontact_speed_rejected_fraction",
+    "precontact_height_rejected_fraction",
+    "precontact_timing_rejected_fraction",
+    "wheel_clear_fraction",
+    "whole_body_clear_fraction",
+    "upper_support_fraction",
+    "approach_progress",
+    "body_edge_progress",
+    "stable_hold_progress",
+    "safety_or_external_end_fraction",
+)
 
 
-def command_program(age, target, goals, stair, wait):
+def command_program(age, target, goals, stair, wait, *, timing=None, foundation=None):
     from native_stand.tasks.motion.maneuver_program import extended_tensor_program
 
     command, rate = extended_tensor_program(age, target, goals)
+    if timing is not None:
+        raise_time, accelerate_time = timing["height_ramp_s"], timing["speed_ramp_s"]
+        h = 0.34 + (goals - 0.34) * (age / raise_time).clamp(0, 1)
+        ramp = ((age - raise_time) / accelerate_time).clamp(0, 1)
+        brake = (1 - (age - timing["brake_start_s"] - wait) / timing["brake_ramp_s"]).clamp(0, 1)
+        vx = target[:, 0] * ramp * torch.where(stair, brake, 1.0)
+        values = torch.stack((vx, target[:, 1] * ramp, h), -1)
+        fast = stair if foundation is None else stair | foundation
+        return torch.where(fast[:, None], values, command), torch.where(
+            fast, torch.where(age < raise_time, (goals - 0.34) / raise_time, 0.0), rate
+        )
     h = 0.34 + 0.06 * ((age - 1) / 3).clamp(0, 1)
     ramp = ((age - 6 - wait) / 2).clamp(0, 1)
     brake = (1 - (age - 10.5 - wait)).clamp(0, 1)
@@ -26,10 +66,25 @@ def command_program(age, target, goals, stair, wait):
 class StairRuntime:
     def __init__(self, env, config):
         self.env = env
-        self.model = StairLearning(env.num_envs, env.device, config)
+        self.phased = config["version"] == PHASED_VERSION
+        learning = QualifiedStairLearning if self.phased else StairLearning
+        self.model = learning(env.num_envs, env.device, config)
         self.last_tick = -1
         n = env.num_envs
         self.wait = torch.zeros(n, device=env.device)
+        self.timing = env.stage_spec.get("stair_approach_timing")
+        self.foundation = (
+            torch.tensor(
+                [
+                    axis in ("stair_approach_cruise", "stair_approach_stand")
+                    for axis in env.stage_spec["maneuver_tasks"]
+                ],
+                device=env.device,
+                dtype=torch.bool,
+            )
+            if self.timing is not None
+            else None
+        )
         self.gravity_w = torch.zeros(n, 3, device=env.device)
         self.gravity_w[:, 2] = -1
         self.flat_n = torch.zeros(n, device=env.device)
@@ -39,12 +94,47 @@ class StairRuntime:
         self.flat_speed = torch.zeros(n, device=env.device)
         self.flat_drift = torch.zeros(n, device=env.device)
         self.extra_count = torch.zeros(len(env.stage_spec["commands"]), device=env.device)
-        self.extra_sums = torch.zeros(len(env.stage_spec["commands"]), 6, device=env.device)
+        self.extra_fields = STAIR_FIELDS + (QUALIFIED_FIELDS if self.phased else ())
+        self.extra_sums = torch.zeros(
+            len(env.stage_spec["commands"]), len(self.extra_fields), device=env.device
+        )
         self.bounds_cache = None
         self.forbidden = None
         self.guide = None
         self.chassis = None
         self.reward_keep = None
+
+    def commands(self, age, target):
+        env = self.env
+        return command_program(
+            age,
+            target,
+            env.maneuver_goal_height,
+            env.motion_stair_rows,
+            self.wait,
+            timing=self.timing,
+            foundation=None if self.foundation is None else self.foundation[env.command_index],
+        )
+
+    def phase_flags(self, age, quiet, ramp):
+        stair = self.env.motion_stair_rows
+        if self.timing is None:
+            return torch.where(stair, (age >= 4) & (age < 6 + self.wait), quiet), torch.where(
+                stair,
+                ((age >= 6 + self.wait) & (age < 8 + self.wait))
+                | ((age >= 10.5 + self.wait) & (age < 11.5 + self.wait)),
+                ramp,
+            )
+        fast = stair | self.foundation[self.env.command_index]
+        raise_time = self.timing["height_ramp_s"]
+        brake_time = self.timing["brake_start_s"] + self.wait
+        accelerating = (
+            (age >= raise_time)
+            & (age < raise_time + self.timing["speed_ramp_s"])
+            & (self.env.target_xy[:, 0] > 0)
+        )
+        braking = stair & (age >= brake_time) & (age < brake_time + self.timing["brake_ramp_s"])
+        return quiet & ~fast, torch.where(fast, accelerating | braking, ramp)
 
     def reset(self, ids):
         self.model.reset(ids)
@@ -52,7 +142,8 @@ class StairRuntime:
             getattr(self, name)[ids] = 0
         from runtime_support import noise
 
-        self.wait[ids] = 0.35 * (
+        jitter = 0.70 if self.timing is None else self.timing["brake_jitter_s"]
+        self.wait[ids] = (jitter / 2) * (
             noise(self.env.motion_timing.dr.episodes[ids], ids, 1, 24802)[:, 0] + 1
         )
 
@@ -148,7 +239,10 @@ class StairRuntime:
         ).any(-1)
         contact_centers = data.body_pos_w.torch[:, self.sensor_body_ids, 1]
         bodies_near = (contact_centers - edge[:, None]).abs() < 0.4
-        riser = near & (((-forces[..., 1]).clamp_min(0) * bodies_near).sum(-1) > 5)
+        riser = near & (
+            ((-forces[..., 1]).clamp_min(0) * bodies_near).sum(-1)
+            > self.model.config["contact_force_N"]
+        )
         upper = torch.where(
             (rear >= -0.01) & (bottom >= e.motion_stair_rise[:, None] - 0.015), wheel_z, 0
         )
@@ -171,6 +265,17 @@ class StairRuntime:
             forbidden_force=force(self.forbidden),
             wheel_effort=(e.motion_timing.base.motor_actual[:, [2, 5]].abs() / caps).mean(-1),
         )
+        if self.phased:
+            command = e.motion_action_command[:, 0]
+            x.update(
+                drive_commanded=command > 0.05,
+                command_speed=command,
+                approach_deadline=self.model.age + self.model.config["physics_dt_s"]
+                >= self.timing["brake_start_s"] + self.wait,
+                riser_distance=edge - data.root_pos_w.torch[:, 1],
+                lateral_speed=data.root_lin_vel_w.torch[:, 0],
+                planar_speed=data.root_lin_vel_w.torch[:, :2].norm(dim=-1),
+            )
         self.model.observe(x, active & e.motion_stair_rows)
         # Strict flat quality is measured on the same real1ms clock, with each
         # mirrored joint scored separately. It does not replace banking scoring.
@@ -194,17 +299,34 @@ class StairRuntime:
             data.root_lin_vel_w.torch[:, :2].norm(dim=-1) * (active & ~e.motion_stair_rows),
         )
 
+    def finish(self, terminated, truncated):
+        if self.phased:
+            success = self.model.finalize(terminated | self.env.recovery_snapshot[:, 4].bool())
+            terminated = terminated | self.model.failed | success
+            truncated = truncated & ~self.env.motion_stair_rows
+        else:
+            timed = self.model.age >= self.model.config["episode_seconds"]
+            terminated = terminated | self.model.failed
+            truncated = torch.where(self.env.motion_stair_rows, timed & ~terminated, truncated)
+        return terminated, truncated
+
     def outcomes(self, ids, full, quality, passed, *, terminated, modes):
         e = self.env
         model = self.model
         stair = e.motion_stair_rows[ids]
-        done_full = (
-            (model.age[ids] >= configuration()["episode_seconds"] - 0.02)
-            & ~model.failed[ids]
-            & ~e.recovery_snapshot[ids, 4].bool()
-            & ~terminated
-        )
-        done_good = done_full & model.success[ids]
+        if self.phased:
+            done_good = model.counted_success[ids]
+            done_full = done_good | (
+                model.task_completed[ids] & ~e.recovery_snapshot[ids, 4].bool()
+            )
+        else:
+            done_full = (
+                (model.age[ids] >= model.config["episode_seconds"] - 0.02)
+                & ~model.failed[ids]
+                & ~e.recovery_snapshot[ids, 4].bool()
+                & ~terminated
+            )
+            done_good = done_full & model.success[ids]
         full = torch.where(stair, done_full, full)
         quality = torch.where(stair, done_good, quality)
         passed = torch.where(stair, done_good, passed)
@@ -227,28 +349,43 @@ class StairRuntime:
         index = e.command_index[ids]
         weight = stair.to(model.age.dtype)
         self.extra_count.index_add_(0, index, weight)
-        self.extra_sums.index_add_(
-            0,
-            index,
-            torch.stack(
-                (
-                    model.qualified[ids].float(),
-                    model.best[ids, 0],
-                    model.best[ids, 1],
-                    model.best[ids, 2],
-                    model.peak_guide[ids],
-                    done_good.float(),
-                ),
-                -1,
-            )
-            * weight[:, None],
+        values = (
+            model.qualified[ids],
+            model.best[ids, 0],
+            model.best[ids, 1],
+            model.best[ids, 2],
+            model.peak_guide[ids],
+            done_good,
         )
+        if self.phased:
+            history, speed, height, timing = model.approach_checks[ids].unbind(-1)
+            contact = model.contacted[ids]
+            values += (
+                contact,
+                contact & ~history,
+                contact & history & ~speed,
+                contact & history & ~height,
+                contact & ~timing,
+                model.wheels_cleared[ids],
+                model.body_cleared[ids],
+                model.supported_upper[ids],
+                model.approach_best[ids],
+                model.body_best[ids],
+                model.hold_best[ids],
+                ~done_full,
+            )
+        self.extra_sums.index_add_(0, index, torch.stack(values, -1) * weight[:, None])
         return full, quality, passed
 
     def apply_reward(self):
         e = self.env
         r = e.student_reward_result
-        mask = e.motion_stair_rows & self.model.contacted
+        phase = (
+            (self.model.drive_started | self.model.contacted)
+            if self.phased
+            else self.model.contacted
+        )
+        mask = e.motion_stair_rows & phase
         # Keep actual motor/target effort and the already-integrated physical HF.
         if self.reward_keep is None:
             self.reward_keep = torch.tensor(
@@ -280,7 +417,7 @@ class StairRuntime:
         pose_cost = 2 * (wide_narrow(angles, configuration()["widths"]["attitude_rad"]) - 1)
         mirror_cost = -0.5 * ((mirror / 0.06).square() / (1 + (mirror / 0.06).square())).mean(-1)
         r["total"] += symmetry * (pose_cost + mirror_cost) * configuration()["policy_dt_s"]
-        r["stair_reward_version"] = configuration()["version"]
+        r["stair_reward_version"] = self.model.config["version"]
 
 
 def environment_class(base):
@@ -360,16 +497,14 @@ def environment_class(base):
 
 def attach(env, config):
     env.stair_runtime = StairRuntime(env, config)
-    original = env.height_adapter.command
+    if env.stair_runtime.phased != (env.stair_runtime.timing is not None):
+        raise ValueError("The stair reward, course and approach timing must agree")
 
     def command(target, age, training):
-        values, rate = command_program(
-            age, target, env.maneuver_goal_height, env.motion_stair_rows, env.stair_runtime.wait
-        )
+        values, rate = env.stair_runtime.commands(age, target)
         env.maneuver_height_rate.copy_(rate)
         env.height_adapter.target.copy_(values[:, 2])
         env.height_adapter.rate.copy_(rate)
         return values
 
     env.height_adapter.command = command
-    env.stair_original_command = original

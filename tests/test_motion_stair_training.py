@@ -19,9 +19,14 @@ from native_stand.simulation.isaac.stair_runtime import StairRuntime, command_pr
 from native_stand.simulation.isaac.stair_scene import StairSurface
 from native_stand.tasks.motion.branch_state import confirmation_execution_identity
 from native_stand.tasks.motion.course_strategy import resolve
-from native_stand.tasks.motion.stair_course import RISES
+from native_stand.tasks.motion.stair_course import QUALIFIED_RISES, QUALIFIED_VERSION, RISES
 from native_stand.tasks.motion.stair_course import configuration as course_configuration
-from native_stand.tasks.motion.stair_learning import StairLearning, configuration, wide_narrow
+from native_stand.tasks.motion.stair_learning import (
+    PHASED_VERSION,
+    StairLearning,
+    configuration,
+    wide_narrow,
+)
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 
@@ -284,6 +289,60 @@ def test_command_schedule_never_changes_contract_and_wait_is_observed_command_on
     assert cmd[:2, 0].eq(0).all() and cmd[2, 0] == 1 and cmd[-1, 0] == 0
     assert cmd[2:, 2].eq(0.4).all() and cmd[:, 1].eq(0).all()
     assert rate[0] == 0.02
+
+
+def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_intact():
+    from native_stand.simulation.isaac.stair_runtime import attach
+    from native_stand.tasks.motion.maneuver_program import extended_tensor_program
+
+    target = torch.tensor([[2.0, 0], [2.0, 0], [0, 0], [-3.6, 0]])
+    goals = torch.tensor([0.4, 0.4, 0.4, 0.34])
+    env = NS(
+        device="cpu",
+        num_envs=4,
+        target_xy=target,
+        maneuver_goal_height=goals,
+        stage_spec=dict(
+            commands=target.tolist(),
+            maneuver_tasks=[
+                "stair020",
+                "stair_approach_cruise",
+                "stair_approach_stand",
+                "backward",
+            ],
+            stair_approach_timing=course_configuration("a" * 64, QUALIFIED_VERSION)[
+                "stair_approach_timing"
+            ],
+        ),
+        command_index=torch.arange(4),
+        motion_stair_rows=torch.tensor([True, False, False, False]),
+        maneuver_height_rate=torch.zeros(4),
+        height_adapter=NS(target=torch.zeros(4), rate=torch.zeros(4)),
+    )
+    attach(env, configuration(PHASED_VERSION))
+    env.stair_runtime.wait.fill_(0.25)
+
+    def read_commands(seconds):
+        age = torch.full((4,), seconds)
+        actual = env.height_adapter.command(target, age, True)
+        expected, _ = extended_tensor_program(age, target, goals)
+        torch.testing.assert_close(actual[-1], expected[-1])
+        torch.testing.assert_close(actual[:, 2], env.height_adapter.target)
+        torch.testing.assert_close(env.maneuver_height_rate, env.height_adapter.rate)
+        return actual
+
+    middle = read_commands(0.25)
+    torch.testing.assert_close(middle[:3, 2], torch.full((3,), 0.37))
+    assert (middle[:3, 0] == 0).all()
+    torch.testing.assert_close(env.maneuver_height_rate[:3], torch.full((3,), 0.12))
+    at_height = read_commands(0.5)
+    assert (at_height[:3, 2] == goals[:3]).all() and (at_height[:3, 0] == 0).all()
+    assert read_commands(0.875)[0, 0] == 1
+    assert read_commands(1.25)[:2, 0].tolist() == [2, 2]
+    assert read_commands(5.0)[:3, 0].tolist() == [1, 2, 0]
+    flags = torch.zeros(4, dtype=torch.bool)
+    _, acceleration = env.stair_runtime.phase_flags(torch.ones(4), flags, flags)
+    assert acceleration.tolist() == [True, True, False, False]
 
 
 def test_exact_step_top_is_discontinuous_and_finite_without_flat_fallback():
@@ -929,8 +988,211 @@ def test_actual_reward_consumer_keeps_precontact_tracking_and_HF_once():
     assert env.student_reward_result["dt"][0, 1] == -0.01
 
 
+def qualified_runtime(n):
+    env = NS(
+        num_envs=n,
+        device="cpu",
+        stage_spec={"commands": [[2, 0]] * n},
+        motion_stair_rows=torch.ones(n, dtype=torch.bool),
+        motion_flat_terrain=torch.zeros(n, dtype=torch.bool),
+        motion_action_command=torch.tensor([[2.0, 0.0, 0.4]] * n),
+        recovery_snapshot=torch.zeros(n, 31),
+        standing_snapshot=torch.zeros(n, 10),
+        command_index=torch.arange(n),
+    )
+    runtime = StairRuntime(env, configuration(PHASED_VERSION))
+    state = physical(n)
+    state.update(
+        rise=torch.full((n,), 0.02),
+        drive_commanded=env.motion_stair_rows.clone(),
+        command_speed=torch.full((n,), 2.0),
+        approach_deadline=torch.zeros(n, dtype=torch.bool),
+        riser_distance=torch.ones(n),
+        lateral_speed=torch.zeros(n),
+        planar_speed=state["speed"].clone(),
+    )
+    return runtime, state
+
+
+def test_qualified_stair_rejects_bad_entry_and_reports_reasons():
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+    runtime, state = qualified_runtime(4)
+    model, env = runtime.model, runtime.env
+    active = env.motion_stair_rows
+    state["speed"][1] = 1.1
+    state["height"][2] = 0.35
+    for _ in range(100):
+        model.observe(state, active)
+    assert model.approach_best[0] > model.approach_best[1:3].amax()
+    model.reward()
+    state["riser_contact"][:3] = True
+    state["approach_deadline"][3] = True
+    model.observe(state, active)
+    assert model.qualified.tolist() == [True, False, False, False]
+    state["wheel_bottom"].fill_(0.04)
+    state["wheel_force"].zero_()
+    for _ in range(9):
+        model.observe(state, active)
+    terminated, timeout = runtime.finish(~active, active)
+    assert terminated.tolist() == [False, True, True, True] and not timeout.any()
+    reward = model.reward()
+    assert reward[0] > 1.5
+    torch.testing.assert_close(reward[1:], torch.tensor([-8.0, -8.0, -8.00025]))
+    assert model.best[1:].eq(0).all()
+    finished = torch.arange(1, 4)
+    full, good, passed = runtime.outcomes(
+        finished,
+        active[finished],
+        active[finished],
+        active[finished],
+        terminated=terminated[finished],
+        modes=mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain),
+    )
+    assert full.all() and not (good | passed).any()
+    stats = dict(zip(runtime.extra_fields, runtime.extra_sums.T.tolist(), strict=True))
+    assert stats["contact_fraction"] == [0, 1, 1, 0]
+    assert stats["precontact_speed_rejected_fraction"] == [0, 1, 0, 0]
+    assert stats["precontact_height_rejected_fraction"] == [0, 0, 1, 0]
+    model.reset(torch.tensor([1]))
+    assert not model.failed[1] and model.failed[2] and not model.entry_counts[1].any()
+
+
+def test_qualified_stair_bonus_and_scoring_share_the_true_terminal(monkeypatch):
+    from native_stand.simulation.isaac.maneuver_runtime import environment_class
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+    runtime, state = qualified_runtime(3)
+    model, env = runtime.model, runtime.env
+    active = env.motion_stair_rows
+    for _ in range(100):
+        model.observe(state, active)
+    state["riser_contact"].fill_(True)
+    model.observe(state, active)
+    model.reward()
+    state.update(
+        height=torch.full((3,), 0.42),
+        speed=torch.zeros(3),
+        planar_speed=torch.tensor([0.0, 0.0, 0.23]),
+        wheel_bottom=torch.full((3, 2), 0.020),
+        wheel_rear=torch.full((3, 2), 0.05),
+        whole_rear=torch.full((3,), 0.04),
+        upper_force=torch.full((3, 2), 30.0),
+    )
+    for _ in range(999):
+        model.observe(state, active)
+    model.reward()
+    assert not model.success.any()
+
+    class Base:
+        def _get_dones(self):
+            return torch.tensor([False, True, False]), torch.ones(3, dtype=torch.bool)
+
+    step = environment_class(Base, {})()
+    step.__dict__.update(vars(env))
+    step.stair_runtime = runtime
+    step.maneuver_ready = True
+    step.rise_hold = NS(normal_timeout=torch.zeros(3, dtype=torch.bool))
+    step.episode_result_snapshot = torch.zeros((3, 5), dtype=torch.bool)
+    runtime.env = step
+    runtime.sample = lambda: model.observe(state, active)
+    raw = torch.zeros((3, 1))
+    step.student_reward_result = dict(
+        fields=("physical_HF",),
+        raw=raw.clone(),
+        density=raw.clone(),
+        dt=raw.clone(),
+        total=raw.sum(-1),
+        eligible=active,
+        maneuver_modes=mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain),
+    )
+
+    def collect(result):
+        ids = result[0].nonzero().flatten()
+        full, _, passed = runtime.outcomes(
+            ids,
+            active[ids],
+            active[ids],
+            active[ids],
+            terminated=result[0][ids],
+            modes=step.student_reward_result["maneuver_modes"],
+        )
+        assert full.tolist() == passed.tolist() == [True, False]
+
+    step.onpolicy_episodes = NS(observe_final=collect)
+    monkeypatch.setattr("native_stand.simulation.isaac.maneuver_runtime.apply", lambda *args: None)
+    ended, timeout = step._get_dones()
+    assert ended.tolist() == [True, True, False] and not timeout.any()
+    torch.testing.assert_close(
+        step.student_reward_result["total"][:2] - 0.001 * (1 - 0.35),
+        torch.tensor([10.0, 0.0]),
+        atol=2e-6,
+        rtol=0,
+    )
+    assert model.sent.tolist() == [True, False, False] and not model.reward().any()
+
+
+def test_qualified_stair_charges_the_same_force_spike_anywhere_in_policy_step():
+    runtime, state = qualified_runtime(2)
+    model, active = runtime.model, runtime.env.motion_stair_rows
+    for _ in range(100):
+        model.observe(state, active)
+    state["riser_contact"].fill_(True)
+    model.observe(state, active)
+    model.reward()
+    for substep in range(10):
+        state["guide_force"][:] = torch.tensor(
+            [18000.0 if substep == tick else 0.0 for tick in (2, 9)]
+        )
+        model.observe(state, active)
+    expected = -0.35 * 0.01 - 0.5 * 0.001 * torch.log1p(torch.tensor(12.0**2))
+    torch.testing.assert_close(model.reward(), expected.repeat(2))
+
+
+def test_qualified_stair_keeps_old_levels_and_uses_a_two_window_foundation_gate():
+    from test_motion_spin_branches import report
+
+    original = course_configuration("a" * 64)
+    old = resolve(original["version"]).initial_state({"branch_course": original})
+    old["levels"].update(stair020=3, turn_fp=2)
+    old["streaks"]["stair020"] = 1
+    old["DR_episode_counters"] = [5, 9]
+    cfg = course_configuration("b" * 64, QUALIFIED_VERSION)
+    strategy = resolve(QUALIFIED_VERSION)
+    state = strategy.implementation.initial_state(cfg, old)
+    assert state["levels"]["turn_fp"] == 2 and state["levels"]["stair020"] == 0
+    assert state["streaks"]["stair020"] == 0 and state["DR_episode_counters"] == [5, 9]
+    rows = strategy.implementation.task_rows(state, 4096)
+    stair_count = sum(row["count"] for row in rows if row["axis"].startswith("stair"))
+    assert stair_count / 4096 == pytest.approx(0.56, abs=0.002)
+    assert len(QUALIFIED_RISES) == len(cfg["targets"]["stair020"])
+
+    def mixed_review(state, anchor_fail=False):
+        sample = report(state, "motion")
+        stage = strategy.stage_config(state["stage"], 2560, state=state)
+        for row, profile in zip(sample["rows"], stage["identified_profiles"], strict=True):
+            row["profile"] = profile
+            if row["purpose"] == "anchor_yaw_positive_0" or (
+                anchor_fail and row["purpose"] == "clean_standing"
+            ):
+                row["pass_fraction"] = 0.0
+        return sample
+
+    blocked, _ = strategy.advance(state, mixed_review(state, anchor_fail=True), 100, envs=2560)
+    assert blocked["streaks"]["stair020"] == 0
+    for update in (200, 300, 400, 500, 600, 700):
+        state, decision = strategy.advance(state, mixed_review(state), update, envs=2560)
+        assert decision["retention_gate"]["status"] == "FAILED"
+    assert decision["stair_rise_m"] == 0.06
+    assert decision["decisions"]["stair020"]["promotion_blocked"]
+    assert not state["stair_nominal_mastered"] and state["levels"]["turn_fp"] == 2
+
+
+@pytest.mark.parametrize("reward_version", [configuration()["version"], PHASED_VERSION])
 def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semantics(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
+    reward_version,
 ):
     from tensordict import TensorDict
 
@@ -944,7 +1206,7 @@ def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semanti
     from native_stand.students.resume import rng_state
     from native_stand.tasks.motion.maneuver_statistics import RESPONSE_VERSION, episode_class
 
-    job, _, _ = allocated(tmp_path)
+    job, _, _ = allocated(tmp_path, reward_version=reward_version)
     job.assets["prefix_output_contract_sha256"] = file_sha256(job.assets["prefix_output_contract"])
     # Portable boundary replaces only external asset verification and physical
     # environment construction; real source validation, course, PPO and IO run.
@@ -965,7 +1227,7 @@ def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semanti
             identified_dr=NS(episodes=torch.ones(4, dtype=torch.long)),
             transient_events=NS(summary=lambda: {}),
         )
-        env.stair_runtime = StairRuntime(env, configuration())
+        env.stair_runtime = StairRuntime(env, configuration(reward_version))
         env.onpolicy_episodes = episode_class(object, version=RESPONSE_VERSION)(env)
         adapter.env = env
         adapter.obs = TensorDict(
@@ -1006,7 +1268,7 @@ def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semanti
         context.metrics.close()
 
 
-def allocated(tmp_path):
+def allocated(tmp_path, *, reward_version=configuration()["version"]):
     job, source, obs = prepared_wide(tmp_path)
 
     def ref(p):
@@ -1023,7 +1285,7 @@ def allocated(tmp_path):
         write_json(p, v)
         record[key] = ref(p)
     fields = copy.deepcopy(job.reward.fields)
-    fields["stair"] = configuration()
+    fields["stair"] = configuration(reward_version)
     old_reward = job.as_run_record()["reward"]
     dummy = tmp_path / "stair_asset.json"
     write_json(dummy, dict(version="portable_stub"))
@@ -1031,7 +1293,7 @@ def allocated(tmp_path):
     job = replace(
         job,
         name="stair_new_grant",
-        reward=replace(job.reward, version=configuration()["version"], fields=fields),
+        reward=replace(job.reward, version=reward_version, fields=fields),
         limits=replace(job.limits, smoke_updates=0, formal_updates=10000),
         assets={
             **job.assets,
@@ -1044,7 +1306,11 @@ def allocated(tmp_path):
             "original_online_limit": 15152,
         },
     )
-    cfg = course_configuration(confirmation_execution_identity(job))
+    cfg = (
+        course_configuration(confirmation_execution_identity(job), QUALIFIED_VERSION)
+        if reward_version == PHASED_VERSION
+        else course_configuration(confirmation_execution_identity(job))
+    )
     job = replace(
         job,
         curriculum=replace(job.curriculum, version=cfg["version"], stages=(cfg,)),
@@ -1103,7 +1369,7 @@ def allocated(tmp_path):
         reward_transition=dict(
             source_sha256=json_digest(old_reward),
             target_sha256=json_digest(job.as_run_record()["reward"]),
-            target_version=configuration()["version"],
+            target_version=reward_version,
         ),
     )
     p = tmp_path / "allocated.json"

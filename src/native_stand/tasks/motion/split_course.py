@@ -17,8 +17,10 @@ VERSIONS = {
 }
 TURN_FOCUS_VERSION = "motion48_turn_focus_branch_v3"
 STAIR_VERSION = "motion040_stair020_branch_v1"
+STAIR_QUALIFIED_VERSION = "motion040_stair020_qualified_branch_v2"
 VERSIONS[STAIR_VERSION] = "motion"
-FOCUS_VERSIONS = (TURN_FOCUS_VERSION, STAIR_VERSION)
+VERSIONS[STAIR_QUALIFIED_VERSION] = "motion"
+FOCUS_VERSIONS = (TURN_FOCUS_VERSION, STAIR_VERSION, STAIR_QUALIFIED_VERSION)
 MAX_COMMAND_MAGNITUDE = 3.4028234663852886e38  # Actual command tensors use float32.
 DR_PROGRESSION = "shared_strength_independent_of_task_axes"
 
@@ -364,6 +366,9 @@ class SplitCourse:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result
 
+    def promotion_allowed(self, axis, state, retention, base_rows):
+        return retention is None or retention["status"] == "PASSED"
+
     def advance(self, state, report, update, *, envs, families=FAMILIES):
         from .maneuver_statistics import RESPONSE_VERSION
 
@@ -402,8 +407,8 @@ class SplitCourse:
             )
 
         retention = None
+        base_rows = [r for r in rows if not r["purpose"].startswith("focus_")]
         if self.VERSION in FOCUS_VERSIONS:
-            base_rows = [r for r in rows if not r["purpose"].startswith("focus_")]
             failures = []
             unknown = not covered(base_rows)
             for row in base_rows:
@@ -423,11 +428,11 @@ class SplitCourse:
                 thresholds=copy.deepcopy(cfg["retention_gate"]),
                 effect="block focus promotion only; preserve independent DR and regression rules",
             )
-        promotion_allowed = retention is None or retention["status"] == "PASSED"
         decision, changed = {}, False
         for axis in cfg["targets"]:
             rs = [r for r in rows if r["axis"] == axis and r["purpose"].startswith("focus_")]
             known, passed = covered(rs), good(rs)
+            promotion_allowed = self.promotion_allowed(axis, state, retention, base_rows)
             # UNKNOWN中断连续确认，但不制造失败或触发回退。
             result["streaks"][axis] = (
                 result["streaks"][axis] + 1 if passed and promotion_allowed else 0

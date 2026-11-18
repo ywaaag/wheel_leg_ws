@@ -112,15 +112,20 @@ def validate_job(job):
         validate_terrain(job.assets["terrain_scene"])
     if job.assets.get("stair_scene"):
         from native_stand.simulation.stair_scene import load_scene
+        from native_stand.tasks.motion.stair_course import QUALIFIED_VERSION
         from native_stand.tasks.motion.stair_course import configuration as stair_course
+        from native_stand.tasks.motion.stair_learning import PHASED_VERSION, VERSION
         from native_stand.tasks.motion.stair_learning import configuration as stair_reward
 
         load_scene(job.assets["stair_scene"])
-        expected = stair_course(job.assets["branch_course"]["confirmation_execution_sha256"])
+        expected = stair_course(
+            job.assets["branch_course"]["confirmation_execution_sha256"], job.curriculum.version
+        )
+        reward_version = PHASED_VERSION if job.curriculum.version == QUALIFIED_VERSION else VERSION
         if (
             job.assets["branch_course"] != expected
-            or job.reward.fields.get("stair") != stair_reward()
-            or job.reward.version != stair_reward()["version"]
+            or job.reward.fields.get("stair") != stair_reward(reward_version)
+            or job.reward.version != reward_version
         ):
             raise ValueError("Stair course/reward differs from the explicit training design")
         if (
