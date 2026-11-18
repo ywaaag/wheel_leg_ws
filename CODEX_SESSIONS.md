@@ -8,8 +8,38 @@
 
 | 引用键 | 会话职责 | HAPI Session ID | 会话引用 | 最近核实 |
 |---|---|---|---|---|
+| `public-integration` | 公共框架、只读训练看板与跨领域集成；唯一 main 串行集成人 | `76f769e5-de2c-40a7-881a-174c5ad24cef` | [公共框架与最终集成](/sessions/76f769e5-de2c-40a7-881a-174c5ad24cef) | 2026-11-18 |
 | `motion-spin` | Motion／Spin 领域；Motion PPO 与 Stair 训练唯一负责人 | `a7045b76-7848-4211-9af5-1ea5d5f38b6a` | [Motion／Spin 领域与训练](/sessions/a7045b76-7848-4211-9af5-1ea5d5f38b6a) | 2026-11-18 |
 | `distill-deploy` | 跨任务蒸馏、部署导出与训练／电控合同集成；Motion 三Teacher自动BC补教负责人 | `7e855c08-0408-4c8a-aafd-3b6b29238d96` | [蒸馏、部署与电控合同集成](/sessions/7e855c08-0408-4c8a-aafd-3b6b29238d96) | 2026-11-18 |
+
+## 公共框架与最终集成
+
+- HAPI Session ID：`76f769e5-de2c-40a7-881a-174c5ad24cef`。
+- Codex Thread ID：`01a1c2d2-437c-7e92-8013-2c3197045e48`；两项身份均从当前会话进程环境核实。联系使用 HAPI ID，底层会话重建后重新核实 Thread ID。
+- 负责公共 CLI、配置与 dispatch 接线、owner／worker／driver 生命周期、公共 PPO 装配与性能记录接口；复用既有预算、停止恢复、推理 factory、ModelIndex 和 RuntimePaths，不另建训练入口或索引。
+- 负责跨领域交付审阅与 main 唯一串行集成、集成态 CPU／portable 与干净检出验收、架构检查和 CI、文档导航、已完成分支／worktree的安全收尾。
+- 负责公共只读训练与能力看板、远端只读产物接入、依赖闭包与路径搬迁、云端准备的公共边界；不把快照当实时存活证明，不将训练窗口、固定模型验证和实机结果混用。
+- 当前任务是接收已验收领域提交、维护会话职责索引与公共接口，并保留集成收据。本次重构已结项；新增能力、算法效果与持续提速作为正常开发任务处理，不重开迁移工程。
+- Motion／Spin、Recovery、Jump 的任务语义与训练操作由各自负责人管理；蒸馏／部署与 sim2sim 等交付由对应负责人验收后串行集成。本会话不接管活动训练，不因合入代码而修改冻结目录、重启任务、刷新预算或同步远端。源码合入与模型能力验收分别记录。
+
+可直接复制的会话引用：
+
+```text
+See session "公共框架与最终集成" (/sessions/76f769e5-de2c-40a7-881a-174c5ad24cef) for context.
+```
+
+职责与任务定位：
+
+| 内容 | 入口 |
+|---|---|
+| 唯一源码主仓与集成主线 | `/home/kellen/wheel_leg_refactor_ws`；`main` |
+| 协作规则与正式扩展位置 | [AGENTS](AGENTS.md)、[ARCHITECTURE](ARCHITECTURE.md) |
+| 正式用法与当前任务 | [README](README.md)、[STATUS](STATUS.md) |
+| 合入审阅问题 | [PR 模板](.github/PULL_REQUEST_TEMPLATE.md) |
+| 模型、依赖与运行证据数据根 | `/home/kellen/wheel_leg_training_data`；复用现有 `models.json` 和逐文件 SHA 路径映射 |
+| 本批公共集成收据 | 数据根 `history/branch_integration_20261118/`；各收据绑定自身提交，不拼接成另一源码版本的通过结果 |
+
+公共开发使用独立任务分支／worktree，同一连续交付复用工作区；合入后仅清理无活动或恢复消费者的临时工作区。领域冻结目录由其负责人核对后退役。本索引只说明职责，不登记训练进度或代替实际运行身份与授权。
 
 ## Motion／Spin 领域与训练
 
