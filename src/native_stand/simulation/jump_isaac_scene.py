@@ -11,6 +11,7 @@ from native_stand.tasks.jump.geometry import CHANNELS
 from .jump_collision_readback import convex_clearance, guarded_clearance
 
 ORDERED_TENSOR_IO = "ordered_torch_warp_reset_v1"
+CLOSURE_SOLVER = "native_plane_tgs64_v1"
 
 PHYSICAL_CONTRACT = {
     "version": "jump_PhysX_tiled_flat_ground_grid_coverage_v4",
@@ -25,7 +26,9 @@ PHYSICAL_CONTRACT = {
 }
 
 
-def physical_contract(envs, wheel_collision=None, ground=None, *, mechanical_stops=None):
+def physical_contract(
+    envs, wheel_collision=None, ground=None, *, mechanical_stops=None, solver_profile=None
+):
     """Keep every clone on tiled ground, including the outer rows of 4096."""
     result = dict(PHYSICAL_CONTRACT)
     grid_span = (ceil(sqrt(envs)) - 1) * result["env_spacing_m"]
@@ -62,7 +65,24 @@ def physical_contract(envs, wheel_collision=None, ground=None, *, mechanical_sto
         if ground != "native_plane_v1":
             raise ValueError("Jump knee stops are validated with the native Plane")
         result["mechanical_stops"] = mechanical_stops
+    if solver_profile is not None:
+        if (
+            solver_profile != CLOSURE_SOLVER
+            or ground != "native_plane_v1"
+            or mechanical_stops is None
+        ):
+            raise ValueError("Unsupported Jump closed-chain solver profile")
+        result["solver"] = dict(
+            version=CLOSURE_SOLVER, position_iterations=64, velocity_iterations=8
+        )
     return result
+
+
+class PhysicalReadbackError(RuntimeError):
+    def __init__(self, message, field, index):
+        super().__init__(message)
+        self.field = field
+        self.index = tuple(int(i) for i in index)
 
 
 def validate_physical_measurement(measured):
@@ -72,14 +92,54 @@ def validate_physical_measurement(measured):
     Falling, non-wheel contacts and zero task success remain normal task events.
     """
     for name, values in measured.items():
-        if not np.isfinite(values).all():
-            raise RuntimeError(f"Jump PhysX nonfinite readback: {name}")
-    penetration = -float(np.min(guarded_clearance(measured)))
-    closure = float(np.max(measured["closure"]))
+        finite = np.isfinite(values)
+        if not finite.all():
+            index = np.unravel_index(np.argmin(finite), finite.shape)
+            raise PhysicalReadbackError(f"Jump PhysX nonfinite readback: {name}", name, index)
+    gap = guarded_clearance(measured)
+    penetration = -float(gap.min())
+    closure = measured["closure"]
+    residual = float(closure.max())
     if penetration > PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]:
-        raise RuntimeError(f"Jump PhysX wheel penetration {penetration:.9g}m")
-    if closure > PHYSICAL_CONTRACT["maximum_closure_residual_m"]:
-        raise RuntimeError(f"Jump PhysX closure residual {closure:.9g}m")
+        index = np.unravel_index(gap.argmin(), gap.shape)
+        raise PhysicalReadbackError(
+            f"Jump PhysX wheel penetration {penetration:.9g}m", "guarded_clearance", index
+        )
+    if residual > PHYSICAL_CONTRACT["maximum_closure_residual_m"]:
+        index = np.unravel_index(closure.argmax(), closure.shape)
+        raise PhysicalReadbackError(
+            f"Jump PhysX closure residual {residual:.9g}m", "closure", index
+        )
+
+
+def solver_readback(sim, solver):
+    from pxr import Usd, UsdPhysics
+
+    stage = sim.stage
+    robot = stage.GetPrimAtPath("/World/envs/env_0/Robot")
+    roots = [p for p in Usd.PrimRange(robot) if p.HasAPI(UsdPhysics.ArticulationRootAPI)]
+    if len(roots) != 1:
+        raise ValueError("Cannot verify the Jump articulation solver")
+    prim = roots[0]
+    scene = stage.GetPrimAtPath(sim.cfg.physics_prim_path)
+    result = dict(
+        articulation=str(prim.GetPath()),
+        solver_type=scene.GetAttribute("physxScene:solverType").Get(),
+        position_iterations=prim.GetAttribute(
+            "physxArticulation:solverPositionIterationCount"
+        ).Get(),
+        velocity_iterations=prim.GetAttribute(
+            "physxArticulation:solverVelocityIterationCount"
+        ).Get(),
+    )
+    for axis in ("position", "velocity"):
+        key = axis + "_iterations"
+        maximum = scene.GetAttribute(f"physxScene:max{axis.title()}IterationCount").Get()
+        if result[key] != solver[key] or maximum is None or maximum < result[key]:
+            raise ValueError("Jump articulation solver iterations differ: " + axis)
+    if result["solver_type"] != "TGS":
+        raise ValueError("The verified Jump closure profile requires TGS")
+    return result
 
 
 def tensor(value):
@@ -256,10 +316,12 @@ class IsaacScene:
             job.assets.get("jump_wheel_collision"),
             job.assets.get("jump_ground"),
             mechanical_stops=stops,
+            solver_profile=job.assets.get("jump_isaac", {}).get("solver_profile"),
         )
         self.dt = job.control.physics_dt_s
         simulation = SimulationCfg(dt=self.dt, device=self.device, render_interval=10)
         self.sim = SimulationContext(simulation)
+        solver = self.physical_contract.get("solver")
 
         native_plane = self.physical_contract.get("ground_collision") == "native_static_plane"
         material = sim_utils.RigidBodyMaterialCfg(
@@ -299,8 +361,12 @@ class IsaacScene:
                     activate_contact_sensors=True,
                     articulation_props=sim_utils.ArticulationRootPropertiesCfg(
                         enabled_self_collisions=False,
-                        solver_position_iteration_count=32,
-                        solver_velocity_iteration_count=8,
+                        solver_position_iteration_count=solver["position_iterations"]
+                        if solver
+                        else 32,
+                        solver_velocity_iteration_count=solver["velocity_iterations"]
+                        if solver
+                        else 8,
                     ),
                 ),
                 init_state=ArticulationCfg.InitialStateCfg(
@@ -489,6 +555,8 @@ class IsaacScene:
         )
         if stop_readback is not None:
             self.collision_readback["mechanical_stops"] = stop_readback
+        if solver is not None:
+            self.collision_readback["closed_chain_solver"] = solver_readback(self.sim, solver)
 
     def anchor(self, body, local):
         d = self.robot.data

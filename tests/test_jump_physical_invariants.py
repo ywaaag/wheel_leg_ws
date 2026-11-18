@@ -153,3 +153,29 @@ def test_plane_uses_net_without_unsupported_filter_and_legacy_uses_filtered():
         ground_contact_forces(data, False)
     data.force_matrix_w = SimpleNamespace(torch=net.unsqueeze(-2))
     assert torch.equal(ground_contact_forces(data, False), net)
+
+
+def test_host_failure_witness_keeps_the_rejected_loop_not_an_unrelated_wheel(tmp_path):
+    from native_stand.artifacts.io import read_json
+
+    values = {k: np.repeat(v, 2, axis=0) for k, v in packet().items()}
+    values["clearance"][0, 0] = -0.0004
+    values["closure"][1, 3] = 0.00221
+    env = IsaacJump.__new__(IsaacJump)
+    env.num_envs, env.output = 2, tmp_path
+    env.measurement = Measurement(False, "cpu")
+    env.scene = SimpleNamespace(
+        actual_ticks=13,
+        reset_epoch=1,
+        measured=lambda: {k: torch.as_tensor(v) for k, v in values.items()},
+        geometry={"loops": [{"name": f"loop_{i}"} for i in range(4)]},
+    )
+    env.motor = env.NET = env.passive = torch.zeros(2, 6)
+    env._physical_guard_done = torch.tensor([False, True])
+    with pytest.raises(RuntimeError, match="closure residual"):
+        env.validate_device_measurement()
+    receipt = read_json(tmp_path / "physical_failure.json")
+    assert receipt["minimum_clearance_row"] == 0
+    assert receipt["rejected_row"] == 1 and receipt["closure_loop"] == "loop_3"
+    assert receipt["already_terminal"]
+    assert receipt["measured"]["closure"][3] == pytest.approx(0.00221)

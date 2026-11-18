@@ -114,6 +114,7 @@ def validate_job(job):
         job.assets.get("jump_wheel_collision"),
         job.assets.get("jump_ground"),
         mechanical_stops=stop_record(job.assets),
+        solver_profile=job.assets.get("jump_isaac", {}).get("solver_profile"),
     )
     if job.assets.get("jump_balance_collection") is not None:
         from native_stand.simulation.jump_teaching import collection_commands
@@ -200,6 +201,7 @@ class IsaacJump:
             job.assets.get("jump_wheel_collision"),
             job.assets.get("jump_ground"),
             mechanical_stops=stop_record(job.assets),
+            solver_profile=job.assets.get("jump_isaac", {}).get("solver_profile"),
         )
         self.teaching_commands = None
         if job.assets.get("jump_balance_collection") is not None:
@@ -444,14 +446,34 @@ class IsaacJump:
                 host[name] = row.astype(bool) if value.dtype == torch.bool else row
                 start += width
         from native_stand.simulation.jump_collision_readback import guarded_clearance
-        from native_stand.simulation.jump_isaac_scene import validate_physical_measurement
+        from native_stand.simulation.jump_isaac_scene import (
+            PhysicalReadbackError,
+            validate_physical_measurement,
+        )
 
         try:
             validate_physical_measurement(host)
-        except RuntimeError as exc:
+        except PhysicalReadbackError as exc:
             # Keep the actual rejected packet: the optimizer checkpoint cannot
             # reconstruct PhysX's hidden contact state after a fresh reset.
-            row = int(np.argmin(guarded_clearance(host)) // 2)
+            row, *component = exc.index
+            gap = guarded_clearance(host)
+            prior = getattr(self, "_physical_guard_done", None)
+            detail = dict(
+                rejected_row=row,
+                rejected_field=exc.field,
+                rejected_component=component,
+                already_terminal=None if prior is None else bool(prior[row]),
+                minimum_clearance_row=int(np.argmin(gap) // gap.shape[1]),
+            )
+            if exc.field == "closure" and hasattr(self.scene, "geometry"):
+                detail["closure_loop"] = self.scene.geometry["loops"][component[0]]["name"]
+            execution = getattr(self, "execution", None)
+            if execution is not None:
+                gpu = getattr(execution, "gpu", None)
+                if gpu is not None:
+                    detail["C_phase"] = int(gpu.field("phase")[row].item())
+                    detail["C_fault_code"] = int(gpu.field("fault")[row].item())
             try:
                 write_json(
                     self.output / "physical_failure.json",
@@ -459,7 +481,7 @@ class IsaacJump:
                         error=str(exc),
                         actual_engine_tick=self.scene.actual_ticks,
                         reset_epoch=self.scene.reset_epoch,
-                        minimum_clearance_row=row,
+                        **detail,
                         measured={
                             name: (
                                 value[row].tolist()
@@ -903,7 +925,9 @@ class IsaacJump:
             with self.measurement.section("jump_PhysX_step", synchronize=False):
                 self.passive.copy_(self.scene.apply_effort(motor, net))
             self.measurement.count("jump_actual_engine_ticks", self.num_envs)
+            self._physical_guard_done = done
             self.validate_device_measurement()
+            self._physical_guard_done = None
             values = self.device_packet()
             enabled = torch.as_tensor(~done, device=self.device)
             self.device_phase_seconds.scatter_add_(
