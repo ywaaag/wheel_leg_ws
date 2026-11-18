@@ -189,13 +189,19 @@ def publish(info, root):
                 if file_sha256(temporary / name) != identity["sha256"]:
                     raise ValueError("源码发布复制后SHA不符: " + name)
             (temporary / MANIFEST).chmod(0o444)
-            temporary.rename(target)
-            for directory in sorted(target.rglob("*"), reverse=True):
+            for directory in sorted(temporary.rglob("*"), reverse=True):
                 if directory.is_dir():
                     directory.chmod(0o555)
-            target.chmod(0o555)
+            temporary.chmod(0o555)
+            temporary.rename(target)
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         finally:
             if temporary.exists():
+                temporary.chmod(0o755)
                 for path in temporary.rglob("*"):
                     if path.is_dir():
                         path.chmod(0o755)

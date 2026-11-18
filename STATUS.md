@@ -1,3 +1,7 @@
+## 公共固定领域开发与源码发布
+
+负责人：公共集成。后续开发长期复用dev领域分支；公共工作区为`/home/kellen/wheel_leg_worktrees/core`，播放器已原历史移至同根playback。后续新train/distill统一由owner发布已提交源码，再从不可变发布目录运行；已有run恢复与活动冻结目录不变。机械盘沿原冷热分层、唯一ModelIndex与RuntimePaths，不搬活动工作集。原公共临时目录已安全退役；旧Motion/Jump/Recovery恢复目录与未合入实现保留。发布与集成CPU验证、工作区清单和退出条件见数据根`history/source_release_core_20261118/verification.json`，不代表GPU、PhysX或模型能力验收。本轮未启动或操作真实任务。
+
 ## Motion台阶净空检测修复
 
 负责人：Motion；`874c590`几何修复已集成main。run `motion040_stair020_local_remaining9962_v5`从完整u2同run恢复持续训练，墙钟null、无`--max-updates`；实际恢复及首更u3已验，Actor/Critic双Adam各增加16步且参数改变，构造后RNG及课程恢复，warmup50未重复。交付快照为RUNNING/u7/failure=null、原10000累计已耗45（旧38＋新7）、剩9955并继续消耗，旧13次未保存消耗不退款，预算未刷新；当前状态和消耗以run的state/budget为准。恢复身份读`resume_formal_r1701685_a4dfaa.json`，不以首次startup握手代替。证据：数据根`history/motion_stair_longtrain_preparation_20261117/clearance_repair/long_resume_from_u2/delivery.json`及同目录`long_training_verified.json`。工程恢复通过不代表模型上阶能力通过；两个冻结源码工作区仍有恢复消费者，不能cleanup。先前零PPO探针物理段完成与清理exit139分开留证，未被正式worker正常退出记录覆盖。

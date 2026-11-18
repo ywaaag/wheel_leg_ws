@@ -35,13 +35,14 @@ See session "公共框架与最终集成" (/sessions/76f769e5-de2c-40a7-881a-174
 | 内容 | 入口 |
 |---|---|
 | 唯一源码主仓与集成主线 | `/home/kellen/wheel_leg_refactor_ws`；`main` |
+| 公共固定开发分支与工作区 | `dev/core`；`/home/kellen/wheel_leg_worktrees/core` |
 | 协作规则与正式扩展位置 | [AGENTS](AGENTS.md)、[ARCHITECTURE](ARCHITECTURE.md) |
 | 正式用法与当前任务 | [README](README.md)、[STATUS](STATUS.md) |
 | 合入审阅问题 | [PR 模板](.github/PULL_REQUEST_TEMPLATE.md) |
 | 模型、依赖与运行证据数据根 | `/home/kellen/wheel_leg_training_data`；复用现有 `models.json` 和逐文件 SHA 路径映射 |
 | 本批公共集成收据 | 数据根 `history/branch_integration_20261118/`；各收据绑定自身提交，不拼接成另一源码版本的通过结果 |
 
-公共开发使用独立任务分支／worktree，同一连续交付复用工作区；合入后仅清理无活动或恢复消费者的临时工作区。领域冻结目录由其负责人核对后退役。本索引只说明职责，不登记训练进度或代替实际运行身份与授权。
+公共开发长期复用 `dev/core`；每个可验收交付串行合入main后，在原领域分支同步main继续。仅相互阻塞的真实并行工作或冻结版本隔离才建临时工作区；合入后仅清理无活动或恢复消费者的临时工作区。领域冻结目录由其负责人核对后退役。本索引只说明职责，不登记训练进度或代替实际运行身份与授权。
 
 ## Motion／Spin 领域与训练
 
