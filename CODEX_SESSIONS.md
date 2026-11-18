@@ -11,6 +11,7 @@
 | `public-integration` | 公共框架、只读训练看板与跨领域集成；唯一 main 串行集成人 | `76f769e5-de2c-40a7-881a-174c5ad24cef` | [公共框架与最终集成](/sessions/76f769e5-de2c-40a7-881a-174c5ad24cef) | 2026-11-18 |
 | `motion-spin` | Motion／Spin 领域；Motion PPO 与 Stair 训练唯一负责人 | `a7045b76-7848-4211-9af5-1ea5d5f38b6a` | [Motion／Spin 领域与训练](/sessions/a7045b76-7848-4211-9af5-1ea5d5f38b6a) | 2026-11-18 |
 | `distill-deploy` | 跨任务蒸馏、部署导出与训练／电控合同集成；Motion 三Teacher自动BC补教负责人 | `7e855c08-0408-4c8a-aafd-3b6b29238d96` | [蒸馏、部署与电控合同集成](/sessions/7e855c08-0408-4c8a-aafd-3b6b29238d96) | 2026-11-18 |
+| `jump` | Jump 领域实现、集成验收与唯一 Jump 训练负责人 | `bd9b1e6d-f441-479c-9565-9b42574e9395` | [Jump 领域与训练](/sessions/bd9b1e6d-f441-479c-9565-9b42574e9395) | 2026-11-18 |
 
 ## 公共框架与最终集成
 
@@ -98,6 +99,36 @@ See session "蒸馏、部署与电控合同集成" (/sessions/7e855c08-0408-4c8a
 | main集成收据 | `/home/kellen/wheel_leg_training_data/history/branch_integration_20261118/teacher_continuation/verification.json` |
 
 本表只登记负责人和任务入口。实际状态、选中Actor、latest完整BC、累计消耗及部署验收分别读取原run的state、iteration、budget与manifest，不在本表复制PID、逐轮进度或能力成绩。代码合入main不授权热改、重提训练或清理仍有消费者的冻结目录；本次登记不操作训练、模型、预算或硬件。
+
+## Jump 领域与训练
+
+- HAPI Session ID：`bd9b1e6d-f441-479c-9565-9b42574e9395`。
+- Codex Thread ID：`01a1d3cc-9107-71c0-b9dd-d7df8a0229e2`，本次从进程环境核实。联系与会话引用使用 HAPI ID；底层会话重建后重新核实 Thread ID。
+- 负责 Jump 任务语义、Actor／Critic 与观测／动作合同、C／FSM、课程、奖励、物理接触、terminal／partial reset、GPU 执行与性能，以及完整保存恢复、来源和预算核对、候选分池及播放／导出消费者的领域验收。
+- 当前管理有效蹬地配方与原地起跳课程的持续训练，分析正常 PPO 结束回合中的起跳、上升和落稳表现；后续扩展带速度跳跃。后端工程验收与模型能力分开记录，不以奖励、loss 或保存恢复通过代替能力认证。
+- 复用统一 CLI、owner／worker、公共 driver、Jump adapter 和既有 PPO；不另建 trainer、watcher、预算系统或模型索引。学习状态完整恢复与物理 fresh-reset 分开表达，消耗按原账本累计。
+- 只管理 Jump；不操作 Motion／Stair、Recovery 或其他负责人的任务。共享本机 GPU，Motion 优先；需要改变负载时重新核实 GPU UUID、显存与实际消费者，不沿用历史资源快照。
+- main 交付由公共负责人串行集成。活动训练源码保持冻结；在非活动工作区开发与验收，合入代码不授权热改、重启或清理仍有消费者的目录。
+
+可直接复制的会话引用：
+
+```text
+See session "Jump 领域与训练" (/sessions/bd9b1e6d-f441-479c-9565-9b42574e9395) for context.
+```
+
+职责与任务定位：
+
+| 内容 | 入口 |
+|---|---|
+| Jump 合同、课程与奖励 | [Jump 起跳配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
+| 当前有效蹬地设计配置 | `configs/jobs/jump_effective_push_isaac_prepared.json`；设计配置为零额度，实际执行以原 run 冻结配置为准 |
+| 当前 Jump run 定位 | `/home/kellen/wheel_leg_training_data/2026_11_18__jump_effective_push4096_remaining7936` |
+| 该 run 的冻结源码与分支 | `/home/kellen/wheel_leg_jump_effort_ws`；`jump/effective-push`；`5b8b2b6e390c6fd2aefc2c6a84f4546dd154aa26` |
+| 当前恢复身份入口 | 原 run 的 `resume_formal_r5031637_07c5b0.json`；不以首次 startup 握手代替 |
+| 源码、接续与验收证据 | `/home/kellen/wheel_leg_training_data/jump_effective_push_20261118/` |
+| 旧 stationary 冻结来源 | `/home/kellen/wheel_leg_jump_stationary_ws`；旧 run、完整 checkpoint 与源码仍有恢复消费者，暂留 |
+
+本表只登记身份、职责与任务入口。实际状态、累计消耗、checkpoint、课程及能力结果读取原 run 的 `state.json`、`budget.json`、`run.json`、恢复身份和正常 PPO 数据，不在本表复制 PID、逐轮进度或能力成绩。冻结目录在确认没有活动或恢复消费者后再退役；本次登记不改变训练、模型、预算或硬件。
 
 ## 引用与维护
 
