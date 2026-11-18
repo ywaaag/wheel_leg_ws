@@ -142,7 +142,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；remote以当前Git配置为准，required checks须核验托管设置。CI文件及本地检查通过不代表平台已强制阻止不合规合并；推送须在用户授权范围内执行。
 
-迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。独立新任务从更新后的main开始；连续交付（含bug、审阅、补测试/文档）复用原分支/worktree，在其中吸收main增量。另建工作区仅用于独立并行工作或保留活动冻结版本，正常进度说明原因即可。验收后由唯一公共集成人串行合入，检查dirty/ignored产物与实际消费者后及时worktree remove、branch -d；活动冻结目录不得rebase或热改。
+迁移已按`refactor-migration-v1`冻结范围结项；模型能力、持续提速、Recovery新配方、Jump新后端均为后续普通任务，不重启迁移项目。各领域长期复用 `dev/core`、`dev/motion`、`dev/jump`、`dev/recovery`、`dev/deployment`、`dev/playback`、`dev/sim2sim`，标准工作区为 `/home/kellen/wheel_leg_worktrees/<领域>/`。新任务和新会话先找领域负责人及已有工作区，在原分支同步main后继续；同一工作区单一主写入者。每个可验收交付由唯一公共负责人保留原提交串行merge到main，领域分支再优先快进main，不因一次交付删除固定分支。只有相互阻塞的真实并行工作或冻结版本隔离才另建临时目录，并明确负责人、用途和退出条件；无消费者的临时/中间分支正常remove/-d。活动及恢复冻结目录保持原位，不因整理Git改写。
 
 ## 生产路径与公共驱动器
 
