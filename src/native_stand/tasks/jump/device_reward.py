@@ -155,6 +155,9 @@ class DeviceReward:
             motion_fault |= horizontal_speed > c.maximum_horizontal_speed_m_s
         if c.maximum_body_omega_rad_s:
             motion_fault |= body_omega > c.maximum_body_omega_rad_s
+        if c.airborne_recovery:
+            airborne = ~contact & (p["tire_clearance_m"].amin(-1) > 0.002)
+            motion_fault &= ~(airborne | flag("has_taken_off"))
         fault = p["fault"].bool() | (phase == 8) | mechanical | motion_fault
         valid_event = torch.ones_like(contact)
         if "objective" in s:
@@ -428,12 +431,15 @@ class DeviceReward:
                     terms[name] = torch.where(valid_event, terms[name] * partial_scale, 0.0)
         course_success = success
         if "objective" in s:
+            takeoff_goal = flag("has_taken_off")
+            if c.airborne_recovery:
+                takeoff_goal = takeoff_goal & flag("has_landed")
             course_success = (
                 eligible
                 & ~flag("failure_paid")
                 & torch.where(
                     s["objective"] == 0,
-                    flag("has_taken_off"),
+                    takeoff_goal,
                     torch.where(
                         s["objective"] == 1,
                         flag("has_taken_off") & flag("apex_paid") & flag("landing_paid"),

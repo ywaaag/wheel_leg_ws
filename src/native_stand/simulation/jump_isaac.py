@@ -101,13 +101,17 @@ def scheduled_request(request, elapsed_ms, state):
 
 
 def validate_job(job):
+    from native_stand.simulation.jump_mechanical_stops import stop_record
     from native_stand.tasks.jump.spec import build_task
 
     build_task(job)
     from native_stand.simulation.jump_isaac_scene import physical_contract
 
     physical_contract(
-        job.runtime.envs, job.assets.get("jump_wheel_collision"), job.assets.get("jump_ground")
+        job.runtime.envs,
+        job.assets.get("jump_wheel_collision"),
+        job.assets.get("jump_ground"),
+        mechanical_stops=stop_record(job.assets),
     )
     if job.assets.get("jump_balance_collection") is not None:
         from native_stand.simulation.jump_teaching import collection_commands
@@ -187,9 +191,13 @@ class IsaacJump:
         self.completed = []
         self.serial = 0
         from native_stand.simulation.jump_isaac_scene import physical_contract
+        from native_stand.simulation.jump_mechanical_stops import stop_record
 
         self.physical_contract = physical_contract(
-            self.num_envs, job.assets.get("jump_wheel_collision"), job.assets.get("jump_ground")
+            self.num_envs,
+            job.assets.get("jump_wheel_collision"),
+            job.assets.get("jump_ground"),
+            mechanical_stops=stop_record(job.assets),
         )
         self.teaching_commands = None
         if job.assets.get("jump_balance_collection") is not None:
@@ -989,7 +997,9 @@ class IsaacJump:
             result = outcomes[i]
             r = self.requests[i]
             rew = self.rewards[i]
-            motion_failure = motion_limit_violation(rew.previous, self.reward_config)
+            motion_failure = motion_limit_violation(
+                rew.previous, self.reward_config, has_taken_off=rew.has_taken_off
+            )
             success = bool(
                 result["active_jump_success"]
                 if r["kind"] == "ground_active_jump"
@@ -1173,6 +1183,12 @@ class IsaacJump:
                         other_rows="retained_in_source_checkpoint_not_simulated",
                     )
                     selected_courses = value["courses"][: self.num_envs]
+            restart_course = (
+                transition.get("course_restart") == "fresh_takeoff_to_touchdown"
+                and self.physical_contract.get("mechanical_stops") is not None
+                and not (value.get("physical_contract") or {}).get("mechanical_stops")
+                and self.num_envs == source_envs
+            )
             if (
                 self.job.initialization.mode != "full"
                 or transition.get("source_checkpoint_sha256") != self.job.initialization.sha256
@@ -1185,7 +1201,7 @@ class IsaacJump:
                 or value["version"] != TRAINING
                 or value["restore"] != "fresh_reset"
                 or not count_matches
-                or any(c["level"] != 0 for c in value["courses"])
+                or (any(c["level"] != 0 for c in value["courses"]) and not restart_course)
             ):
                 raise ValueError("Explicit full-state Jump physics transition required")
             # A new run may preserve ALL learning state while changing the plant.

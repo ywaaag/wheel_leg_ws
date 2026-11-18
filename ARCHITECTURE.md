@@ -346,6 +346,8 @@ Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
 
+`scripts/build_jump_mechanical_stops.py`仅离线生成绑定原USD与实测弹簧锚点的派生USD及同一关节范围的FK描述；不改源资产，不启动引擎。有限步长的止挡响应须另经`jump_isaac_scene`实际位姿、接触及硬限位读回验收。
+
 ## 文档与交付归属
 
 AGENTS维护稳定规则，本文维护职责/依赖和扩展位置；README维护环境/用法/支持范围，help维护参数，领域docs维护长期合同和原理。STATUS只保留简短当前负责人、阻塞及证据入口；实验过程、性能原始数据、故障栈和测试输出进入对应run或统一数据根，临时探查在/tmp。技术文档可引用稳定测量结论，不粘贴逐轮日志；已结项MIGRATION不再接收普通功能日志。新增技术文档须说明独立主题及维护位置，内部bug无公开变化时无需机械改文档。

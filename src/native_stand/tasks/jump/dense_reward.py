@@ -86,6 +86,7 @@ class RewardConfig:
     w_body_omega: float = 0.0
     w_wheel_speed: float = 0.0
     wheel_speed_reference_rad_s: float = 1.0
+    airborne_recovery: bool = False
 
     def __post_init__(self):
         if any(not math.isfinite(x) or x < 0 for x in asdict(self).values()):
@@ -113,7 +114,11 @@ class RewardConfig:
             raise ValueError("positive physical tolerances and terminal costs required")
 
 
-def motion_limit_violation(packet, config):
+def motion_limit_violation(packet, config, *, has_taken_off=False):
+    if config.airborne_recovery and (
+        has_taken_off or (not any(packet.contact) and min(packet.tire_clearance_m) > 0.002)
+    ):
+        return None
     if (
         config.maximum_horizontal_speed_m_s
         and np.linalg.norm(packet.COM_velocity_m_s[:2]) > config.maximum_horizontal_speed_m_s
@@ -327,7 +332,7 @@ class DenseReward:
             or min(p.spring_length_m) < 0.155 - 1e-5
             or max(p.spring_length_m) > 0.215 + 1e-5
         )
-        motion_fault = motion_limit_violation(p, c)
+        motion_fault = motion_limit_violation(p, c, has_taken_off=self.has_taken_off)
         fault = p.fault or p.phase == Phase.FAULT or mechanical_fault or motion_fault is not None
         valid_event = not skill or not (fault or self.failure_paid)
         vz = p.COM_velocity_m_s[2]
@@ -603,7 +608,7 @@ class DenseReward:
             self.active_eligible
             and not self.failure_paid
             and (
-                self.has_taken_off
+                (self.has_taken_off and (not c.airborne_recovery or self.has_landed))
                 if objective == 0
                 else self.has_taken_off and self.apex_paid and self.landing_paid
                 if objective == 1

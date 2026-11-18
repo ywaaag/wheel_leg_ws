@@ -12,6 +12,7 @@ STATIONARY = "stationary_jump_motion_limits_v1"
 STATIONARY_REWARD = "jump_stationary_skill_events_reward_v2"
 PUSH_EFFORT = "leg_motor_upward_record_v1"
 PUSH_EFFORT_REWARD = "jump_stationary_push_effort_reward_v3"
+MECHANICAL_STOPS_REWARD = "jump_stationary_mechanical_stops_reward_v4"
 CRITIC = "jump_isaac_skill_execution_critic_v2"
 EXPLORATION = "fixed_physical_Normal_v1"
 TAKEOFF, LANDING, COMPLETE = range(3)
@@ -67,12 +68,18 @@ def push_effort(job):
 
 
 def config_version(config):
+    if config.airborne_recovery:
+        return MECHANICAL_STOPS_REWARD
     if config.w_push_effort:
         return PUSH_EFFORT_REWARD
     return STATIONARY_REWARD if config.maximum_horizontal_speed_m_s else REWARD
 
 
 def reward_version(job):
+    if job.assets.get("jump_mechanical_stops") is not None:
+        if not push_effort(job):
+            raise ValueError("Mechanical stop course requires the stationary push-effort profile")
+        return MECHANICAL_STOPS_REWARD
     return (
         PUSH_EFFORT_REWARD if push_effort(job) else STATIONARY_REWARD if stationary(job) else REWARD
     )
@@ -126,6 +133,7 @@ def reward_config(job=None):
             w_air_rise=8.0,
             failure_cost=80.0,
             timeout_cost=80.0,
+            airborne_recovery=job.assets.get("jump_mechanical_stops") is not None,
         )
     return config
 

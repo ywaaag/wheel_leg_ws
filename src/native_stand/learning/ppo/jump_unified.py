@@ -155,7 +155,23 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
             previous = {k: v for k, v in semantics.items() if k != "controller"}
             execution = state.get("execution_state", {})
             permitted_source = state.get("jump_learning_semantics") == previous
-            if skill_course.push_effort(job):
+            if job.reward.version == skill_course.MECHANICAL_STOPS_REWARD:
+                old = state.get("jump_learning_semantics") or {}
+                old_plant = (old.get("course") or {}).get("plant_id")
+                stop_source = dict(
+                    semantics,
+                    reward=skill_course.PUSH_EFFORT_REWARD,
+                    course=dict(semantics["course"], plant_id=old_plant),
+                )
+                permitted_source = (
+                    bool(old_plant)
+                    and old_plant != semantics["course"]["plant_id"]
+                    and old == stop_source
+                    and transition.get("course_restart") == "fresh_takeoff_to_touchdown"
+                    and transition.get("source_learning_semantics") == stop_source
+                    and transition.get("target_learning_semantics") == semantics
+                )
+            elif skill_course.push_effort(job):
                 stationary_source = {k: v for k, v in semantics.items() if k != "push_effort"}
                 stationary_source["reward"] = skill_course.STATIONARY_REWARD
                 permitted_source = (

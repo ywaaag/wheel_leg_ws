@@ -25,7 +25,7 @@ PHYSICAL_CONTRACT = {
 }
 
 
-def physical_contract(envs, wheel_collision=None, ground=None):
+def physical_contract(envs, wheel_collision=None, ground=None, *, mechanical_stops=None):
     """Keep every clone on tiled ground, including the outer rows of 4096."""
     result = dict(PHYSICAL_CONTRACT)
     grid_span = (ceil(sqrt(envs)) - 1) * result["env_spacing_m"]
@@ -58,6 +58,10 @@ def physical_contract(envs, wheel_collision=None, ground=None):
             ground_size_m=[500.0, 500.0, 0.0],
             ground_contact_readback="net_forces_no_self_or_cross_environment_collision",
         )
+    if mechanical_stops is not None:
+        if ground != "native_plane_v1":
+            raise ValueError("Jump knee stops are validated with the native Plane")
+        result["mechanical_stops"] = mechanical_stops
     return result
 
 
@@ -240,12 +244,18 @@ class IsaacScene:
         from isaaclab.utils import configclass
         from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
+        from native_stand.simulation.jump_mechanical_stops import stop_record
+
         self.apply, self.inverse = quat_apply, quat_apply_inverse
         self.device, self.num_envs = job.runtime.device, job.runtime.envs
         self._ordered_reset = job.assets.get("jump_isaac", {}).get("tensor_io") == ORDERED_TENSOR_IO
         self.job_asset = dict(job.assets["jump_bindings"]["asset"])
+        stops = stop_record(job.assets)
         self.physical_contract = physical_contract(
-            self.num_envs, job.assets.get("jump_wheel_collision"), job.assets.get("jump_ground")
+            self.num_envs,
+            job.assets.get("jump_wheel_collision"),
+            job.assets.get("jump_ground"),
+            mechanical_stops=stops,
         )
         self.dt = job.control.physics_dt_s
         simulation = SimulationCfg(dt=self.dt, device=self.device, render_interval=10)
@@ -372,6 +382,18 @@ class IsaacScene:
         self.all_ids = [self.robot.joint_names.index(n) for n in mechanics["joint_names"]]
         if set(self.robot.joint_names) != set(mechanics["joint_names"]):
             raise ValueError("Actual PhysX full articulation joint identity")
+        stop_readback = None
+        if stops is not None:
+            authored = stops["joint_limits_rad"]
+            described = {joint["name"]: joint["limits_rad"] for joint in description["joints"]}
+            if any(described[name] != bounds for name, bounds in authored.items()):
+                raise ValueError("Jump knee stop geometry description differs")
+            indices = [self.robot.joint_names.index(name) for name in authored]
+            actual = tensor(self.robot.data.joint_pos_limits)[:, indices]
+            expected = actual.new_tensor(list(authored.values()))
+            if not torch.allclose(actual, expected.expand_as(actual), rtol=0, atol=1e-6):
+                raise ValueError("PhysX did not load the authored hard knee stops in every clone")
+            stop_readback = dict(rows=self.num_envs, limits_rad=authored)
         self.body_ids = {n: i for i, n in enumerate(self.robot.body_names)}
         self.root = self.body_ids["robot"]
         self.wheel_ids = [self.body_ids[side + "_wheel"] for side in ("left", "right")]
@@ -465,6 +487,8 @@ class IsaacScene:
             self,
             cooked=self.physical_contract.get("collision_guard") is not None,
         )
+        if stop_readback is not None:
+            self.collision_readback["mechanical_stops"] = stop_readback
 
     def anchor(self, body, local):
         d = self.robot.data
