@@ -4,6 +4,8 @@
 
 ## Motion持续2m/s单阶
 
+公共集成：固定dev/motion至`7f4364c`已交付，当前集成包含固定20cm支撑转换、持续命令与速度恢复的版本化实现；新v5配方仅CPU准备/dry-run通过，未在本轮发布或切换训练。矩阵v3的新水平转弯/航向微调是目标，冻结旧评分保持原合同。集成回归与源码身份见数据根`history/branch_integration_20261119/motion_stair_speed/verification.json`；以下运行信息为领域交付快照，不是实时进度。
+
 负责人：Motion。`motion040_stair020_cruise_local_v8` 使用不可变源码，从同条件短对照选出的 v7 完整 u2 接续；v7 已正常保存于 u227，回选225次不退款。固定20cm、5×5m；平地与台阶同一持续2m/s命令，随机起点，Actor 31D与Critic 881D特权保持。19:55启训快照已核 u1 完整保存，原10000次累计用933、余9067，实际进度按原账本。起点测试只观察到合格触阶及搭靠提轮，未证明完整上阶。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#持续2ms指令上阶v4)，结算、起点对照和首更在数据根 `history/motion_stair_cruise_20261118/`。
 
 ## Jump有效蹬地配方与接续训练
