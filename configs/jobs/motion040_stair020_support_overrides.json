@@ -1,0 +1,15 @@
+{
+  "preset": "motion48_supported_v1",
+  "name": "motion040_stair020_support_local_v7",
+  "curriculum": {
+    "version": "motion040_stair020_support_branch_v3"
+  },
+  "reward": {
+    "version": "motion040_stair_supported_transfer_reward_v3"
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null
+  }
+}

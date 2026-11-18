@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+from pathlib import Path
+
 from .io import file_sha256, json_digest, read_json
 from .runtime_paths import RuntimePaths
 
@@ -14,6 +17,40 @@ CONTINUED_COURSE = "full_motion_course_continued_v1"
 ALLOCATED_STAIR_COURSE = "full_motion_stair_allocated_v1"
 NEW_COURSE_GRANTS = (ALLOCATED_COURSE, ALLOCATED_STAIR_COURSE)
 COURSE_RECORDS = (PREPARATION, *NEW_COURSE_GRANTS, CONTINUED_COURSE)
+
+
+def _matches_checkpoint(reference, update, path, sha):
+    return (
+        reference["checkpoint"] == path
+        and reference["sha256"] == sha
+        and reference["update"] == update
+    )
+
+
+def _check_selected_stair_checkpoint(record, paths, state, selected):
+    """A same-run reselection leaves the terminal state and full budget untouched."""
+    latest = state["latest_model"]
+    update, path, sha = (selected[k] for k in ("model_local_update", "path", "sha256"))
+    inventory = record.get("selected_checkpoint_inventory")
+    if inventory is None:
+        if not _matches_checkpoint(latest, update, path, sha):
+            raise ValueError("课程准备的模型进度与实际消耗不一致")
+        return
+    checkpoint_dir = Path(latest["checkpoint"]).resolve().parent
+    if (
+        record["version"] not in (PREPARATION, CONTINUED_COURSE)
+        or not record.get("reward_transition")
+        or type(update) is not int
+        or not 0 <= update < latest["update"]
+        or Path(path).resolve().parent != checkpoint_dir
+        or checkpoint_dir.name != "checkpoints"
+        or checkpoint_dir.parent.name != state["run_id"]
+        or file_sha256(paths.resolve(inventory["path"])) != inventory["sha256"]
+    ):
+        raise ValueError("Stair回选必须绑定同run更早的完整保存点及其清单SHA")
+    rows = paths.read(inventory["path"])["checkpoints"]
+    if latest not in rows or sum(_matches_checkpoint(r, update, path, sha) for r in rows) != 1:
+        raise ValueError("Stair回选完整保存点或最终保存点与清单不一致")
 
 
 def _read_preparation(record, paths):
@@ -51,9 +88,7 @@ def _read_preparation(record, paths):
     if (
         state["run_id"] != run["run_id"]
         or state["updates_used"] != used
-        or selected["sha256"] != state["latest_model"]["sha256"]
-        or selected["path"] != state["latest_model"]["checkpoint"]
-        or selected["model_local_update"] != state["latest_model"]["update"]
+        or state["latest_model"]["update"] > used
         or selected["model_local_update"] > used
         or record["source_model_online_updates"] != historical + selected["model_local_update"]
         or record["authorization_spent_updates"] != historical + used
@@ -62,6 +97,7 @@ def _read_preparation(record, paths):
         or record["rolled_back_updates_not_refunded"] is not True
     ):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
+    _check_selected_stair_checkpoint(record, paths, state, selected)
     if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE) and (
         state["status"] not in ("FAILED", "STOPPED_BOUNDED", "COMPLETED")
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
@@ -194,17 +230,31 @@ def validate_source(job, loaded):
         ):
             raise ValueError("课程准备/分配必须绑定明确目标与模型进度；准备只允许零额度")
         paths = RuntimePaths.from_assets(job.assets)
-        original = paths.read(record["source_run"]["path"])["config"]
+        source_run = paths.read(record["source_run"]["path"])
+        original = source_run["config"]
         current = job.as_run_record()
         if record["version"] == CONTINUED_COURSE and (
             current["assets"]["original_online_limit"]
             != original["assets"]["original_online_limit"]
         ):
             raise ValueError("课程接续不能改变累计授权上限")
+        stair_continuation = (
+            record["version"] in (PREPARATION, CONTINUED_COURSE) and "reward_transition" in record
+        )
+        if record.get("selected_checkpoint_inventory") is not None and (
+            not stair_continuation
+            or not source_run.get("logical_run_id")
+            or source.get("logical_run_id") != source_run["logical_run_id"]
+            or Path(paths.resolve(source.get("run_identity", ""))).resolve()
+            != loaded.path.parent.parent
+            or source.get("counters", {}).get("new_run_updates")
+            != record["selected"]["model_local_update"]
+        ):
+            raise ValueError("Stair回选权重的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
-            if key == "reward" and record["version"] == ALLOCATED_STAIR_COURSE:
-                import copy
-
+            if key == "reward" and (
+                record["version"] == ALLOCATED_STAIR_COURSE or stair_continuation
+            ):
                 transition = record["reward_transition"]
                 expected = copy.deepcopy(original["reward"])
                 expected["version"] = transition["target_version"]
@@ -214,6 +264,19 @@ def validate_source(job, loaded):
                     or json_digest(current["reward"]) != transition["target_sha256"]
                     or expected != current["reward"]
                     or not job.assets.get("stair_scene")
+                    or (
+                        stair_continuation
+                        and (
+                            original["reward"]["fields"].get("stair", {}).get("version")
+                            != transition.get("source_version")
+                            or transition.get("source_version") is None
+                            or original["reward"]["version"] != transition["source_version"]
+                            or transition["source_version"] == transition["target_version"]
+                            or expected["fields"]["stair"].get("version")
+                            != transition["target_version"]
+                            or original["assets"].get("stair_scene") != job.assets["stair_scene"]
+                        )
+                    )
                 ):
                     raise ValueError("显式Stair奖励接续身份或允许差异不一致")
                 continue
@@ -233,6 +296,7 @@ def validate_source(job, loaded):
             "wheel_identification_sha256",
             "motion_execution_optimization",
             "framework_dependency",
+            *(("frozen_source_root", "frozen_bundle", "modal_basis") if stair_continuation else ()),
         ):
             if original["assets"].get(key) != job.assets.get(key):
                 raise ValueError("课程准备不得改变来源执行或保护: " + key)
