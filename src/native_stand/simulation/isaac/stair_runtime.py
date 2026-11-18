@@ -7,9 +7,12 @@ import math
 
 import torch
 
+from native_stand.tasks.motion.stair_course import CRUISE_TIMING
 from native_stand.tasks.motion.stair_learning import (
+    CRUISE_VERSION,
     PHASED_VERSIONS,
     SUPPORT_VERSION,
+    CruiseStairLearning,
     QualifiedStairLearning,
     StairLearning,
     SupportedStairLearning,
@@ -59,8 +62,12 @@ def command_program(age, target, goals, stair, wait, *, timing=None, foundation=
         raise_time, accelerate_time = timing["height_ramp_s"], timing["speed_ramp_s"]
         h = 0.34 + (goals - 0.34) * (age / raise_time).clamp(0, 1)
         ramp = ((age - raise_time) / accelerate_time).clamp(0, 1)
-        brake = (1 - (age - timing["brake_start_s"] - wait) / timing["brake_ramp_s"]).clamp(0, 1)
-        vx = target[:, 0] * ramp * torch.where(stair, brake, 1.0)
+        vx = target[:, 0] * ramp
+        if timing["version"] != CRUISE_TIMING:
+            brake = (1 - (age - timing["brake_start_s"] - wait) / timing["brake_ramp_s"]).clamp(
+                0, 1
+            )
+            vx = vx * torch.where(stair, brake, 1.0)
         values = torch.stack((vx, target[:, 1] * ramp, h), -1)
         fast = stair if foundation is None else stair | foundation
         return torch.where(fast[:, None], values, command), torch.where(
@@ -79,11 +86,10 @@ class StairRuntime:
     def __init__(self, env, config):
         self.env = env
         self.phased = config["version"] in PHASED_VERSIONS
-        learning = (
-            SupportedStairLearning
-            if config["version"] == SUPPORT_VERSION
-            else (QualifiedStairLearning if self.phased else StairLearning)
-        )
+        learning = {
+            SUPPORT_VERSION: SupportedStairLearning,
+            CRUISE_VERSION: CruiseStairLearning,
+        }.get(config["version"], QualifiedStairLearning if self.phased else StairLearning)
         self.model = learning(env.num_envs, env.device, config)
         support = env.stage_spec.get("stair_support_phase")
         self.support_phase = support["name"] if support else None
@@ -96,6 +102,9 @@ class StairRuntime:
         n = env.num_envs
         self.wait = torch.zeros(n, device=env.device)
         self.timing = env.stage_spec.get("stair_approach_timing")
+        self.cruise = self.timing is not None and self.timing["version"] == CRUISE_TIMING
+        if self.cruise != (config["version"] == CRUISE_VERSION):
+            raise ValueError("Stair command timing and moving recovery reward must agree")
         self.foundation = (
             torch.tensor(
                 [
@@ -152,19 +161,24 @@ class StairRuntime:
             )
         fast = stair | self.foundation[self.env.command_index]
         raise_time = self.timing["height_ramp_s"]
-        brake_time = self.timing["brake_start_s"] + self.wait
         accelerating = (
             (age >= raise_time)
             & (age < raise_time + self.timing["speed_ramp_s"])
             & (self.env.target_xy[:, 0] > 0)
         )
-        braking = stair & (age >= brake_time) & (age < brake_time + self.timing["brake_ramp_s"])
-        return quiet & ~fast, torch.where(fast, accelerating | braking, ramp)
+        if not self.cruise:
+            brake_time = self.timing["brake_start_s"] + self.wait
+            accelerating |= (
+                stair & (age >= brake_time) & (age < brake_time + self.timing["brake_ramp_s"])
+            )
+        return quiet & ~fast, torch.where(fast, accelerating, ramp)
 
     def reset(self, ids):
         self.model.reset(ids)
         for name in ("flat_n", "flat_pose", "flat_peak", "flat_mirror", "flat_speed", "flat_drift"):
             getattr(self, name)[ids] = 0
+        if self.cruise:
+            return
         from runtime_support import noise
 
         jitter = 0.70 if self.timing is None else self.timing["brake_jitter_s"]
@@ -307,11 +321,15 @@ class StairRuntime:
             )
         if self.phased:
             command = e.motion_action_command[:, 0]
+            deadline = (
+                self.model.config["task_horizon_s"]
+                if self.cruise
+                else self.timing["brake_start_s"] + self.wait
+            )
             x.update(
                 drive_commanded=command > 0.05,
                 command_speed=command,
-                approach_deadline=self.model.age + self.model.config["physics_dt_s"]
-                >= self.timing["brake_start_s"] + self.wait,
+                approach_deadline=self.model.age + self.model.config["physics_dt_s"] >= deadline,
                 riser_distance=edge - data.root_pos_w.torch[:, 1],
                 lateral_speed=data.root_lin_vel_w.torch[:, 0],
                 planar_speed=data.root_lin_vel_w.torch[:, :2].norm(dim=-1),

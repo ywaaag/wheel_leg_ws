@@ -190,10 +190,14 @@ def reset_position(env, ids):
     jitter = noise(counter, ids, 2, 24801)
     pose[:, 0] = env.scene.env_origins[ids, 0] + 0.15 * jitter[:, 0]
     phase = env.stage_spec.get("stair_support_phase", {})
-    pose[:, 1] = (
-        env.scene.env_origins[ids, 1]
-        + phase.get("spawn_forward_offset_m", 0.0)
-        + 0.30 * jitter[:, 1]
-    )
+    if (distance := phase.get("spawn_edge_distance_m")) is not None:
+        low, high = distance
+        pose[:, 1] = env.motion_stair_edges[ids] - (low + (high - low) / 2 * (jitter[:, 1] + 1))
+    else:
+        pose[:, 1] = (
+            env.scene.env_origins[ids, 1]
+            + phase.get("spawn_forward_offset_m", 0.0)
+            + 0.30 * jitter[:, 1]
+        )
     env.robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids.to(torch.int32))
     env._motion_reset_epoch = getattr(env, "_motion_reset_epoch", 0) + 1

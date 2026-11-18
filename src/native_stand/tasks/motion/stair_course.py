@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .split_course import STAIR_CRUISE_VERSION as CRUISE_VERSION
 from .split_course import STAIR_QUALIFIED_VERSION as QUALIFIED_VERSION
 from .split_course import STAIR_SUPPORT_VERSION as SUPPORT_VERSION
 from .split_course import STAIR_VERSION as VERSION
@@ -10,6 +11,8 @@ from .split_course import STAIR_VERSIONS, SplitCourse
 RISES = (0.06, 0.10, 0.14, 0.18, 0.20)
 QUALIFIED_RISES = (0.02, 0.04, *RISES)
 SUPPORT_PHASES = ("acquire_support", "transfer_to_main_wheels", "full_single_step")
+SUPPORT_VERSIONS = (SUPPORT_VERSION, CRUISE_VERSION)
+CRUISE_TIMING = "motion_stair_hold_speed_v2"
 
 
 def configuration(execution_sha256, version=VERSION):
@@ -19,7 +22,7 @@ def configuration(execution_sha256, version=VERSION):
         raise ValueError("Unknown stair course version")
     phased = version != VERSION
     rises = QUALIFIED_RISES if phased else RISES
-    if version == SUPPORT_VERSION:
+    if version in SUPPORT_VERSIONS:
         rises = (0.20,) * len(SUPPORT_PHASES)
     targets = dict(
         stair020=[[2.0, 0.0, 0.4] for _ in rises],
@@ -120,11 +123,22 @@ def configuration(execution_sha256, version=VERSION):
             brake_jitter_s=0.35,
         )
         anchors = ["clean_standing", "anchor_forward_-1", "anchor_backward_-1"]
-        if version == SUPPORT_VERSION:
-            result["stair_support_phases"] = [
-                dict(name=name, spawn_forward_offset_m=offset)
-                for name, offset in zip(SUPPORT_PHASES, (0.75, 0.75, 0.0), strict=True)
-            ]
+        if version in SUPPORT_VERSIONS:
+            if version == CRUISE_VERSION:
+                result["stair_approach_timing"] = dict(
+                    version=CRUISE_TIMING, height_ramp_s=0.50, speed_ramp_s=0.75
+                )
+                result["stair_support_phases"] = [
+                    dict(name=name, spawn_edge_distance_m=bounds)
+                    for name, bounds in zip(
+                        SUPPORT_PHASES, ([3.0, 4.5], [3.0, 4.5], [3.75, 5.25]), strict=True
+                    )
+                ]
+            else:
+                result["stair_support_phases"] = [
+                    dict(name=name, spawn_forward_offset_m=offset)
+                    for name, offset in zip(SUPPORT_PHASES, (0.75, 0.75, 0.0), strict=True)
+                ]
             result["stair_foundation_promotion"] = dict(nominal_anchors=anchors)
         else:
             result["stair_foundation_promotion"] = dict(
@@ -141,7 +155,7 @@ class StairCourse(SplitCourse):
         return state["configuration"]["stair_rises_m"][state["levels"]["stair020"]]
 
     def support_phase(self, state):
-        if self.VERSION == SUPPORT_VERSION:
+        if self.VERSION in SUPPORT_VERSIONS:
             return state["configuration"]["stair_support_phases"][state["levels"]["stair020"]]
 
     def full_target(self, state):
@@ -153,7 +167,7 @@ class StairCourse(SplitCourse):
         result["stair_nominal_mastered"] = False
         prior_version = previous.get("version") if previous else None
         if (self.VERSION == QUALIFIED_VERSION and prior_version == VERSION) or (
-            self.VERSION == SUPPORT_VERSION and prior_version in STAIR_VERSIONS
+            self.VERSION in SUPPORT_VERSIONS and prior_version in STAIR_VERSIONS
         ):
             old = previous["configuration"]
             for axis, target in configuration["targets"].items():
@@ -223,7 +237,7 @@ class StairCourse(SplitCourse):
                     self.VERSION == QUALIFIED_VERSION
                     and self.rise(state) < foundation["max_target_rise_m"]
                 )
-                or (self.VERSION == SUPPORT_VERSION and not self.full_target(state))
+                or (self.VERSION in SUPPORT_VERSIONS and not self.full_target(state))
             )
         ):
             by_name = {r["purpose"]: r for r in base_rows if r["profile"] < 0}

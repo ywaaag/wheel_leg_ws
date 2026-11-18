@@ -9,7 +9,9 @@ import torch
 VERSION = "motion040_stair_broad_narrow_reward_v1"
 PHASED_VERSION = "motion040_stair_qualified_progress_reward_v2"
 SUPPORT_VERSION = "motion040_stair_supported_transfer_reward_v3"
-PHASED_VERSIONS = (PHASED_VERSION, SUPPORT_VERSION)
+CRUISE_VERSION = "motion040_stair_supported_cruise_reward_v4"
+SUPPORT_VERSIONS = (SUPPORT_VERSION, CRUISE_VERSION)
+PHASED_VERSIONS = (PHASED_VERSION, *SUPPORT_VERSIONS)
 
 
 def configuration(version=VERSION):
@@ -87,7 +89,7 @@ def configuration(version=VERSION):
         task_horizon_s=10.5,
         force_cost="log1p squared guide force ratio, integrated at physical dt",
     )
-    if version == SUPPORT_VERSION:
+    if version in SUPPORT_VERSIONS:
         phased.update(
             version=version,
             progress="causal stair-pair support, unloading, clearance, upper main-wheel support and recovery",
@@ -104,6 +106,10 @@ def configuration(version=VERSION):
             ),
         )
         phased["crossing"]["wheel_start_m"] = -0.27
+    if version == CRUISE_VERSION:
+        phased["tread_cruise"] = dict(
+            target_speed_mps=2.0, forward_tolerance_mps=0.30, lateral_tolerance_mps=0.20
+        )
     return phased
 
 
@@ -329,6 +335,7 @@ class QualifiedStairLearning(StairLearning):
         self.entry_counts = torch.zeros((n, 2), dtype=torch.int32, device=device)
         self.elapsed_ticks = torch.zeros(n, dtype=torch.int32, device=device)
         self.transfer = config.get("support_transfer")
+        self.tread_cruise = config.get("tread_cruise")
         if self.transfer is not None:
             self.support_age = torch.zeros_like(self.elapsed_ticks)
             self.upper_age = torch.zeros_like(self.elapsed_ticks)
@@ -485,6 +492,20 @@ class QualifiedStairLearning(StairLearning):
             invalid = active & x["invalid_contact_buffer"]
             self.invalid_contact_seen |= invalid
             unsafe |= invalid
+        if (cruise := self.tread_cruise) is None:
+            linear_ok = x["planar_speed"] <= 0.20
+            linear_merit = wide_narrow(x["planar_speed"], (0.35, 0.15))
+        else:
+            speed_error = speed - cruise["target_speed_mps"]
+            lateral = x["lateral_speed"]
+            linear_ok = (
+                (x["command_speed"] == cruise["target_speed_mps"])
+                & (speed_error.abs() <= cruise["forward_tolerance_mps"])
+                & (lateral.abs() <= cruise["lateral_tolerance_mps"])
+            )
+            linear_merit = wide_narrow(speed_error, approach["speed_widths"]) * wide_narrow(
+                lateral, approach["lateral_widths"]
+            )
         good = (
             engaged
             & ~unsafe
@@ -492,7 +513,7 @@ class QualifiedStairLearning(StairLearning):
             & upper
             & (angles.abs() <= c["final_angle_peak_rad"]).all(-1)
             & (height_error.abs() <= c["final_height_error_m"])
-            & (x["planar_speed"] <= 0.20)
+            & linear_ok
             & (x["yaw"].abs() <= 0.30)
         )
         self.hold = torch.where(good, self.hold + 1, 0)
@@ -540,7 +561,7 @@ class QualifiedStairLearning(StairLearning):
         recover_cost = 1 - (
             wide_narrow(height_error, c["widths"]["height_m"])
             * wide_narrow(angles.abs().amax(-1), c["widths"]["attitude_rad"])
-            * wide_narrow(x["planar_speed"], (0.35, 0.15))
+            * linear_merit
             * wide_narrow(x["yaw"], (0.5, 0.2))
             * upper
         )
@@ -605,3 +626,7 @@ class QualifiedStairLearning(StairLearning):
 
 class SupportedStairLearning(QualifiedStairLearning):
     version = SUPPORT_VERSION
+
+
+class CruiseStairLearning(SupportedStairLearning):
+    version = CRUISE_VERSION
