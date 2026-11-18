@@ -1,7 +1,7 @@
 """HAPI是可选集成：只消费标准运行状态，不参与训练判定。
 
 没有HAPI_SESSION_ID时核心功能全部可用；通知失败不改变训练与能力结果。
-只在enabled和显式target同时配置时，经现有HAPI CLI投递一次。
+只在enabled、显式target和终态筛选满足时，经现有HAPI CLI投递一次。
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ def notification_payload(run_dir: str | Path) -> dict[str, Any]:
         "run_id": state.get("run_id"),
         "status": state.get("status"),
         "stage": state.get("stage"),
+        "attempt_id": state.get("attempt_id"),
         "updates_used": state.get("updates_used"),
         "capability_accepted": bool(state.get("capability_accepted")),
         "latest_model": state.get("latest_model"),
@@ -75,6 +76,7 @@ def notify(
     *,
     enabled: bool,
     target: str | None,
+    when: str = "terminal",
     sender: Callable[[dict[str, Any], str], None] | None = None,
 ) -> dict[str, Any]:
     """按配置发送一次通知。
@@ -87,6 +89,8 @@ def notify(
     if not target:
         return {"status": "disabled", "sent": False, "reason": "没有通知目标"}
     payload = notification_payload(run_dir)
+    if when == "failed" and payload["status"] != "FAILED":
+        return {"status": "filtered", "sent": False}
     if sender is None:
         sender = cli_sender
     try:

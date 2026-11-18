@@ -269,10 +269,13 @@ class NotificationsConfig:
     enabled: bool = False
     transport: str | None = None
     target: str | None = None
+    when: str = "terminal"
 
     def __post_init__(self) -> None:
         if self.enabled and not self.target:
             raise ConfigError("notifications.enabled=true 需要明确 target")
+        if self.when not in ("terminal", "failed"):
+            raise ConfigError("notifications.when 只支持 terminal 或 failed")
 
 
 @dataclass(frozen=True)

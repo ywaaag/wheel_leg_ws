@@ -266,6 +266,10 @@ Space停止，Esc停止并暂停，R归零并重置；键盘不自动解除暂�
 
 少量高度训练准备配置：`configs/jobs/motion_height_small_dose_prepared.json`。使用原v3课程将10%总样本分给0.20～0.40m六个离散高度的站立与±0.25m/s平地运动，先变高再运动，55%基础复习保留。准备配置零额度，实际切换需最终完整停止点及剩余额度SHA分配；详情见Motion能力矩阵“少量变高度并行训练”。不新增授权，不把准备配置或高度输出范围称为已掌握能力。
 
+### 训练故障通知
+
+作业可声明 `notifications.enabled=true`、明确的 HAPI Session ID（`target`）和 `when="failed"`。worker 写入 `FAILED` 后发送一次，正常停止及完成不发送。HAPI CLI 由运行机器配置；如使用 `HAPI_CLI_EXECUTABLE`，该程序应支持同一 `ping-peer TARGET --message-file -` 调用。发送结果记录在对应 attempt 的 `notification.json`，投递失败不改变训练结果。没有进入 worker 结算的主机关机或强杀不会生成此类通知。
+
 ### 只读训练与能力看板
 
 ```bash

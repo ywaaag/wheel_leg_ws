@@ -155,7 +155,27 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
             previous = {k: v for k, v in semantics.items() if k != "controller"}
             execution = state.get("execution_state", {})
             permitted_source = state.get("jump_learning_semantics") == previous
-            if job.reward.version == skill_course.MECHANICAL_STOPS_REWARD:
+            if transition.get("course_restart") == "preserve_stage_new_solver":
+                old = state.get("jump_learning_semantics") or {}
+                old_plant = (old.get("course") or {}).get("plant_id")
+                old_physics = execution.get("physical_contract") or {}
+                new_physics = transition.get("target_physical_contract") or {}
+                permitted_source = (
+                    bool(job.assets.get("jump_isaac", {}).get("solver_profile"))
+                    and bool(old_plant)
+                    and old_plant != semantics["course"]["plant_id"]
+                    and old == dict(semantics, course=dict(semantics["course"], plant_id=old_plant))
+                    and transition.get("source_learning_semantics") == old
+                    and transition.get("target_learning_semantics") == semantics
+                    and transition.get("source_physical_contract") == old_physics
+                    and transition.get("target_training_semantics")
+                    == execution.get("training_semantics")
+                    and "solver" not in old_physics
+                    and new_physics.get("solver", {}).get("version")
+                    == job.assets["jump_isaac"]["solver_profile"]
+                    and {k: v for k, v in new_physics.items() if k != "solver"} == old_physics
+                )
+            elif job.reward.version == skill_course.MECHANICAL_STOPS_REWARD:
                 from dataclasses import replace
 
                 old = state.get("jump_learning_semantics") or {}

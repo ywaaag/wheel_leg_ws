@@ -472,8 +472,9 @@ class IsaacJump:
             if execution is not None:
                 gpu = getattr(execution, "gpu", None)
                 if gpu is not None:
-                    detail["C_phase"] = int(gpu.field("phase")[row].item())
-                    detail["C_fault_code"] = int(gpu.field("fault")[row].item())
+                    with contextlib.suppress(Exception):
+                        detail["C_phase"] = int(gpu.field("phase")[row].item())
+                        detail["C_fault_code"] = int(gpu.field("fault")[row].item())
             try:
                 write_json(
                     self.output / "physical_failure.json",
@@ -1227,6 +1228,16 @@ class IsaacJump:
                 and self.physical_contract.get("mechanical_stops") is not None
                 and self.num_envs == source_envs
             )
+            old_physics = value.get("physical_contract") or {}
+            keep_stage = (
+                transition.get("course_restart") == "preserve_stage_new_solver"
+                and "solver" not in old_physics
+                and self.physical_contract.get("solver") is not None
+                and {k: v for k, v in self.physical_contract.items() if k != "solver"}
+                == old_physics
+                and value.get("training_semantics") == self.training_semantics
+                and self.num_envs == source_envs
+            )
             if (
                 self.job.initialization.mode != "full"
                 or transition.get("source_checkpoint_sha256") != self.job.initialization.sha256
@@ -1239,7 +1250,14 @@ class IsaacJump:
                 or value["version"] != TRAINING
                 or value["restore"] != "fresh_reset"
                 or not count_matches
-                or (any(c["level"] != 0 for c in value["courses"]) and not restart_course)
+                or (
+                    transition.get("course_restart") == "preserve_stage_new_solver"
+                    and not keep_stage
+                )
+                or (
+                    any(c["level"] != 0 for c in value["courses"])
+                    and not (restart_course or keep_stage)
+                )
             ):
                 raise ValueError("Explicit full-state Jump physics transition required")
             # A new run may preserve ALL learning state while changing the plant.
@@ -1250,9 +1268,19 @@ class IsaacJump:
                 dict(**transition, target_execution_identity=self.identity, restore="fresh_reset"),
             )
             for course, prior in zip(self.courses[:source_envs], selected_courses, strict=True):
-                # Old failed-plant windows cannot certify the corrected plant.
-                # Preserve scheduling RNG and cumulative episode identities,
-                # while starting explicit new-plant evidence at level zero.
+                # Preserve scheduling RNG and episode identity. Previous
+                # physics never contributes to the new promotion windows.
+                if keep_stage:
+                    old_course = AdaptiveCourse.restore(prior)
+                    if (
+                        course.config != old_course.config
+                        or course.levels != old_course.levels
+                        or course.DR_id != old_course.DR_id
+                        or course.plant_id == old_course.plant_id
+                        or not 0 <= old_course.level < len(course.levels)
+                    ):
+                        raise ValueError("Jump solver transition cannot change course criteria")
+                    course.level = old_course.level
                 course.rng.bit_generator.state = copy.deepcopy(prior["rng"])
                 course.serial = prior["serial"]
                 course.episodes = prior["episodes"]

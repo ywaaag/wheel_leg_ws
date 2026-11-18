@@ -14,7 +14,9 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 
 
 @pytest.mark.parametrize("name", ["execution_manifest", "execution_jump_response"])
-def test_valid_external_identity_cannot_substitute_different_actual_execution_source(tmp_path, name):
+def test_valid_external_identity_cannot_substitute_different_actual_execution_source(
+    tmp_path, name
+):
     from pathlib import Path
 
     from native_stand.artifacts.io import file_sha256
@@ -109,6 +111,29 @@ def test_explicit_engine_change_starts_new_evidence_with_same_layout_identity(tm
         assert course.generation == prior["generation"] + 1
         assert not any(course.windows.values()) and not course.pending
     transition["source_checkpoint_sha256"] = "b" * 64
+    with pytest.raises(ValueError, match="full-state Jump physics transition"):
+        env.initialize_from_training_state(state)
+
+
+def test_solver_only_transition_retains_current_stage_but_drops_old_evidence(tmp_path):
+    env, state = transition_env(tmp_path)
+    old_physics = copy.deepcopy(PHYSICAL_CONTRACT)
+    new_physics = dict(old_physics, solver={"version": "native_plane_tgs64_v1"})
+    state.update(physical_contract=old_physics, training_semantics={"reward": "same"})
+    state["courses"][0]["level"] = 1
+    env.training_semantics = state["training_semantics"]
+    env.physical_contract = new_physics
+    env.job.assets["jump_physics_transition"].update(
+        source_physical_contract=old_physics,
+        target_physical_contract=new_physics,
+        course_restart="preserve_stage_new_solver",
+    )
+    env.initialize_from_training_state(state)
+    assert [c.level for c in env.courses] == [1, 0]
+    assert not any(env.courses[0].buffers.values())
+    assert env.courses[0].episodes == state["courses"][0]["episodes"]
+    assert env.courses[0].rng.bit_generator.state == state["courses"][0]["rng"]
+    new_physics["maximum_closure_residual_m"] = 0.003
     with pytest.raises(ValueError, match="full-state Jump physics transition"):
         env.initialize_from_training_state(state)
 

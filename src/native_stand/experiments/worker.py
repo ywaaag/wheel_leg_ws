@@ -794,11 +794,14 @@ def main(argv: list[str] | None = None) -> int:
                     run_dir / "terminal_error.json", {"error": repr(exc), "failure": failure}
                 )
             with contextlib.suppress(Exception):
-                hapi.notify(
+                notification = hapi.notify(
                     run_dir,
                     enabled=context.job.notifications.enabled,
                     target=context.job.notifications.target,
+                    when=context.job.notifications.when,
                 )
+                if notification["status"] in ("sent", "failed"):
+                    write_json(context.output / "notification.json", notification)
         _send(
             args.handshake_fd,
             {

@@ -72,6 +72,8 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 `jump_contact_feedback=isaac_measured_contact_after_entry_v1`显式选择Isaac专用C/FSM。起跳入口仍要求逆模型估计的双轮支撑；接受后，C用实测轮法向力>1N标记接触，无接触且该轮净空>2mm标记离地，其余为未确认。保留原去抖、阶段超时、数据年龄、腿长保护、37D观测和电机限矩。止挡反力不会经逆模型误成接地判定；逆模型读数仍可作为诊断。使用这个合同的checkpoint只在配套Isaac回放/训练中有效，MuJoCo播放器和部署导出明确拒绝。
 
+原生Plane与机械止挡组合可显式选用`assets.jump_isaac.solver_profile=native_plane_tgs64_v1`：TGS位置迭代64次、速度迭代8次，1ms步长及闭链2mm／轮地1mm保护不变。启动核对USD的articulation迭代值和scene上限。工程故障保存实际超限行及其闭链编号；最小轮地净空行另记，不能当作闭链故障行。只改变此求解参数的完整学习迁移可显式保留课程档位，重新累计该物理版本的课程窗口。
+
 ## 课程与成功判据
 
 100%主动跳，无被动下落复习。每32个正常结束回合形成一窗；连续两窗成功率≥80%且故障率<5%晋级，连续两窗成功率<40%降一级。旧generation回合可结算，不能填充新档窗口；课程RNG、计数、generation与pending均随完整状态保存。
