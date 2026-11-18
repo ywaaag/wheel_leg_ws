@@ -227,6 +227,22 @@ def create_run(
         },
     }
     write_json(directory / "run.json", record)
+    release = job.assets.get("source_release")
+    if release:
+        from native_stand.artifacts.model_refs import ModelIndex, ModelReference
+
+        ModelIndex(record["model_index"]).register_many(
+            [
+                ModelReference(
+                    path=release["path"],
+                    sha256=release["sha256"],
+                    roles=("initialization",),
+                    run=record["logical_run_id"],
+                    kind="source_release",
+                    reason="Immutable runtime source and its complete file manifest",
+                )
+            ]
+        )
     return directory
 
 
@@ -274,6 +290,9 @@ def submit(
     ):
         module = __import__(service["module"], fromlist=["preflight"])
         module.preflight(job)
+    from native_stand.artifacts.source_release import prepare
+
+    job = prepare(job)
     directory = create_run(job, runs_root=runs_root, purpose=purpose, run_id=run_id)
     run_paths(directory)
     if is_distillation:
@@ -327,10 +346,9 @@ def submit(
     ]
     if max_updates is not None:
         command.extend(["--max-updates", str(max_updates)])
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = (
-        str(job.source_root) + os.pathsep + environment.get("PYTHONPATH", "")
-    )
+    from native_stand.artifacts.source_release import worker_environment
+
+    environment, worker_cwd = worker_environment(job, run_dir=directory, environment=os.environ)
     if job.supervision is not None and job.supervision.iteration is not None:
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             environment[name] = "1"
@@ -350,6 +368,7 @@ def submit(
         child = subprocess.Popen(
             command,
             env=environment,
+            cwd=worker_cwd,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -692,10 +711,9 @@ def resume_run(
 
         load_full(selected)  # 只接受完整恢复状态
     # distill阶段：恢复点由worker从state登记的latest加载，这里没有selected。
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = (
-        str(job.source_root) + os.pathsep + environment.get("PYTHONPATH", "")
-    )
+    from native_stand.artifacts.source_release import worker_environment
+
+    environment, worker_cwd = worker_environment(job, run_dir=directory, environment=os.environ)
     if job.supervision is not None and job.supervision.iteration is not None:
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             environment[name] = "1"
@@ -738,6 +756,7 @@ def resume_run(
         child = subprocess.Popen(
             command,
             env=environment,
+            cwd=worker_cwd,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,

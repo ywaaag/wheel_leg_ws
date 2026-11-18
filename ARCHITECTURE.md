@@ -138,6 +138,16 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 `check_architecture.py`为纯标准库静态检查，不执行目标脚本：无参数维持全量正式源码依赖/入口/全局替换检查；`--base refactor-migration-v1`额外审查tag之后的Python/shell脚本（含已提交、暂存、工作树和未忽略新增文件）。Git使用NUL列表，删除跳过、重命名检查目标。无效/缺失基点退出2；确定违规退出1；动态命令/进程target及未支持脚本语言输出REVIEW供人工核对，不声称理解任意动态行为、跨文件间接调用或所有代码重复。编译器、pytest和打包subprocess不是一律违规。公开入口/声明变化输出PUBLIC-REVIEW，不因任意文档被修改就自动认证内容正确。
 
+## 已提交源码发布边界
+
+正式新run路径：CLI解析与只读plan → owner原任务preflight → `artifacts.source_release.prepare` → 内容寻址发布 → create_run与唯一ModelIndex登记 → worker。PPO与BC复用同一次准备，不增加launcher。`RuntimeConfig`的发布根、挂载点和可选UUID属于执行配置；缺失或设备不符拒绝实际写入，plan只报告状态。
+
+发布清单列出Git收录的src、configs、小型deployment_protocol和pyproject的相对路径、大小、执行位与SHA；Python/C/H/JSON/package data共同参与摘要。Git commit是来源，`source_identity.modules_sha256`仍仅表示Python摘要。运行树dirty/未跟踪实现拒绝；无关文档不阻塞。拒绝软链接和大型资产，外部冻结源码、资产、模型仍按原依赖清单及RuntimePaths加载，不复制整个旧仓。
+
+发布使用私有临时目录、逐文件核验与原子rename，同内容复用；worker cwd和唯一PYTHONPATH指向发布树，禁止bytecode，Torch扩展/Numba缓存写run。run/source identity与完整checkpoint记录该manifest；ModelIndex以初始化消费者保护它及输出依赖。`RuntimePaths`只添加清单内的逐文件映射，不映射整个home，不改原spec/证据。诊断子进程继承相同运行视图，显式外部冻结依赖仍由领域加载边界核验。
+
+已有run不经过新发布，resume沿原run记录；新发布run恢复验证其完整清单，不默认跟main。旧目录只有完成原字节发布、映射和实际CPU恢复后才能解除消费者。本轮不为活动run补写记录。模型能力、GPU、PhysX现场恢复及机械盘吞吐需各自工程证据，CPU源码隔离不授予这些结论。
+
 ## 集成门槛
 
 按`.github/PULL_REQUEST_TEMPLATE.md`回答问题、扩展位置/消费者、复用/新增理由、替代路径、文档影响、验证与限制。合入main前审阅正式调用链、唯一生命周期、支持说明、相关测试/架构/Ruff，以及模型/数据/预算/控制合同未意外改变。CI获取完整历史和tag，执行增量检查；remote以当前Git配置为准，required checks须核验托管设置。CI文件及本地检查通过不代表平台已强制阻止不合规合并；推送须在用户授权范围内执行。

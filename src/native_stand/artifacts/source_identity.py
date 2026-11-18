@@ -39,7 +39,7 @@ def record(root: str | Path, *, package: str = "native_stand") -> dict[str, Any]
     """记录一次源码身份；只保存摘要与版本，不复制源码树。"""
     base = Path(root)
     digests = module_digests(base)
-    return {
+    result = {
         "root": str(base.resolve()),
         "package": package,
         "module_count": len(digests),
@@ -47,6 +47,18 @@ def record(root: str | Path, *, package: str = "native_stand") -> dict[str, Any]
         "python": sys.version.split()[0],
         "platform": platform.platform(),
     }
+    release = base.parent / "source_release.json"
+    if release.is_file():
+        from .io import file_sha256, json_digest
+
+        manifest = read_json(release)
+        result["release"] = {
+            "path": str(release),
+            "sha256": file_sha256(release),
+            "content_sha256": json_digest(manifest),
+            "file_count": len(manifest["files"]),
+        }
+    return result
 
 
 def write(run_dir: str | Path, root: str | Path) -> dict[str, Any]:

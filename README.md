@@ -18,6 +18,26 @@ train和distill共用此规则；监督数据、labels和完整恢复点位于�
 
 本批逐文件接管、ModelIndex消费者登记、错误SHA/冲突拒绝和派生映射复用`cloud_bundle.adopt_local_dependencies`及RuntimePaths，不新增registry。回执在数据根`history/asset_storage_20261115/`：`receipt.json`、`runtime_paths.json`、`source_history.json`和`cpu_model_load.json`。派生运行配置引用映射文件及其SHA；不修改原配置。硬链接不是独立备份；只有确认不可变文件可使用，可变记录逐文件复制。原路径仍有消费者或身份不明时保留，不执行真实清理。
 
+## 固定领域开发与源码发布
+
+开发长期复用 `dev/core`、`dev/motion`、`dev/jump`、`dev/recovery`、`dev/deployment`、`dev/playback`、`dev/sim2sim`，标准目录为 `/home/kellen/wheel_leg_worktrees/<领域>/`；新会话先查[会话职责](CODEX_SESSIONS.md)。可验收提交及时合入main，原领域分支同步main继续开发，不因单次交付删除。已有活动或恢复冻结目录暂留原位。
+
+后续新 `train` 和 `distill` 提交由同一owner发布已提交源码到内容寻址目录，再从该目录运行worker。发布包含Git收录的 `src/`（含C/H和package data）、`configs/`、小型 `deployment_protocol/` 与构建声明，不复制模型、USD、Git或历史产物。运行源码／配置dirty会在建run前拒绝；STATUS和研究草稿不阻塞。原配置及Git提交用于追溯，完整文件清单SHA才是发布内容身份；旧Python `modules_sha256` 含义不变。
+
+本机使用已核实机械盘挂载，**仅准备后续运行环境，不启动任务**：
+
+```bash
+export WHEEL_LEG_DATA_ROOT=/home/kellen/wheel_leg_training_data
+export WHEEL_LEG_SOURCE_RELEASE_ROOT=/mnt/training-hdd/kellen-training/source_releases
+export WHEEL_LEG_SOURCE_RELEASE_MOUNT=/mnt/training-hdd
+export WHEEL_LEG_SOURCE_RELEASE_UUID=ad7f4261-7b27-4ccc-9df0-509b5c7fc8e4
+PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train --config CONFIG.json --dry-run
+```
+
+也可在 `runtime.source_release_root/source_release_mount/source_release_mount_uuid` 显式配置；配置优先于环境变量，远端必须填写其真实持久盘，不能沿用本机UUID。未配置、未挂载、设备不符或目标越界时实际提交拒绝，不回落系统盘；dry-run报告原因且不创建目录。CPU fixture可显式使用 `/tmp/...` 和挂载点 `/`。
+
+发布按内容复用，临时构建后原子完成；worker不继承开发目录PYTHONPATH，cwd为发布目录，bytecode禁写，扩展/JIT缓存进入run。唯一models.json保护发布manifest引用。已有run恢复继续使用原冻结来源，不跟随main；本功能不会切换活动训练或自动迁移旧恢复目录。发布文件不得手工修改或在其中编译；输出、日志和依赖继续用data及RuntimePaths。
+
 ## 主仓与本地依赖
 
 Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：0.34m站立、低速至±3.6m/s直线跟随及斜坡速度指令验收优先，原地±2rad/s自转的平面漂移速度≤1m/s；之后推进压弯、地形及0.20～0.40m高度。平地站立/直线要求机体水平及双腿对称，压弯允许内倾及不对称，地形尽量保持机体水平。目标与当前实现缺口在矩阵中分开列明；训练窗口、固定checkpoint验证与实机成绩分别记录，当前后端支持以实际实现为准。

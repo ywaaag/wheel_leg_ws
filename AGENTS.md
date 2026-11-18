@@ -86,6 +86,9 @@
 - 新run复用`--runs-root`，未提供则读`WHEEL_LEG_DATA_ROOT`；两者缺失时真实写入拒绝，dry-run/help不创建目录。本机统一`/home/kellen/wheel_leg_training_data`与其`models.json`；远端显式确认持久盘。不要按worktree建立引用权威。
 - resume遵循原run与handoff，模型进度和预算已耗分别保留。搬迁复用RuntimePaths逐文件SHA映射和ModelIndex，原始spec/checkpoint/证据不改写；活动依赖不移动。硬链接仅用于确认不可变文件，不是备份。未完成消费者切换的旧路径不得删除。
 
+- 新train/distill由owner发布已提交的运行源码，从内容寻址发布目录启动，开发目录不再作为新任务冻结根；发布根、挂载点与可选UUID使用runtime或WHEEL_LEG_SOURCE_RELEASE_*，不硬编码本机路径。必要源码/运行配置dirty先提交，STATUS/研究草稿不自动提交也不阻塞。dry-run不写发布。已有run原恢复协议不改；旧冻结目录未解除消费者前保留。
+- 代码/worktree留SSD；冷模型/轨迹/证据/不可变发布使用已确认机械盘，活动run及高频工作集仍按原位置。迁移软链接不是重复副本，不重搬data；唯一models.json与锁保持现位。发布树不写缓存、编译输出或日志，外部冻结依赖继续显式SHA绑定。
+
 ## 训练看板接入
 
 - 经授权正式提交训练后，交付CLI返回的 `dashboard.artifact_root/run/identity_record`，复用run与startup_handshake，不另建登记表。看板只发现已授权产物根；远端runs根必须明确配置，不猜其他owner目录。
