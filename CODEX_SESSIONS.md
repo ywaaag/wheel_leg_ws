@@ -10,6 +10,7 @@
 |---|---|---|---|---|
 | `public-integration` | 公共框架、只读训练看板与跨领域集成；唯一 main 串行集成人 | `76f769e5-de2c-40a7-881a-174c5ad24cef` | [公共框架与最终集成](/sessions/76f769e5-de2c-40a7-881a-174c5ad24cef) | 2026-11-18 |
 | `motion-spin` | Motion／Spin 领域；Motion PPO 与 Stair 训练唯一负责人 | `a7045b76-7848-4211-9af5-1ea5d5f38b6a` | [Motion／Spin 领域与训练](/sessions/a7045b76-7848-4211-9af5-1ea5d5f38b6a) | 2026-11-18 |
+| `recovery-training` | Recovery 起身训练领域；奖励、课程、完整恢复、来源保护及训练分支集成；Recovery PPO 唯一负责人 | `28fcbdf7-17ad-4af3-958f-96e5dbd17c4b` | [Recovery 领域与训练](/sessions/28fcbdf7-17ad-4af3-958f-96e5dbd17c4b) | 2026-11-18 |
 | `distill-deploy` | 跨任务蒸馏、部署导出与训练／电控合同集成；Motion 三Teacher自动BC补教负责人 | `7e855c08-0408-4c8a-aafd-3b6b29238d96` | [蒸馏、部署与电控合同集成](/sessions/7e855c08-0408-4c8a-aafd-3b6b29238d96) | 2026-11-18 |
 | `jump` | Jump 领域实现、集成验收与唯一 Jump 训练负责人 | `bd9b1e6d-f441-479c-9565-9b42574e9395` | [Jump 领域与训练](/sessions/bd9b1e6d-f441-479c-9565-9b42574e9395) | 2026-11-18 |
 
@@ -67,6 +68,37 @@ See session "Motion／Spin 领域与训练" (/sessions/a7045b76-7848-4211-9af5-1
 | 该 run 绑定的冻结源码工作区 | `/home/kellen/wheel_leg_motion_stair_clearance_ws`；实际来源核对该 run 的 `run.json` |
 
 run 定位会随任务切换而更新；实际状态、累计消耗、checkpoint 与冻结依赖分别核对原 run 的 `state.json`、`budget.json`、`run.json` 及恢复身份记录。本索引不复制训练进度，不授予模型能力通过结论。
+
+## Recovery 领域与训练
+
+- HAPI Session ID：`28fcbdf7-17ad-4af3-958f-96e5dbd17c4b`。
+- Codex Thread ID：`01a1d3cc-5406-79c0-bb7a-5a8eef13c113`，本次从进程环境核实。联系使用 HAPI ID；底层会话重建后重新核实 Thread ID。
+- 负责 Recovery 起身的任务语义、奖励、课程、阶段与命令时序、Actor／Critic 合同、PPO 装配、完整保存恢复、预算接续、教师来源保护及训练领域验收。复用公共 CLI、owner／worker／driver、ModelIndex 和 RuntimePaths。
+- 区分原 v8／v9 的自主起身并连续保持10秒，与腿主导低轮速配方的收短／转腿可重叠、抬升、接稳0.5秒目标；分别维护候选和能力证据，不互授通过。
+- 当前任务是保全用户已暂停的 Recovery run 与冻结来源，维护恢复入口及领域语义。`ca67cbb` 训练交付已合入 `5bfc65a`；progress、leg 与 training-integration 三组无消费者本地分支／worktree已退役，原模型、账本和证据保留。
+- 蒸馏、DAgger、MuJoCo 起身与电控交接由 `distill-deploy` 主整理，本会话提供 Recovery 教师适用性、阶段与资格语义审阅，避免重复集成。通用采集、普通播放与确定性推理不等于独立 sim2sim 资格；未定义任务成绩保持 UNKNOWN。
+- main 由 `public-integration` 串行集成；不接管 Motion／Stair、Jump 或其他负责人的训练，不因合入或存储通知移动冻结依赖、重启任务或刷新预算。Recovery 暂停期间不自动续训；进度查询仅按用户请求作单次只读快照。
+
+可直接复制的会话引用：
+
+```text
+See session "Recovery 领域与训练" (/sessions/28fcbdf7-17ad-4af3-958f-96e5dbd17c4b) for context.
+```
+
+职责与任务定位：
+
+| 内容 | 入口 |
+|---|---|
+| Recovery 训练合同与支持边界 | [Recovery 训练合同](docs/RECOVERY_LEG_DRIVEN.md) |
+| 教师2100蒸馏与部署协作 | [Recovery 蒸馏说明](docs/RECOVERY2100_DISTILLATION.md)；负责人 `distill-deploy` |
+| 用户暂停的 run | `/home/kellen/wheel_leg_training_data/2026_11_15__recovery_overlap_remaining8203` |
+| 暂停 run 冻结源码与分支 | `/home/kellen/wheel_leg_recovery_overlap_ws`；`recovery/overlap-short-turn`；`f3634431bc6018f8718eb01a88d588daf95c8832` |
+| 原账本续训与授权边界 | 数据根 `recovery_overlap_20261115/CONTINUE.md`；实际恢复须用户明确继续 |
+| 教师2100及旧 v9 部署源码 | `/home/kellen/wheel_leg_recovery_ws`；`recovery/continuation-reset`；`6de00aebdda7343df53789fb34d36928a7b9cf1a`，仍有部署源码消费者 |
+| 训练交付与清理证据 | 数据根 `history/recovery_training_integration_20261117/delivery_main90.json`、`closeout_after_cleanup.json` |
+| 公共集成验收收据 | 数据根 `history/branch_integration_20261117/recovery_training/verification.json` |
+
+本表只登记职责和任务入口。实际状态、消耗、checkpoint 与冻结依赖读取原 run 的 state、budget、run 和恢复身份；不复制 PID、逐轮进度或能力成绩。固定教师2100、最终3149、暂停u10及下游依赖继续保护，不能按分支名、update或文件大小推定可删除。存储位置以磁盘负责人的迁移收据和实际路径为准；本次登记不操作训练、模型、预算、硬件或数据搬迁。
 
 ## 蒸馏、部署与电控合同集成
 
