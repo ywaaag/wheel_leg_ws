@@ -2,9 +2,9 @@
 
 负责人：公共集成。后续开发长期复用dev领域分支；公共工作区为`/home/kellen/wheel_leg_worktrees/core`，播放器已原历史移至同根playback。后续新train/distill统一由owner发布已提交源码，再从不可变发布目录运行；已有run恢复与活动冻结目录不变。机械盘沿原冷热分层、唯一ModelIndex与RuntimePaths，不搬活动工作集。原公共临时目录已安全退役；旧Motion/Jump/Recovery恢复目录与未合入实现保留。发布与集成CPU验证、工作区清单和退出条件见数据根`history/source_release_core_20261118/verification.json`，不代表GPU、PhysX或模型能力验收。本轮未启动或操作真实任务。
 
-## Motion固定20cm单阶
+## Motion持续2m/s单阶
 
-负责人：Motion。`motion040_stair020_support_local_v7` 已从 v6 正常停止的完整 u90 接续，使用不可变发布源码。所有上阶档固定20cm、5×5m，前两档先练搭靠卸载与主轮承重转换，最终档验完整上阶；旧低台阶配方仅供原run恢复。17:29启训快照已核首更 u1 和完整保存，原10000次累计用706、余9294，随后继续按原账本消耗。短物理校准已区分实际立面和台面接触；没有自主过阶能力证据。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#固定20cm与支撑转换v3)，终态、预算、接触校准与首更见数据根 `history/motion_stair_support_transfer_20261118/`。
+负责人：Motion。`motion040_stair020_cruise_local_v8` 使用不可变源码，从同条件短对照选出的 v7 完整 u2 接续；v7 已正常保存于 u227，回选225次不退款。固定20cm、5×5m；平地与台阶同一持续2m/s命令，随机起点，Actor 31D与Critic 881D特权保持。19:55启训快照已核 u1 完整保存，原10000次累计用933、余9067，实际进度按原账本。起点测试只观察到合格触阶及搭靠提轮，未证明完整上阶。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#持续2ms指令上阶v4)，结算、起点对照和首更在数据根 `history/motion_stair_cruise_20261118/`。
 
 ## Jump有效蹬地配方与接续训练
 
