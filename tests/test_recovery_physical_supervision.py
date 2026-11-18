@@ -50,8 +50,22 @@ def test_additive_schema_preserves_Recovery_and_Motion_BC_identity(tmp_path):
     for phase in motion_record["phases"]:
         phase.pop("policy")
         phase.pop("final")
-    for teacher in motion_record["teachers"]:
-        teacher.pop("observation_domain")
+    # The historical wire schema predates all three optional domain/adapter
+    # fields. Build that schema explicitly; current dataclass defaults must not
+    # silently become part of the expected legacy identity.
+    motion_record["teachers"] = [
+        {
+            "name": t.name,
+            "path": t.path,
+            "sha256": t.sha256,
+            "inference": t.inference,
+            "labels": t.labels,
+            "priority": t.priority,
+            "conditions": t.conditions,
+            "qualified": t.qualified,
+        }
+        for t in recipe.teachers
+    ]
     assert semantic_identity(recipe) == identified_digest(motion_record)
     recovery_record = dict(motion_record, objective=OBJECTIVE)
     recovery_record.pop("loss")
