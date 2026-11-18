@@ -74,6 +74,8 @@ def estimated_storage(job: JobConfig) -> dict[str, int]:
 
 def build_plan(job: JobConfig) -> dict[str, Any]:
     """完整计划。只读：不创建文件、不reserve、不spawn。"""
+    from native_stand.artifacts.source_release import plan as source_plan
+
     stages = stage_updates(job)
     return {
         "name": job.name,
@@ -84,6 +86,7 @@ def build_plan(job: JobConfig) -> dict[str, Any]:
         "config_path": str(job.config_path),
         "config_sha256": job.config_sha256,
         "source_root": str(job.source_root),
+        "source_release": source_plan(job),
         "model": {
             "interface": job.model.interface,
             "actor_input": job.model.actor_input,

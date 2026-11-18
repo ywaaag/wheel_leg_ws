@@ -14,8 +14,13 @@ class RuntimePaths:
     @classmethod
     def from_assets(cls, assets):
         ref = assets.get("path_mapping")
-        if ref is None:
+        release = assets.get("source_release")
+        if ref is None and release is None:
             return cls()
+        if ref is None:
+            from .source_release import runtime_paths, runtime_prefixes
+
+            return cls(files=runtime_paths(release), prefixes=runtime_prefixes(release))
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("运行路径映射SHA不同")
         data = read_json(ref["path"])
@@ -26,9 +31,22 @@ class RuntimePaths:
             not Path(a).is_absolute() or not Path(b).is_absolute() or "$" in b for a, b in pairs
         ):
             raise ValueError("路径映射必须是已确认的绝对路径；不能使用占位持久盘")
+        release_files = ()
+        release_prefixes = ()
+        if release is not None:
+            from .source_release import runtime_paths, runtime_prefixes
+
+            release_files = runtime_paths(release)
+            release_prefixes = runtime_prefixes(release)
         return cls(
-            tuple(data.get("files", {}).items()),
-            tuple(sorted(data.get("prefixes", {}).items(), key=lambda p: len(p[0]), reverse=True)),
+            release_files + tuple(data.get("files", {}).items()),
+            tuple(
+                sorted(
+                    (*release_prefixes, *data.get("prefixes", {}).items()),
+                    key=lambda p: len(p[0]),
+                    reverse=True,
+                )
+            ),
         )
 
     def resolve(self, value):
@@ -110,7 +128,7 @@ def asset_values(assets, base, paths):
 
 def execution_job(job):
     """Map a runtime view once, leaving original records and semantic digests intact."""
-    if not job.assets.get("path_mapping"):
+    if not job.assets.get("path_mapping") and not job.assets.get("source_release"):
         return job
     from native_stand.experiments.config import job_from_record
 

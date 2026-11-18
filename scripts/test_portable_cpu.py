@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import os
+import tempfile
 
 
 def select(root):
@@ -25,7 +26,11 @@ def main():
     if args.list:
         print('\n'.join(tests));return 0
     environment={**os.environ,'WHEEL_LEG_PORTABLE_CPU_GUARD':'1','CUDA_VISIBLE_DEVICES':''}
-    return subprocess.run([sys.executable,'-m','pytest','-q',*tests],cwd=root,env=environment).returncode
+    # Explicit disposable publication storage for CPU fixture workers, never a local data root.
+    with tempfile.TemporaryDirectory(prefix='wheel-leg-portable-releases-') as releases:
+        environment.update(WHEEL_LEG_SOURCE_RELEASE_ROOT=releases, WHEEL_LEG_SOURCE_RELEASE_MOUNT='/')
+        environment.pop('WHEEL_LEG_SOURCE_RELEASE_UUID', None)
+        return subprocess.run([sys.executable,'-m','pytest','-q',*tests],cwd=root,env=environment).returncode
 
 
 if __name__=='__main__':raise SystemExit(main())

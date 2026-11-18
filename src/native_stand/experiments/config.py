@@ -203,6 +203,9 @@ class RuntimeConfig:
     seed: int
     device: str = "cuda:0"
     headless: bool = True
+    source_release_root: str | None = None
+    source_release_mount: str | None = None
+    source_release_mount_uuid: str | None = None
 
     def __post_init__(self) -> None:
         if self.envs < 1 or self.steps_per_env < 1:
