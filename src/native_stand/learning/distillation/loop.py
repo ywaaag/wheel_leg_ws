@@ -151,7 +151,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
         provenance = None
         local_response = {
             k: np.asarray(payload[k], dtype="float32")
-            for k in ("response_directions", "teacher_response")
+            for k in ("response_directions", "teacher_response", "sampling_weight")
             if k in payload
         }
         if "label_provenance" in payload:
@@ -359,6 +359,16 @@ def run_distillation(
             torch.as_tensor(data["phases"])[train_index.cpu()],
             objective["phase_weights"],
         )
+    if data.get("sampling_weight") is not None:
+        if objective is not None or label_meta.get("sampling") != "episode_mass_v1":
+            raise DistillationError("Explicit, non-overlapping episode sampling contract required")
+        mass = torch.as_tensor(data["sampling_weight"], dtype=torch.float64)
+        if mass.shape != (len(states),) or not bool(
+            torch.isfinite(mass).all() and (mass > 0).all()
+        ):
+            raise DistillationError("Positive finite per-row sampling mass required")
+        weights = mass[train_index.cpu()]
+        weights = weights / weights.sum()
 
     def loss_for(prediction, target, indices=None):
         if objective is not None:
@@ -497,7 +507,9 @@ def run_distillation(
         order = (
             torch.multinomial(
                 weights,
-                objective["updates_per_round"] * batch_size,
+                objective["updates_per_round"] * batch_size
+                if objective is not None
+                else len(train_index),
                 replacement=True,
                 generator=generator,
             )

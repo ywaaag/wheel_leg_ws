@@ -29,6 +29,27 @@ RELATIVE_KEYS = {
     "dq_full_additive_rad_s",
     "recovery_delay_additive_s",
 }
+# Only evidence from the identical physical/scoring consumer may bypass another
+# Teacher rollout. Lifecycle/BC changes are intentionally outside this boundary.
+REFERENCE_FILES = (
+    "simulation/motion_replication_probe.py",
+    "simulation/mujoco_playback.py",
+    "simulation/motion_vm1_plant.py",
+    "simulation/playback_execution.py",
+    "simulation/control_core.py",
+    "simulation/control_core_source/manifest.json",
+    "simulation/v4_response.py",
+    "simulation/playback_terrain.py",
+    "simulation/scenes.py",
+    "simulation/isaac/sensor_packets.py",
+    "students/mujoco_solver.py",
+    "tasks/motion/teacher_domain.py",
+    "tasks/motion/action_contract.py",
+    "tasks/motion/encoding.py",
+    "tasks/motion/spec.py",
+    "tasks/motion/replication_metrics.py",
+    "tasks/motion/capability_matrix.py",
+)
 
 
 def validate_recipe(recipe):
@@ -48,7 +69,7 @@ def validate_recipe(recipe):
         "observation_envelopes",
         "export",
     }
-    if set(cfg) - {"teacher_selection"} != required or cfg["version"] != VERSION:
+    if set(cfg) - {"teacher_selection", "continuation"} != required or cfg["version"] != VERSION:
         raise ValueError("Expected explicit motion_iterative_distillation_v1 recipe")
     if (
         recipe.repetitions != 1
@@ -193,12 +214,109 @@ def validate_recipe(recipe):
                 raise ValueError(
                     "Route must be one complete, mutually exclusive three-Teacher partition"
                 )
+    continuation = cfg.get("continuation")
+    if continuation is not None:
+        if (
+            set(continuation) != {"version", "actor", "evidence", "profiles", "max_adaptations"}
+            or continuation["version"] != "motion_adaptive_reteaching_v1"
+            or scope != "teacher_qualified_only_v1"
+            or selection is None
+            or recipe.objective is not None
+        ):
+            raise ValueError("Adaptive reteaching requires explicit qualified Teacher evidence")
+        maximum = continuation["max_adaptations"]
+        if maximum is not None and (type(maximum) is not int or maximum < 1):
+            raise ValueError("max_adaptations must be positive or null")
+        profiles = continuation["profiles"]
+        if not 2 <= len(profiles) <= 8 or len({json_digest(p) for p in profiles}) != len(profiles):
+            raise ValueError("At least two distinct bounded reteaching profiles required")
+        for profile in profiles:
+            if (
+                set(profile) != {"rounds", "failed_episode_mass", "learning_rate"}
+                or type(profile["rounds"]) is not int
+                or not 1 <= profile["rounds"] <= 64
+                or any(
+                    not isinstance(profile[k], int | float)
+                    or not math.isfinite(profile[k])
+                    or profile[k] <= 0
+                    for k in ("failed_episode_mass", "learning_rate")
+                )
+            ):
+                raise ValueError("Bounded rounds, positive failure mass and learning rate required")
 
 
 def _bound(ref):
     if file_sha256(ref["path"]) != ref["sha256"]:
         raise ValueError("Workflow dependency SHA differs: " + ref["path"])
     return read_json(ref["path"])
+
+
+def continuation_evidence(recipe):
+    """Read-only import: whole-episode development evidence, never final feedback."""
+    cfg = recipe.iteration
+    option = cfg.get("continuation")
+    if not option:
+        return None
+    from .config import job_from_record
+    from .supervision import semantic_identity
+
+    evidence = _bound(option["evidence"])
+    if (
+        set(evidence)
+        != {"version", "run", "budget", "qualification", "comparison", "engine_sha256"}
+        or evidence["version"] != "motion_replication_development_reuse_v1"
+        or set(evidence["engine_sha256"]) != set(REFERENCE_FILES)
+    ):
+        raise ValueError("Explicit frozen development reuse provenance required")
+    source = _bound(evidence["run"])
+    budget = _bound(evidence["budget"])
+    if Path(evidence["budget"]["path"]).resolve().parent != Path(
+        evidence["run"]["path"]
+    ).resolve().parent or any(
+        a["status"] in ("RESERVED", "RUNNING") for a in budget["attempts"].values()
+    ):
+        raise ValueError("Reused source budget must be settled in its original run")
+    old = job_from_record(source["config"]).supervision
+    qualification = _bound(evidence["qualification"])
+    comparison = _bound(evidence["comparison"])
+    if (
+        qualification["identity"] != semantic_identity(old)
+        or qualification.get("student_scores_used") is not False
+        or qualification.get("final_feedback_used") is not False
+        or comparison.get("role") != "development"
+        or comparison.get("final_feedback") is not False
+        or comparison.get("actor_age_ms") is not None
+        or comparison["seed"] != cfg["seeds"]["development"]
+        or any(
+            old.iteration[k] != cfg[k]
+            for k in ("plant", "cases", "gates", "relative_gates", "teacher_selection")
+        )
+        or json_digest(old.student) != json_digest(recipe.student)
+        or old.student_labels != recipe.student_labels
+        or json_digest([dataclasses.asdict(t) for t in old.teachers])
+        != json_digest([dataclasses.asdict(t) for t in recipe.teachers])
+    ):
+        raise ValueError("Teacher evidence contract/route/development identity differs")
+    expected = {
+        c["scenario"]: {**c, "seed": comparison["seed"], "role": "development"}
+        for c in _bound(cfg["cases"])["cases"]
+    }
+    if {r["scenario"] for r in comparison["rows"]} != set(expected) or any(
+        r["teacher"]["case"] != expected[r["scenario"]] for r in comparison["rows"]
+    ):
+        raise ValueError("Reused reference must cover the identical whole development matrix")
+    current_root = Path(__file__).resolve().parents[1]
+    source_root = Path(source["source"]["root"]) / "native_stand"
+    for name, sha in evidence["engine_sha256"].items():
+        if file_sha256(current_root / name) != sha or file_sha256(source_root / name) != sha:
+            raise ValueError("Frozen reference consumer changed: " + name)
+    rows = [r["teacher"] for r in comparison["rows"]]
+    rows += [r for source in qualification["sources"].values() for r in source.values()]
+    rows += [r for route in qualification["routes"] for r in route["rows"].values()]
+    for row in rows:
+        if file_sha256(row["trace"]) != row["trace_sha256"]:
+            raise ValueError("Reused Teacher trace identity differs")
+    return dict(manifest=evidence, qualification=qualification, comparison=comparison)
 
 
 def _manifest(recipe):
@@ -251,6 +369,11 @@ def plan(recipe):
         lifecycle="existing owner/worker; completion events, no watcher",
         requires_manual_resume_after_stop=True,
         **(
+            dict(continuation=cfg["continuation"], full_matrix_each_block=True)
+            if cfg.get("continuation")
+            else {}
+        ),
+        **(
             dict(teacher_selection=cfg["teacher_selection"]) if cfg.get("teacher_selection") else {}
         ),
     )
@@ -264,6 +387,16 @@ def preflight(job):
     from native_stand.simulation.motion_vm1_plant import load_contract
 
     cfg, recipe = job.supervision.iteration, job.supervision
+    continuation_evidence(recipe)
+    if cfg.get("continuation"):
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.inference import InferenceSpec, from_source
+
+        actor = cfg["continuation"]["actor"]
+        loaded = load_actor_source(actor["path"])
+        if loaded.sha256 != actor["sha256"]:
+            raise ValueError("Continuation Actor SHA differs")
+        from_source(loaded, InferenceSpec.from_record(recipe.student))
     if cfg["resources"]["workers"] > len(os.sched_getaffinity(0)):
         raise ValueError("Diagnostic worker count exceeds this process CPU affinity")
     if job.runtime.device != "cpu":
@@ -382,6 +515,8 @@ class Iteration:
 
         self.job, self.context, self.runner = job, context, runner
         self.recipe, self.cfg = job.supervision, job.supervision.iteration
+        self.continuation = self.cfg.get("continuation")
+        self.reused_evidence = continuation_evidence(self.recipe)
         self.stop_requested = stop_requested
         self.on_round_complete, self.on_round_saved = on_round_complete, on_round_saved
         self.root = context.run_dir / "iteration"
@@ -416,6 +551,22 @@ class Iteration:
         )
         if self.state["identity"] != self.identity:
             raise ValueError("Workflow semantics changed on resume")
+        if self.continuation:
+            self.state.setdefault("adaptations", 0)
+            self.state.setdefault(
+                "learner", {**self.continuation["actor"], "inference": self.recipe.student}
+            )
+            self.state.setdefault("learner_comparison", None)
+            prior_budget = _bound(self.reused_evidence["manifest"]["budget"])
+            self.state.setdefault(
+                "prior_consumption",
+                dict(
+                    budget=self.reused_evidence["manifest"]["budget"],
+                    used=prior_budget["used"],
+                    resources_used=prior_budget.get("resources_used", {}),
+                    recharged_to_this_run=False,
+                ),
+            )
         self.activate_stage()
         from native_stand.artifacts.model_refs import ModelReference
 
@@ -434,9 +585,33 @@ class Iteration:
                     self.cfg["cases"],
                     self.cfg["export"]["converter"],
                     self.cfg["export"]["C_template"],
+                    *(
+                        [self.continuation["actor"], self.continuation["evidence"]]
+                        if self.continuation
+                        else []
+                    ),
                 )
             ]
         )
+        if self.reused_evidence:
+            evidence = self.reused_evidence["manifest"]
+            refs = [evidence[k] for k in ("run", "budget", "qualification", "comparison")]
+            refs += [
+                dict(path=r["teacher"]["trace"], sha256=r["teacher"]["trace_sha256"])
+                for r in self.reused_evidence["comparison"]["rows"]
+            ]
+            self.context.refs.register_many(
+                [
+                    ModelReference(
+                        r["sha256"],
+                        r["path"],
+                        ("distillation",),
+                        run=context.run_dir.name,
+                        kind="reused_teacher_evidence",
+                    )
+                    for r in refs
+                ]
+            )
 
     def save(self, stage):
         write_json(self.state_file, self.state)
@@ -451,12 +626,22 @@ class Iteration:
                 matrix_stage=self.state.get("matrix_stage", 0),
                 active_scenarios=len(self.cases),
                 required_scenarios=len(self.all_cases),
+                **(
+                    dict(adaptations=self.state["adaptations"], learner=self.state["learner"])
+                    if self.continuation
+                    else {}
+                ),
             )
         )
 
     def activate_stage(self):
         """Expand cumulative acceptance only after all earlier abilities pass."""
         if not self.stages:
+            self.cases = self.all_cases
+            return
+        if self.continuation:
+            # The curriculum changes data mass, never hides unlearned stages.
+            self.state["matrix_stage"] = len(self.stages) - 1
             self.cases = self.all_cases
             return
         position = self.state.setdefault("matrix_stage", 0)
@@ -540,7 +725,15 @@ class Iteration:
                 raise ValueError("Existing closed-loop comparison belongs to another actor/seed")
             return result
         references = {}
-        if self.routed_reference:
+        reuse = self.reused_evidence
+        if reuse and role == "development" and age is None and seed == reuse["comparison"]["seed"]:
+            wanted = {c["scenario"] for c in cases}
+            references = {
+                r["scenario"]: r["teacher"]
+                for r in reuse["comparison"]["rows"]
+                if r["scenario"] in wanted
+            }
+        if self.routed_reference and not references:
             ref = {
                 **self.recipe.initial_student,
                 "inference": self.recipe.student,
@@ -549,7 +742,7 @@ class Iteration:
             key = f"reference_{role}_{seed}_{age}_observable_{json_digest(cases)[:12]}"
             references.update(self.batch(key, ref, cases, seed, role, age))
         for teacher in self.recipe.teachers:
-            if self.routed_reference:
+            if self.routed_reference or references and reuse:
                 break
             subset = [c for c in cases if self.owners[c["scenario"]] == teacher.name]
             if not subset:
@@ -559,7 +752,21 @@ class Iteration:
             if self.stages:
                 key += "_" + json_digest(subset)[:12]
             references.update(self.batch(key, ref, subset, seed, role, age))
-        student = self.batch(tag, actor, cases, seed, role, age)
+        if (
+            reuse
+            and role == "development"
+            and age is None
+            and seed == reuse["comparison"]["seed"]
+            and actor["sha256"] == reuse["comparison"]["actor"]["sha256"]
+        ):
+            wanted = {c["scenario"] for c in cases}
+            student = {
+                r["scenario"]: r["student"]
+                for r in reuse["comparison"]["rows"]
+                if r["scenario"] in wanted
+            }
+        else:
+            student = self.batch(tag, actor, cases, seed, role, age)
         groups = {c["scenario"]: self.groups[c["scenario"]] for c in cases}
         value = compare(student, references, groups, self.cfg["relative_gates"])
         value.update(
@@ -594,6 +801,15 @@ class Iteration:
             return True
         path = self.root / "teacher_selection.json"
         record = read_json(path)
+        if record is None and self.reused_evidence:
+            source = self.reused_evidence["qualification"]
+            record = {
+                **source,
+                "identity": self.identity,
+                "source_identity": source["identity"],
+                "imported_from": self.reused_evidence["manifest"]["qualification"],
+            }
+            immutable_json(path, record)
         if record is None:
             cases = [c for c in self.all_cases if c["scenario"] in selection["scenarios"]]
             sources = {}
@@ -704,11 +920,62 @@ class Iteration:
         return True
 
     def training_cases(self):
+        if self.continuation and self.state["active_block"]:
+            frozen = read_json(
+                self.root / f"block_{self.state['active_block']:03d}/reteaching.json"
+            )
+            if frozen:
+                return [c for c in self.cases if c["scenario"] in frozen["scenarios"]]
         if self.cfg["relative_gates"].get("acceptance_scope") != "teacher_qualified_only_v1":
             return self.cases
         comparison = _bound(self.state["best_comparison"])
         qualified = {r["scenario"] for r in comparison["rows"] if r["checks"]["teacher_qualified"]}
+        if self.continuation and self.state["completed_blocks"] > 0:
+            failed = self.failed_scenarios()
+            qualified &= failed
         return [c for c in self.cases if c["scenario"] in qualified]
+
+    def failed_scenarios(self):
+        """Development-only feedback; protect the incumbent and teach the learner."""
+        refs = [self.state["best_comparison"], self.state.get("learner_comparison")]
+        return {
+            r["scenario"]
+            for ref in refs
+            if ref
+            for r in _bound(ref)["rows"]
+            if r.get("required", True) and not r["pass_retention"]
+        }
+
+    def reteaching_plan(self, block_dir):
+        path = block_dir / "reteaching.json"
+        if path.exists():
+            return read_json(path)
+        profiles = self.continuation["profiles"]
+        adaptation = self.state["adaptations"]
+        failures = self.failed_scenarios()
+        # Rotate capabilities after a plateau. Keep the entire aggregate as
+        # rehearsal; the focus only changes TRAIN episode mass.
+        groups = [s["name"] for s in self.stages if failures.intersection(s["scenarios"])]
+        focus = groups[(adaptation // len(profiles)) % len(groups)] if groups else None
+        focused = next((set(s["scenarios"]) for s in self.stages if s["name"] == focus), failures)
+        comparison = _bound(self.state["best_comparison"])
+        qualified = {r["scenario"] for r in comparison["rows"] if r.get("required", True)}
+        scenarios = qualified if self.state["completed_blocks"] == 0 else qualified & failures
+        result = dict(
+            version=self.continuation["version"],
+            adaptation=adaptation,
+            profile=profiles[adaptation % len(profiles)],
+            failures=sorted(failures),
+            focused_failures=sorted(failures & focused),
+            focus=focus,
+            scenarios=sorted(scenarios),
+            learner=self.state["learner"],
+            selected=self.state["best"],
+            development_only=True,
+            final_feedback_used=False,
+        )
+        immutable_json(path, result)
+        return result
 
     def dataset(self, block_dir, rows, block):
         from native_stand.artifacts.dataset import create_view, read_source
@@ -726,7 +993,9 @@ class Iteration:
             ref = dict(
                 path=str(trace),
                 sha256=file_sha256(trace),
-                collection_id=f"iteration{block}:{scenario}",
+                collection_id=(self.context.run_dir.name + ":" if self.continuation else "")
+                + f"iteration{block}:{scenario}",
+                **(dict(scenario=scenario) if self.continuation else {}),
                 states_key="observation",
                 episode_id=0,
                 role="train",
@@ -802,7 +1071,9 @@ class Iteration:
                     dict(
                         path=str(trace),
                         sha256=file_sha256(trace),
-                        collection_id=f"teacher_anchor{block}:{scenario}",
+                        collection_id=(self.context.run_dir.name + ":" if self.continuation else "")
+                        + f"teacher_anchor{block}:{scenario}",
+                        **(dict(scenario=scenario) if self.continuation else {}),
                         states_key="observation",
                         episode_id=0,
                         role="train",
@@ -816,6 +1087,22 @@ class Iteration:
                         ),
                     )
                 )
+        if self.continuation:
+            teaching = self.reteaching_plan(block_dir)
+            failures = set(teaching["failures"])
+            focused = set(teaching["focused_failures"])
+            mass = teaching["profile"]["failed_episode_mass"]
+            sources = [
+                {
+                    **r,
+                    "training_weight": mass
+                    if r.get("scenario", r.get("collection_id", "").split(":")[-1]) in focused
+                    else math.sqrt(mass)
+                    if r.get("scenario", r.get("collection_id", "").split(":")[-1]) in failures
+                    else 1.0,
+                }
+                for r in sources
+            ]
         create_view(path, sources, previous=previous, seed=self.seed("fit_start", block))
         immutable_json(
             block_dir / "admission.json", dict(episodes=receipt, holdout_reused_for_training=False)
@@ -832,11 +1119,28 @@ class Iteration:
         if record.exists():
             job = job_from_record(read_json(record))
         else:
+            teaching = self.reteaching_plan(block_dir) if self.continuation else None
             recipe = dataclasses.replace(
                 self.recipe,
                 iteration=None,
                 dataset=dataset,
-                initial_student={k: self.state["best"][k] for k in ("path", "sha256")},
+                initial_student={
+                    k: (teaching["learner"] if teaching else self.state["best"])[k]
+                    for k in ("path", "sha256")
+                },
+                **(
+                    dict(
+                        phases=tuple(
+                            dataclasses.replace(p, rounds=teaching["profile"]["rounds"])
+                            if p.operation == "fit"
+                            else p
+                            for p in self.recipe.phases
+                        ),
+                        learning_rate=teaching["profile"]["learning_rate"],
+                    )
+                    if teaching
+                    else {}
+                ),
             )
             job = dataclasses.replace(
                 self.job,
@@ -894,9 +1198,10 @@ class Iteration:
         if not before.exists():
             immutable_json(before, self.state["best_comparison"])
         old_comparison = _bound(read_json(before))
+        teaching = self.reteaching_plan(folder) if self.continuation else None
         own = self.batch(
             f"train_{number:03d}",
-            old_comparison["actor"],
+            teaching["learner"] if teaching else old_comparison["actor"],
             self.training_cases(),
             self.seed("train_start", number - 1),
             "train",
@@ -921,6 +1226,13 @@ class Iteration:
                 self.state["best_comparison"] = reference(
                     self.root / "comparisons" / (tag + ".json")
                 )
+            if self.continuation:
+                learner = _bound(self.state["learner_comparison"])
+                if candidate["score"] > learner["score"]:
+                    self.state["learner"] = actor
+                    self.state["learner_comparison"] = reference(
+                        self.root / "comparisons" / (tag + ".json")
+                    )
             self.save(tag)
         better = _bound(self.state["best_comparison"])["score"] > old_comparison["score"]
         self.state.update(
@@ -950,6 +1262,15 @@ class Iteration:
                 required_scenarios=len(self.all_cases),
                 covered_scenarios=len(self.cases),
                 acceptance_scope=self.cfg["relative_gates"].get("acceptance_scope", "all_declared"),
+                **(
+                    dict(
+                        learner=self.state["learner"],
+                        adaptations=self.state["adaptations"],
+                        prior_consumption=self.state["prior_consumption"],
+                    )
+                    if self.continuation
+                    else {}
+                ),
             ),
         )
         from native_stand.artifacts.model_refs import ModelReference
@@ -988,6 +1309,37 @@ class Iteration:
                 checkpoint=self.state["best"]["path"], sha256=self.state["best"]["sha256"]
             ),
         )
+
+    def adapt(self, comparison):
+        """A durable plan change inside this worker, without another submission."""
+        if not self.continuation:
+            return False
+        number = self.state["adaptations"]
+        limit = self.continuation["max_adaptations"]
+        if limit is not None and number >= limit:
+            return False
+        path = self.root / f"adaptation_{number + 1:03d}.json"
+        immutable_json(
+            path,
+            dict(
+                version=self.continuation["version"],
+                completed_blocks=self.state["completed_blocks"],
+                selected=self.state["best"],
+                learner=self.state["learner"],
+                failures=sorted(self.failed_scenarios()),
+                previous_profile=number % len(self.continuation["profiles"]),
+                next_profile=(number + 1) % len(self.continuation["profiles"]),
+                admission_files=[str(p) for p in sorted(self.root.glob("block_*/admission.json"))],
+                teacher_qualified=comparison["counts"]["teacher_qualified"],
+                new_train_seed=True,
+                physical_contract_changed=False,
+                acceptance_gates_changed=False,
+                final_feedback_used=False,
+            ),
+        )
+        self.state.update(adaptations=number + 1, no_improvement=0)
+        self.save("reteaching_adapted")
+        return True
 
     def final(self):
         if self.stages and self.state.get("matrix_stage", 0) != len(self.stages) - 1:
@@ -1102,6 +1454,17 @@ class Iteration:
                 dependencies=job_dependencies(self.job)
                 + (
                     [
+                        self.continuation["evidence"],
+                        *[
+                            self.reused_evidence["manifest"][k]
+                            for k in ("run", "budget", "qualification", "comparison")
+                        ],
+                    ]
+                    if self.continuation
+                    else []
+                )
+                + (
+                    [
                         reference(self.root / "candidate_freeze.json"),
                         reference(self.root / "independent_final.json"),
                         *(
@@ -1175,6 +1538,17 @@ class Iteration:
                 )
             self.state["best_comparison"] = reference(self.root / f"comparisons/{tag}.json")
             self.save("baseline_complete")
+        if self.continuation and self.state["learner_comparison"] is None:
+            self.comparison(
+                "continuation_baseline",
+                self.state["learner"],
+                self.cfg["seeds"]["development"],
+                "development",
+            )
+            self.state["learner_comparison"] = reference(
+                self.root / "comparisons/continuation_baseline.json"
+            )
+            self.save("continuation_actor_verified")
         while self.state["status"] != "FINAL":
             self.guard()
             comparison = _bound(self.state["best_comparison"])
@@ -1222,6 +1596,8 @@ class Iteration:
                     continue
                 break
             if self.state["no_improvement"] >= self.cfg["patience"]:
+                if self.adapt(comparison):
+                    continue
                 if self.stages:
                     self.comparison(
                         "terminal_all_capabilities",

@@ -337,3 +337,5 @@ Recovery→015 Motion同世界切换沿`wheel-leg sim2sim`的`recovery_motion_ha
 旧tjb及补偿A/B配方仅供历史诊断，完整V4仿真不额外叠加015补偿；实机边界见[执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)。
 
 Motion050复刻Teacher使用`configs/jobs/motion050_teacher_replication_auto.json`，经`wheel-leg distill`的原owner/worker自动完成三Teacher同条件对照、可见输入路由选择、BC/DAgger、选优及冻结后独立最终检查。固定vM1 MuJoCo，完整111条件均报告，仅同条件路由Teacher合格项进入学生验收；来源缺口不标成功，也不要求学生超越。旧`motion050_full_capability_auto_v2.json`保留其全矩阵绝对验收身份。详见[能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)及[自动工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
+
+当前配方启用自动续教：复用SHA绑定的Teacher开发证据，从显式训练候选Actor继续补教，每块闭环检查完整矩阵；连续未晋级时自动调整失败条件权重与BC配方。严格选中Actor与训练候选分开保存，核心退化不晋级；最终通过才导出。后台推进由同一worker完成，无需人工轮询；资源不足会保存停止，不自动清理旧数据或重提训练。
