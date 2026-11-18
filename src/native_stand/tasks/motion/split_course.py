@@ -20,11 +20,13 @@ STAIR_VERSION = "motion040_stair020_branch_v1"
 STAIR_QUALIFIED_VERSION = "motion040_stair020_qualified_branch_v2"
 STAIR_SUPPORT_VERSION = "motion040_stair020_support_branch_v3"
 STAIR_CRUISE_VERSION = "motion040_stair020_cruise_branch_v4"
+STAIR_SPEED_RECOVERY_VERSION = "motion040_stair020_speed_recovery_branch_v5"
 STAIR_VERSIONS = (
     STAIR_VERSION,
     STAIR_QUALIFIED_VERSION,
     STAIR_SUPPORT_VERSION,
     STAIR_CRUISE_VERSION,
+    STAIR_SPEED_RECOVERY_VERSION,
 )
 VERSIONS.update(dict.fromkeys(STAIR_VERSIONS, "motion"))
 FOCUS_VERSIONS = (TURN_FOCUS_VERSION, *STAIR_VERSIONS)
@@ -373,7 +375,7 @@ class SplitCourse:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result
 
-    def promotion_allowed(self, axis, state, retention, base_rows):
+    def promotion_allowed(self, axis, state, retention, rows):
         return retention is None or retention["status"] == "PASSED"
 
     def advance(self, state, report, update, *, envs, families=FAMILIES):
@@ -439,7 +441,7 @@ class SplitCourse:
         for axis in cfg["targets"]:
             rs = [r for r in rows if r["axis"] == axis and r["purpose"].startswith("focus_")]
             known, passed = covered(rs), good(rs)
-            promotion_allowed = self.promotion_allowed(axis, state, retention, base_rows)
+            promotion_allowed = self.promotion_allowed(axis, state, retention, rows)
             # UNKNOWN中断连续确认，但不制造失败或触发回退。
             result["streaks"][axis] = (
                 result["streaks"][axis] + 1 if passed and promotion_allowed else 0

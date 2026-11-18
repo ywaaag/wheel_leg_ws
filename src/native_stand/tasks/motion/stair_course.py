@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .split_course import STAIR_CRUISE_VERSION as CRUISE_VERSION
 from .split_course import STAIR_QUALIFIED_VERSION as QUALIFIED_VERSION
+from .split_course import STAIR_SPEED_RECOVERY_VERSION as SPEED_RECOVERY_VERSION
 from .split_course import STAIR_SUPPORT_VERSION as SUPPORT_VERSION
 from .split_course import STAIR_VERSION as VERSION
 from .split_course import STAIR_VERSIONS, SplitCourse
@@ -11,7 +12,8 @@ from .split_course import STAIR_VERSIONS, SplitCourse
 RISES = (0.06, 0.10, 0.14, 0.18, 0.20)
 QUALIFIED_RISES = (0.02, 0.04, *RISES)
 SUPPORT_PHASES = ("acquire_support", "transfer_to_main_wheels", "full_single_step")
-SUPPORT_VERSIONS = (SUPPORT_VERSION, CRUISE_VERSION)
+CRUISE_VERSIONS = (CRUISE_VERSION, SPEED_RECOVERY_VERSION)
+SUPPORT_VERSIONS = (SUPPORT_VERSION, *CRUISE_VERSIONS)
 CRUISE_TIMING = "motion_stair_hold_speed_v2"
 
 
@@ -34,12 +36,16 @@ def configuration(execution_sha256, version=VERSION):
         if phased
         else dict(stair020=44.0, stair_approach_cruise=6.0, stair_approach_stand=3.0)
     )
-    for axis, vx, yaw in (
+    turns = (
         ("turn_fp", 2, 0.5),
         ("turn_fn", 2, -0.5),
         ("turn_bp", -2, 0.5),
         ("turn_bn", -2, -0.5),
-    ):
+    )
+    if version == SPEED_RECOVERY_VERSION:
+        shares.update(stair020=32.0, stair_approach_cruise=24.0)
+        turns = ()
+    for axis, vx, yaw in turns:
         targets[axis] = [
             [v * (1 if vx > 0 else -1), w * (1 if yaw > 0 else -1), 0.34]
             for v, yaws in (
@@ -124,7 +130,7 @@ def configuration(execution_sha256, version=VERSION):
         )
         anchors = ["clean_standing", "anchor_forward_-1", "anchor_backward_-1"]
         if version in SUPPORT_VERSIONS:
-            if version == CRUISE_VERSION:
+            if version in CRUISE_VERSIONS:
                 result["stair_approach_timing"] = dict(
                     version=CRUISE_TIMING, height_ramp_s=0.50, speed_ramp_s=0.75
                 )
@@ -144,6 +150,9 @@ def configuration(execution_sha256, version=VERSION):
             result["stair_foundation_promotion"] = dict(
                 max_target_rise_m=0.06, nominal_anchors=anchors
             )
+    if version == SPEED_RECOVERY_VERSION:
+        result["stair_foundation_promotion"]["nominal_cruise_axis"] = "stair_approach_cruise"
+        result["symmetry"] = "flat standing and straight only; stairs and rough may be asymmetric"
     return result
 
 
@@ -226,9 +235,27 @@ class StairCourse(SplitCourse):
             result.update(stair_support_phase=phase, stair_full_target=self.full_target(state))
         return result
 
-    def promotion_allowed(self, axis, state, retention, base_rows):
+    def promotion_allowed(self, axis, state, retention, rows):
         cfg = state["configuration"]
         foundation = cfg.get("stair_foundation_promotion")
+        limits = cfg["retention_gate"]
+
+        def meets_nominal_gate(row):
+            return (
+                row is not None
+                and row["ended_episodes"] >= cfg["minimum_ended"]
+                and row["pass_fraction"] >= limits["nominal_pass"]
+                and row["completed_episodes"] / row["ended_episodes"] >= limits["nominal_complete"]
+            )
+
+        if axis == "stair020" and self.VERSION == SPEED_RECOVERY_VERSION:
+            cruise_rows = [
+                r
+                for r in rows
+                if r["axis"] == foundation["nominal_cruise_axis"] and r["profile"] < 0
+            ]
+            if not cruise_rows or not all(meets_nominal_gate(r) for r in cruise_rows):
+                return False
         if (
             axis == "stair020"
             and foundation
@@ -240,16 +267,9 @@ class StairCourse(SplitCourse):
                 or (self.VERSION in SUPPORT_VERSIONS and not self.full_target(state))
             )
         ):
-            by_name = {r["purpose"]: r for r in base_rows if r["profile"] < 0}
-            limits = cfg["retention_gate"]
-            return all(
-                (row := by_name.get(name)) is not None
-                and row["ended_episodes"] >= cfg["minimum_ended"]
-                and row["pass_fraction"] >= limits["nominal_pass"]
-                and row["completed_episodes"] / row["ended_episodes"] >= limits["nominal_complete"]
-                for name in foundation["nominal_anchors"]
-            )
-        return super().promotion_allowed(axis, state, retention, base_rows)
+            by_name = {r["purpose"]: r for r in rows if r["profile"] < 0}
+            return all(meets_nominal_gate(by_name.get(n)) for n in foundation["nominal_anchors"])
+        return super().promotion_allowed(axis, state, retention, rows)
 
     def advance(self, state, report, update, *, envs, families=()):
         result, decision = super().advance(state, report, update, envs=envs, families=families)

@@ -25,6 +25,7 @@ from native_stand.tasks.motion.branch_state import confirmation_execution_identi
 from native_stand.tasks.motion.course_strategy import resolve
 from native_stand.tasks.motion.stair_course import CRUISE_VERSION as CRUISE_COURSE
 from native_stand.tasks.motion.stair_course import QUALIFIED_RISES, QUALIFIED_VERSION, RISES
+from native_stand.tasks.motion.stair_course import SPEED_RECOVERY_VERSION as SPEED_COURSE
 from native_stand.tasks.motion.stair_course import SUPPORT_VERSION as SUPPORT_COURSE
 from native_stand.tasks.motion.stair_course import configuration as course_configuration
 from native_stand.tasks.motion.stair_learning import CRUISE_VERSION as CRUISE_REWARD
@@ -34,6 +35,7 @@ from native_stand.tasks.motion.stair_learning import (
     configuration,
     wide_narrow,
 )
+from native_stand.tasks.motion.stair_learning import SPEED_RECOVERY_VERSION as SPEED_REWARD
 from native_stand.tasks.motion.stair_learning import SUPPORT_VERSION as SUPPORT_REWARD
 
 FROZEN_TEST_SCOPE = "PORTABLE"
@@ -323,13 +325,18 @@ def test_command_schedule_never_changes_contract_and_wait_is_observed_command_on
 
 @pytest.mark.parametrize(
     "course_version,reward_version,vx_after_5s",
-    [(QUALIFIED_VERSION, PHASED_VERSION, [1, 2, 0]), (CRUISE_COURSE, CRUISE_REWARD, [2, 2, 0])],
+    [
+        (QUALIFIED_VERSION, PHASED_VERSION, [1, 2, 0]),
+        (CRUISE_COURSE, CRUISE_REWARD, [2, 2, 0]),
+        (SPEED_COURSE, SPEED_REWARD, [2, 2, 0]),
+    ],
 )
 def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_intact(
     course_version, reward_version, vx_after_5s
 ):
     from native_stand.simulation.isaac.stair_runtime import attach
     from native_stand.tasks.motion.maneuver_program import extended_tensor_program
+    from native_stand.tasks.motion.scale_corrections import configuration as speed_config
 
     target = torch.tensor([[2.0, 0], [2.0, 0], [0, 0], [-3.6, 0]])
     goals = torch.tensor([0.4, 0.4, 0.4, 0.34])
@@ -354,9 +361,9 @@ def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_in
         maneuver_height_rate=torch.zeros(4),
         height_adapter=NS(target=torch.zeros(4), rate=torch.zeros(4)),
     )
-    if course_version == CRUISE_COURSE:
+    if course_version in (CRUISE_COURSE, SPEED_COURSE):
         env.stage_spec["stair_support_phase"] = cfg["stair_support_phases"][0]
-    attach(env, configuration(reward_version))
+    attach(env, configuration(reward_version), speed_config=speed_config())
     env.stair_runtime.wait.fill_(0.25)
 
     def read_commands(seconds):
@@ -380,7 +387,7 @@ def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_in
     flags = torch.zeros(4, dtype=torch.bool)
     _, acceleration = env.stair_runtime.phase_flags(torch.ones(4), flags, flags)
     assert acceleration.tolist() == [True, True, False, False]
-    if course_version == CRUISE_COURSE:
+    if course_version in (CRUISE_COURSE, SPEED_COURSE):
         for seconds in (0.0, 0.5, 0.875, 1.25, 4.25, 4.6, 5.0, 6.25, 10.5):
             result = read_commands(seconds)
             assert torch.equal(result[0], result[1])
@@ -1071,6 +1078,8 @@ def test_actual_reward_consumer_keeps_precontact_tracking_and_HF_once():
 
 
 def qualified_runtime(n, reward_version=PHASED_VERSION, phase=None):
+    from native_stand.tasks.motion.scale_corrections import configuration as speed_config
+
     env = NS(
         num_envs=n,
         device="cpu",
@@ -1084,13 +1093,14 @@ def qualified_runtime(n, reward_version=PHASED_VERSION, phase=None):
     )
     if phase:
         env.stage_spec["stair_support_phase"] = {"name": phase}
-    if reward_version == CRUISE_REWARD:
-        cfg = course_configuration("a" * 64, CRUISE_COURSE)
+    if reward_version in (CRUISE_REWARD, SPEED_REWARD):
+        version = SPEED_COURSE if reward_version == SPEED_REWARD else CRUISE_COURSE
+        cfg = course_configuration("a" * 64, version)
         env.stage_spec.update(
             maneuver_tasks=["stair020"] * n,
             stair_approach_timing=cfg["stair_approach_timing"],
         )
-    runtime = StairRuntime(env, configuration(reward_version))
+    runtime = StairRuntime(env, configuration(reward_version), speed_config=speed_config())
     state = physical(n)
     state.update(
         rise=torch.full((n,), 0.02),
@@ -1104,8 +1114,128 @@ def qualified_runtime(n, reward_version=PHASED_VERSION, phase=None):
     return runtime, state
 
 
-def test_20cm_full_cruise_needs_one_second_of_command_following_on_the_tread():
-    runtime, x = qualified_runtime(6, CRUISE_REWARD, "full_single_step")
+def test_stair_reward_follows_speed_before_contact_during_climb_and_on_tread():
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+    from native_stand.tasks.motion.scale_corrections import tracking_terms
+
+    runtime, x = qualified_runtime(2, SPEED_REWARD, "transfer_to_main_wheels")
+    model, env = runtime.model, runtime.env
+    env.motion_stair_rows[1] = False
+    env.motion_flat_terrain[1] = True
+    active = env.motion_stair_rows
+    x.update(
+        rise=x["rise"].fill_(0.2),
+        step_contact=torch.zeros_like(active),
+        guide_top_N=torch.zeros(2),
+        chassis_top_N=torch.zeros(2),
+        invalid_contact_buffer=torch.zeros_like(active),
+    )
+    for _ in range(100):
+        model.observe(x, active)
+    assert model.drive_started[0] and not model.contacted.any()
+    base = torch.tensor([[2.0, -0.5, 1.5, -0.3, -0.1]]).expand(2, -1).clone()
+
+    def score(gain=None):
+        dt = base * 0.01
+        r = dict(
+            fields=("linear_tracking", "linear_error", "height", "physical_hf_cost", "effort"),
+            raw=base.clone(),
+            density=base.clone(),
+            dt=dt.clone(),
+            total=dt.sum(-1),
+            eligible=torch.ones(2, dtype=torch.bool),
+            maneuver_modes=mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain),
+        )
+        env.student_reward_result = r
+        # Isolate the tracking fields from one-shot progress and other dense rewards.
+        model.reward()
+        runtime.apply_reward()
+        if gain is None:
+            torch.testing.assert_close(r["density"], base, rtol=0, atol=0)
+        else:
+            wanted = gain * torch.stack(
+                tracking_terms(x["speed"][0] - 2, config=runtime.speed_config)
+            )
+            torch.testing.assert_close(r["density"][0, :2], wanted)
+            torch.testing.assert_close(r["dt"][0, :2], wanted * 0.01)
+            assert r["density"][0, 2] == 0  # Ordinary posture/height does not block the climb.
+        torch.testing.assert_close(r["dt"][1], dt[1], rtol=0, atol=0)
+        torch.testing.assert_close(r["dt"][:, 3:], dt[:, 3:], rtol=0, atol=0)
+        torch.testing.assert_close(r["total"], r["dt"].sum(-1))
+
+    score()
+    x["step_contact"][0] = True
+    x["speed"][0] = 0.45  # Impact slows the body; the prior 100ms still admits entry.
+    model.observe(x, active)
+    assert model.qualified[0] and not model.failed[0]
+    score(0.20)
+    x["height"][0] = 0.60
+    x["wheel_bottom"][0] = 0.20
+    x["wheel_rear"][0] = 0.05
+    x["whole_rear"][0] = 0.04
+    x["upper_force"][0] = 30
+    for _ in range(19):
+        model.observe(x, active)
+    score(0.20)
+    model.observe(x, active)
+    assert model.transfer_done[0]
+    score(1.0)
+
+    def ended():
+        return runtime.finish(torch.zeros_like(active), torch.zeros_like(active))[0][0].item()
+
+    assert not ended()  # Supported but still too slow to advance the course.
+    x["speed"][0] = 2
+    for _ in range(249):
+        model.observe(x, active)
+    assert not ended()
+    x["speed"][0] = 1.5
+    model.observe(x, active)
+    x["speed"][0] = 2
+    for _ in range(250):
+        model.observe(x, active)
+    assert ended() and model.cruise_resumed[0] and not model.counted_success[0]
+    score(1.0)
+
+
+def test_stair_speed_record_distinguishes_never_reaching_from_not_sustaining_speed():
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+    runtime, x = qualified_runtime(4, SPEED_REWARD, "acquire_support")
+    env, model = runtime.env, runtime.model
+    env.command_index.zero_()
+    active = env.motion_stair_rows
+    x.update(
+        rise=x["rise"].fill_(0.2),
+        speed=torch.tensor([0.9, 1.8, 1.9, 0.0]),
+        step_contact=torch.zeros_like(active),
+        guide_top_N=torch.zeros(4),
+        chassis_top_N=torch.zeros(4),
+        invalid_contact_buffer=torch.zeros_like(active),
+    )
+    assert runtime.row_statistics(0)["precontact_speed_mean_mps"] is None
+    for _ in range(99):
+        model.observe(x, active)
+    x["speed"][1] = 0.9
+    model.observe(x, active)
+    x["step_contact"][:3] = True
+    model.observe(x, active)
+    modes = mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain)
+    runtime.outcomes(torch.arange(4), active, active, active, terminated=model.failed, modes=modes)
+    result = runtime.row_statistics(0)
+    assert result["approach_reached_speed_fraction"] == 0.5
+    assert result["approach_reached_but_rejected_fraction"] == 0.25
+    assert result["precontact_complete_speed_history_fraction"] == 0.75
+    assert result["precontact_speed_mean_mps"] == pytest.approx((0.9 + 1.791 + 1.9) / 3)
+    assert result["approach_first_reached_mean_s"] == pytest.approx(0.001)
+    model.reset(torch.tensor([1]))
+    assert model.first_approach_speed_s.tolist()[1] == -1
+    assert model.first_approach_speed_s[2] >= 0
+
+
+@pytest.mark.parametrize("reward_version", [CRUISE_REWARD, SPEED_REWARD])
+def test_20cm_full_cruise_needs_one_second_of_command_following_on_the_tread(reward_version):
+    runtime, x = qualified_runtime(6, reward_version, "full_single_step")
     model, active = runtime.model, runtime.env.motion_stair_rows
     x.update(
         rise=x["rise"].fill_(0.2),
@@ -1224,7 +1354,7 @@ def test_20cm_support_milestone_needs_sustained_load_and_is_not_full_success():
     assert not model.support_seen[0] and model.support_seen[2]
 
 
-@pytest.mark.parametrize("version", [SUPPORT_COURSE, CRUISE_COURSE])
+@pytest.mark.parametrize("version", [SUPPORT_COURSE, CRUISE_COURSE, SPEED_COURSE])
 def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass(version):
     from test_motion_spin_branches import report
 
@@ -1232,10 +1362,11 @@ def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass
     strategy = resolve(version)
     historical = course_configuration("b" * 64, QUALIFIED_VERSION)
     old = resolve(QUALIFIED_VERSION).initial_state({"branch_course": historical})
-    old["levels"].update(stair020=6, turn_fp=2)
+    old["levels"].update(stair020=6, turn_fp=2, rough_pitted_road_H1=1)
     old["stair_nominal_mastered"] = True
     state = strategy.implementation.initial_state(cfg, old)
-    assert state["levels"]["turn_fp"] == 2 and not state["stair_nominal_mastered"]
+    assert state["levels"].get("turn_fp") == (None if version == SPEED_COURSE else 2)
+    assert state["levels"]["rough_pitted_road_H1"] == 1 and not state["stair_nominal_mastered"]
     for i, expected in enumerate(
         ("acquire_support", "transfer_to_main_wheels", "full_single_step")
     ):
@@ -1250,6 +1381,40 @@ def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass
             stage = strategy.stage_config(state["stage"], 2560, state=state)
         assert state["levels"]["stair020"] == min(i + 1, 2)
         assert decision["full20cm_accepted"] is (i == 2)
+
+
+def test_speed_recovery_course_needs_two_windows_preserving_same_height_flat_cruise():
+    from test_motion_spin_branches import report
+
+    cfg = course_configuration("a" * 64, SPEED_COURSE)
+    strategy = resolve(SPEED_COURSE)
+    state = strategy.initial_state({"branch_course": cfg})
+    stage = strategy.stage_config(0, 4096, state=state)
+    rows = list(zip(stage["maneuver_tasks"], stage["slot_counts"], strict=True))
+    assert sum(n for axis, n in rows if axis == "stair020") / 4096 == pytest.approx(0.32, abs=0.001)
+    assert sum(n for axis, n in rows if axis == "stair_approach_cruise") / 4096 == pytest.approx(
+        0.24, abs=0.001
+    )
+    assert not any(axis.startswith("turn_") for axis, _ in rows)
+
+    for upd, flat_pass in ((100, 1), (200, None), (300, 0.9), (400, 1), (500, 1)):
+        frame = report(state, "motion")
+        stage = strategy.stage_config(state["stage"], 2560, state=state)
+        for r, prof in zip(frame["rows"], stage["identified_profiles"], strict=True):
+            r["profile"] = prof
+            if r["purpose"] == "dq_plus_general_DR":
+                # Keep the independent shared DR frontier constant in this gate test.
+                r["pass_fraction"] = 0.0
+            if r["axis"] == "stair_approach_cruise" and prof == -1:
+                r["pass_fraction"] = flat_pass
+                if flat_pass is None:
+                    r.update(ended_episodes=0, completed_episodes=0)
+        state, decision = strategy.advance(state, frame, upd, envs=2560)
+        verdict = decision["decisions"]["stair020"]
+        assert verdict["passed"]  # Stair evidence alone is insufficient.
+        assert verdict.get("promotion_blocked", False) is (flat_pass is None or flat_pass < 0.95)
+        assert not decision["DR_promoted"]
+        assert state["levels"]["stair020"] == int(upd == 500)
 
 
 def test_qualified_stair_rejects_bad_entry_and_reports_reasons():
@@ -1427,7 +1592,8 @@ def test_qualified_stair_keeps_old_levels_and_uses_a_two_window_foundation_gate(
 
 
 @pytest.mark.parametrize(
-    "reward_version", [configuration()["version"], PHASED_VERSION, SUPPORT_REWARD, CRUISE_REWARD]
+    "reward_version",
+    [configuration()["version"], PHASED_VERSION, SUPPORT_REWARD, CRUISE_REWARD, SPEED_REWARD],
 )
 def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semantics(
     tmp_path,
@@ -1467,7 +1633,9 @@ def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semanti
             identified_dr=NS(episodes=torch.ones(4, dtype=torch.long)),
             transient_events=NS(summary=lambda: {}),
         )
-        env.stair_runtime = StairRuntime(env, configuration(reward_version))
+        env.stair_runtime = StairRuntime(
+            env, configuration(reward_version), speed_config=job.reward.fields["scale_corrections"]
+        )
         env.onpolicy_episodes = episode_class(object, version=RESPONSE_VERSION)(env)
         adapter.env = env
         adapter.obs = TensorDict(
@@ -1550,6 +1718,7 @@ def allocated(tmp_path, *, reward_version=configuration()["version"]):
         PHASED_VERSION: QUALIFIED_VERSION,
         SUPPORT_REWARD: SUPPORT_COURSE,
         CRUISE_REWARD: CRUISE_COURSE,
+        SPEED_REWARD: SPEED_COURSE,
     }.get(reward_version)
     execution = confirmation_execution_identity(job)
     cfg = (

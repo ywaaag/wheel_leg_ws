@@ -10,7 +10,9 @@ VERSION = "motion040_stair_broad_narrow_reward_v1"
 PHASED_VERSION = "motion040_stair_qualified_progress_reward_v2"
 SUPPORT_VERSION = "motion040_stair_supported_transfer_reward_v3"
 CRUISE_VERSION = "motion040_stair_supported_cruise_reward_v4"
-SUPPORT_VERSIONS = (SUPPORT_VERSION, CRUISE_VERSION)
+SPEED_RECOVERY_VERSION = "motion040_stair_continuous_speed_reward_v5"
+CRUISE_VERSIONS = (CRUISE_VERSION, SPEED_RECOVERY_VERSION)
+SUPPORT_VERSIONS = (SUPPORT_VERSION, *CRUISE_VERSIONS)
 PHASED_VERSIONS = (PHASED_VERSION, *SUPPORT_VERSIONS)
 
 
@@ -106,10 +108,13 @@ def configuration(version=VERSION):
             ),
         )
         phased["crossing"]["wheel_start_m"] = -0.27
-    if version == CRUISE_VERSION:
+    if version in CRUISE_VERSIONS:
         phased["tread_cruise"] = dict(
             target_speed_mps=2.0, forward_tolerance_mps=0.30, lateral_tolerance_mps=0.20
         )
+    if version == SPEED_RECOVERY_VERSION:
+        phased["approach"]["speed_cost"] = 0.0  # Keep ordinary follow-through instead.
+        phased["speed_tracking"] = dict(climb_gain=0.20, transfer_hold_ms=250)
     return phased
 
 
@@ -336,6 +341,11 @@ class QualifiedStairLearning(StairLearning):
         self.elapsed_ticks = torch.zeros(n, dtype=torch.int32, device=device)
         self.transfer = config.get("support_transfer")
         self.tread_cruise = config.get("tread_cruise")
+        self.speed_tracking = config.get("speed_tracking")
+        if self.speed_tracking is not None:
+            self.first_approach_speed_s = torch.full_like(self.age, -1.0)
+            self.cruise_resumed_now = torch.zeros_like(self.contacted)
+            self.cruise_resumed = torch.zeros_like(self.contacted)
         if self.transfer is not None:
             self.support_age = torch.zeros_like(self.elapsed_ticks)
             self.upper_age = torch.zeros_like(self.elapsed_ticks)
@@ -383,6 +393,10 @@ class QualifiedStairLearning(StairLearning):
                 self.counted_milestone,
             ):
                 values[ids] = 0
+        if self.speed_tracking is not None:
+            self.first_approach_speed_s[ids] = -1.0
+            self.cruise_resumed_now[ids] = False
+            self.cruise_resumed[ids] = False
 
     def observe(self, x, active):
         c = self.config
@@ -429,6 +443,15 @@ class QualifiedStairLearning(StairLearning):
 
         approach = c["approach"]
         approaching = active & self.drive_started & ~self.contacted
+        if self.speed_tracking is not None:
+            reached = (
+                approaching
+                & (speed >= c["impact_speed_mps"][0])
+                & (self.first_approach_speed_s < 0)
+            )
+            self.first_approach_speed_s.copy_(
+                torch.where(reached, self.age, self.first_approach_speed_s)
+            )
         near = (1 - x["riser_distance"] / approach["distance_m"]).clamp(0, 1)
         speed_merit = wide_narrow(speed - 2.0, approach["speed_widths"])
         height_merit = wide_narrow(height - 0.40, c["widths"]["height_m"])
@@ -438,9 +461,14 @@ class QualifiedStairLearning(StairLearning):
         entry_progress = near * speed_merit * height_merit * heading_merit * approaching
         self.event += approach["reward"] * (entry_progress - self.approach_best).clamp_min(0)
         self.approach_best = torch.maximum(self.approach_best, entry_progress)
-        approach_cost = (
+        speed_cost = (
             approach["speed_cost"]
             * (1 - wide_narrow(speed - x["command_speed"], approach["speed_widths"]))
+            if approach["speed_cost"]
+            else 0.0
+        )
+        approach_cost = (
+            speed_cost
             + approach["height_cost"] * (1 - height_merit)
             + approach["heading_cost"] * (1 - heading_merit)
             + approach["time_cost"]
@@ -503,9 +531,9 @@ class QualifiedStairLearning(StairLearning):
                 & (speed_error.abs() <= cruise["forward_tolerance_mps"])
                 & (lateral.abs() <= cruise["lateral_tolerance_mps"])
             )
-            linear_merit = wide_narrow(speed_error, approach["speed_widths"]) * wide_narrow(
-                lateral, approach["lateral_widths"]
-            )
+            linear_merit = wide_narrow(lateral, approach["lateral_widths"])
+            if self.speed_tracking is None:
+                linear_merit = wide_narrow(speed_error, approach["speed_widths"]) * linear_merit
         good = (
             engaged
             & ~unsafe
@@ -518,13 +546,15 @@ class QualifiedStairLearning(StairLearning):
         )
         self.hold = torch.where(good, self.hold + 1, 0)
         self.pose_sq = torch.where(good[:, None], self.pose_sq + angles.square(), 0)
-        stable = (
-            good
-            & (self.hold >= c["hold_ms"])
-            & (
-                (self.pose_sq / self.hold.clamp_min(1)[:, None]).sqrt() <= c["final_angle_rms_rad"]
-            ).all(-1)
-        )
+        pose_stable = (
+            (self.pose_sq / self.hold.clamp_min(1)[:, None]).sqrt() <= c["final_angle_rms_rad"]
+        ).all(-1)
+        stable = good & (self.hold >= c["hold_ms"]) & pose_stable
+        if self.speed_tracking is not None:
+            self.cruise_resumed_now.copy_(
+                good & (self.hold >= self.speed_tracking["transfer_hold_ms"]) & pose_stable
+            )
+            self.cruise_resumed |= self.cruise_resumed_now
         self.success.copy_(stable)
         task_failed = (
             active
@@ -600,9 +630,12 @@ class QualifiedStairLearning(StairLearning):
         self.counted_success.copy_(self.success & ~self.failed & ~base_terminated)
         self.task_completed &= ~base_terminated
         if self.transfer is not None:
+            transferred = self.transfer_done
+            if self.speed_tracking is not None:
+                transferred = transferred & self.cruise_resumed_now
             milestone = {
                 "acquire_support": self.support_acquired,
-                "transfer_to_main_wheels": self.transfer_done,
+                "transfer_to_main_wheels": transferred,
                 "full_single_step": self.counted_success,
             }[phase]
             self.counted_milestone.copy_(
@@ -630,3 +663,7 @@ class SupportedStairLearning(QualifiedStairLearning):
 
 class CruiseStairLearning(SupportedStairLearning):
     version = CRUISE_VERSION
+
+
+class SpeedRecoveryStairLearning(CruiseStairLearning):
+    version = SPEED_RECOVERY_VERSION

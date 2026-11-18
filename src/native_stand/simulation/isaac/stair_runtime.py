@@ -10,10 +10,13 @@ import torch
 from native_stand.tasks.motion.stair_course import CRUISE_TIMING
 from native_stand.tasks.motion.stair_learning import (
     CRUISE_VERSION,
+    CRUISE_VERSIONS,
     PHASED_VERSIONS,
+    SPEED_RECOVERY_VERSION,
     SUPPORT_VERSION,
     CruiseStairLearning,
     QualifiedStairLearning,
+    SpeedRecoveryStairLearning,
     StairLearning,
     SupportedStairLearning,
     configuration,
@@ -52,6 +55,14 @@ SUPPORT_FIELDS = (
     "support_dwell_progress",
     "stair_contact_buffer_invalid_fraction",
 )
+SPEED_FIELDS = (
+    "approach_reached_speed_fraction",
+    "approach_reached_but_rejected_fraction",
+    "approach_first_reached_mean_s",
+    "precontact_complete_speed_history_fraction",
+    "precontact_speed_mean_mps",
+    "tread_cruise_resumed_fraction",
+)
 
 
 def command_program(age, target, goals, stair, wait, *, timing=None, foundation=None):
@@ -83,14 +94,19 @@ def command_program(age, target, goals, stair, wait, *, timing=None, foundation=
 
 
 class StairRuntime:
-    def __init__(self, env, config):
+    def __init__(self, env, config, *, speed_config=None):
         self.env = env
         self.phased = config["version"] in PHASED_VERSIONS
         learning = {
             SUPPORT_VERSION: SupportedStairLearning,
             CRUISE_VERSION: CruiseStairLearning,
+            SPEED_RECOVERY_VERSION: SpeedRecoveryStairLearning,
         }.get(config["version"], QualifiedStairLearning if self.phased else StairLearning)
         self.model = learning(env.num_envs, env.device, config)
+        self.speed_tracking = config.get("speed_tracking")
+        self.speed_config = speed_config
+        if self.speed_tracking is not None and self.speed_config is None:
+            raise ValueError("Continuous stair tracking requires the shared Motion speed reward")
         support = env.stage_spec.get("stair_support_phase")
         self.support_phase = support["name"] if support else None
         self.contact_pairs = None
@@ -103,7 +119,7 @@ class StairRuntime:
         self.wait = torch.zeros(n, device=env.device)
         self.timing = env.stage_spec.get("stair_approach_timing")
         self.cruise = self.timing is not None and self.timing["version"] == CRUISE_TIMING
-        if self.cruise != (config["version"] == CRUISE_VERSION):
+        if self.cruise != (config["version"] in CRUISE_VERSIONS):
             raise ValueError("Stair command timing and moving recovery reward must agree")
         self.foundation = (
             torch.tensor(
@@ -129,6 +145,8 @@ class StairRuntime:
         self.extra_fields = STAIR_FIELDS + (QUALIFIED_FIELDS if self.phased else ())
         if self.support_phase is not None:
             self.extra_fields += SUPPORT_FIELDS
+        if self.speed_tracking is not None:
+            self.extra_fields += SPEED_FIELDS
         self.extra_sums = torch.zeros(
             len(env.stage_spec["commands"]), len(self.extra_fields), device=env.device
         )
@@ -448,15 +466,42 @@ class StairRuntime:
                 model.support_best[ids],
                 model.invalid_contact_seen[ids],
             )
+        if self.speed_tracking is not None:
+            reached_time = model.first_approach_speed_s[ids]
+            reached = reached_time >= 0
+            observed = contact & history
+            values += (
+                reached,
+                reached & observed & ~speed,
+                reached_time.clamp_min(0),
+                observed,
+                model.impact_speed[ids] * observed,
+                model.cruise_resumed[ids],
+            )
         self.extra_sums.index_add_(0, index, torch.stack(values, -1) * weight[:, None])
         return full, quality, passed
+
+    def row_statistics(self, index):
+        count = float(self.extra_count[index])
+        values = (self.extra_sums[index] / max(1, count)).cpu().tolist()
+        result = {
+            name: value if count else None
+            for name, value in zip(self.extra_fields, values, strict=True)
+        }
+        if self.speed_tracking is not None:
+            for name, coverage in (
+                ("approach_first_reached_mean_s", "approach_reached_speed_fraction"),
+                ("precontact_speed_mean_mps", "precontact_complete_speed_history_fraction"),
+            ):
+                result[name] = result[name] / result[coverage] if result[coverage] else None
+        return result
 
     def apply_reward(self):
         e = self.env
         r = e.student_reward_result
         phase = (
             (self.model.drive_started | self.model.contacted)
-            if self.phased
+            if self.phased and self.speed_tracking is None
             else self.model.contacted
         )
         mask = e.motion_stair_rows & phase
@@ -480,6 +525,8 @@ class StairRuntime:
         retained = ~mask[:, None] | self.reward_keep[None, :]
         for field in ("raw", "density", "dt"):
             r[field].masked_fill_(~retained, 0)
+        if self.speed_tracking is not None:
+            self._track_forward_after_contact(r, mask)
         # Dense recovery and one-shot progress events have explicit units and dt.
         delta = r["dt"].sum(-1) - old
         r["total"] += delta + torch.where(e.motion_stair_rows, self.model.reward(), 0)
@@ -492,6 +539,23 @@ class StairRuntime:
         mirror_cost = -0.5 * ((mirror / 0.06).square() / (1 + (mirror / 0.06).square())).mean(-1)
         r["total"] += symmetry * (pose_cost + mirror_cost) * configuration()["policy_dt_s"]
         r["stair_reward_version"] = self.model.config["version"]
+
+    def _track_forward_after_contact(self, result, postcontact):
+        from native_stand.tasks.motion.scale_corrections import tracking_terms
+
+        # Use actual progress along the approach axis, not wheel speed or a
+        # body-axis projection that changes as the chassis pitches at impact.
+        sample = self.model.final
+        error = sample["speed"] - sample["command_speed"]
+        track, tail = tracking_terms(error, config=self.speed_config)
+        gain = torch.where(self.model.transfer_done, 1.0, self.speed_tracking["climb_gain"])
+        dt = self.model.config["policy_dt_s"]
+        for name, density in (("linear_tracking", track), ("linear_error", tail)):
+            column = result["fields"].index(name)
+            value = torch.where(result["eligible"], density * gain, 0.0)
+            for field, updated in (("raw", value), ("density", value), ("dt", dt * value)):
+                buffer = result[field][:, column]
+                buffer.copy_(torch.where(postcontact, updated, buffer))
 
 
 def environment_class(base):
@@ -576,8 +640,8 @@ def environment_class(base):
     return StairEnvironment
 
 
-def attach(env, config):
-    env.stair_runtime = StairRuntime(env, config)
+def attach(env, config, *, speed_config=None):
+    env.stair_runtime = StairRuntime(env, config, speed_config=speed_config)
     if env.stair_runtime.phased != (env.stair_runtime.timing is not None):
         raise ValueError("The stair reward, course and approach timing must agree")
 

@@ -370,16 +370,11 @@ def episode_class(base_class, *, version=VERSION):
                     )
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
-                    count = float(stair_runtime.extra_count[i])
-                    values = (stair_runtime.extra_sums[i] / max(1, count)).cpu().tolist()
                     rows[-1].update(
                         stair_rise_m=stage["stair_rise_m"],
                         stair_target_speed_mps=2.0,
                         full20cm=stage.get("stair_full_target", stage["stair_rise_m"] == 0.2),
-                        **{
-                            name: value if count else None
-                            for name, value in zip(stair_runtime.extra_fields, values, strict=True)
-                        },
+                        **stair_runtime.row_statistics(i),
                     )
                     if "stair_support_phase" in stage:
                         rows[-1]["stair_support_phase"] = stage["stair_support_phase"]["name"]
