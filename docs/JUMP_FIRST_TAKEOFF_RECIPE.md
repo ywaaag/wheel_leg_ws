@@ -49,6 +49,8 @@ Actor为ABI4、37D、2048/1024/512 ELU、raw Normal线性direct输出。腿增�
 
 reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预埋毫米级穿入。partial reset不推进物理tick，TickDerivatives按真实tick和reset行更新，保持其他行测量与C/V4状态。首次结束的1ms帧先冻结terminal Actor/Critic，随后才reset；bootstrap不得使用reset后观测。
 
+`assets.jump_isaac.tensor_io=ordered_torch_warp_reset_v1` 将 Jump 的 PhysX 张量读写和 Warp kernel 绑定到 worker 的 Torch 默认 CUDA stream，并在 reset 的原生 kinematic forward 前后等待写入完成。常规物理子步仍在 GPU 上运行，不增加逐子步全卡同步。发生运行时异常时，执行目录的 `runtime_failure.json` 保留 Python 调用栈和故障前的物理 tick。
+
 ## 原地跳控制边界
 
 原地跳v2与有效蹬地v3都选择`stationary_supported_attempt_v1`／C配置ID `0x4a050404`。50ms后持续保留请求，C估计双轮支撑、倾角<30°、gyro L2≤1rad/s连续10ms后尝试PUSH；没有额外轮速入口门槛。PUSH超时1.2s，未起跳总期限3s，回合最多6s；不强制先到指定下蹲姿势。奖励版本分别为`jump_stationary_skill_events_reward_v2`和`jump_stationary_push_effort_reward_v3`，不能同run静默替换。

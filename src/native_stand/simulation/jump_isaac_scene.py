@@ -10,6 +10,8 @@ from native_stand.tasks.jump.geometry import CHANNELS
 
 from .jump_collision_readback import convex_clearance, guarded_clearance
 
+ORDERED_TENSOR_IO = "ordered_torch_warp_reset_v1"
+
 PHYSICAL_CONTRACT = {
     "version": "jump_PhysX_tiled_flat_ground_grid_coverage_v4",
     "support_timeout": "unavailable_estimate; undecided_contact_blocks_events",
@@ -240,6 +242,7 @@ class IsaacScene:
 
         self.apply, self.inverse = quat_apply, quat_apply_inverse
         self.device, self.num_envs = job.runtime.device, job.runtime.envs
+        self._ordered_reset = job.assets.get("jump_isaac", {}).get("tensor_io") == ORDERED_TENSOR_IO
         self.job_asset = dict(job.assets["jump_bindings"]["asset"])
         self.physical_contract = physical_contract(
             self.num_envs, job.assets.get("jump_wheel_collision"), job.assets.get("jump_ground")
@@ -491,7 +494,11 @@ class IsaacScene:
         )
         self.scene.reset(device_ids)
         self.scene.write_data_to_sim()
+        if self._ordered_reset:
+            torch.cuda.synchronize(self.device)
         self.sim.forward()
+        if self._ordered_reset:
+            torch.cuda.synchronize(self.device)
         self.scene.update(self.dt)
         self.derivatives.reset_rows(
             device_ids.long(),

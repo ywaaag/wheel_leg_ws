@@ -8,10 +8,13 @@ episode metadata, curriculum objects and durable serialization use the host.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import copy
 import ctypes as C
 import sys
 import tempfile
+import traceback
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +27,7 @@ from native_stand.learning.ppo.performance import Measurement
 from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_isaac_bridge import InverseFeedback, critic_execution
 from native_stand.simulation.jump_isaac_critic import BatchCritic, RowCritic, TerminalBatch
+from native_stand.simulation.jump_isaac_scene import ORDERED_TENSOR_IO
 from native_stand.simulation.jump_response import Response
 from native_stand.simulation.jump_unified import UnifiedV4Execution
 from native_stand.tasks.jump import skill_course
@@ -45,6 +49,24 @@ TRAINING_SEMANTICS = dict(
     reward=REWARD_VERSION,
     request="single_request_first_BALANCE_at_or_after_1500ms",
 )
+
+
+def _on_tensor_stream(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        stream = getattr(self, "_tensor_stream", None)
+        if stream is None:
+            return method(self, *args, **kwargs)
+        import warp as wp
+
+        if torch.cuda.current_stream(self.device) != self._torch_stream:
+            raise RuntimeError("Jump PhysX tensor I/O must stay on the worker's Torch stream")
+        if wp.get_stream(self.device) is stream:
+            return method(self, *args, **kwargs)
+        with wp.ScopedStream(stream, sync_exit=True):
+            return method(self, *args, **kwargs)
+
+    return run
 
 
 def execution_readback(execution, inverse):
@@ -125,13 +147,16 @@ def validate_job(job):
         raise ValueError(
             "PhysX full hidden solver restoration is unavailable; fresh_reset required"
         )
-    if not job.assets.get("jump_isaac", {}).get("gpu_uuid"):
+    resources = job.assets.get("jump_isaac", {})
+    if not resources.get("gpu_uuid"):
         raise ValueError("Explicit physical GPU UUID required")
+    if resources.get("tensor_io") not in (None, ORDERED_TENSOR_IO):
+        raise ValueError("Unknown explicit Jump PhysX tensor I/O contract")
     if job.limits.smoke_updates:
         raise ValueError(
             "Jump Isaac uses one formal stage; bound initial updates with --max-updates"
         )
-    policy = job.assets["jump_isaac"].get("resource_policy", {})
+    policy = resources.get("resource_policy", {})
     if policy.get("bounded_physical_io_only") is True and (
         job.runtime.envs > 2 or job.limits.formal_updates or job.limits.sample_limit is not None
     ):
@@ -156,6 +181,7 @@ class IsaacJump:
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.scene = self.app = None
+        self._tensor_stream = None
         self._app_exit_code = 0
         self._obs = None
         self.completed = []
@@ -210,8 +236,6 @@ class IsaacJump:
             self._build()
         except BaseException as exc:
             self._app_exit_code = 1
-            import traceback
-
             write_json(
                 self.output / "construction_failure.json",
                 dict(error=repr(exc), traceback=traceback.format_exc()),
@@ -257,6 +281,17 @@ class IsaacJump:
             import isaaclab.sim as sim_utils
 
             sim_utils.create_new_stage()
+        if resources.get("tensor_io") == ORDERED_TENSOR_IO:
+            import warp as wp
+
+            self._torch_stream = torch.cuda.current_stream(self.device)
+            if self._torch_stream != torch.cuda.default_stream(self.device):
+                raise RuntimeError("Jump ordered PhysX I/O requires the Torch default stream")
+            self._tensor_stream = wp.stream_from_torch(self._torch_stream)
+        self._build_scene(readback)
+
+    @_on_tensor_stream
+    def _build_scene(self, readback):
         from native_stand.simulation.jump_isaac_scene import IsaacScene
 
         refs = self.job.assets["jump_bindings"]
@@ -361,6 +396,7 @@ class IsaacJump:
                 },
                 actual_runtime_schema=self.critics[0].schema.contract(),
                 physics_restore="fresh_reset",
+                tensor_io=self.job.assets["jump_isaac"].get("tensor_io"),
                 startup_engine_ticks=self.scene.actual_ticks,
                 physical_contract=self.physical_contract,
                 minimum_spawn_floor_margin_m=self.scene.minimum_floor_margin_m,
@@ -372,6 +408,7 @@ class IsaacJump:
         if hasattr(self, "execution"):
             self.execution.c.measurement = measurement
 
+    @_on_tensor_stream
     def host(self):
         key = (self.scene.actual_ticks, self.scene.reset_epoch)
         if getattr(self, "_host_key", None) == key:
@@ -657,6 +694,7 @@ class IsaacJump:
             self.measurement.count("jump_critic_batch_transfers", result.transfer_batches)
             return result
 
+    @_on_tensor_stream
     def observations(self):
         if self._obs is not None:
             return self._obs
@@ -701,6 +739,7 @@ class IsaacJump:
             )
             return self._obs
 
+    @_on_tensor_stream
     def reset(self, ids=None):
         previous = self._obs
         partial = ids is not None and len(ids) < self.num_envs
@@ -787,6 +826,24 @@ class IsaacJump:
         return result
 
     def step(self, raw):
+        try:
+            return self._step(raw)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                write_json(
+                    self.output / "runtime_failure.json",
+                    dict(
+                        error=repr(exc),
+                        traceback=traceback.format_exc(),
+                        last_completed_engine_tick=self.scene.actual_ticks,
+                        reset_epoch=self.scene.reset_epoch,
+                        tensor_io=self.job.assets["jump_isaac"].get("tensor_io"),
+                    ),
+                )
+            raise
+
+    @_on_tensor_stream
+    def _step(self, raw):
         start = self.observations()
         gpu = hasattr(self.execution, "gpu")
         valid = start["recovery_actor_valid"][:, 0]
