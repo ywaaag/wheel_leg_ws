@@ -205,6 +205,8 @@ def publish(info, root):
 def prepare(job):
     """Common new-run boundary for both PPO and BC; old runs never enter here."""
     root = storage(job)
+    if not job.config_path.is_file() or file_sha256(job.config_path) != job.config_sha256:
+        raise ValueError("运行配置在解析后变化或缺失；请重新解析并提交")
     info = inventory(job.source_root)
     target = publish(info, root)
     ref = {
@@ -235,6 +237,16 @@ def runtime_paths(ref):
     return tuple((str(project / name), str(path.parent / name)) for name in manifest["files"])
 
 
+def runtime_prefixes(ref):
+    """Only confirmed published source roots; no blanket home/project prefix."""
+    root, project = Path(ref["path"]).parent, Path(ref["project_root"])
+    return tuple(
+        (str(project / name), str(root / name))
+        for name in ("src", "deployment_protocol")
+        if (root / name).is_dir()
+    )
+
+
 def worker_environment(job, *, run_dir, environment):
     """Release workers have no inherited developer cwd/PYTHONPATH or bytecode writes."""
     env = dict(environment)
@@ -249,6 +261,8 @@ def worker_environment(job, *, run_dir, environment):
     env["PYTHONPATH"] = str(job.source_root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONSTARTUP", None)
     # Torch/extension/JIT outputs belong to the run, not the release tree.
     env["TORCH_EXTENSIONS_DIR"] = str(Path(run_dir) / "cache" / "torch_extensions")
     env["NUMBA_CACHE_DIR"] = str(Path(run_dir) / "cache" / "numba")

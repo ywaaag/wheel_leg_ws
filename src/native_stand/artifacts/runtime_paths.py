@@ -18,9 +18,9 @@ class RuntimePaths:
         if ref is None and release is None:
             return cls()
         if ref is None:
-            from .source_release import runtime_paths
+            from .source_release import runtime_paths, runtime_prefixes
 
-            return cls(files=runtime_paths(release))
+            return cls(files=runtime_paths(release), prefixes=runtime_prefixes(release))
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("运行路径映射SHA不同")
         data = read_json(ref["path"])
@@ -32,13 +32,21 @@ class RuntimePaths:
         ):
             raise ValueError("路径映射必须是已确认的绝对路径；不能使用占位持久盘")
         release_files = ()
+        release_prefixes = ()
         if release is not None:
-            from .source_release import runtime_paths
+            from .source_release import runtime_paths, runtime_prefixes
 
             release_files = runtime_paths(release)
+            release_prefixes = runtime_prefixes(release)
         return cls(
             release_files + tuple(data.get("files", {}).items()),
-            tuple(sorted(data.get("prefixes", {}).items(), key=lambda p: len(p[0]), reverse=True)),
+            tuple(
+                sorted(
+                    (*release_prefixes, *data.get("prefixes", {}).items()),
+                    key=lambda p: len(p[0]),
+                    reverse=True,
+                )
+            ),
         )
 
     def resolve(self, value):

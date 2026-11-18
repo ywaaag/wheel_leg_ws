@@ -167,6 +167,7 @@ def test_runtime_mapping_is_exact_and_manifest_identity_required(repo, tmp_path)
     )
     paths = RuntimePaths.from_assets({"source_release": ref})
     assert paths.resolve(repo / "configs/local.json") == str(target / "configs/local.json")
+    assert paths.resolve(repo / "src") == str(target / "src")
     assert paths.resolve(repo / "artifacts/large.pt") == str(repo / "artifacts/large.pt")
     assert paths.resolve("/World/ground") == "/World/ground"
     ref["sha256"] = "0" * 64
@@ -322,3 +323,38 @@ def test_dry_plan_no_writes_and_no_configuration_fallback(repo, tmp_path, monkey
     with pytest.raises(ValueError, match="未配置"):
         submit(job, runs_root=tmp_path / "runs", wait_s=0)
     assert not (tmp_path / "runs").exists()
+
+
+def test_worker_environment_removes_inherited_checkout_paths(repo, tmp_path):
+    info = source_release.inventory(repo / "src")
+    target = source_release.publish(info, tmp_path / "releases")
+    ref = dict(
+        path=str(target / source_release.MANIFEST),
+        sha256=file_sha256(target / source_release.MANIFEST),
+        content_sha256=info["content_sha256"],
+        project_root=str(repo),
+    )
+    job = SimpleNamespace(source_root=target / "src", assets={"source_release": ref})
+    env, cwd = source_release.worker_environment(
+        job,
+        run_dir=tmp_path / "run",
+        environment={"PYTHONPATH": "src:/mutable/dev", "PYTHONHOME": "/mutable/python"},
+    )
+    assert env["PYTHONPATH"] == str(target / "src")
+    assert cwd == str(target)
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert "PYTHONHOME" not in env
+    assert env["TORCH_EXTENSIONS_DIR"].startswith(str(tmp_path / "run"))
+    assert not (tmp_path / "run").exists()
+    job.source_root = repo / "src"
+    with pytest.raises(ValueError, match="源码根"):
+        source_release.worker_environment(job, run_dir=tmp_path / "run", environment={})
+
+
+def test_changed_config_rejected_before_publication_or_run(repo, tmp_path):
+    job = fixture_job(repo, tmp_path)
+    job.config_path.write_text("{}")
+    with pytest.raises(ValueError, match="配置在解析后变化"):
+        submit(job, runs_root=tmp_path / "runs", wait_s=0)
+    assert not (tmp_path / "runs").exists()
+    assert not (tmp_path / "releases").exists()
