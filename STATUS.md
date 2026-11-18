@@ -2,9 +2,9 @@
 
 负责人：公共集成。后续开发长期复用dev领域分支；公共工作区为`/home/kellen/wheel_leg_worktrees/core`，播放器已原历史移至同根playback。后续新train/distill统一由owner发布已提交源码，再从不可变发布目录运行；已有run恢复与活动冻结目录不变。机械盘沿原冷热分层、唯一ModelIndex与RuntimePaths，不搬活动工作集。原公共临时目录已安全退役；旧Motion/Jump/Recovery恢复目录与未合入实现保留。发布与集成CPU验证、工作区清单和退出条件见数据根`history/source_release_core_20261118/verification.json`，不代表GPU、PhysX或模型能力验收。本轮未启动或操作真实任务。
 
-## Motion持续2m/s单阶
+## Motion单级20cm全程跟速
 
-负责人：Motion。`motion040_stair020_cruise_local_v8` 使用不可变源码，从同条件短对照选出的 v7 完整 u2 接续；v7 已正常保存于 u227，回选225次不退款。固定20cm、5×5m；平地与台阶同一持续2m/s命令，随机起点，Actor 31D与Critic 881D特权保持。19:55启训快照已核 u1 完整保存，原10000次累计用933、余9067，实际进度按原账本。起点测试只观察到合格触阶及搭靠提轮，未证明完整上阶。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#持续2ms指令上阶v4)，结算、起点对照和首更在数据根 `history/motion_stair_cruise_20261118/`。
+负责人：Motion。`motion040_stair020_speed_recovery_local_v9`从v8正常停存的完整u329接续，冻结源码`7f4364c`。同run两次GPU检查正常结算，由完整u2恢复长训；已核u3实际优化及完整保存，warmup未重复。00:20交付快照原10000次累计用1264、余8736，墙钟不限，当前状态与消耗以run的state/budget为准。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#全程跟速与台面再加速v5)，启动与接续证据见数据根`history/motion_stair_speed_recovery_20261119/launch/continuous_verified.json`。完整上阶能力尚未验收。
 
 ## Jump有效蹬地配方与接续训练
 
