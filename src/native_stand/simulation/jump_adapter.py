@@ -403,6 +403,9 @@ def episode_metrics(rows):
             result[kind]["failure_kinds"] = dict(
                 Counter(r.get("failure_kind") for r in group if r.get("failure_kind"))
             )
+            result[kind]["C_fault_codes"] = dict(
+                Counter(str(r["C_fault_code"]) for r in group if r.get("C_fault_code"))
+            )
             result[kind]["terminal_motion_maximum"] = {
                 key: max((r["terminal_motion"][key] for r in group), default=0.0)
                 for key in ("horizontal_speed_m_s", "body_omega_rad_s")

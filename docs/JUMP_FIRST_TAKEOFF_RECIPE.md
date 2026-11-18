@@ -70,6 +70,8 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 机械止挡v4在原生Plane和原Cylinder下使用新的派生USD。用 `scripts/build_jump_mechanical_stops.py --asset USD --description FK_JSON --springs SPRING_JSON --output DIR` 离线生成，绑定原USD、弹簧锚点及约155–215mm标称实测行程。弹簧与膝共用上下两段刚体，因此可以用被动膝关节的双侧角限位约束行程，不新增闭链约束或改驱动。以C/FSM开放区间126–373mm为硬保护，派生限位留2mm求解余量；这是仿真工程余量，不是重新测得的硬件极限。派生USD、FK和`jump_mechanical_stops`合同用SHA绑定，Isaac启动逐行读回实际关节限位。
 
+`jump_contact_feedback=isaac_measured_contact_after_entry_v1`显式选择Isaac专用C/FSM。起跳入口仍要求逆模型估计的双轮支撑；接受后，C用实测轮法向力>1N标记接触，无接触且该轮净空>2mm标记离地，其余为未确认。保留原去抖、阶段超时、数据年龄、腿长保护、37D观测和电机限矩。止挡反力不会经逆模型误成接地判定；逆模型读数仍可作为诊断。使用这个合同的checkpoint只在配套Isaac回放/训练中有效，MuJoCo播放器和部署导出明确拒绝。
+
 ## 课程与成功判据
 
 100%主动跳，无被动下落复习。每32个正常结束回合形成一窗；连续两窗成功率≥80%且故障率<5%晋级，连续两窗成功率<40%降一级。旧generation回合可结算，不能填充新档窗口；课程RNG、计数、generation与pending均随完整状态保存。

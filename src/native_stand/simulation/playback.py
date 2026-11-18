@@ -115,6 +115,8 @@ def plan(
     if job.task == "jump":
         from .jump_backend import validate_job
 
+        if job.assets.get("jump_contact_feedback") is not None:
+            raise ValueError("此Jump模型依赖Isaac轮接触反馈；MuJoCo播放器不支持该控制合同")
         validate_job(job)
         return PlaybackPlan(
             run,

@@ -15,6 +15,14 @@ LEG_RESERVE_M = 0.002
 KNEES = tuple(f"{side}_knee_pitch" for side in SIDES)
 
 
+def contact_mask(measured):
+    """Pack explicit contact/clear evidence into the ABI4 support_mask."""
+    contact = measured["contact"]
+    clear = ~contact & (measured["clearance"] > 0.002)
+    c, a = contact.int(), clear.int()
+    return 0x103 | (c[:, 0] << 2) | (c[:, 1] << 3) | (a[:, 0] << 4) | (a[:, 1] << 5)
+
+
 def _harmonic(measure):
     zero, half, pi = [measure(q) ** 2 for q in (0, math.pi / 2, math.pi)]
     mean = (zero + pi) / 2

@@ -27,7 +27,7 @@ class CudaExecution(UnifiedV4Execution):
     def finalize_reset(self, ids):
         self.gpu.reset_host_rows(ids)
 
-    def prepare_device(self, feedback, request, *, reset_ids=None, command=None):
+    def prepare_device(self, feedback, request, *, reset_ids=None, command=None, support_mask=3):
         g = self.gpu
         t = self.tick
         for name, value in feedback.items():
@@ -46,7 +46,7 @@ class CudaExecution(UnifiedV4Execution):
             motion_entry=feedback["motion_entry"],
             motion_success=1,
             support_tick=t,
-            support_mask=3,
+            support_mask=support_mask,
             support_model_valid=1,
             adopted_valid=1,
             adopted_sequence=g.field("adopted_sequence"),

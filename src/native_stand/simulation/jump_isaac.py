@@ -102,9 +102,11 @@ def scheduled_request(request, elapsed_ms, state):
 
 def validate_job(job):
     from native_stand.simulation.jump_mechanical_stops import stop_record
+    from native_stand.tasks.jump.outcome import isaac_contact
     from native_stand.tasks.jump.spec import build_task
 
     build_task(job)
+    isaac_contact(job)
     from native_stand.simulation.jump_isaac_scene import physical_contract
 
     physical_contract(
@@ -209,10 +211,12 @@ class IsaacJump:
             attempt_entry,
             controller_record,
             enabled,
+            isaac_contact,
             reward_config,
         )
 
         self.outcome_objective = enabled(job)
+        self.measured_contact = isaac_contact(job)
         self.stationary_motion = skill_course.stationary(job)
         self.supported_attempt = attempt_entry(job)
         controller = controller_record(job) if self.outcome_objective else None
@@ -483,7 +487,8 @@ class IsaacJump:
                 self.prepared_tick = e.tick
                 return
             with self.measurement.section("jump_GPU_inverse_C", synchronize=False):
-                feedback = self.device_inverse.evaluate(self.scene.measured(), self.motor, self.NET)
+                measured = self.scene.measured()
+                feedback = self.device_inverse.evaluate(measured, self.motor, self.NET)
                 request = (
                     self._active_requests
                     & ((e.tick - self._device_starts) >= self.request_after_ms)
@@ -492,8 +497,17 @@ class IsaacJump:
                 )
                 if self.teaching_commands is not None:
                     request = torch.zeros_like(request)
+                options = {}
+                if self.measured_contact:
+                    from native_stand.simulation.jump_mechanical_stops import contact_mask
+
+                    options["support_mask"] = contact_mask(measured)
                 e.prepare_device(
-                    feedback, request, reset_ids=reset_ids, command=self.teaching_commands
+                    feedback,
+                    request,
+                    reset_ids=reset_ids,
+                    command=self.teaching_commands,
+                    **options,
                 )
             self.prepared_tick = e.tick
             return
@@ -1064,6 +1078,7 @@ class IsaacJump:
             )
             if self.stationary_motion:
                 self.completed[-1].update(
+                    C_fault_code=terminal[i]["fault"],
                     failure_kind=motion_failure
                     or (
                         "C_fault"
@@ -1186,7 +1201,6 @@ class IsaacJump:
             restart_course = (
                 transition.get("course_restart") == "fresh_takeoff_to_touchdown"
                 and self.physical_contract.get("mechanical_stops") is not None
-                and not (value.get("physical_contract") or {}).get("mechanical_stops")
                 and self.num_envs == source_envs
             )
             if (

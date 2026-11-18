@@ -12,6 +12,21 @@ ATTEMPT_PROFILE = "supported_attempt_entry_v1"
 ATTEMPT_CONFIG_ID = 0x4A050403
 STATIONARY_PROFILE = "stationary_supported_attempt_v1"
 STATIONARY_CONFIG_ID = 0x4A050404
+ISAAC_CONTACT_CONFIG_ID = 0x4A050405
+ISAAC_CONTACT_PROFILE = "isaac_measured_contact_after_entry_v1"
+
+
+def isaac_contact(job):
+    value = job.assets.get("jump_contact_feedback")
+    if value is not None and (
+        value != ISAAC_CONTACT_PROFILE
+        or job.backend != "isaac"
+        or job.assets.get("jump_mechanical_stops") is None
+        or job.assets.get("jump_entry_profile") != STATIONARY_PROFILE
+        or job.assets.get("jump_compute") != "cuda_firmware_warp_inverse_v1"
+    ):
+        raise ValueError("Measured contact FSM requires the explicit Isaac mechanical stop profile")
+    return value is not None
 
 
 def attempt_entry(job):
@@ -122,4 +137,11 @@ def controller_record(job=None):
             wheel_speed_gate_rad_s=None,
         )
         result["entry"].pop("gyro_L1_below_rad_s")
+    if job is not None and isaac_contact(job):
+        result.update(
+            config_id=ISAAC_CONTACT_CONFIG_ID,
+            after_entry_contact=ISAAC_CONTACT_PROFILE,
+            deployment_compatible=False,
+        )
+        result["motion_limits"]["task_violation"] = "supported_before_takeoff_only"
     return result

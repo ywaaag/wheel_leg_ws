@@ -5,11 +5,13 @@ from dataclasses import fields, replace
 import numpy as np
 import pytest
 import torch
+from test_jump_attempt_entry import control, library  # noqa: F401
 from test_jump_physics_transition import transition_env
 from test_jump_skill_course import jump_packet, scorer
-from test_jump_unified import packet
+from test_jump_unified import feedback, packet
 
 from native_stand.tasks.jump.device_reward import DeviceReward
+from native_stand.tasks.jump.outcome import ISAAC_CONTACT_CONFIG_ID
 from native_stand.tasks.jump.unified_reward import UnifiedReward
 
 FROZEN_TEST_SCOPE = "PORTABLE"
@@ -83,3 +85,40 @@ def test_mechanical_transition_drops_advanced_course_evidence_only_with_explicit
         assert new.rng.bit_generator.state == old["rng"]
         assert new.episodes == old["episodes"]
         assert not any(new.windows.values()) and not new.pending
+
+
+def test_real_c_keeps_entry_estimation_but_uses_measured_contact_when_on_the_stops(library):  # noqa: F811
+    c = control(library)
+    c.config.config_id = ISAAC_CONTACT_CONFIG_ID
+    for tick in range(0, 20, 5):
+        i = feedback(tick)
+        i.key_down = 1
+        i.support_mask = 0x10F
+        assert c.step([i]) == 0
+    assert c.states[0].phase == 2 and c.states[0].epoch == 1
+    for tick in range(20, 95, 5):
+        i = feedback(tick)
+        i.support_mask = 0x133  # real bilateral clearance, inverse Jacobian singular
+        i.support_J[:] = [0.0] * 8
+        i.accel[:] = [0.0, 12.0, 0.0]
+        i.leg_length[:] = [0.128, 0.28]
+        assert c.step([i]) == 0
+        assert c.states[0].phase == (2 if tick < 30 else 3)
+    for tick in range(95, 110, 5):
+        i = feedback(tick)
+        i.support_mask = 0x10F
+        i.support_J[:] = [0.0] * 8
+        assert c.step([i]) == 0
+    assert c.states[0].phase == 4 and c.states[0].airborne
+    i = feedback(110)
+    i.support_mask = 0x10F
+    i.leg_length[0] = 0.124
+    assert c.step([i]) == 1
+    assert c.states[0].phase == 8 and c.states[0].fault == 13
+
+
+def test_no_measured_flags_cannot_activate_contact_controller(library):  # noqa: F811
+    c = control(library)
+    c.config.config_id = ISAAC_CONTACT_CONFIG_ID
+    assert c.step([feedback(0)]) == 1
+    assert c.states[0].phase == 8 and c.states[0].fault == 1

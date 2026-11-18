@@ -114,7 +114,7 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
         course=job.assets.get("jump_course"),
         objective=job.assets.get("jump_objective"),
     )
-    from native_stand.tasks.jump.outcome import attempt_entry, controller_record
+    from native_stand.tasks.jump.outcome import attempt_entry, controller_record, isaac_contact
 
     if attempt_entry(job):
         semantics["controller"] = controller_record(job)
@@ -156,12 +156,21 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
             execution = state.get("execution_state", {})
             permitted_source = state.get("jump_learning_semantics") == previous
             if job.reward.version == skill_course.MECHANICAL_STOPS_REWARD:
+                from dataclasses import replace
+
                 old = state.get("jump_learning_semantics") or {}
                 old_plant = (old.get("course") or {}).get("plant_id")
+                source_assets = dict(job.assets)
+                source_assets.pop("jump_contact_feedback", None)
                 stop_source = dict(
                     semantics,
-                    reward=skill_course.PUSH_EFFORT_REWARD,
+                    reward=(
+                        skill_course.MECHANICAL_STOPS_REWARD
+                        if isaac_contact(job)
+                        else skill_course.PUSH_EFFORT_REWARD
+                    ),
                     course=dict(semantics["course"], plant_id=old_plant),
+                    controller=controller_record(replace(job, assets=source_assets)),
                 )
                 permitted_source = (
                     bool(old_plant)

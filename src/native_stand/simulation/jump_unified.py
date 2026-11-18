@@ -48,6 +48,7 @@ class UnifiedJump(SharedJump):
         from native_stand.tasks.jump.outcome import (
             ATTEMPT_CONFIG_ID,
             CONFIG_ID,
+            ISAAC_CONTACT_CONFIG_ID,
             STATIONARY_CONFIG_ID,
         )
 
@@ -56,6 +57,7 @@ class UnifiedJump(SharedJump):
             CONFIG_ID,
             ATTEMPT_CONFIG_ID,
             STATIONARY_CONFIG_ID,
+            ISAAC_CONTACT_CONFIG_ID,
         ):
             raise ValueError("Unknown Jump controller config")
         self.CONFIG_CONTRACT = self.config.config_id
