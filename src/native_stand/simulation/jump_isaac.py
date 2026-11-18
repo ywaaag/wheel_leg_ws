@@ -284,6 +284,7 @@ class IsaacJump:
         if resources.get("tensor_io") == ORDERED_TENSOR_IO:
             import warp as wp
 
+            wp.init()
             self._torch_stream = torch.cuda.current_stream(self.device)
             if self._torch_stream != torch.cuda.default_stream(self.device):
                 raise RuntimeError("Jump ordered PhysX I/O requires the Torch default stream")
