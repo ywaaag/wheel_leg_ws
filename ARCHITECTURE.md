@@ -188,7 +188,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 ## Motion／Spin领域组合
 
-Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，当前版本见该文档。涉及Motion课程、奖励/评分、播放器和部署的开发先按矩阵核对场景约束及证据等级；0.34m基础优先，平地直线须覆盖低速至±3.6m/s跟随及斜坡速度指令验收，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差，地形尽量保持机体水平；随后扩展0.20～0.40m高度。目标文档不表示运行实现已接通或模型已通过，当前缺口在同一矩阵内列明。
+Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)。0.34m基础优先，直线覆盖低速至±3.6m/s、斜坡速度指令和航向微调下的抗横滚，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称；水平转弯允许腿长差，按真实速度/yaw实测上限。地形、其他高度和单级20cm台阶各自评分。矩阵区分目标、已接通的合同及证据等级。
 
 配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前实现缺口见矩阵，下述v3准备配方保留其历史身份。
 
@@ -378,7 +378,7 @@ Recovery逐条件保留指标在`tasks/recovery/distillation_metrics.paired_rete
 
 ## Motion全能力验收与分阶段补教
 
-`tasks/motion/capability_matrix.py`是纯物理样本评分，给原replication_metrics和replication_selection使用；模式限定平地对称、自转漂移/差速、内倾转弯和地形水平的不同约束。`teacher_domain.py`新显式v2仅以当前可见31D选择保留/扩展Teacher，旧合同只读保持。`experiments/iterative_supervision.py`读取SHA绑定cases里的累计stages，复用原采集、BC、选优、预算和最终导出；不新增worker/脚本入口。未覆盖阶段和来源失败不能得到accepted。
+`tasks/motion/capability_matrix.py`是纯物理样本评分，给原replication_metrics和replication_selection使用；现有评分保留各冻结合同，包括历史内倾转弯。新水平转弯与航向微调需在此链路显式接入版本。`teacher_domain.py`显式v2仅以当前可见31D选择保留/扩展Teacher。`experiments/iterative_supervision.py`读取SHA绑定cases里的累计stages，复用原采集、BC、选优、预算和最终导出；不新增worker/脚本入口。未覆盖阶段和来源失败不能得到accepted。
 
 H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPlayer，只把原vM1机器人的ground替换为声明的H1 atlas。机器人、V4、wheel接触参数和solver保持；这是明确地形扩展，非原平地证据继承。rough输入相同不能靠隐藏场景改变Teacher。
 

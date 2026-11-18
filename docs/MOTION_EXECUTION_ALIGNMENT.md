@@ -74,7 +74,7 @@ sim2sim通过可以证明对应跨引擎条件下的表现，不能单独证明�
 
 ## 0.40m单阶开发验证
 
-Motion与Stair的交付目标是一份Actor。首阶段固定原31D、050承重中心、腿±0.50rad、轮±80rad/s及原V4/PD/延迟，不扩大scale。0.40m仍是root相对支撑面的高度命令，不等于几何腿长。接近前先升高并静止，再斜坡加速；当前撞阶目标为2m/s。攀越过程允许必要pitch、腿长差与短时主轮卸载；台面恢复后再检查水平姿态和持续支撑。平地站立/直线仍检查双腿对称，压弯继续允许合理内倾。
+Motion与Stair的交付目标是一份Actor。首阶段固定原31D、050承重中心、腿±0.50rad、轮±80rad/s及原V4/PD/延迟，不扩大scale。0.40m仍是root相对支撑面的高度命令，不等于几何腿长。先升高再加速，具体等待和斜坡由各配方定义；撞阶目标为2m/s。攀越过程允许必要pitch、腿长差与短时主轮卸载；台面恢复后再检查水平姿态和持续支撑。平地站立/直线仍检查双腿对称。下文的压弯复习是已有冻结配方的记录；后续平地行进转弯以[能力矩阵](MOTION_CAPABILITY_MATRIX.md)的水平姿态为目标。
 
 正式开发入口为`wheel-leg diagnose --config configs/jobs/motion040_stair020_050_speed2_probe.json --dry-run --json`；去掉`--dry-run`执行显式有限墙钟、物理步和空间的MuJoCo开发测试。`motion_stair_probe_v2`复用原MotionPlayer、共享C和完整V4，只在vM1参考机器人外增加SHA绑定的第一级实体台阶，实际场景标为`motion_vm1_stair020_overlay_v1`。源资产+X映射world+Y，台面5×5m、高0.20m，接近地面保留；它不是原平地场景，也不证明Isaac碰撞等价。旧v1低速协议与原结果保留原身份。
 
@@ -86,7 +86,7 @@ Motion与Stair的交付目标是一份Actor。首阶段固定原31D、050承重�
 
 ### 同一Actor的Isaac台阶PPO
 
-`configs/jobs/motion040_stair020_cloud10000_prepared.json`经统一`wheel-leg train`、owner/worker、生产Motion factory与原受控PPO接入`motion040_stair020_branch_v1`。Actor仍为31D本体感知，Critic仍为881D；050承重中心、输入归一化、实际previous、真实dq、V4、PD、限矩与延迟均沿完整来源。世界位置、台阶几何和接触只用于物理、奖励及训练统计，不进入Actor，也没有按台阶阶段接管动作的传统控制器。
+既有v1配方`configs/jobs/motion040_stair020_cloud10000_prepared.json`经统一`wheel-leg train`、owner/worker、生产Motion factory与原受控PPO接入`motion040_stair020_branch_v1`。Actor仍为31D本体感知，Critic仍为881D；050承重中心、输入归一化、实际previous、真实dq、V4、PD、限矩与延迟均沿完整来源。世界位置、台阶几何和接触只用于物理、奖励及训练统计，不进入Actor，也没有按台阶阶段接管动作的传统控制器。
 
 | 采样部分 | 配额 | 内容 |
 |---|---:|---|
