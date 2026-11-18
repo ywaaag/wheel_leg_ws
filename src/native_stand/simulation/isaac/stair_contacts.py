@@ -161,3 +161,7 @@ class StairContactPairs:
             stream=self.stream,
         )
         return self.result.view(self.env.num_envs, self.num_bodies, 3).unbind(-1)
+
+    def close(self):
+        wp.synchronize_stream(self.stream)
+        self.view = None

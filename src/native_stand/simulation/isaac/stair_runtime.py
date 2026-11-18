@@ -478,6 +478,13 @@ class StairRuntime:
 
 def environment_class(base):
     class StairEnvironment(base):
+        def close(self):
+            runtime = getattr(self, "stair_runtime", None)
+            if runtime is not None and runtime.contact_pairs is not None:
+                runtime.contact_pairs.close()
+                runtime.contact_pairs = None
+            return super().close()
+
         def _apply_action(self):
             if getattr(self, "stair_runtime", None) is not None:
                 self.stair_runtime.sample()
