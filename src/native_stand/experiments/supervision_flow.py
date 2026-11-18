@@ -305,6 +305,31 @@ def execute(
                     action_dim=job.action.dim,
                     teacher_set=state["identity"],
                 )
+                sampling = {}
+                if any("training_weight" in r for r in sources):
+                    from collections import Counter
+
+                    if recipe.objective is not None:
+                        raise ValueError("Episode mass cannot override Recovery phase sampling")
+                    mass = {}
+                    for ref, chunk in zip(sources, chunks, strict=True):
+                        weight = ref.get("training_weight", 1.0)
+                        if not np.isfinite(weight) or weight <= 0:
+                            raise ValueError("Positive finite episode training_weight required")
+                        for key in set(physical_keys(ref, chunk)):
+                            if mass.setdefault(key, weight) != weight:
+                                raise ValueError(
+                                    "Conflicting sampling mass for the same physical episode"
+                                )
+                    counts = Counter(
+                        key
+                        for key, known in zip(episode_keys, valid.cpu().numpy(), strict=True)
+                        if known
+                    )
+                    sampling["sampling_weight"] = np.array(
+                        [mass[key] / max(1, counts[key]) for key in episode_keys]
+                    )
+                    provenance["sampling"] = "episode_mass_v1"
                 local_response = {}
                 sensitivity = (recipe.loss or {}).get("sensitivity")
                 if sensitivity is not None:
@@ -363,6 +388,7 @@ def execute(
                         **{"condition_" + k: v for k, v in conditions.items()},
                         label_provenance=np.array(json.dumps(provenance)),
                         **local_response,
+                        **sampling,
                     ),
                 )
                 state["dataset"] = dict(path=str(output), sha256=file_sha256(output))
@@ -379,6 +405,7 @@ def execute(
                     "phases",
                     "response_directions",
                     "teacher_response",
+                    "sampling_weight",
                 ):
                     if data.get(key) is None:
                         continue

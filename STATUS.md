@@ -15,12 +15,17 @@
 本轮仅CPU和dry-run；公共集成验收与领域收尾完成。原始收据位于数据根 `history/branch_integration_20261118/jump/verification.json` 及 `integration/jump_convergence_20261117/closeout_after_cleanup_1914a35.json`。模型稳定主动起跳/落稳/完整Jump仍未认证，不能以工程通过代替。
 
 旧stationary run为数据根 `2026_11_17__jump_stationary4096_remaining9142`；实际源码 `/home/kellen/wheel_leg_jump_stationary_ws/src` 保持冻结，当前状态和消耗读其state/budget。8个无消费者祖先分支/worktree已正常退役；entry、first_takeoff、terminal、teaching、outcome、gpu及stationary共7个目录仍有原run或ModelIndex消费者，未完成RuntimePaths切换前保留。entry与gpu的5条旧源码引用已按原SHA保全，旧run恢复前需映射原版本，详见同目录 `retained_historical_source_boundaries.json`。不为清理暂停、重启或热改训练。
+## Motion三Teacher能力复刻
+
+负责人7e855c08。后继分支`motion/teacher-replication-continuation`从main9ef3abc吸收原fdff1da；v3和fullcap v1/v2源码仍冻结。当前配方`motion050_teacher_replication_auto.json`使用固定vM1 MuJoCo、三Teacher可见路由和合格子集验收；原v3已结束，Round16作为新learner的Actor初始化，原选中模型继续受核心保留规则保护。
+
+v4在同一owner/worker内每块检查完整111条件，自动采失败状态、均衡完整episode、BC/DAgger、双候选选优；两块停滞后调整权重/轮数/学习率，继续补教。资格与相同开发参考按SHA复用，最终独立检查不回流。任务不限块数，每块有界，可用盘低于8GiB保存停止；不自动删数据、重启或轮询推进。启动身份和验证入口为数据根`motion050_teacher_replication_20261118/continuation_v4`及run `motion050_teacher_replication_v4`，不能以本卡代替实际握手或能力认证。不改PPO、电控或其他owner任务。
 
 ## Motion全能力矩阵补教v2（2026-11-17）
 
 负责人7e855c08。工作区motion/full-capability-reteach-v2保留main105d892与已集成公共接口；旧full_capability_v1已STOPPED_BOUNDED，源码947d3a2和16轮/11360优化/13531233物理步只读保留。新配方复用统一distill/owner/worker/BC、vM1 MuJoCo/V4、31D256和原050中心，不改电控或PPO。
 
-v3评分修正镜像分关节、世界全窗自转漂移和斜坡分速度区间。Teacher职责、来源检查、配方及启动回执见数据根motion050_full_capability_v2_20261117；111条件与独立最终全过才导出。启动收据已确认统一owner握手RUNNING且formal_started=false；这只证明启动，不代表首轮BC或矩阵能力通过。活动v2目录保留冻结，进度以run产物为准。
+v2已COMPLETED、能力SOURCE_GAP，未导出。Teacher职责、来源检查、配方及启动回执见数据根motion050_full_capability_v2_20261117；原run和冻结源码保留其绝对全矩阵验收身份，新复刻范围不回写旧结果。
 
 ## 跨任务蒸馏与部署收敛（2026-11-17）
 

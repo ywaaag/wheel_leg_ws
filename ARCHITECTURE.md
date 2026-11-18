@@ -275,6 +275,8 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 新正式协议`motion_replication_probe_v2`强制显式`plant.motion_vm1_contract={path,sha256}`，输出实际model、gear、solver与时序身份。Teacher与Student同一配置，31D输入/previous语义、各自输出decoder及050原u2200中心不受物理参考选择影响。验收目标是保留MuJoCo中Teacher合格能力，无需超越Teacher；双轮各>2N的1kHz承重比例严格>0.60，跟踪、扰后恢复、HF和漂移逐项报告。Isaac和实机证据分别记录，不以该参考宣称跨引擎或硬件等价。
 
+`iterative_supervision`的可选`continuation`仍由原owner/worker驱动。任务域的资格/评分继续在`tasks.motion`；该编排层负责绑定旧开发证据、保存选中Actor与训练候选、完整矩阵比较及停滞后的显式补教配置。公共`supervision_flow`把源引用中的train episode质量写成有provenance的行采样质量；唯一BC数学循环仅对固定train划分加权抽样，验证与holdout保持独立。原完整BC恢复、诊断计费和停止边界复用，不创建第二个trainer、索引或进程管理器。物理/评分消费者SHA变化时拒绝复用旧Teacher结果，最终反馈不得转入续教。
+
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。
 
 Isaac在线配方`motion040_stair020_cloud10000_prepared.json`经原`train → owner/worker → MotionProductionAdapter → environment/fullchain`装配。`tasks.motion.stair_course`扩展原SplitCourse的正常PPO确认与复习，`stair_learning`只做Torch物理状态到奖励/结束信号的纯计算，`stair_candidates`给原训练候选增加完整20cm门。`simulation.isaac.stair_scene`构造逐环境竖直盒与有限下层地面、真实高度查询和合法reset；`stair_runtime`接唯一1ms物理循环、命令时序、奖励与结束回合统计，不接管动作。31D Actor/881D Critic、解码和完整V4链保持原合同；GPU驻留累积、低频CPU摘要和同run串行smoke/恢复均复用现有机制，无新增训练器、worker或例行独立PPO评估。参数及验证边界见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#同一actor的isaac台阶ppo)。
@@ -361,3 +363,5 @@ Recovery逐条件保留指标在`tasks/recovery/distillation_metrics.paired_rete
 H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPlayer，只把原vM1机器人的ground替换为声明的H1 atlas。机器人、V4、wheel接触参数和solver保持；这是明确地形扩展，非原平地证据继承。rough输入相同不能靠隐藏场景改变Teacher。
 
 `learning/distillation/routing.RoutedReference`复用原label的逐行Teacher选择及物理合同，注入同一MotionPlayer作为诊断Teacher。原始权重和运行previous只读，不平均六通道、不增加部署输入、不导出路由控制器。分阶段矩阵在每轮引用中绑定路由Teacher完整身份，参考命令序列与Student完全一致。
+
+可选`iteration.teacher_selection`仍由原owner/worker及DiagnosticPool执行：单Teacher同条件开发对照→显式路由候选闭环→纯Teacher评分选定→既有BC/DAgger。任务层`teacher_domain`的v3域组合安静C0、低速/纯自转vM1与扩展u2200，只读取当前31D；候选域必须互补。任务层`replication_selection`显式支持`teacher_qualified_only_v1`：所有矩阵行保留，来源失败不进入Student义务，覆盖下限和合格项保真共同决定阶段/最终通过。原全矩阵默认语义保持；资格回执、选择身份和物理消耗沿用原产物/预算协议，部署包绑定有限验收范围与原始证据，不新增trainer、进程管理器或索引。

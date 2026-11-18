@@ -362,6 +362,21 @@ def test_recipe_preserves_old_identity_and_rejects_split_or_gate_changes(tmp_pat
     assert job.supervision.plan()["iteration"]["scenarios"] == 2
 
 
+def test_unused_teacher_adapters_preserve_legacy_identity_and_active_adapter_is_bound(tmp_path):
+    recipe = fixture_job(tmp_path).supervision
+    record = recipe.record()
+    assert all(
+        "observation_adapter" not in t and "action_adapter" not in t for t in record["teachers"]
+    )
+    explicit = copy.deepcopy(record)
+    explicit["teachers"][0].update(observation_adapter=None, action_adapter=None)
+    assert semantic_identity(SupervisionConfig.from_record(explicit)) == semantic_identity(recipe)
+    explicit["teachers"][0]["observation_adapter"] = "jump37_to_motion31_v1"
+    adapted = SupervisionConfig.from_record(explicit)
+    assert adapted.record()["teachers"][0]["observation_adapter"] == "jump37_to_motion31_v1"
+    assert semantic_identity(adapted) != semantic_identity(recipe)
+
+
 def test_CLI_iteration_dry_run_neither_submits_nor_loads_a_model(tmp_path, monkeypatch, capsys):
     from native_stand import cli
     from native_stand.experiments import owner
@@ -667,3 +682,326 @@ def test_source_gap_does_not_prevent_useful_BC_or_allow_acceptance(tmp_path):
     assert read_json(ctx.run_dir / "iteration/source_gaps.json")["acceptance_blocked"]
     assert not read_json(ctx.run_dir / "iteration/summary.json")["capability_accepted"]
     assert not (ctx.run_dir / "iteration/candidate_freeze.json").exists()
+
+
+def test_qualified_scope_keeps_failed_teacher_rows_without_demanding_student_exceeds_them(tmp_path):
+    job = fixture_job(tmp_path)
+    scripted = ScriptedDiagnostics(latest_passes=True)
+    ctx, completed, saved = context(job, tmp_path)
+    from native_stand.experiments.iterative_supervision import Iteration
+
+    flow = Iteration(job, ctx, lambda: False, completed, saved, scripted)
+    old = flow.comparison(
+        "old", flow.state["best"], job.supervision.iteration["seeds"]["development"], "development"
+    )
+    students = {r["scenario"]: copy.deepcopy(r["student"]) for r in old["rows"]}
+    teachers = {r["scenario"]: copy.deepcopy(r["teacher"]) for r in old["rows"]}
+    groups = {r["scenario"]: "core" for r in old["rows"]}
+    teachers["two"]["teacher_eligible"] = False
+    students["two"]["teacher_eligible"] = True
+    relative = {
+        **job.supervision.iteration["relative_gates"],
+        "acceptance_scope": "teacher_qualified_only_v1",
+        "minimum_teacher_coverage_fraction": 0.5,
+    }
+    before = compare(students, teachers, groups, relative)
+    students["one"] = copy.deepcopy(teachers["one"])
+    students["two"]["teacher_eligible"] = False
+    after = compare(students, teachers, groups, relative)
+    assert after["all_passed"] and after["counts"]["required_conditions"] == 1
+    assert not next(r for r in after["rows"] if r["scenario"] == "two")["required"]
+    assert choose(before, after)["replaced"] and not choose(before, after)["core_task_loss"]
+    assert not compare(
+        students, teachers, groups, {**relative, "minimum_teacher_coverage_fraction": 0.75}
+    )["all_passed"]
+    teachers["one"]["teacher_eligible"] = False
+    empty = compare(students, teachers, groups, relative)
+    assert not empty["all_passed"] and not empty["coverage_passed"]
+    with pytest.raises(ValueError, match="qualification differs"):
+        choose(after, empty)
+
+
+def three_teacher_job(tmp_path, *, max_blocks=1, rounds=1, width=256):
+    job = fixture_job(tmp_path, max_blocks=max_blocks, rounds=rounds, width=width)
+    common = dict(
+        version="motion_replication_teacher_domain_v3",
+        reference_height_m=0.34,
+        command_tolerance=1e-5,
+        core_forward_mps=1.0,
+        core_reverse_mps=1.0,
+        spin_max_yaw_rad_s=2.0,
+        quiet_c0_enabled=True,
+        quiet_gyro_rad_s=0.25,
+        quiet_leg_dq_rad_s=0.25,
+        quiet_wheel_dq_rad_s=5.0,
+        quiet_tilt_rad=0.04,
+    )
+    domains = {
+        name: dict(common, role=role)
+        for name, role in [("vM1", "core_vm1"), ("C0", "quiet_c0"), ("u2200", "new_u2200")]
+    }
+    original = job.supervision.teachers[0]
+    teachers = tuple(
+        dataclasses.replace(original, name=name, observation_domain=domain)
+        for name, domain in domains.items()
+    )
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["core_teachers"] = ["vM1", "C0"]
+    cfg["seeds"]["stress"]["scenarios"] = ["one", "two"]
+    cfg["observation_envelopes"] = {
+        name: copy.deepcopy(next(iter(cfg["observation_envelopes"].values()))) for name in domains
+    }
+    cfg["teacher_selection"] = dict(
+        version="motion_teacher_route_qualification_v1",
+        seed=5001,
+        scenarios=["one", "two"],
+        mandatory=["one"],
+        routes=[dict(name="declared", domains=domains)],
+    )
+    cfg["relative_gates"].update(
+        acceptance_scope="teacher_qualified_only_v1", minimum_teacher_coverage_fraction=0.5
+    )
+    manifest = read_json(cfg["cases"]["path"])
+    manifest["teacher_by_scenario"] = {name: "vM1" for name in ("one", "two")}
+    p = tmp_path / "qualified_cases.json"
+    write_json(p, manifest)
+    cfg["cases"] = ref(p)
+    job = dataclasses.replace(
+        job, supervision=dataclasses.replace(job.supervision, teachers=teachers, iteration=cfg)
+    )
+    return job
+
+
+def test_three_teacher_selection_reuses_receipts_and_training_skips_unqualified_sources(tmp_path):
+    from native_stand.experiments.iterative_supervision import Iteration
+
+    pytest.importorskip("onnx")
+    job = three_teacher_job(tmp_path)
+    cfg = job.supervision.iteration
+    ctx, complete, saved = context(job, tmp_path)
+
+    class QualifyingDiagnostics(ScriptedDiagnostics):
+        def run(self, paths, **kwargs):
+            def result(path, value):
+                cfg = read_json(path)
+                source = (
+                    Path(cfg["actor"]["path"]).name == "teacher.pt"
+                    or "routing_teachers" in cfg["actor"]
+                )
+                if source:
+                    for row in value["results"]:
+                        row["teacher_eligible"] = row["case"]["scenario"] == "one"
+                write_json(Path(cfg["output"]) / "result.json", value)
+                kwargs["on_result"](path, value)
+
+            return super().run(paths, **{**kwargs, "on_result": result})
+
+    runner = QualifyingDiagnostics(latest_passes=True)
+    flow = Iteration(job, ctx, lambda: False, complete, saved, runner)
+    assert flow.select_teacher_route()
+    receipt = read_json(flow.root / "teacher_selection.json")
+    assert set(receipt["sources"]) == {"vM1", "C0", "u2200"}
+    assert not receipt["student_scores_used"] and receipt["mandatory_passed"]
+    count = len(runner.paths)
+    physics = read_json(ctx.budget.path)["resources_used"]["physical_steps"]
+    restored = Iteration(job, ctx, lambda: False, complete, saved, runner)
+    assert restored.select_teacher_route()
+    assert len(runner.paths) == count
+    assert read_json(ctx.budget.path)["resources_used"]["physical_steps"] == physics
+    baseline = restored.comparison(
+        "qualified_baseline", restored.state["best"], cfg["seeds"]["development"], "development"
+    )
+    restored.state["best_comparison"] = ref(restored.root / "comparisons/qualified_baseline.json")
+    assert baseline["counts"]["source_gap_conditions"] == 1
+    assert [c["scenario"] for c in restored.training_cases()] == ["one"]
+    restored.block(1)
+    training = [read_json(p)["cases"] for p in runner.paths if "train_001" in p]
+    assert training and all(c["scenario"] == "one" for rows in training for c in rows)
+    assert ctx.budget.used()["distill"] == 1
+    assert restored.run()
+    final = read_json(restored.root / "independent_final.json")
+    assert final["accepted"] and final["acceptance_scope"] == "teacher_qualified_only_v1"
+    assert all(gaps == ["two"] for gaps in final["source_gaps"])
+    package = read_json(ctx.run_dir / "deployment/manifest.json")
+    assert package["execution"]["acceptance_scope"] == "teacher_qualified_only_v1"
+    assert any(Path(r["path"]).name == "independent_final.json" for r in package["dependencies"])
+
+
+class AdaptiveDiagnostics(ScriptedDiagnostics):
+    """The challenger learns 'two' but loses protected 'one'; never deploy it."""
+
+    def run(self, paths, **kwargs):
+        def result(path, value):
+            cfg = read_json(path)
+            source = (
+                "routing_teachers" in cfg["actor"]
+                or Path(cfg["actor"]["path"]).name == "teacher.pt"
+            )
+            incumbent = Path(cfg["actor"]["path"]).name == "initial.pt"
+            for row in value["results"]:
+                passed = source or row["case"]["scenario"] == ("one" if incumbent else "two")
+                row["teacher_eligible"] = passed
+                row["vx_MAE_mps"] = 0.1 if passed else 0.5
+                row["capability"] = dict(passed=passed, checks=dict(quality=passed))
+            write_json(Path(cfg["output"]) / "result.json", value)
+            kwargs["on_result"](path, value)
+
+        return super().run(paths, **{**kwargs, "on_result": result})
+
+
+def continuation_job(tmp_path, *, max_blocks=3):
+    from native_stand.experiments.iterative_supervision import REFERENCE_FILES, Iteration
+
+    job = three_teacher_job(tmp_path, max_blocks=max_blocks, rounds=2, width=8)
+    cfg = copy.deepcopy(job.supervision.iteration)
+    manifest = read_json(cfg["cases"]["path"])
+    for c in manifest["cases"]:
+        c["capability"] = dict(
+            version="motion_capability_acceptance_v2",
+            ability="M01" if c["scenario"] == "one" else "M07",
+            mode="stand" if c["scenario"] == "one" else "height",
+            limits=dict(roll_peak_rad=0.1),
+        )
+    manifest["reference_policy"] = "observable_teacher_router_v1"
+    manifest["stages"] = [
+        dict(name="base", scenarios=["one"]),
+        dict(name="height", scenarios=["two"]),
+    ]
+    p = tmp_path / "adaptive_cases.json"
+    write_json(p, manifest)
+    cfg["cases"] = ref(p)
+    job = dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, iteration=cfg))
+    ctx, complete, saved = context(job, tmp_path / "source")
+    runner = AdaptiveDiagnostics()
+    flow = Iteration(job, ctx, lambda: False, complete, saved, runner)
+    assert flow.select_teacher_route()
+    flow.comparison(
+        "source_full",
+        flow.state["best"],
+        cfg["seeds"]["development"],
+        "development",
+        cases=flow.all_cases,
+    )
+    root = ROOT / "src/native_stand"
+    evidence = tmp_path / "reuse.json"
+    ctx.budget.finalize(ctx.attempt_id, ctx.output, "COMPLETED")
+    write_json(
+        evidence,
+        dict(
+            version="motion_replication_development_reuse_v1",
+            run=ref(ctx.run_dir / "run.json"),
+            budget=ref(ctx.run_dir / "budget.json"),
+            qualification=ref(flow.root / "teacher_selection.json"),
+            comparison=ref(flow.root / "comparisons/source_full.json"),
+            engine_sha256={name: file_sha256(root / name) for name in REFERENCE_FILES},
+        ),
+    )
+    actor = tmp_path / "continuation.pt"
+    actor.write_bytes(Path(job.supervision.initial_student["path"]).read_bytes())
+    # Different deterministic Actor identity; this is an initialization, not a full resume.
+    payload = torch.load(actor, weights_only=False)
+    payload["actor"][next(iter(payload["actor"]))] += 0.01
+    torch.save(payload, actor)
+    cfg["patience"] = 1
+    cfg["continuation"] = dict(
+        version="motion_adaptive_reteaching_v1",
+        actor=ref(actor),
+        evidence=ref(evidence),
+        profiles=[
+            dict(rounds=2, failed_episode_mass=4, learning_rate=1e-4),
+            dict(rounds=3, failed_episode_mass=9, learning_rate=5e-5),
+        ],
+        max_adaptations=None,
+    )
+    return dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, iteration=cfg))
+
+
+def test_adaptive_workflow_reuses_evidence_resumes_and_keeps_rejected_actor_for_learning(tmp_path):
+    job = continuation_job(tmp_path)
+    ctx, complete, saved = context(job, tmp_path / "next")
+    runner = AdaptiveDiagnostics()
+    assert job.supervision.rounds == 9  # a conservative ceiling for varying bounded blocks
+    assert not execute(
+        job,
+        ctx,
+        stop_requested=lambda: ctx.budget.used()["distill"] >= 1,
+        on_round_complete=complete,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    first_paths = list(runner.paths)
+    used = read_json(ctx.budget.path)["resources_used"]["physical_steps"]
+    assert not any("reference_development" in p or "qualify_" in p for p in first_paths)
+    logical = read_json(ctx.run_dir / "run.json")["logical_run_id"]
+    recovery = resume_preflight(job, ctx.run_dir, 1, logical)
+    boundary = torch.load(recovery["checkpoint"], weights_only=False)
+    assert boundary["optimizer"]["state"] and boundary["labels"]["sampling"] == "episode_mass_v1"
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=complete,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    state = read_json(ctx.run_dir / "iteration/state.json")
+    assert state["status"] == "BLOCK_LIMIT" and state["completed_blocks"] == 3
+    assert state["adaptations"] == 3 and state["matrix_stage"] == 1
+    assert state["best"]["sha256"] == job.supervision.initial_student["sha256"]
+    assert (
+        state["learner"]["sha256"] == job.supervision.iteration["continuation"]["actor"]["sha256"]
+    )
+    assert ctx.budget.used()["distill"] == 7  # 2 + 3 + 2; the stopped round is charged once
+    assert ctx.store.read()["updates_used"] == 0
+    assert len(runner.paths) == len(set(runner.paths)) and used < 7 * len(runner.paths)
+    assert read_json(ctx.budget.path)["resources_used"]["physical_steps"] == 7 * len(runner.paths)
+    for p in runner.paths:
+        record = read_json(p)
+        assert all(c["role"] != "holdout" for c in record["cases"])
+        if "offline_best" in p or "latest_full" in p:
+            assert {c["scenario"] for c in record["cases"]} <= {"one", "two"}
+    first = read_json(ctx.run_dir / "iteration/block_001/reteaching.json")
+    second = read_json(ctx.run_dir / "iteration/block_002/reteaching.json")
+    assert first["profile"] != second["profile"] and first["focus"] == second["focus"] == "base"
+    assert read_json(ctx.run_dir / "iteration/block_003/reteaching.json")["focus"] == "height"
+    view = read_json(ctx.run_dir / "iteration/block_001/dataset.json")
+    assert {s["training_weight"] for s in view["sources"]} >= {1, 2, 4}
+    labels = ctx.run_dir / "iteration/block_001/supervision/phase_000_label/labels.npz"
+    with np.load(labels) as data:
+        assert set(data["roles"]) == {"train", "development", "holdout"}
+        assert (data["sampling_weight"] > 0).all()
+        assert (data["teacher_owner"][~data["valid"]] == -1).all()
+        for episode in set(data["physical_episode_keys"]):
+            selected = (data["physical_episode_keys"] == episode) & data["valid"]
+            assert any(
+                np.isclose(data["sampling_weight"][selected].sum(), mass) for mass in (1, 2, 4)
+            )
+    assert not (ctx.run_dir / "iteration/candidate_freeze.json").exists()
+
+
+@pytest.mark.parametrize("defect", ["holdout", "engine", "trace", "teacher"])
+def test_development_reuse_rejects_changed_contract_or_final_feedback(tmp_path, defect):
+    from native_stand.experiments.iterative_supervision import continuation_evidence
+
+    job = continuation_job(tmp_path)
+    cfg = copy.deepcopy(job.supervision.iteration)
+    option = cfg["continuation"]
+    evidence = read_json(option["evidence"]["path"])
+    if defect == "holdout":
+        path = Path(evidence["comparison"]["path"])
+        value = read_json(path)
+        value["role"] = "holdout"
+        write_json(path, value)
+        evidence["comparison"] = ref(path)
+    elif defect == "engine":
+        evidence["engine_sha256"][next(iter(evidence["engine_sha256"]))] = "0" * 64
+    elif defect == "trace":
+        row = read_json(evidence["comparison"]["path"])["rows"][0]["teacher"]
+        Path(row["trace"]).write_bytes(b"changed")
+    else:
+        cfg["relative_gates"]["vx_MAE_additive_mps"] += 0.01
+    write_json(option["evidence"]["path"], evidence)
+    option["evidence"] = ref(option["evidence"]["path"])
+    recipe = dataclasses.replace(job.supervision, iteration=cfg)
+    with pytest.raises(ValueError, match="identity differs|consumer changed|trace identity"):
+        continuation_evidence(recipe)

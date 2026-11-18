@@ -178,6 +178,10 @@ class SupervisionConfig:
 
     def record(self):
         result = asdict(self)
+        for teacher in result["teachers"]:
+            for key in ("observation_adapter", "action_adapter"):
+                if teacher[key] is None:
+                    teacher.pop(key)
         if self.selection_metrics == ("continuous_10s_rate", "rise_success_rate"):
             result.pop("selection_metrics")
         if self.objective is None:
@@ -198,6 +202,8 @@ class SupervisionConfig:
         count = self.repetitions * sum(p.rounds for p in self.phases)
         if self.iteration is not None:
             blocks = self.iteration["max_blocks"]
+            if self.iteration.get("continuation"):
+                count = max(p["rounds"] for p in self.iteration["continuation"]["profiles"])
             return None if blocks is None else blocks * count
         return count
 

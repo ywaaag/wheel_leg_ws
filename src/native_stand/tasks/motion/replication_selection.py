@@ -7,18 +7,39 @@ import numpy as np
 RANK = ("core_task", "core_retention", "new_task", "new_retention")
 
 
+def teacher_qualified(row):
+    return (
+        bool(row.get("teacher_eligible", False))
+        and row.get("full_episode_dual_support_fraction", 0) > 0.6
+    )
+
+
+def route_score(rows, core, mandatory):
+    """Select a declared observable router using Teacher-only development evidence."""
+    qualified = {name for name, row in rows.items() if teacher_qualified(row)}
+    error = sum(
+        rows[name].get("vx_MAE_mps", 10) + rows[name].get("yaw_MAE_rad_s", 10) for name in qualified
+    )
+    return [
+        len(qualified & set(mandatory)),
+        len(qualified & set(core)),
+        len(qualified),
+        -round(error, 6),
+    ]
+
+
 def compare(student, teacher, groups, relative):
     """Require identical episodes/plant readback, then apply predeclared gates."""
     if set(student) != set(teacher) or set(student) != set(groups):
         raise ValueError("Paired replication scenarios are incomplete")
     rows = []
+    qualified_only = relative.get("acceptance_scope") == "teacher_qualified_only_v1"
     counts = dict.fromkeys(RANK, 0)
     counts.update(conditions=len(groups), teacher_qualified=0, task_passes=0, retention_passes=0)
     for scenario, group in groups.items():
         s, t = student[scenario], teacher[scenario]
         checks = dict(
-            teacher_qualified=bool(t.get("teacher_eligible", False))
-            and t.get("full_episode_dual_support_fraction", 0) > 0.6,
+            teacher_qualified=teacher_qualified(t),
             task=bool(s.get("teacher_eligible", False))
             and s.get("full_episode_dual_support_fraction", 0) > 0.6,
             paired=all(
@@ -77,10 +98,11 @@ def compare(student, teacher, groups, relative):
                 for a, b in zip(se, te, strict=True)
             )
         passed = all(checks.values())
+        required = not qualified_only or checks["teacher_qualified"]
         counts["teacher_qualified"] += checks["teacher_qualified"]
         counts["task_passes"] += checks["task"]
         counts["retention_passes"] += passed
-        counts[group + "_task"] += checks["task"]
+        counts[group + "_task"] += required and checks["task"]
         counts[group + "_retention"] += passed
         rows.append(
             dict(
@@ -88,34 +110,53 @@ def compare(student, teacher, groups, relative):
                 group=group,
                 checks=checks,
                 pass_retention=passed,
+                **(dict(required=required) if qualified_only else {}),
                 student=s,
                 teacher=t,
             )
         )
     score = [counts[k] for k in RANK]
-    if any("capability" in r["student"]["case"] for r in rows):
+    scored = [r for r in rows if r.get("required", True)]
+    if any("capability" in r["student"]["case"] for r in scored):
         # Give partial physical improvement a deterministic rank without
         # substituting offline loss for any hard capability gate.
         partial = sum(
-            sum(r["student"].get("capability", {}).get("checks", {}).values()) for r in rows
+            sum(r["student"].get("capability", {}).get("checks", {}).values()) for r in scored
         )
         error = sum(
-            r["student"].get("vx_MAE_mps", 10) + r["student"].get("yaw_MAE_rad_s", 10) for r in rows
+            r["student"].get("vx_MAE_mps", 10) + r["student"].get("yaw_MAE_rad_s", 10)
+            for r in scored
         )
         score.extend([partial, -round(error, 6)])
+    if qualified_only:
+        counts["required_conditions"] = len(scored)
+        counts["source_gap_conditions"] = len(rows) - len(scored)
+    enough = not qualified_only or len(scored) >= max(
+        1, int(np.ceil(len(rows) * relative["minimum_teacher_coverage_fraction"]))
+    )
     return dict(
         counts=counts,
         score=score,
         rows=rows,
-        all_passed=counts["retention_passes"] == counts["conditions"],
+        all_passed=enough and counts["retention_passes"] == len(scored),
+        **(
+            dict(acceptance_scope="teacher_qualified_only_v1", coverage_passed=enough)
+            if qualified_only
+            else {}
+        ),
     )
 
 
 def choose(incumbent, candidate):
     """No newly lost core task; lexicographic rank; ties keep incumbent."""
     previous = {r["scenario"]: r for r in incumbent["rows"]}
+    if {r["scenario"]: r.get("required", True) for r in candidate["rows"]} != {
+        r["scenario"]: r.get("required", True) for r in incumbent["rows"]
+    }:
+        raise ValueError("Incumbent and candidate Teacher qualification differs")
     core_loss = any(
         r["group"] == "core"
+        and r.get("required", True)
         and (
             previous[r["scenario"]]["checks"]["task"]
             and not r["checks"]["task"]
@@ -127,8 +168,10 @@ def choose(incumbent, candidate):
     )
     replace = (
         not core_loss
+        and candidate.get("coverage_passed", True)
         and (
             candidate["counts"]["teacher_qualified"] == candidate["counts"]["conditions"]
+            or candidate.get("acceptance_scope") == "teacher_qualified_only_v1"
             or any("capability" in r["student"]["case"] for r in candidate["rows"])
         )
         and candidate["score"] > incumbent["score"]
