@@ -1,6 +1,6 @@
 ## Motion台阶净空检测修复
 
-负责人：Motion；`874c590`几何修复已集成main。新run `motion040_stair020_local_remaining9962_v5`有界2次正常优化、完整u2保存及worker正常退出，CPU正式factory完整加载一致，warmup50未重复；状态STOPPED_BOUNDED，未自动长训。原10000累计已耗40（旧38＋新2）、剩9960，旧13次未保存消耗不退款。后续从新run完整u2同run resume前重新核验资源；u2实际GPU恢复尚未运行，模型能力未认证。旧失败/u25与新u2仍分别绑定两个冻结源码工作区，不能cleanup。最终证据：数据根`history/motion_stair_longtrain_preparation_20261117/clearance_repair/final_delivery.json`；先前零PPO探针的物理段完成与清理exit139分开保留，不用正式worker正常退出覆盖该记录。
+负责人：Motion；`874c590`几何修复已集成main。run `motion040_stair020_local_remaining9962_v5`有界2次正常优化、完整u2保存及worker正常退出，CPU正式factory完整加载一致，warmup50未重复。按用户持续训练要求，已从完整u2同run恢复持续训练，墙钟null、无`--max-updates`，恢复后首更待负责人验收；当前状态和消耗以run的state/budget为准。提交快照为原10000累计已耗40（旧38＋新2）、剩9960，旧13次未保存消耗不退款，预算未刷新。恢复身份读`resume_formal_r1701685_a4dfaa.json`，不以首次startup握手代替。证据：数据根`history/motion_stair_longtrain_preparation_20261117/clearance_repair/final_delivery.json`及`long_resume_from_u2/submission.json`。模型能力未认证；旧失败/u25与新u2仍分别绑定两个冻结源码工作区，不能cleanup。先前零PPO探针物理段完成与清理exit139分开保留，不用正式worker正常退出覆盖该记录。
 
 ## Jump有效蹬地配方与接续训练
 
