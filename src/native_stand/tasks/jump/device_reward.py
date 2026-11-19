@@ -27,6 +27,16 @@ PACKET = tuple(f.name for f in fields(UnifiedPacket))
 GOALS = tuple(f.name for f in fields(TaskSpec) if f.name != "kind")
 
 
+def packet_from_columns(columns, row):
+    data = {k: columns[k][row].tolist() for k in PACKET}
+    for k in ("phase", "owner"):
+        data[k] = int(data[k])
+    for k in ("force_valid", "motion_confirmed", "fault", "external_takeoff_assist"):
+        data[k] = bool(data[k])
+    data["contact"] = tuple(bool(x) for x in data["contact"])
+    return UnifiedPacket(**data)
+
+
 class DeviceReward:
     def __init__(self, rows, device):
         self.n, self.device = len(rows), device
@@ -54,23 +64,39 @@ class DeviceReward:
             else self.step
         )
 
-    def reset(self, ids, rows):
-        index = torch.as_tensor(ids, device=self.device)
+    def reset(self, ids, rows, *, index=None):
+        if not len(ids):
+            return 0
+        if index is None:
+            index = torch.as_tensor(ids, device=self.device)
+        columns = []
+        destinations = []
         for names, target, source in (
             (MEMORY, self.state, lambda r, k: getattr(r, k)),
             (BEST, self.best, lambda r, k: r.best[k]),
             (self.goal_fields, self.goals, lambda r, k: getattr(r.spec, k)),
             (PACKET, self.previous, lambda r, k: getattr(r.previous, k)),
+            (
+                ("active",),
+                {"active": self.active},
+                lambda r, k: r.spec.kind == "ground_active_jump",
+            ),
         ):
             for name in names:
-                target[name][index] = torch.as_tensor(
-                    np.asarray([source(rows[i], name) for i in ids]),
-                    device=self.device,
-                    dtype=torch.float64,
+                destinations.append(target[name])
+                columns.append(
+                    np.asarray([source(rows[i], name) for i in ids], dtype=np.float64).reshape(
+                        len(ids), -1
+                    )
                 )
-        self.active[index] = torch.tensor(
-            [rows[i].spec.kind == "ground_active_jump" for i in ids], device=self.device
-        )
+        packed = torch.as_tensor(np.concatenate(columns, axis=1), device=self.device)
+        offset = 0
+        for dst, col in zip(destinations, columns, strict=True):
+            width = col.shape[1]
+            values = packed[:, offset : offset + width].reshape(len(ids), *dst.shape[1:])
+            dst.index_copy_(0, index, values.to(dtype=dst.dtype))
+            offset += width
+        return packed.numel() * packed.element_size() if packed.is_cuda else 0
 
     def step(self, p, enabled):
         c, s, m, b, old = self.c, self.goals, self.state, self.best, self.previous
@@ -675,10 +701,4 @@ class DeviceReward:
                         k,
                         bool(value) if isinstance(getattr(rows[i], k), bool) else float(value),
                     )
-            data = {k: packets[k][j].tolist() for k in PACKET}
-            for k in ("phase", "owner"):
-                data[k] = int(data[k])
-            for k in ("force_valid", "motion_confirmed", "fault", "external_takeoff_assist"):
-                data[k] = bool(data[k])
-            data["contact"] = tuple(bool(x) for x in data["contact"])
-            rows[i].previous = UnifiedPacket(**data)
+            rows[i].previous = packet_from_columns(packets, j)

@@ -404,6 +404,7 @@ class IsaacJump:
                 version="jump_construction_readback_v2",
                 status="CONSTRUCTED",
                 resource_readback=readback,
+                nominal_model_properties=getattr(self.scene.physics, "last_readback", {}),
                 backend=self.scene.collision_readback["physics_execution"]["backend_label"],
                 physics_execution=self.scene.collision_readback["physics_execution"],
                 **execution_readback(self.execution, getattr(self, "device_inverse", self.inverse)),
@@ -513,7 +514,8 @@ class IsaacJump:
             if reset_ids is None and e.tick % 5:
                 self.prepared_tick = e.tick
                 return
-            with self.measurement.section("jump_GPU_inverse_C", synchronize=False):
+            section = "jump_GPU_inverse_C" if reset_ids is None else "jump_reset_GPU_inverse_C"
+            with self.measurement.section(section, synchronize=False):
                 measured = self.scene.measured()
                 feedback = self.device_inverse.evaluate(measured, self.motor, self.NET)
                 request = (
@@ -615,25 +617,23 @@ class IsaacJump:
             fault=bool(fault or state.fault or h["restricted"][i] or h["closure"][i].max() > 0.005),
         )
 
-    def validate_device_measurement(self):
-        """Same physical gate, reducing on device instead of copying all rows."""
+    def _device_guard_summary(self):
         from native_stand.simulation.jump_collision_readback import guarded_clearance
-        from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT
 
         measured = self.scene.measured()
         packed = torch.cat([v.reshape(self.num_envs, -1).float() for v in measured.values()], -1)
-        scalars = (
-            torch.stack(
-                (
-                    torch.isfinite(packed).all().float(),
-                    guarded_clearance(measured).amin(),
-                    measured["closure"].amax(),
-                    torch.isfinite(torch.stack((self.motor, self.NET, self.passive))).all().float(),
-                )
+        return torch.stack(
+            (
+                torch.isfinite(packed).all().float(),
+                guarded_clearance(measured).amin(),
+                measured["closure"].amax(),
+                torch.isfinite(torch.stack((self.motor, self.NET, self.passive))).all().float(),
             )
-            .cpu()
-            .numpy()
         )
+
+    def _check_device_guard(self, scalars):
+        from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT
+
         if (
             scalars[0] == 0
             or scalars[3] == 0
@@ -643,20 +643,59 @@ class IsaacJump:
             self.host()  # retains the same rejection and original packet receipt
             raise RuntimeError("Device/host physical validation disagrees")
 
-    def device_packet(self):
+    def validate_device_measurement(self):
+        """Same physical gate, reducing on device instead of copying all rows."""
+        self._check_device_guard(self._device_guard_summary().cpu().numpy())
+
+    def _reset_packets(self, ids):
+        """Transfer the selected birth packets and all-row safety result together."""
+        from native_stand.tasks.jump.device_reward import PACKET, packet_from_columns
+
+        values = self.device_packet(ids=ids, dt_s=0.0)
+        columns = [values[name].reshape(len(ids), -1).float() for name in PACKET]
+        summary = self._device_guard_summary()
+        packed = torch.cat((summary, torch.cat(columns, -1).flatten()))
+        with self.measurement.section("jump_reset_packet_transfer", synchronize=False):
+            host = packed.cpu().numpy()
+        self.measurement.count("jump_reset_packet_transfer_bytes", host.nbytes)
+        self._check_device_guard(host[: len(summary)])
+        born = host[len(summary) :].reshape(len(ids), -1)
+        decoded = {}
+        start = 0
+        for name, col in zip(PACKET, columns, strict=True):
+            width = col.shape[-1]
+            decoded[name] = born[:, start : start + width].reshape(values[name].shape)
+            start += width
+        return [packet_from_columns(decoded, j) for j in range(len(ids))]
+
+    def device_packet(self, *, ids=None, dt_s=0.001):
         """Actual physical tensors plus C decisions; no per-row reward packets."""
         e = self.execution
+
+        def select(rows):
+            return rows if ids is None else rows.index_select(0, ids)
+
         # C adoption only changes at the 5ms controller/PD boundary. The
         # snapshot after that PD includes its actually adopted target.
         if hasattr(e, "gpu"):
             g = e.gpu
+            field = g.field
+            if ids is not None:
+                from native_stand.simulation.jump_device_c import abi_field
+                from native_stand.simulation.jump_shared_c import State
+
+                state = select(g.states)
+
+                def field(name):
+                    return abi_field(state, State, name)
+
             c = torch.cat(
                 (
                     torch.stack(
-                        (g.field("phase"), g.field("owner"), g.field("fault"), g.field("success")),
+                        (field("phase"), field("owner"), field("fault"), field("success")),
                         -1,
                     ).double(),
-                    g.field("adopted"),
+                    field("adopted"),
                 ),
                 -1,
             )
@@ -671,11 +710,18 @@ class IsaacJump:
             self._device_controller = torch.as_tensor(data, device=self.device)
             self._device_controller_key = key
         if c is None:
-            c = self._device_controller
+            c = select(self._device_controller)
         m = self.scene.measured()
-        leg_ids = [self.mechanics["joint_names"].index(n) for n in CHANNELS]
+        if ids is not None:
+            m = {name: select(value) for name, value in m.items()}
+        leg_ids = getattr(self, "_reward_joint_ids", None)
+        if leg_ids is None:
+            leg_ids = self._reward_joint_ids = [
+                self.mechanics["joint_names"].index(n) for n in CHANNELS
+            ]
+        n = len(c)
         return dict(
-            dt_s=c.new_full((self.num_envs,), 0.001),
+            dt_s=c.new_full((n,), dt_s),
             phase=c[:, 0],
             owner=c[:, 1],
             COM_height_m=m["COM"][:, 2],
@@ -690,15 +736,13 @@ class IsaacJump:
             tire_clearance_m=m["clearance"],
             wheel_normal_force_N=m["normal"],
             contact_slip_m_s=m["slip"],
-            actual_motor_Nm=self.motor,
+            actual_motor_Nm=select(self.motor),
             actual_dq_rad_s=m["joint"][:, 1, leg_ids],
             adopted_target=c[:, 4:10],
-            force_valid=torch.ones(self.num_envs, dtype=torch.bool, device=self.device),
+            force_valid=torch.ones(n, dtype=torch.bool, device=self.device),
             motion_confirmed=(c[:, 0] == BALANCE) & c[:, 3].bool(),
             fault=c[:, 2].bool() | m["restricted"] | (m["closure"].amax(-1) > 0.005),
-            external_takeoff_assist=torch.zeros(
-                self.num_envs, dtype=torch.bool, device=self.device
-            ),
+            external_takeoff_assist=torch.zeros(n, dtype=torch.bool, device=self.device),
         )
 
     def physical(self, i, h):
@@ -793,39 +837,56 @@ class IsaacJump:
 
     @_on_tensor_stream
     def reset(self, ids=None):
+        from native_stand.tasks.jump.device_reward import DeviceReward
+        from native_stand.tasks.jump.skill_course import SkillTaskSpec
+
         previous = self._obs
         partial = ids is not None and len(ids) < self.num_envs
         prepared = self.prepared_tick == self.execution.tick
         ids = list(range(self.num_envs)) if ids is None else [int(i) for i in ids]
+        if not ids:
+            return self.observations()
+        gpu = hasattr(self.execution, "gpu")
         with self.measurement.section("jump_reset", synchronize=False):
-            for i in ids:
-                if self.teaching_commands is not None:
-                    from native_stand.simulation.jump_teaching import teaching_request
+            self.measurement.count("jump_reset_batches")
+            self.measurement.count("jump_reset_pool_rows", self.num_envs)
+            self.measurement.count("jump_environment_resets", len(ids))
+            with self.measurement.section("jump_reset_course_requests", synchronize=False):
+                for i in ids:
+                    if self.teaching_commands is not None:
+                        from native_stand.simulation.jump_teaching import teaching_request
 
-                    self.requests[i] = teaching_request(self.requests[i])
-                else:
-                    if self.requests[i] is not None:
-                        self.courses[i].pending.pop(self.requests[i]["request_id"], None)
-                    self.requests[i] = self.courses[i].next_episode()
-            self.scene.reset(ids, [self.requests[i] for i in ids], self.inverse.initial)
+                        self.requests[i] = teaching_request(self.requests[i])
+                    else:
+                        if self.requests[i] is not None:
+                            self.courses[i].pending.pop(self.requests[i]["request_id"], None)
+                        self.requests[i] = self.courses[i].next_episode()
             indices = torch.tensor(ids, device=self.device)
-            q = self.scene.robot.data.joint_pos.torch[:, self.scene.ids][indices]
-            dq = self.scene.robot.data.joint_vel.torch[:, self.scene.ids][indices]
-            self.execution.reset(indices, q, dq)
-            adopted = self.execution.v4.adopted[indices].detach().cpu().numpy()
-            for value in (self.motor, self.NET, self.passive):
-                value.index_fill_(0, indices, 0)
-            for row, i in enumerate(ids):
-                state = self.execution.c.states[i]
-                state.adopted_valid = 1
-                state.adopted_sequence = 1
-                state.adopted_tick = state.phase_tick = self.execution.tick
-                state.adopted[:] = adopted[row]
-                state.first_hold = 1
+            with self.measurement.section("jump_reset_PhysX_pose_forward", synchronize=False):
+                self.scene.reset(indices, [self.requests[i] for i in ids], self.inverse.initial)
+            with self.measurement.section("jump_reset_C_V4", synchronize=False):
+                q = self.scene.robot.data.joint_pos.torch.index_select(0, indices)[
+                    :, self.scene.ids
+                ]
+                dq = self.scene.robot.data.joint_vel.torch.index_select(0, indices)[
+                    :, self.scene.ids
+                ]
+                self.execution.reset(indices, q, dq)
+                if not gpu:
+                    adopted = self.execution.v4.adopted[indices].detach().cpu().numpy()
+                    for row, i in enumerate(ids):
+                        state = self.execution.c.states[i]
+                        state.adopted_valid = 1
+                        state.adopted_sequence = 1
+                        state.adopted_tick = state.phase_tick = self.execution.tick
+                        state.adopted[:] = adopted[row]
+                        state.first_hold = 1
+                for value in (self.motor, self.NET, self.passive):
+                    value.index_fill_(0, indices, 0)
+            for i in ids:
                 self.starts[i] = self.execution.tick
                 self.balance_s[i] = self.balance_good[i] = 0
-            if hasattr(self.execution, "gpu"):
-                self.execution.finalize_reset(ids)
+            if gpu:
                 if not hasattr(self, "_active_requests"):
                     self._active_requests = torch.empty(
                         self.num_envs, dtype=torch.bool, device=self.device
@@ -840,13 +901,14 @@ class IsaacJump:
                 self._device_starts.index_fill_(0, indices, self.execution.tick)
             self.prepared_tick = -1
             self._obs = None
-            h = self.host()
+            # The prior CUDA reward birth packet used the pre-prepare C state
+            # paired with real post-forward measurements, even for mid-batch reset.
+            h = None if gpu else self.host()
+            born = self._reset_packets(indices) if gpu else None
             if partial and prepared:
-                self.prepare(h, reset_ids=ids)
-            for i in ids:
+                self.prepare(h, reset_ids=indices if gpu else ids)
+            for j, i in enumerate(ids):
                 r = self.requests[i]
-                from native_stand.tasks.jump.skill_course import SkillTaskSpec
-
                 spec = (SkillTaskSpec if "objective" in r else TaskSpec)(
                     kind=r["kind"],
                     horizon_s=r["seconds"],
@@ -858,30 +920,32 @@ class IsaacJump:
                     **({"objective": r["objective"]} if "objective" in r else {}),
                 )
                 self.rewards[i] = UnifiedReward.start(
-                    spec, self.packet(i, h, 0.0), self.reward_config
+                    spec, born[j] if gpu else self.packet(i, h, 0.0), self.reward_config
                 )
-                self.measurement.count("jump_environment_resets")
-        from native_stand.tasks.jump.device_reward import DeviceReward
 
-        if not hasattr(self, "device_reward"):
-            self.device_reward = DeviceReward(self.rewards, self.device)
-            self.device_balance_s = torch.zeros(
-                self.num_envs, dtype=torch.float64, device=self.device
-            )
-            self.device_balance_good = torch.zeros_like(self.device_balance_s)
-            self.device_phase_seconds = torch.zeros(
-                self.num_envs, 10, dtype=torch.float64, device=self.device
-            )
-        else:
-            self.device_reward.reset(ids, self.rewards)
-            self.device_balance_s[ids] = 0
-            self.device_balance_good[ids] = 0
+            if not hasattr(self, "device_reward"):
+                self.device_reward = DeviceReward(self.rewards, self.device)
+                self.device_balance_s = torch.zeros(
+                    self.num_envs, dtype=torch.float64, device=self.device
+                )
+                self.device_balance_good = torch.zeros_like(self.device_balance_s)
+                self.device_phase_seconds = torch.zeros(
+                    self.num_envs, 10, dtype=torch.float64, device=self.device
+                )
+            else:
+                with self.measurement.section("jump_reset_reward_upload", synchronize=False):
+                    transferred = self.device_reward.reset(ids, self.rewards, index=indices)
+                    self.measurement.count("jump_reset_reward_upload_bytes", transferred)
+                    self.device_balance_s.index_fill_(0, indices, 0)
+                    self.device_balance_good.index_fill_(0, indices, 0)
         self._device_controller_key = None
         result = self.observations()
         if partial and previous is not None:
-            untouched = [i for i in range(self.num_envs) if i not in ids]
-            for name in list(result.keys()):
-                result[name][untouched] = previous[name][untouched]
+            keep = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+            keep.index_fill_(0, indices, False)
+            for name, dest in result.items():
+                mask = keep.reshape(self.num_envs, *([1] * (dest.ndim - 1)))
+                torch.where(mask, previous[name], dest, out=dest)
         return result
 
     def step(self, raw):

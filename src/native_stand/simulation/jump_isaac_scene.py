@@ -566,12 +566,13 @@ class IsaacScene:
 
     def reset(self, ids, requests, initial):
         self.reset_epoch += 1
-        device_ids = torch.tensor(ids, device=self.device, dtype=torch.int32)
-        q = tensor(self.robot.data.default_joint_pos)[device_ids.long()].clone()
+        rows = torch.as_tensor(ids, device=self.device, dtype=torch.long)
+        device_ids = rows.int()
+        q = tensor(self.robot.data.default_joint_pos).index_select(0, rows)
         for name, value in initial.q.items():
             q[:, self.robot.joint_names.index(name)] = value
-        root = tensor(self.robot.data.default_root_state)[device_ids.long()].clone()
-        root[:, :3] = self.scene.env_origins[device_ids.long()]
+        root = tensor(self.robot.data.default_root_state).index_select(0, rows)
+        root[:, :3] = self.scene.env_origins[rows]
         root[:, 2] += initial.root_support_height_m + root.new_tensor(
             [r["drop_m"] for r in requests]
         )
@@ -593,7 +594,7 @@ class IsaacScene:
             torch.cuda.synchronize(self.device)
         self.scene.update(self.dt)
         self.derivatives.reset_rows(
-            device_ids.long(),
+            rows,
             self.actual_ticks,
             torch.cat(
                 (

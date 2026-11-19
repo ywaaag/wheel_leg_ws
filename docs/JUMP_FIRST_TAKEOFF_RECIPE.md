@@ -51,6 +51,8 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 `assets.jump_isaac.tensor_io=ordered_torch_warp_reset_v1` 将 Jump 的 PhysX 张量读写和 Warp kernel 绑定到 worker 的 Torch 默认 CUDA stream，并在 reset 的原生 kinematic forward 前后等待写入完成。常规物理子步仍在 GPU 上运行，不增加逐子步全卡同步。发生运行时异常时，执行目录的 `runtime_failure.json` 保留 Python 调用栈和故障前的物理 tick。
 
+Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX 真实读回，回合 reset 只写位姿和速度。CUDA reset 直接在设备上调用原 C 初始化与选中行 FSM，按实际 PhysX 新生帧一次回读选中行奖励包、并一次上传其初始奖励状态。全池物理保护仍在设备上核对，失败时保留真实故障行。正常训练可用 `jump_reset_batches`、`jump_reset_pool_rows`、`jump_environment_resets` 以及 reset 物理、逆模型、传输和奖励上传的墙钟分段判断开销。
+
 ## 原地跳控制边界
 
 原地跳v2与有效蹬地v3都选择`stationary_supported_attempt_v1`／C配置ID `0x4a050404`。50ms后持续保留请求，C估计双轮支撑、倾角<30°、gyro L2≤1rad/s连续10ms后尝试PUSH；没有额外轮速入口门槛。PUSH超时1.2s，未起跳总期限3s，回合最多6s；不强制先到指定下蹲姿势。奖励版本分别为`jump_stationary_skill_events_reward_v2`和`jump_stationary_push_effort_reward_v3`，不能同run静默替换。
