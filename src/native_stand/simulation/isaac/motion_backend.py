@@ -249,6 +249,11 @@ def preflight(job):
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Motion依赖身份不同: " + key)
+    return v4_resource_preflight(job)
+
+
+def v4_resource_preflight(job):
+    """Common resource check before opening the shared V4 plant."""
     try:
         gpu = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"],

@@ -30,7 +30,9 @@ def control_router(job, source, prefix):
     )
 
 
-def environment(spec, role, *, envs, job, source, prefix, corrections, measurement=None):
+def environment(
+    spec, role, *, envs, job, source, prefix, corrections, measurement=None, skill=None
+):
     # Engine imports are strictly after the owner's AppLauncher.
     import onpolicy
     import runtime_support
@@ -49,8 +51,8 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
     from .motion_quality import QualityMotionStudentEnv
     from .transient_events import event_class
 
-    strategy = resolve(job.curriculum.version)
-    maneuver = strategy.maneuver
+    strategy = resolve(job.curriculum.version) if skill is None else None
+    maneuver = strategy is not None and strategy.maneuver
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
     for key in ("effort_limit", "effort_limit_sim"):
@@ -68,13 +70,23 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
         cfg.scene.env_spacing = 3.0
         cfg.scene.filter_collisions = False
     cls = QualityMotionStudentEnv
+    if skill is not None:
+        from .motion_base import MotionStudentEnv
+
+        cls = MotionStudentEnv
     if spec.get("motion_height_dr"):
         from .height import subclass as height
 
         cls = height(
             cls, spec["motion_height_dr"], reward_owner="maneuver" if maneuver else "fixed_height"
         )
-    episodes = onpolicy.Episodes if strategy.legacy else episode_class(onpolicy.Episodes)
+    episodes = (
+        None
+        if strategy is None
+        else onpolicy.Episodes
+        if strategy.legacy
+        else episode_class(onpolicy.Episodes)
+    )
     if job.diagnostics.get("movement_components_version") is not None:
         from native_stand.tasks.motion.movement_evidence import episode_class as movement
 
@@ -107,10 +119,10 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
         )
     events = (
         transient_events.Events
-        if strategy.legacy
+        if strategy is None or strategy.legacy
         else event_class(transient_events.Events, runtime_support.noise)
     )
-    router = control_router(job, source, prefix)
+    router = control_router(job, source, prefix) if skill is None else skill
     cls = subclass(
         cls,
         {
@@ -140,11 +152,15 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
         episodes_factory=episodes,
         events_factory=events,
         terminal_critic_owner=(
-            "outer" if maneuver and job.model.critic_input in (877, 881) else "fullchain"
+            "outer"
+            if skill is not None or (maneuver and job.model.critic_input in (877, 881))
+            else "fullchain"
         ),
         measurement=measurement,
+        value_encoder=None if skill is None else skill.value_input,
     )
-    cls = corrected_environment_class(cls, corrections)
+    if skill is None:
+        cls = corrected_environment_class(cls, corrections)
     if maneuver:
         from .maneuver_planned import environment_class as planned_env
         from .maneuver_runtime import environment_class as maneuver_env
@@ -156,6 +172,8 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
         from .stair_runtime import environment_class as stair_environment
 
         cls = stair_environment(cls)
+    if skill is not None:
+        cls = skill.environment_class(cls)
     recovery = copy.deepcopy(spec["recovery"])
     recovery.pop("support_record_reward", None)
     recovery.pop("drawback_guidance", None)
@@ -195,7 +213,9 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
             "motion_multiheight020_support_center_015_80_v2",
             "motion_multiheight020_support_center_050_80_v1",
         )
-    if job.assets.get("stair_scene"):
+    if skill is not None:
+        skill.attach(env)
+    elif job.assets.get("stair_scene"):
         from .stair_runtime import attach as attach_stair
 
         attach_stair(env, job.reward.fields["stair"], speed_config=corrections)

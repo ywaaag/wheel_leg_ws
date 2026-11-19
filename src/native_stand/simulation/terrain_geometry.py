@@ -99,8 +99,35 @@ def _closest_segment_box_point(start, end, lower, upper):
     return start + t.gather(-1, best) * delta
 
 
+def _oriented_box_projections(edges, center, size, lower, upper):
+    """Extra SAT axes for the transformed box against a world-axis box.
+
+    ``edges`` are the authored unit-box edge vectors, with authored scale.
+    Axes come from both face normals and the cross products of both sets of
+    edges. The three world face normals are already covered by world bounds.
+    """
+    world = torch.eye(3, dtype=edges.dtype, device=edges.device)
+    local_faces = torch.linalg.cross(edges.roll(1, -2), edges.roll(2, -2), dim=-1)
+    edge_axes = torch.linalg.cross(edges[..., None, :], world.view(1, 1, 1, 3, 3), dim=-1).flatten(
+        -3, -2
+    )
+    axes = torch.cat((local_faces, edge_axes), dim=-2)
+    norms = axes.norm(dim=-1, keepdim=True)
+    directions = axes / norms.clamp_min(1e-12)
+    local_radius = torch.einsum("...ij,...kj->...ik", directions, edges).abs().sum(-1)
+    local_radius = local_radius * size[:, None]
+    box_center = (lower + upper) / 2
+    box_radius = (directions.abs() * ((upper - lower) / 2)[..., None, :]).sum(-1)
+    projected_offset = ((center - box_center)[..., None, :] * directions).sum(-1).abs()
+    return (
+        (projected_offset - local_radius - box_radius)
+        .masked_fill(norms[..., 0] <= 1e-12, -torch.inf)
+        .amax(-1)
+    )
+
+
 def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_inverse, quat_apply):
-    """Conservative separating projections, including Capsule/box closest features.
+    """Primitive separation, with full box SAT and Capsule/box closest features.
 
     A Capsule's center-to-box axis can falsely overlap a step even while its
     entire segment is clear. Its closest segment/box pair supplies a separating
@@ -131,7 +158,19 @@ def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_invers
     closest = _closest_segment_box_point(
         center - half_segment, center + half_segment, box_low, box_high
     )
-    return torch.where(helper.kind == 2, torch.maximum(gap, separation(closest)), gap)
+    gap = torch.where(helper.kind == 2, torch.maximum(gap, separation(closest)), gap)
+    if not hasattr(helper, "stair_box_indices"):
+        # Shape identities are immutable across all rows and resets.
+        helper.stair_box_indices = (helper.kind == 0).nonzero(as_tuple=True)[0]
+    cubes = helper.stair_box_indices
+    if len(cubes) > 0:
+        cube_q = q[:, cubes, None, :].expand(-1, -1, 3, -1)
+        body_edges = helper.rotation[cubes].transpose(-1, -2).expand(len(q), -1, -1, -1)
+        extra = _oriented_box_projections(
+            quat_apply(cube_q, body_edges), center[:, cubes], helper.size[cubes], box_low, box_high
+        )
+        gap[:, cubes] = torch.maximum(gap[:, cubes], extra)
+    return gap
 
 
 def vertical_support_points(helper, positions, quaternions, quat_inverse, quat_apply):

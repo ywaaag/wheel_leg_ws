@@ -44,6 +44,7 @@ class Backend:
     condition_hook: Callable[[Any, dict[str, Any]], None] | None = None
     session_factory: Callable[..., Any] | None = None
     make_measured_env: Callable[[Any, Any], Any] | None = None
+    stage_adapter_factory: Callable[[Backend], StageAdapter] | None = None
 
 
 @dataclass

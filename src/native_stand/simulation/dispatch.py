@@ -89,6 +89,7 @@ def backend_for(job: JobConfig) -> Backend:
         make_env=module.make_env,
         semantics=getattr(module, "SEMANTICS", {}),
         make_measured_env=getattr(module, "make_measured_env", None),
+        stage_adapter_factory=getattr(module, "make_stage_adapter", None),
     )
 
 
@@ -102,12 +103,19 @@ def execution_service(job: JobConfig) -> dict[str, Any]:
     """
     from native_stand.tasks.registry import get_task_definition
 
-    declared = get_task_definition(job.task).get("execution_contracts", {}).get(job.action.version)
+    definition = get_task_definition(job.task)
+    declared = definition.get("execution_contracts", {}).get(job.action.version)
     if declared is not None:
         return {
             "service": "generic" if job.backend in declared["backends"] else "unsupported",
             "module": declared["module"],
             "reason": "显式任务执行合同；未实现后端拒绝",
+        }
+    if definition.get("explicit_execution_required"):
+        return {
+            "service": "unsupported",
+            "module": None,
+            "reason": f"{job.task} 需要显式的任务执行合同",
         }
     if job.backend == "mujoco" and job.assets.get("recovery_mujoco"):
         return {
@@ -182,6 +190,10 @@ def require_supported(job: JobConfig, operation: str) -> None:
     """在创建run与预约之前核对操作/算法组合。"""
     if operation not in OPERATIONS:
         raise DispatchError(f"未知操作: {operation}")
+    from native_stand.tasks.registry import get_task_definition
+
+    if operation != "train" and get_task_definition(job.task).get("training_only"):
+        raise DispatchError(f"{job.task} 当前仅接入训练")
     if operation == "train":
         backend_for(job)
         return

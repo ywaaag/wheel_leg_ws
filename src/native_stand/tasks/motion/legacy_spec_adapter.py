@@ -48,6 +48,16 @@ ENVIRONMENT_FIELDS = (
 )
 
 
+def physical_environment_spec(template, job):
+    """Copy the existing plant parameters with one timing and PD check."""
+    spec = {name: copy.deepcopy(template[name]) for name in ENVIRONMENT_FIELDS if name in template}
+    control = template["control"]
+    for name in ("physics_dt_s", "pd_dt_s", "policy_dt_s", "leg_kp", "leg_kd", "wheel_kv"):
+        if getattr(job.control, name) != control[name]:
+            raise ValueError("本次尺度修复不改变物理／PD: " + name)
+    return spec
+
+
 def build_environment_spec(template, source, job, *, stage_builder):
     if source["action_version"] != job.action.version:
         raise ValueError("本适配仅接收同动作版本的完整恢复")
@@ -58,11 +68,7 @@ def build_environment_spec(template, source, job, *, stage_builder):
         wheel_scale_rad_s=job.action.wheel_scale_rad_s,
         leg_scale_rad=job.action.leg_scale_rad,
     )
-    spec = {name: copy.deepcopy(template[name]) for name in ENVIRONMENT_FIELDS if name in template}
-    control = template["control"]
-    for name in ("physics_dt_s", "pd_dt_s", "policy_dt_s", "leg_kp", "leg_kd", "wheel_kv"):
-        if getattr(job.control, name) != control[name]:
-            raise ValueError("本次尺度修复不改变物理／PD: " + name)
+    spec = physical_environment_spec(template, job)
     if tuple(job.model.actor_hidden_dims) != tuple(
         source["network_architecture"]["actor_hidden_dims"]
     ):

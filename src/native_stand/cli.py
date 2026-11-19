@@ -94,11 +94,12 @@ def cmd_train(args) -> int:
 
     service = execution_service(job)
     plan["execution"] = service
-    if service["service"] == "unsupported" and job.task == "jump":
+    if service["service"] == "unsupported" and job.task in ("jump", "stair"):
         raise CommandError(service["reason"], EXIT_INVALID)
     if service["service"] == "production_motion" or service["module"] in (
         "native_stand.simulation.recovery_isaac.backend",
         "native_stand.simulation.jump_backend",
+        "native_stand.simulation.isaac.stair_backend",
     ):
         try:
             module = __import__(service["module"], fromlist=["validate_job"])
@@ -370,6 +371,8 @@ def cmd_export(args) -> int:
     if not checkpoint.is_file():
         raise CommandError(f"模型文件不存在: {checkpoint}", EXIT_INVALID)
     record = read_json(run_dir / "run.json", {}) or {}
+    if record.get("config", {}).get("task") == "stair":
+        raise CommandError("Stair 当前仅接入训练，未实现双策略部署", EXIT_INVALID)
     output = (
         Path(args.output)
         if args.output
@@ -462,6 +465,8 @@ def cmd_export(args) -> int:
 
 def cmd_evaluate(args) -> int:
     job = _config(args)
+    if job.task == "stair":
+        require_supported(job, "evaluate")  # Reject capability plans as well as execution.
     from native_stand.learning.ppo.evaluate import default_conditions
 
     conditions = default_conditions(job)

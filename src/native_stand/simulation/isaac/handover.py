@@ -40,6 +40,9 @@ class Handover:
 
         return pre_action_valid(env.fsm.mode == int(Mode.INITIALIZING), env.initialization_checked)
 
+    def actor_valid(self, env):
+        return self.ordinary(env) & (env.r4_prefix_remaining == 0)
+
     def configure(self, env, cases):
         env.r4_prefix_override = torch.tensor(
             [

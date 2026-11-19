@@ -74,11 +74,15 @@ def _box(stage, path, center, size):
 class StairSurface:
     """Exact top surfaces of authored boxes; vertical riser is never a ramp."""
 
-    def __init__(self, base, stair, edges, rise):
+    def __init__(self, base, stair, edges, rise, *, origins=None):
         self.base, self.stair, self.edges, self.rise = base, stair, edges, rise
-        self.origins = base.origins
-        self.family_ids = torch.where(
-            stair, base.family_ids.new_full(stair.shape, 5), base.family_ids
+        self.origins = base.origins if base is not None else origins
+        if base is None and not bool(stair.all()):
+            raise ValueError("Standalone stair mesh must cover every environment")
+        self.family_ids = (
+            torch.full_like(stair, 5, dtype=torch.long)
+            if base is None
+            else torch.where(stair, base.family_ids.new_full(stair.shape, 5), base.family_ids)
         )
 
     def _columns(self, xy):
@@ -98,14 +102,18 @@ class StairSurface:
             & (xy[..., 1] <= edge + 5 - margin)
             & torch.isfinite(xy).all(-1)
         )
+        if self.base is None:
+            return valid
         return torch.where(stair, valid, self.base.contains(xy, margin=margin))
 
     def sample(self, xy, *, check=True):
         if check and not bool(self.contains(xy).all()):
             raise RuntimeError("Stair query outside actual finite collision map")
-        z, gradient = self.base.sample(xy, check=False)
         stair, edge, rise, origin = self._columns(xy)
         height = origin[..., 2] + (xy[..., 1] >= edge) * rise
+        if self.base is None:
+            return height, torch.zeros_like(xy)
+        z, gradient = self.base.sample(xy, check=False)
         return torch.where(stair, height, z), torch.where(stair[..., None], 0, gradient)
 
 
@@ -156,8 +164,15 @@ def setup(env, config):
         collection.CreateIncludesRel().AddTarget(Sdf.Path(path))
         collision.CreateFilteredGroupsRel().AddTarget(group.GetPath())
         group.CreateFilteredGroupsRel().AddTarget(collision.GetPath())
-    env.motion_surface = StairSurface(env.motion_surface, stair, edge, rise)
-    env.motion_flat_terrain &= ~stair
+    base = getattr(env, "motion_surface", None)
+    env.motion_surface = StairSurface(base, stair, edge, rise, origins=origins)
+    if base is None:
+        env.motion_flat_terrain = ~stair
+        env.motion_terrain_ids = env.motion_surface.family_ids
+        env.motion_road_exit = torch.zeros_like(stair)
+        env.motion_terrain_height_valid = torch.ones_like(stair)
+    else:
+        env.motion_flat_terrain &= ~stair
     env.motion_stair_edges = edge
     env.motion_stair_rise = rise
     env.motion_stair_readback = dict(
