@@ -4,7 +4,7 @@
 
 ## Motion单级20cm触阶收腿与水平姿态
 
-公共集成：固定`dev/motion`至`4f483a9`已合入；接触收腿v6沿用固定20cm课程与原执行合同，加入全程水平软目标和姿态统计。材质写入复用同一view已读取的前端类型，保留真实写入与DR读回。CPU回归和源码身份见数据根`history/branch_integration_20261119/motion_stair_contact_tuck/verification.json`；以下运行信息为领域交付快照，不是实时进度。
+公共集成：固定`dev/motion`至`ae975ee`已合入。v11重置复用PhysX主机缓冲并保留真实属性读回；`preserve_course`绑定同课程、同采样布局和来源身份，新run的未完成回合与统计窗口重新开始。CPU回归和源码身份见数据根`history/branch_integration_20261119/motion_stair_reset/verification.json`；以下运行信息为领域交付快照，不是实时进度。
 
 负责人：Motion。`motion040_stair020_contact_tuck_reset_local_v11`从v10正常停存的完整u123接续，冻结源码`9d9560e`。课程、奖励与2m/s指令保留；重置复用PhysX主机缓冲，每批只传当前重置行，仍实际写入并读回物理属性。12:10交付快照已核u1真实更新与完整保存，Actor/Critic各16次Adam，warmup未重复；原10000次累计用2172、余7828，墙钟不限。当前状态与消耗以run的state/budget为准，启动与结算见数据根`history/motion_stair_reset_20261119/continuous_verified.json`。按授权直接接续；完整上阶能力和稳定吞吐尚未验收。
 
