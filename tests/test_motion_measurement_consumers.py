@@ -47,8 +47,9 @@ def test_contact_counts_actual_full_pool_vs_selected_rows_without_extra_sync(mon
         return sum(v for k, v in counts.items() if k.startswith(prefix + ":"))
 
     assert counts["motion.contact_reset_rows"] == 1
-    assert getter("motion.material_getter_calls") == 12
-    assert getter("motion.material_getter_pool_rows") == 48
+    assert getter("motion.material_getter_calls") == 8
+    assert getter("motion.material_getter_pool_rows") == 32
+    assert "motion.material_getter_calls:frontend_probe" not in counts
     assert getter("motion.material_getter_used_rows") == 8
     assert getter("motion.material_setter_calls") == 4
     assert getter("motion.material_setter_buffer_rows") == 16

@@ -11,7 +11,9 @@ PHASED_VERSION = "motion040_stair_qualified_progress_reward_v2"
 SUPPORT_VERSION = "motion040_stair_supported_transfer_reward_v3"
 CRUISE_VERSION = "motion040_stair_supported_cruise_reward_v4"
 SPEED_RECOVERY_VERSION = "motion040_stair_continuous_speed_reward_v5"
-CRUISE_VERSIONS = (CRUISE_VERSION, SPEED_RECOVERY_VERSION)
+CONTACT_TUCK_VERSION = "motion040_stair_contact_tuck_reward_v6"
+SPEED_RECOVERY_VERSIONS = (SPEED_RECOVERY_VERSION, CONTACT_TUCK_VERSION)
+CRUISE_VERSIONS = (CRUISE_VERSION, *SPEED_RECOVERY_VERSIONS)
 SUPPORT_VERSIONS = (SUPPORT_VERSION, *CRUISE_VERSIONS)
 PHASED_VERSIONS = (PHASED_VERSION, *SUPPORT_VERSIONS)
 
@@ -112,9 +114,42 @@ def configuration(version=VERSION):
         phased["tread_cruise"] = dict(
             target_speed_mps=2.0, forward_tolerance_mps=0.30, lateral_tolerance_mps=0.20
         )
-    if version == SPEED_RECOVERY_VERSION:
+    if version in SPEED_RECOVERY_VERSIONS:
         phased["approach"]["speed_cost"] = 0.0  # Keep ordinary follow-through instead.
         phased["speed_tracking"] = dict(climb_gain=0.20, transfer_hold_ms=250)
+    if version == CONTACT_TUCK_VERSION:
+        # Replace the old world-height-only lift and unloading bonuses.
+        phased["progress_weights"] = [0.0, 0.0, 2.5]
+        phased["contact_tuck"] = dict(
+            obstruction_rear_m=0.025,
+            # Dimensions are changes from the last unobstructed physical sample.
+            shorten_target_m=0.065,
+            shorten_widths_m=[0.06, 0.02],
+            rear_target_m=0.065,
+            rear_widths_m=[0.06, 0.02],
+            minimum_shorten_m=0.035,
+            minimum_rear_m=0.025,
+            tuck_hold_ms=20,
+            face_widths_m=[0.16, 0.06],
+            milestone_face_gap_m=0.12,
+            credit_pitch_limit_rad=0.78,
+            credit_pitch_rate_limit_rad_s=6.0,
+            pitch_deadband_rad=0.45,
+            pitch_rate_deadband_rad_s=2.8,
+            upright_cost_per_s=0.8,
+            upright_cost_pitch_scale_rad=0.33,
+            upright_cost_rate_scale_rad_s=3.0,
+            level_pitch_widths_rad=[0.25, 0.075],
+            level_roll_widths_rad=[0.13, 0.045],
+            level_cost_per_s=0.9,
+            return_load_target_N=10.0,
+            progress_weights=[0.55, 1.3, 1.4, 2.0, 1.7],
+            # Unloading, shortening, rear swing, lift near the face, tread load.
+        )
+        phased["progress"] = (
+            "causal loaded riser and wheel recoil; body-frame shortening and rear swing; "
+            "lift near the face; actual upper wheel support and moving recovery"
+        )
     return phased
 
 
@@ -122,6 +157,138 @@ def wide_narrow(error, widths, mix=0.25):
     return (1 - mix) / (1 + (error / widths[0]).square()) + mix * torch.exp(
         -(error / widths[1]).square()
     )
+
+
+class ContactTuckProgress:
+    """One physical episode's response to a loaded stair riser, on device."""
+
+    def __init__(self, age, config, entry_force):
+        self.config = config
+        self.entry_force = entry_force
+        self.before = age.new_zeros((len(age), 2, 2))  # Hip-wheel length and rear distance.
+        self.has_before = torch.zeros_like(age, dtype=torch.bool)
+        self.riser_seen = self.has_before.clone()
+        self.acquired = self.has_before.clone()
+        self.recoil_m = torch.zeros_like(age)
+        self.retracted_m = torch.zeros_like(age)
+        self.rear_both_m = torch.zeros_like(age)
+        self.hold = torch.zeros_like(age, dtype=torch.int32)
+        self.pose_ticks = torch.zeros_like(age, dtype=torch.int32)
+        self.pose_squares = age.new_zeros((len(age), 2))
+        self.pose_peaks = torch.zeros_like(self.pose_squares)
+        self.best = age.new_zeros((len(age), 5))
+        self.weights = age.new_tensor(config["progress_weights"])
+        self.zero_score = {
+            name: wide_narrow(
+                age.new_tensor(config[f"{name}_target_m"]), config[f"{name}_widths_m"]
+            )
+            for name in ("shorten", "rear")
+        }
+
+    def reset(self, ids):
+        for values in (
+            self.before,
+            self.has_before,
+            self.riser_seen,
+            self.acquired,
+            self.recoil_m,
+            self.retracted_m,
+            self.rear_both_m,
+            self.hold,
+            self.pose_ticks,
+            self.pose_squares,
+            self.pose_peaks,
+            self.best,
+        ):
+            values[ids] = 0
+
+    def _merit(self, gain, name):
+        c = self.config
+        response = wide_narrow((c[f"{name}_target_m"] - gain).clamp_min(0), c[f"{name}_widths_m"])
+        zero = self.zero_score[name]
+        return ((response - zero) / (1 - zero)).clamp(0, 1)
+
+    def observe(self, x, *, active, approach, climbing, stepping, front_supported, unloading):
+        c = self.config
+        # Use the last sample before any registered step contact, never a contact pose.
+        pose = x["tuck_hip_to_wheel"]
+        self.before.copy_(torch.where(approach[:, None, None], pose, self.before))
+        self.has_before |= approach
+        retract = (self.before[..., 0] - pose[..., 0]).clamp_min(0)
+        rear = (pose[..., 1] - self.before[..., 1]).clamp_min(0)
+        self.riser_seen |= climbing & x["riser_contact"]
+
+        angles = torch.where(active[:, None], x["angles"].abs(), 0)
+        self.pose_ticks.add_(active)
+        self.pose_squares.add_(angles.square())
+        self.pose_peaks.copy_(torch.maximum(self.pose_peaks, angles))
+        pitch, roll = angles.unbind(-1)
+        level = wide_narrow(pitch, c["level_pitch_widths_rad"]) * wide_narrow(
+            roll, c["level_roll_widths_rad"]
+        )
+        pitch_error = (pitch - c["pitch_deadband_rad"]).clamp_min(0)
+        pitch_rate = x["tuck_pitch_rate_rad_s"].abs()
+        rate_error = (pitch_rate - c["pitch_rate_deadband_rad_s"]).clamp_min(0)
+        balance = 1 / (
+            1
+            + (pitch_error / c["upright_cost_pitch_scale_rad"]).square()
+            + (rate_error / c["upright_cost_rate_scale_rad_s"]).square()
+        )
+        good_pose = (pitch <= c["credit_pitch_limit_rad"]) & (
+            pitch_rate <= c["credit_pitch_rate_limit_rad_s"]
+        )
+        entry = climbing & self.has_before & good_pose & self.riser_seen
+        self.recoil_m.copy_(torch.maximum(self.recoil_m, torch.where(entry, rear.amax(-1), 0)))
+        cue = (self.recoil_m / c["obstruction_rear_m"]).clamp_max(1)
+        after_recoil = entry & (cue >= 1)
+        self.retracted_m.copy_(
+            torch.maximum(self.retracted_m, torch.where(after_recoil, retract.amin(-1), 0))
+        )
+        self.rear_both_m.copy_(
+            torch.maximum(self.rear_both_m, torch.where(after_recoil, rear.amin(-1), 0))
+        )
+
+        release = (unloading / self.entry_force["unload_fraction"]).clamp(0, 1)
+        fold = (
+            self._merit(retract, "shorten")
+            * (entry * balance * cue * (0.25 + 0.75 * release))[:, None]
+        )
+        swing = fold * self._merit(rear, "rear")
+        # Measure separation from the face and actual wheel height, not contact force.
+        face_gap = torch.maximum(-x["tuck_wheel_front_m"], x["wheel_rear"]).clamp_min(0)
+        face = wide_narrow(face_gap, c["face_widths_m"])
+        up = (x["wheel_bottom"] / x["rise"][:, None].clamp_min(0.01)).clamp(0, 1)
+        returned = (x["upper_force"].amin(-1) / c["return_load_target_N"]).clamp(0, 1)
+        progress = torch.stack(
+            (
+                release * entry * balance,
+                fold.mean(-1),
+                swing.mean(-1),
+                (swing * face * up).mean(-1),
+                returned * stepping * good_pose * balance,
+            ),
+            -1,
+        )
+        gain = ((progress - self.best).clamp_min(0) * self.weights).sum(-1)
+        self.best.copy_(torch.maximum(self.best, progress))
+
+        tuck = (
+            after_recoil
+            & front_supported
+            & (release >= 1)
+            & (retract >= c["minimum_shorten_m"]).all(-1)
+            & (rear >= c["minimum_rear_m"]).all(-1)
+            & (face_gap <= c["milestone_face_gap_m"]).all(-1)
+            & (
+                x["wheel_bottom"] >= (x["rise"] - self.entry_force["approach_to_top_m"])[:, None]
+            ).all(-1)
+        )
+        self.hold.copy_(torch.where(tuck, self.hold + 1, 0))
+        self.acquired |= self.hold >= c["tuck_hold_ms"]
+        cost = c["level_cost_per_s"] * (1 - level) + c["upright_cost_per_s"] * climbing * (
+            1 - balance
+        )
+        return gain, cost, good_pose
 
 
 class StairLearning:
@@ -342,6 +509,8 @@ class QualifiedStairLearning(StairLearning):
         self.transfer = config.get("support_transfer")
         self.tread_cruise = config.get("tread_cruise")
         self.speed_tracking = config.get("speed_tracking")
+        tuck = config.get("contact_tuck")
+        self.tuck = ContactTuckProgress(self.age, tuck, self.transfer) if tuck is not None else None
         if self.speed_tracking is not None:
             self.first_approach_speed_s = torch.full_like(self.age, -1.0)
             self.cruise_resumed_now = torch.zeros_like(self.contacted)
@@ -397,6 +566,8 @@ class QualifiedStairLearning(StairLearning):
             self.first_approach_speed_s[ids] = -1.0
             self.cruise_resumed_now[ids] = False
             self.cruise_resumed[ids] = False
+        if self.tuck is not None:
+            self.tuck.reset(ids)
 
     def observe(self, x, active):
         c = self.config
@@ -492,10 +663,11 @@ class QualifiedStairLearning(StairLearning):
         wheels_clear = (min_rear >= c["clearance_m"]) & (min_bottom >= x["rise"] - floor_tolerance)
         body_clear = x["whole_rear"] >= c["whole_rear_clearance_m"]
         upper = (x["upper_force"] > c["upper_support_force_N"]).all(-1)
-        self.wheels_cleared |= engaged & wheels_clear
-        self.body_cleared |= engaged & wheels_clear & body_clear
         clear = wheels_clear & body_clear
-        self.supported_upper |= engaged & clear & upper
+        if self.tuck is None:
+            self.wheels_cleared |= engaged & wheels_clear
+            self.body_cleared |= engaged & clear
+            self.supported_upper |= engaged & clear & upper
         angles = x["angles"]
         height_error = height - x["rise"] - 0.40
         unsupported = (x["wheel_force"] <= 2).all(-1)
@@ -571,13 +743,30 @@ class QualifiedStairLearning(StairLearning):
         self.failed |= failed
         self.event += qualified_now * ~unsafe * c["contact_bonus"] + failed * c["failure_cost"]
 
+        progressing = engaged & ~failed
+        if self.transfer is not None:
+            self._observe_transfer(x, active, progressing, supported, unloading, clear & upper)
+        if self.tuck is not None:
+            pay, cost, upright = self.tuck.observe(
+                x,
+                active=active,
+                approach=active & ~self.contacted,
+                climbing=progressing & ~self.transfer_done,
+                stepping=progressing & clear,
+                front_supported=self.support_age >= self.transfer["dwell_ms"],
+                unloading=unloading,
+            )
+            self.event += pay
+            self.density_integral -= dt * cost
+            self.wheels_cleared |= progressing & upright & wheels_clear
+            self.body_cleared |= progressing & upright & clear
+            self.supported_upper |= progressing & upright & clear & upper
+            unloading_merit, lift = self.tuck.best[:, 0], self.tuck.best[:, 3]
+            wheels = wheels * upright
         progress = torch.stack((unloading_merit, lift, wheels), -1)
         body = body * wheels
         self.best.copy_(torch.where(qualified_now[:, None], progress, self.best))
         self.body_best.copy_(torch.where(qualified_now, body, self.body_best))
-        progressing = engaged & ~failed
-        if self.transfer is not None:
-            self._observe_transfer(x, active, progressing, supported, unloading, clear & upper)
         progress *= progressing[:, None]
         body *= progressing
         self.event += ((progress - self.best).clamp_min(0) * self.progress_weights).sum(-1)
@@ -633,11 +822,14 @@ class QualifiedStairLearning(StairLearning):
             transferred = self.transfer_done
             if self.speed_tracking is not None:
                 transferred = transferred & self.cruise_resumed_now
-            milestone = {
+            milestones = {
                 "acquire_support": self.support_acquired,
                 "transfer_to_main_wheels": transferred,
                 "full_single_step": self.counted_success,
-            }[phase]
+            }
+            if self.tuck is not None:
+                milestones["tuck_and_lift"] = self.tuck.acquired
+            milestone = milestones[phase]
             self.counted_milestone.copy_(
                 milestone & ~self.failed & ~base_terminated & ~self.counted_success
             )
@@ -667,3 +859,7 @@ class CruiseStairLearning(SupportedStairLearning):
 
 class SpeedRecoveryStairLearning(CruiseStairLearning):
     version = SPEED_RECOVERY_VERSION
+
+
+class ContactTuckStairLearning(SpeedRecoveryStairLearning):
+    version = CONTACT_TUCK_VERSION

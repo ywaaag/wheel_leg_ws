@@ -112,11 +112,13 @@ def validate_job(job):
         validate_terrain(job.assets["terrain_scene"])
     if job.assets.get("stair_scene"):
         from native_stand.simulation.stair_scene import load_scene
+        from native_stand.tasks.motion.stair_course import CONTACT_TUCK_VERSION as TUCK_COURSE
         from native_stand.tasks.motion.stair_course import CRUISE_VERSION as CRUISE_COURSE
         from native_stand.tasks.motion.stair_course import QUALIFIED_VERSION
         from native_stand.tasks.motion.stair_course import SPEED_RECOVERY_VERSION as SPEED_COURSE
         from native_stand.tasks.motion.stair_course import SUPPORT_VERSION as SUPPORT_COURSE
         from native_stand.tasks.motion.stair_course import configuration as stair_course
+        from native_stand.tasks.motion.stair_learning import CONTACT_TUCK_VERSION as TUCK_REWARD
         from native_stand.tasks.motion.stair_learning import CRUISE_VERSION as CRUISE_REWARD
         from native_stand.tasks.motion.stair_learning import PHASED_VERSION, VERSION
         from native_stand.tasks.motion.stair_learning import SPEED_RECOVERY_VERSION as SPEED_REWARD
@@ -132,6 +134,7 @@ def validate_job(job):
             SUPPORT_COURSE: SUPPORT_REWARD,
             CRUISE_COURSE: CRUISE_REWARD,
             SPEED_COURSE: SPEED_REWARD,
+            TUCK_COURSE: TUCK_REWARD,
         }.get(job.curriculum.version, VERSION)
         if (
             job.assets["branch_course"] != expected

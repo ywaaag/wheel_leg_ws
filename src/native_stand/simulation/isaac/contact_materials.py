@@ -29,10 +29,13 @@ def read_native(view, name, *, measurement=None, used_rows=0, reason=None):
     return result
 
 
-def write_native(view, name, tensors, *, measurement=None):
-    original = read_native(
-        view, "get_material_properties", measurement=measurement, reason="frontend_probe"
-    )
+def write_native(view, name, tensors, *, measurement=None, material_source=None):
+    # The same view's already-required material read identifies its native frontend.
+    # Avoid rereading a full pool merely to inspect the Python wrapper type.
+    if material_source is None:
+        material_source = read_native(
+            view, "get_material_properties", measurement=measurement, reason="frontend_probe"
+        )
     count(measurement, "motion.material_setter_calls", reason=name)
     count(measurement, "motion.material_setter_buffer_rows", tensors[0].shape[0], reason=name)
     count(measurement, "motion.material_setter_used_rows", tensors[-1].numel(), reason=name)
@@ -42,13 +45,13 @@ def write_native(view, name, tensors, *, measurement=None):
         sum(x.numel() * x.element_size() for x in tensors),
         reason=name,
     )
-    if isinstance(original, torch.Tensor):
+    if isinstance(material_source, torch.Tensor):
         with section(measurement, "motion.material_setters"):
             getattr(view, name)(*tensors)
         return
     import warp as wp
 
-    if not isinstance(original, wp.array):
+    if not isinstance(material_source, wp.array):
         raise TypeError("Unsupported native material frontend")
     converted = [
         wp.from_torch(
@@ -123,12 +126,11 @@ class ContactMaterials:
         soft_mask = (desired[:, :2] > 0).any(-1)
         soft, rigid = host[soft_mask], host[~soft_mask]
         for side, view in enumerate(self.wheels):
+            material_source = read_native(
+                view, "get_material_properties", measurement=measurement, used_rows=len(ids)
+            )
             material = cpu(
-                self.tensor(
-                    read_native(
-                        view, "get_material_properties", measurement=measurement, used_rows=len(ids)
-                    )
-                ),
+                self.tensor(material_source),
                 measurement,
                 reason="wheel_material_to_host",
             ).clone()
@@ -150,6 +152,7 @@ class ContactMaterials:
                 "set_compliant_material_properties",
                 (data, modes, host.to(torch.int32)),
                 measurement=measurement,
+                material_source=material_source,
             )
             if len(rigid):
                 # Clear residual damping first, then restore ordinary bounce.
@@ -158,6 +161,7 @@ class ContactMaterials:
                     "set_material_properties",
                     (material.contiguous(), rigid.to(torch.int32)),
                     measurement=measurement,
+                    material_source=material_source,
                 )
             after = cpu(
                 self.tensor(

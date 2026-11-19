@@ -23,11 +23,13 @@ from native_stand.simulation.isaac.stair_runtime import StairRuntime, command_pr
 from native_stand.simulation.isaac.stair_scene import StairSurface
 from native_stand.tasks.motion.branch_state import confirmation_execution_identity
 from native_stand.tasks.motion.course_strategy import resolve
+from native_stand.tasks.motion.stair_course import CONTACT_TUCK_VERSION as TUCK_COURSE
 from native_stand.tasks.motion.stair_course import CRUISE_VERSION as CRUISE_COURSE
 from native_stand.tasks.motion.stair_course import QUALIFIED_RISES, QUALIFIED_VERSION, RISES
 from native_stand.tasks.motion.stair_course import SPEED_RECOVERY_VERSION as SPEED_COURSE
 from native_stand.tasks.motion.stair_course import SUPPORT_VERSION as SUPPORT_COURSE
 from native_stand.tasks.motion.stair_course import configuration as course_configuration
+from native_stand.tasks.motion.stair_learning import CONTACT_TUCK_VERSION as TUCK_REWARD
 from native_stand.tasks.motion.stair_learning import CRUISE_VERSION as CRUISE_REWARD
 from native_stand.tasks.motion.stair_learning import (
     PHASED_VERSION,
@@ -198,16 +200,18 @@ def test_broad_narrow_has_nonzero_far_gradient_and_fine_target_resolution():
 
 
 @pytest.mark.parametrize(
-    "precreated_geometry,cruise", [(False, False), (True, False), (True, True)]
+    "precreated_geometry,version",
+    [(False, None), (True, None), (True, CRUISE_REWARD), (True, TUCK_REWARD)],
 )
 def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(
-    monkeypatch, precreated_geometry, cruise
+    monkeypatch, precreated_geometry, version
 ):
     import sys
 
     from test_terrain_geometry import inverse, rotate
 
     from native_stand.students.motion_runtime_reduction import GeometryGaps
+    from native_stand.tasks.motion.scale_corrections import configuration as speed_config
 
     # Substitute only the SDK math import/physical buffers. The production
     # StairRuntime, geometry, contact classification and history all execute.
@@ -226,6 +230,7 @@ def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(
     ]
     data = NS(
         body_pos_w=NS(torch=positions),
+        body_link_pos_w=NS(torch=positions),
         body_quat_w=NS(torch=q),
         root_pos_w=NS(torch=positions[:, 0]),
         root_quat_w=NS(torch=q[:, 0]),
@@ -270,15 +275,26 @@ def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(
     if not precreated_geometry:
         del e.DR_geometry_support
     e.motion_stair_readback = {}
-    if cruise:
-        cfg = course_configuration("a" * 64, CRUISE_COURSE)
+    if version:
+        cfg = course_configuration(
+            "a" * 64, TUCK_COURSE if version == TUCK_REWARD else CRUISE_COURSE
+        )
         e.stage_spec.update(
             maneuver_tasks=["stair020"],
             stair_approach_timing=cfg["stair_approach_timing"],
             stair_support_phase=cfg["stair_support_phases"][0],
         )
-    runtime = StairRuntime(e, configuration(CRUISE_REWARD) if cruise else configuration())
-    if cruise:
+    if version == TUCK_REWARD:
+        anchors = torch.tensor([[-0.15, 0.0, 0.0], [0.15, 0.0, 0.0]])
+        e.recovery_config["standing_task"] = {"hip_anchors_root_m": anchors.tolist()}
+        lengths = torch.tensor([[0.0, -0.34, 0.02], [0.0, -0.32, -0.03]])
+        positions[:, 1:3] = positions[:, :1] + rotate(
+            q[:, :1].expand(-1, 2, -1), (anchors + lengths)[None]
+        )
+    runtime = StairRuntime(
+        e, configuration(version) if version else configuration(), speed_config=speed_config()
+    )
+    if version:
         # Preserve actual sample/qualification code but start after the old
         # scripted braking deadline. Only the PhysX view boundary is substituted.
         runtime.model.elapsed_ticks.fill_(4700)
@@ -296,8 +312,12 @@ def test_real1ms_runtime_maps_reordered_sensor_bodies_and_reads_current_yaw(
     e.motion_timing.base.tick = 105
     runtime.sample()
     assert runtime.model.contacted.all() and runtime.model.qualified.all()
-    if cruise:
+    if version:
         assert runtime.model.contact_age.item() > 4.60 and not runtime.model.failed.any()
+    if version == TUCK_REWARD:
+        expected = torch.stack((lengths.norm(dim=-1), lengths[:, 2]), dim=-1)[None]
+        torch.testing.assert_close(runtime.model.tuck.before, expected)
+        torch.testing.assert_close(runtime.model.final["tuck_hip_to_wheel"], expected)
     assert e.DR_geometry_support.ids.tolist() == list(range(4))
     assert runtime.sensor_body_ids.tolist() == [2, 3, 0, 1]
     assert e.motion_stair_readback["contact_sensor_body_mapping"] == {
@@ -329,6 +349,7 @@ def test_command_schedule_never_changes_contract_and_wait_is_observed_command_on
         (QUALIFIED_VERSION, PHASED_VERSION, [1, 2, 0]),
         (CRUISE_COURSE, CRUISE_REWARD, [2, 2, 0]),
         (SPEED_COURSE, SPEED_REWARD, [2, 2, 0]),
+        (TUCK_COURSE, TUCK_REWARD, [2, 2, 0]),
     ],
 )
 def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_intact(
@@ -361,7 +382,7 @@ def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_in
         maneuver_height_rate=torch.zeros(4),
         height_adapter=NS(target=torch.zeros(4), rate=torch.zeros(4)),
     )
-    if course_version in (CRUISE_COURSE, SPEED_COURSE):
+    if course_version in (CRUISE_COURSE, SPEED_COURSE, TUCK_COURSE):
         env.stage_spec["stair_support_phase"] = cfg["stair_support_phases"][0]
     attach(env, configuration(reward_version), speed_config=speed_config())
     env.stair_runtime.wait.fill_(0.25)
@@ -387,7 +408,7 @@ def test_fast_stair_schedule_reaches_height_before_vx_and_leaves_other_motion_in
     flags = torch.zeros(4, dtype=torch.bool)
     _, acceleration = env.stair_runtime.phase_flags(torch.ones(4), flags, flags)
     assert acceleration.tolist() == [True, True, False, False]
-    if course_version in (CRUISE_COURSE, SPEED_COURSE):
+    if course_version in (CRUISE_COURSE, SPEED_COURSE, TUCK_COURSE):
         for seconds in (0.0, 0.5, 0.875, 1.25, 4.25, 4.6, 5.0, 6.25, 10.5):
             result = read_commands(seconds)
             assert torch.equal(result[0], result[1])
@@ -1093,8 +1114,9 @@ def qualified_runtime(n, reward_version=PHASED_VERSION, phase=None):
     )
     if phase:
         env.stage_spec["stair_support_phase"] = {"name": phase}
-    if reward_version in (CRUISE_REWARD, SPEED_REWARD):
-        version = SPEED_COURSE if reward_version == SPEED_REWARD else CRUISE_COURSE
+    courses = {CRUISE_REWARD: CRUISE_COURSE, SPEED_REWARD: SPEED_COURSE, TUCK_REWARD: TUCK_COURSE}
+    if reward_version in courses:
+        version = courses[reward_version]
         cfg = course_configuration("a" * 64, version)
         env.stage_spec.update(
             maneuver_tasks=["stair020"] * n,
@@ -1111,14 +1133,21 @@ def qualified_runtime(n, reward_version=PHASED_VERSION, phase=None):
         lateral_speed=torch.zeros(n),
         planar_speed=state["speed"].clone(),
     )
+    if reward_version == TUCK_REWARD:
+        state.update(
+            tuck_hip_to_wheel=torch.tensor([0.34, 0.0]).expand(n, 2, 2).clone(),
+            tuck_pitch_rate_rad_s=torch.zeros(n),
+            tuck_wheel_front_m=torch.zeros(n, 2),
+        )
     return runtime, state
 
 
-def test_stair_reward_follows_speed_before_contact_during_climb_and_on_tread():
+@pytest.mark.parametrize("reward_version", [SPEED_REWARD, TUCK_REWARD])
+def test_stair_reward_follows_speed_before_contact_during_climb_and_on_tread(reward_version):
     from native_stand.tasks.motion.maneuver_targets import mode_masks
     from native_stand.tasks.motion.scale_corrections import tracking_terms
 
-    runtime, x = qualified_runtime(2, SPEED_REWARD, "transfer_to_main_wheels")
+    runtime, x = qualified_runtime(2, reward_version, "transfer_to_main_wheels")
     model, env = runtime.model, runtime.env
     env.motion_stair_rows[1] = False
     env.motion_flat_terrain[1] = True
@@ -1233,7 +1262,114 @@ def test_stair_speed_record_distinguishes_never_reaching_from_not_sustaining_spe
     assert model.first_approach_speed_s[2] >= 0
 
 
-@pytest.mark.parametrize("reward_version", [CRUISE_REWARD, SPEED_REWARD])
+def test_stair_tuck_requires_causal_recoil_and_short_rearward_legs_without_tumbling():
+    runtime, x = qualified_runtime(5, TUCK_REWARD, "tuck_and_lift")
+    model, active = runtime.model, runtime.env.motion_stair_rows
+    x.update(
+        rise=x["rise"].fill_(0.2),
+        step_contact=torch.zeros_like(active),
+        guide_top_N=torch.zeros(5),
+        chassis_top_N=torch.zeros(5),
+        invalid_contact_buffer=torch.zeros_like(active),
+    )
+    pose = x["tuck_hip_to_wheel"]
+    pose[:, :, 0] = 0.27
+    pose[:, :, 1] = 0.07
+    model.observe(x, active)
+    assert not model.tuck.best.any()  # No credit for preemptive tucking before contact.
+    pose[:] = torch.tensor([0.34, 0.0])
+    for _ in range(100):
+        model.observe(x, active)
+    x["step_contact"][:4] = True
+    x["riser_contact"][:4] = True
+    x["wheel_force"][:4] = 15
+    x["guide_top_N"][:4] = 22
+    x["speed"][:4] = 0.35
+    pose[:3, :, 1] = 0.03
+    for _ in range(20):
+        model.observe(x, active)
+    assert model.qualified.tolist() == [True, True, True, True, False]
+    assert model.tuck.recoil_m.tolist() == pytest.approx([0.03, 0.03, 0.03, 0, 0])
+    assert model.tuck.best[0, 0] > 0 and not model.tuck.best[:, 1:4].any()
+
+    pose[:, :, :] = torch.tensor(
+        [
+            [[0.285, 0.060]] * 2,  # Real retraction and rear swing while supported.
+            [[0.285, 0.060]] * 2,  # Same apparent tuck while pitching forward too far.
+            [[0.340, 0.060]] * 2,  # Recoil and lift alone do not shorten the legs.
+            [[0.285, 0.000]] * 2,  # Short legs alone do not respond to wheel recoil.
+            [[0.285, 0.060]] * 2,  # Apparent motion with no collision.
+        ]
+    )
+    x["wheel_bottom"][:] = 0.145
+    x["wheel_bottom"][1] = 0.23
+    x["wheel_rear"][1] = 0.08
+    x["whole_rear"][1] = 0.08
+    x["angles"][0, 0] = 0.28
+    x["angles"][1, 0] = 0.70  # Within the angle gate, but tumbling too fast.
+    x["tuck_pitch_rate_rad_s"][1] = 10
+    for _ in range(19):
+        model.observe(x, active)
+    assert not runtime.finish(torch.zeros_like(active), torch.zeros_like(active))[0].any()
+    assert (model.tuck.best[0, 1:4] > 0).all()
+    assert not model.tuck.best[1:, 1:].any()
+    assert not model.wheels_cleared.any() and not model.tuck.best[:, 4].any()
+
+    model.observe(x, active)
+    ended, _ = runtime.finish(torch.zeros_like(active), torch.zeros_like(active))
+    assert ended.tolist() == [True, False, False, False, False]
+    assert not model.counted_success.any()
+    best = model.tuck.best.clone()
+    model.observe(x, active)
+    torch.testing.assert_close(model.tuck.best, best)  # No repeated credit for holding it.
+    assert model.reward()[0] > 3 and not model.reward().any()
+    neighbor = model.tuck.before[1].clone()
+    model.reset(torch.tensor([0]))
+    assert not model.tuck.has_before[0] and not model.tuck.best[0].any()
+    torch.testing.assert_close(model.tuck.before[1], neighbor)
+
+
+def test_tuck_course_prefers_level_before_touch_and_after_transfer_and_reports_pose():
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+    runtime, x = qualified_runtime(2, TUCK_REWARD, "full_single_step")
+    env, model = runtime.env, runtime.model
+    active = env.motion_stair_rows
+    x.update(
+        rise=x["rise"].fill_(0.2),
+        step_contact=torch.zeros_like(active),
+        guide_top_N=torch.zeros(2),
+        chassis_top_N=torch.zeros(2),
+        invalid_contact_buffer=torch.zeros_like(active),
+    )
+    x["angles"][1] = torch.deg2rad(torch.tensor([10.0, -6.0]))
+    for _ in range(100):
+        model.observe(x, active)
+    assert not model.contacted.any() and model.density_integral[1] < model.density_integral[0]
+
+    x["step_contact"].fill_(True)
+    model.observe(x, active)
+    x["height"].fill_(0.60)
+    x["wheel_bottom"].fill_(0.20)
+    x["wheel_rear"].fill_(0.05)
+    x["whole_rear"].fill_(0.04)
+    x["upper_force"].fill_(30)
+    for _ in range(20):
+        model.observe(x, active)
+    assert model.transfer_done.all() and not model.failed.any()
+    model.reward()
+    model.observe(x, active)
+    assert model.density_integral[1] < model.density_integral[0]
+    modes = mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain)
+    runtime.outcomes(torch.arange(2), active, active, active, terminated=~active, modes=modes)
+    tilted = runtime.row_statistics(1)
+    assert tilted["stair_pose_sampled_fraction"] == 1
+    for metric in ("rms", "peak"):
+        assert tilted[f"stair_mean_episode_pitch_{metric}_deg"] == pytest.approx(10, abs=1e-4)
+        assert tilted[f"stair_mean_episode_roll_{metric}_deg"] == pytest.approx(6, abs=1e-4)
+
+
+@pytest.mark.parametrize("reward_version", [CRUISE_REWARD, SPEED_REWARD, TUCK_REWARD])
 def test_20cm_full_cruise_needs_one_second_of_command_following_on_the_tread(reward_version):
     runtime, x = qualified_runtime(6, reward_version, "full_single_step")
     model, active = runtime.model, runtime.env.motion_stair_rows
@@ -1275,6 +1411,9 @@ def test_20cm_full_cruise_needs_one_second_of_command_following_on_the_tread(rew
     assert ended.tolist() == [True, False, False, False, False, False]
     assert model.counted_success.tolist() == ended.tolist()
     assert model.reward()[0] > 10 and not model.reward().any()
+    if reward_version == TUCK_REWARD:
+        assert model.tuck.best[0, 4] > 0
+        assert model.tuck.best[5, 4] == 0
 
 
 def test_stair_pair_kernel_separates_riser_from_real_tread_support():
@@ -1354,7 +1493,7 @@ def test_20cm_support_milestone_needs_sustained_load_and_is_not_full_success():
     assert not model.support_seen[0] and model.support_seen[2]
 
 
-@pytest.mark.parametrize("version", [SUPPORT_COURSE, CRUISE_COURSE, SPEED_COURSE])
+@pytest.mark.parametrize("version", [SUPPORT_COURSE, CRUISE_COURSE, SPEED_COURSE, TUCK_COURSE])
 def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass(version):
     from test_motion_spin_branches import report
 
@@ -1365,10 +1504,14 @@ def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass
     old["levels"].update(stair020=6, turn_fp=2, rough_pitted_road_H1=1)
     old["stair_nominal_mastered"] = True
     state = strategy.implementation.initial_state(cfg, old)
-    assert state["levels"].get("turn_fp") == (None if version == SPEED_COURSE else 2)
+    assert state["levels"].get("turn_fp") == (None if version in (SPEED_COURSE, TUCK_COURSE) else 2)
     assert state["levels"]["rough_pitted_road_H1"] == 1 and not state["stair_nominal_mastered"]
     for i, expected in enumerate(
-        ("acquire_support", "transfer_to_main_wheels", "full_single_step")
+        (
+            "tuck_and_lift" if version == TUCK_COURSE else "acquire_support",
+            "transfer_to_main_wheels",
+            "full_single_step",
+        )
     ):
         stage = strategy.stage_config(state["stage"], 2560, state=state)
         assert stage["stair_rise_m"] == 0.2 and stage["stair_support_phase"]["name"] == expected
@@ -1383,11 +1526,12 @@ def test_fixed_20cm_course_advances_by_phase_and_does_not_inherit_low_stair_pass
         assert decision["full20cm_accepted"] is (i == 2)
 
 
-def test_speed_recovery_course_needs_two_windows_preserving_same_height_flat_cruise():
+@pytest.mark.parametrize("version", [SPEED_COURSE, TUCK_COURSE])
+def test_speed_recovery_course_needs_two_windows_preserving_same_height_flat_cruise(version):
     from test_motion_spin_branches import report
 
-    cfg = course_configuration("a" * 64, SPEED_COURSE)
-    strategy = resolve(SPEED_COURSE)
+    cfg = course_configuration("a" * 64, version)
+    strategy = resolve(version)
     state = strategy.initial_state({"branch_course": cfg})
     stage = strategy.stage_config(0, 4096, state=state)
     rows = list(zip(stage["maneuver_tasks"], stage["slot_counts"], strict=True))
@@ -1593,7 +1737,14 @@ def test_qualified_stair_keeps_old_levels_and_uses_a_two_window_foundation_gate(
 
 @pytest.mark.parametrize(
     "reward_version",
-    [configuration()["version"], PHASED_VERSION, SUPPORT_REWARD, CRUISE_REWARD, SPEED_REWARD],
+    [
+        configuration()["version"],
+        PHASED_VERSION,
+        SUPPORT_REWARD,
+        CRUISE_REWARD,
+        SPEED_REWARD,
+        TUCK_REWARD,
+    ],
 )
 def test_actual_PPO_assembly_capture_and_same_run_restore_keep_new_stair_semantics(
     tmp_path,
@@ -1719,6 +1870,7 @@ def allocated(tmp_path, *, reward_version=configuration()["version"]):
         SUPPORT_REWARD: SUPPORT_COURSE,
         CRUISE_REWARD: CRUISE_COURSE,
         SPEED_REWARD: SPEED_COURSE,
+        TUCK_REWARD: TUCK_COURSE,
     }.get(reward_version)
     execution = confirmation_execution_identity(job)
     cfg = (
