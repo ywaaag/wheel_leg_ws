@@ -139,6 +139,9 @@ def configuration(version=VERSION):
             upright_cost_per_s=0.8,
             upright_cost_pitch_scale_rad=0.33,
             upright_cost_rate_scale_rad_s=3.0,
+            level_pitch_widths_rad=[0.25, 0.075],
+            level_roll_widths_rad=[0.13, 0.045],
+            level_cost_per_s=0.9,
             return_load_target_N=10.0,
             progress_weights=[0.55, 1.3, 1.4, 2.0, 1.7],
             # Unloading, shortening, rear swing, lift near the face, tread load.
@@ -170,6 +173,9 @@ class ContactTuckProgress:
         self.retracted_m = torch.zeros_like(age)
         self.rear_both_m = torch.zeros_like(age)
         self.hold = torch.zeros_like(age, dtype=torch.int32)
+        self.pose_ticks = torch.zeros_like(age, dtype=torch.int32)
+        self.pose_squares = age.new_zeros((len(age), 2))
+        self.pose_peaks = torch.zeros_like(self.pose_squares)
         self.best = age.new_zeros((len(age), 5))
         self.weights = age.new_tensor(config["progress_weights"])
         self.zero_score = {
@@ -189,6 +195,9 @@ class ContactTuckProgress:
             self.retracted_m,
             self.rear_both_m,
             self.hold,
+            self.pose_ticks,
+            self.pose_squares,
+            self.pose_peaks,
             self.best,
         ):
             values[ids] = 0
@@ -199,7 +208,7 @@ class ContactTuckProgress:
         zero = self.zero_score[name]
         return ((response - zero) / (1 - zero)).clamp(0, 1)
 
-    def observe(self, x, *, approach, climbing, stepping, front_supported, unloading):
+    def observe(self, x, *, active, approach, climbing, stepping, front_supported, unloading):
         c = self.config
         # Use the last sample before any registered step contact, never a contact pose.
         pose = x["tuck_hip_to_wheel"]
@@ -209,7 +218,14 @@ class ContactTuckProgress:
         rear = (pose[..., 1] - self.before[..., 1]).clamp_min(0)
         self.riser_seen |= climbing & x["riser_contact"]
 
-        pitch = x["angles"][:, 0].abs()
+        angles = torch.where(active[:, None], x["angles"].abs(), 0)
+        self.pose_ticks.add_(active)
+        self.pose_squares.add_(angles.square())
+        self.pose_peaks.copy_(torch.maximum(self.pose_peaks, angles))
+        pitch, roll = angles.unbind(-1)
+        level = wide_narrow(pitch, c["level_pitch_widths_rad"]) * wide_narrow(
+            roll, c["level_roll_widths_rad"]
+        )
         pitch_error = (pitch - c["pitch_deadband_rad"]).clamp_min(0)
         pitch_rate = x["tuck_pitch_rate_rad_s"].abs()
         rate_error = (pitch_rate - c["pitch_rate_deadband_rad_s"]).clamp_min(0)
@@ -269,7 +285,9 @@ class ContactTuckProgress:
         )
         self.hold.copy_(torch.where(tuck, self.hold + 1, 0))
         self.acquired |= self.hold >= c["tuck_hold_ms"]
-        cost = c["upright_cost_per_s"] * climbing * (1 - balance)
+        cost = c["level_cost_per_s"] * (1 - level) + c["upright_cost_per_s"] * climbing * (
+            1 - balance
+        )
         return gain, cost, good_pose
 
 
@@ -731,6 +749,7 @@ class QualifiedStairLearning(StairLearning):
         if self.tuck is not None:
             pay, cost, upright = self.tuck.observe(
                 x,
+                active=active,
                 approach=active & ~self.contacted,
                 climbing=progressing & ~self.transfer_done,
                 stepping=progressing & clear,

@@ -1329,6 +1329,46 @@ def test_stair_tuck_requires_causal_recoil_and_short_rearward_legs_without_tumbl
     torch.testing.assert_close(model.tuck.before[1], neighbor)
 
 
+def test_tuck_course_prefers_level_before_touch_and_after_transfer_and_reports_pose():
+    from native_stand.tasks.motion.maneuver_targets import mode_masks
+
+    runtime, x = qualified_runtime(2, TUCK_REWARD, "full_single_step")
+    env, model = runtime.env, runtime.model
+    active = env.motion_stair_rows
+    x.update(
+        rise=x["rise"].fill_(0.2),
+        step_contact=torch.zeros_like(active),
+        guide_top_N=torch.zeros(2),
+        chassis_top_N=torch.zeros(2),
+        invalid_contact_buffer=torch.zeros_like(active),
+    )
+    x["angles"][1] = torch.deg2rad(torch.tensor([10.0, -6.0]))
+    for _ in range(100):
+        model.observe(x, active)
+    assert not model.contacted.any() and model.density_integral[1] < model.density_integral[0]
+
+    x["step_contact"].fill_(True)
+    model.observe(x, active)
+    x["height"].fill_(0.60)
+    x["wheel_bottom"].fill_(0.20)
+    x["wheel_rear"].fill_(0.05)
+    x["whole_rear"].fill_(0.04)
+    x["upper_force"].fill_(30)
+    for _ in range(20):
+        model.observe(x, active)
+    assert model.transfer_done.all() and not model.failed.any()
+    model.reward()
+    model.observe(x, active)
+    assert model.density_integral[1] < model.density_integral[0]
+    modes = mode_masks(env.motion_action_command, is_flat=env.motion_flat_terrain)
+    runtime.outcomes(torch.arange(2), active, active, active, terminated=~active, modes=modes)
+    tilted = runtime.row_statistics(1)
+    assert tilted["stair_pose_sampled_fraction"] == 1
+    for metric in ("rms", "peak"):
+        assert tilted[f"stair_mean_episode_pitch_{metric}_deg"] == pytest.approx(10, abs=1e-4)
+        assert tilted[f"stair_mean_episode_roll_{metric}_deg"] == pytest.approx(6, abs=1e-4)
+
+
 @pytest.mark.parametrize("reward_version", [CRUISE_REWARD, SPEED_REWARD, TUCK_REWARD])
 def test_20cm_full_cruise_needs_one_second_of_command_following_on_the_tread(reward_version):
     runtime, x = qualified_runtime(6, reward_version, "full_single_step")

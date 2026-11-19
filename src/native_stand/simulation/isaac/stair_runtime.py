@@ -74,6 +74,11 @@ TUCK_FIELDS = (
     "tuck_rear_swing_progress",
     "tuck_near_face_lift_progress",
     "tuck_tread_load_progress",
+    "stair_pose_sampled_fraction",
+    "stair_mean_episode_pitch_rms_deg",
+    "stair_mean_episode_roll_rms_deg",
+    "stair_mean_episode_pitch_peak_deg",
+    "stair_mean_episode_roll_peak_deg",
 )
 
 
@@ -515,12 +520,17 @@ class StairRuntime:
             )
         if self.tuck is not None:
             t = model.tuck
+            rms = torch.rad2deg((t.pose_squares[ids] / t.pose_ticks[ids, None].clamp_min(1)).sqrt())
+            peaks = torch.rad2deg(t.pose_peaks[ids])
             values += (
                 t.recoil_m[ids] >= self.tuck["obstruction_rear_m"],
                 t.acquired[ids],
                 t.retracted_m[ids],
                 t.rear_both_m[ids],
                 *t.best[ids, 1:5].unbind(-1),
+                t.pose_ticks[ids] > 0,
+                *rms.unbind(-1),
+                *peaks.unbind(-1),
             )
         self.extra_sums.index_add_(0, index, torch.stack(values, -1) * weight[:, None])
         return full, quality, passed
@@ -538,6 +548,10 @@ class StairRuntime:
                 ("precontact_speed_mean_mps", "precontact_complete_speed_history_fraction"),
             ):
                 result[name] = result[name] / result[coverage] if result[coverage] else None
+        if self.tuck is not None:
+            coverage = result["stair_pose_sampled_fraction"]
+            for name in TUCK_FIELDS[-4:]:
+                result[name] = result[name] / coverage if coverage else None
         return result
 
     def apply_reward(self):
