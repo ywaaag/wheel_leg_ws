@@ -12,6 +12,10 @@ STATIONARY = "stationary_jump_motion_limits_v1"
 STATIONARY_REWARD = "jump_stationary_skill_events_reward_v2"
 PUSH_EFFORT = "leg_motor_upward_record_v1"
 PUSH_EFFORT_REWARD = "jump_stationary_push_effort_reward_v3"
+MECHANICAL_STOPS_REWARD = "jump_stationary_mechanical_stops_reward_v4"
+CONFIRMED_LAUNCH = "leg_motor_confirmed_launch_v2"
+LANDING_RECOVERY_REWARD = "jump_stationary_landing_recovery_reward_v5"
+LANDING_RESTART = "preserve_stage_new_landing_scoring"
 CRITIC = "jump_isaac_skill_execution_critic_v2"
 EXPLORATION = "fixed_physical_Normal_v1"
 TAKEOFF, LANDING, COMPLETE = range(3)
@@ -59,20 +63,34 @@ def stationary(job):
 
 def push_effort(job):
     value = job.assets.get("jump_push_effort")
-    if value not in (None, PUSH_EFFORT):
+    if value not in (None, PUSH_EFFORT, CONFIRMED_LAUNCH):
         raise ValueError("Unknown explicit Jump motor effort profile")
     if value is not None and not stationary(job):
         raise ValueError("Jump motor effort profile requires stationary skill course")
-    return value == PUSH_EFFORT
+    return value is not None
 
 
 def config_version(config):
+    if config.landing_recovery_credit:
+        return LANDING_RECOVERY_REWARD
+    if config.airborne_recovery:
+        return MECHANICAL_STOPS_REWARD
     if config.w_push_effort:
         return PUSH_EFFORT_REWARD
     return STATIONARY_REWARD if config.maximum_horizontal_speed_m_s else REWARD
 
 
 def reward_version(job):
+    if job.assets.get("jump_push_effort") == CONFIRMED_LAUNCH:
+        from .outcome import isaac_contact
+
+        if not push_effort(job) or not isaac_contact(job):
+            raise ValueError("Landing recovery credit requires the Isaac measured-contact profile")
+        return LANDING_RECOVERY_REWARD
+    if job.assets.get("jump_mechanical_stops") is not None:
+        if not push_effort(job):
+            raise ValueError("Mechanical stop course requires the stationary push-effort profile")
+        return MECHANICAL_STOPS_REWARD
     return (
         PUSH_EFFORT_REWARD if push_effort(job) else STATIONARY_REWARD if stationary(job) else REWARD
     )
@@ -126,8 +144,29 @@ def reward_config(job=None):
             w_air_rise=8.0,
             failure_cost=80.0,
             timeout_cost=80.0,
+            airborne_recovery=job.assets.get("jump_mechanical_stops") is not None,
+        )
+    if job is not None and job.assets.get("jump_push_effort") == CONFIRMED_LAUNCH:
+        config = replace(
+            config,
+            landing_recovery_credit=True,
+            w_velocity_potential=0.0,
+            w_push=3.0,
+            w_push_effort=3.0,
+            w_air_rise=6.0,
+            w_air_shape=1.0,
+            w_cushion=1.5,
+            w_settle=1.5,
         )
     return config
+
+
+def landing_scoring_source(source_course, target_course):
+    """Only the landing-practice quota may change across this course migration."""
+    cfg = dict(target_course["config"])
+    if cfg.pop("takeoff_landing_every", 0) != 2:
+        return False
+    return source_course == dict(target_course, config=cfg)
 
 
 def validate(job):
@@ -155,7 +194,21 @@ def validate(job):
     ):
         raise ValueError("Jump skill course must progress takeoff -> landing -> complete")
     c = reward_config(job)
-    partial = c.w_push + c.w_push_effort + c.w_takeoff + c.w_air_rise + c.w_apex
+    practice_every = validated_course.config.takeoff_landing_every
+    if practice_every != (2 if c.landing_recovery_credit else 0):
+        raise ValueError(
+            "Landing recovery requires every second takeoff lesson to practice landing"
+        )
+    partial = (
+        c.w_push
+        + c.w_push_effort
+        + c.w_takeoff
+        + c.w_air_rise
+        + c.w_apex
+        + c.w_air_shape
+        + c.w_cushion
+        + c.w_settle
+    )
     complete_partial = (partial + c.w_landing) * c.complete_partial_reward_scale
     terminal = min(c.failure_cost, c.timeout_cost) * math.exp(
         -c.discount_rate_s * validated_course.config.active_horizon_s

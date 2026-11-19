@@ -10,6 +10,9 @@ from native_stand.tasks.jump.geometry import CHANNELS
 
 from .jump_collision_readback import convex_clearance, guarded_clearance
 
+ORDERED_TENSOR_IO = "ordered_torch_warp_reset_v1"
+CLOSURE_SOLVER = "native_plane_tgs64_v1"
+
 PHYSICAL_CONTRACT = {
     "version": "jump_PhysX_tiled_flat_ground_grid_coverage_v4",
     "support_timeout": "unavailable_estimate; undecided_contact_blocks_events",
@@ -23,7 +26,9 @@ PHYSICAL_CONTRACT = {
 }
 
 
-def physical_contract(envs, wheel_collision=None, ground=None):
+def physical_contract(
+    envs, wheel_collision=None, ground=None, *, mechanical_stops=None, solver_profile=None
+):
     """Keep every clone on tiled ground, including the outer rows of 4096."""
     result = dict(PHYSICAL_CONTRACT)
     grid_span = (ceil(sqrt(envs)) - 1) * result["env_spacing_m"]
@@ -56,7 +61,28 @@ def physical_contract(envs, wheel_collision=None, ground=None):
             ground_size_m=[500.0, 500.0, 0.0],
             ground_contact_readback="net_forces_no_self_or_cross_environment_collision",
         )
+    if mechanical_stops is not None:
+        if ground != "native_plane_v1":
+            raise ValueError("Jump knee stops are validated with the native Plane")
+        result["mechanical_stops"] = mechanical_stops
+    if solver_profile is not None:
+        if (
+            solver_profile != CLOSURE_SOLVER
+            or ground != "native_plane_v1"
+            or mechanical_stops is None
+        ):
+            raise ValueError("Unsupported Jump closed-chain solver profile")
+        result["solver"] = dict(
+            version=CLOSURE_SOLVER, position_iterations=64, velocity_iterations=8
+        )
     return result
+
+
+class PhysicalReadbackError(RuntimeError):
+    def __init__(self, message, field, index):
+        super().__init__(message)
+        self.field = field
+        self.index = tuple(int(i) for i in index)
 
 
 def validate_physical_measurement(measured):
@@ -66,14 +92,54 @@ def validate_physical_measurement(measured):
     Falling, non-wheel contacts and zero task success remain normal task events.
     """
     for name, values in measured.items():
-        if not np.isfinite(values).all():
-            raise RuntimeError(f"Jump PhysX nonfinite readback: {name}")
-    penetration = -float(np.min(guarded_clearance(measured)))
-    closure = float(np.max(measured["closure"]))
+        finite = np.isfinite(values)
+        if not finite.all():
+            index = np.unravel_index(np.argmin(finite), finite.shape)
+            raise PhysicalReadbackError(f"Jump PhysX nonfinite readback: {name}", name, index)
+    gap = guarded_clearance(measured)
+    penetration = -float(gap.min())
+    closure = measured["closure"]
+    residual = float(closure.max())
     if penetration > PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]:
-        raise RuntimeError(f"Jump PhysX wheel penetration {penetration:.9g}m")
-    if closure > PHYSICAL_CONTRACT["maximum_closure_residual_m"]:
-        raise RuntimeError(f"Jump PhysX closure residual {closure:.9g}m")
+        index = np.unravel_index(gap.argmin(), gap.shape)
+        raise PhysicalReadbackError(
+            f"Jump PhysX wheel penetration {penetration:.9g}m", "guarded_clearance", index
+        )
+    if residual > PHYSICAL_CONTRACT["maximum_closure_residual_m"]:
+        index = np.unravel_index(closure.argmax(), closure.shape)
+        raise PhysicalReadbackError(
+            f"Jump PhysX closure residual {residual:.9g}m", "closure", index
+        )
+
+
+def solver_readback(sim, solver):
+    from pxr import Usd, UsdPhysics
+
+    stage = sim.stage
+    robot = stage.GetPrimAtPath("/World/envs/env_0/Robot")
+    roots = [p for p in Usd.PrimRange(robot) if p.HasAPI(UsdPhysics.ArticulationRootAPI)]
+    if len(roots) != 1:
+        raise ValueError("Cannot verify the Jump articulation solver")
+    prim = roots[0]
+    scene = stage.GetPrimAtPath(sim.cfg.physics_prim_path)
+    result = dict(
+        articulation=str(prim.GetPath()),
+        solver_type=scene.GetAttribute("physxScene:solverType").Get(),
+        position_iterations=prim.GetAttribute(
+            "physxArticulation:solverPositionIterationCount"
+        ).Get(),
+        velocity_iterations=prim.GetAttribute(
+            "physxArticulation:solverVelocityIterationCount"
+        ).Get(),
+    )
+    for axis in ("position", "velocity"):
+        key = axis + "_iterations"
+        maximum = scene.GetAttribute(f"physxScene:max{axis.title()}IterationCount").Get()
+        if result[key] != solver[key] or maximum is None or maximum < result[key]:
+            raise ValueError("Jump articulation solver iterations differ: " + axis)
+    if result["solver_type"] != "TGS":
+        raise ValueError("The verified Jump closure profile requires TGS")
+    return result
 
 
 def tensor(value):
@@ -238,15 +304,24 @@ class IsaacScene:
         from isaaclab.utils import configclass
         from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
+        from native_stand.simulation.jump_mechanical_stops import stop_record
+
         self.apply, self.inverse = quat_apply, quat_apply_inverse
         self.device, self.num_envs = job.runtime.device, job.runtime.envs
+        self._ordered_reset = job.assets.get("jump_isaac", {}).get("tensor_io") == ORDERED_TENSOR_IO
         self.job_asset = dict(job.assets["jump_bindings"]["asset"])
+        stops = stop_record(job.assets)
         self.physical_contract = physical_contract(
-            self.num_envs, job.assets.get("jump_wheel_collision"), job.assets.get("jump_ground")
+            self.num_envs,
+            job.assets.get("jump_wheel_collision"),
+            job.assets.get("jump_ground"),
+            mechanical_stops=stops,
+            solver_profile=job.assets.get("jump_isaac", {}).get("solver_profile"),
         )
         self.dt = job.control.physics_dt_s
         simulation = SimulationCfg(dt=self.dt, device=self.device, render_interval=10)
         self.sim = SimulationContext(simulation)
+        solver = self.physical_contract.get("solver")
 
         native_plane = self.physical_contract.get("ground_collision") == "native_static_plane"
         material = sim_utils.RigidBodyMaterialCfg(
@@ -286,8 +361,12 @@ class IsaacScene:
                     activate_contact_sensors=True,
                     articulation_props=sim_utils.ArticulationRootPropertiesCfg(
                         enabled_self_collisions=False,
-                        solver_position_iteration_count=32,
-                        solver_velocity_iteration_count=8,
+                        solver_position_iteration_count=solver["position_iterations"]
+                        if solver
+                        else 32,
+                        solver_velocity_iteration_count=solver["velocity_iterations"]
+                        if solver
+                        else 8,
                     ),
                 ),
                 init_state=ArticulationCfg.InitialStateCfg(
@@ -369,6 +448,18 @@ class IsaacScene:
         self.all_ids = [self.robot.joint_names.index(n) for n in mechanics["joint_names"]]
         if set(self.robot.joint_names) != set(mechanics["joint_names"]):
             raise ValueError("Actual PhysX full articulation joint identity")
+        stop_readback = None
+        if stops is not None:
+            authored = stops["joint_limits_rad"]
+            described = {joint["name"]: joint["limits_rad"] for joint in description["joints"]}
+            if any(described[name] != bounds for name, bounds in authored.items()):
+                raise ValueError("Jump knee stop geometry description differs")
+            indices = [self.robot.joint_names.index(name) for name in authored]
+            actual = tensor(self.robot.data.joint_pos_limits)[:, indices]
+            expected = actual.new_tensor(list(authored.values()))
+            if not torch.allclose(actual, expected.expand_as(actual), rtol=0, atol=1e-6):
+                raise ValueError("PhysX did not load the authored hard knee stops in every clone")
+            stop_readback = dict(rows=self.num_envs, limits_rad=authored)
         self.body_ids = {n: i for i, n in enumerate(self.robot.body_names)}
         self.root = self.body_ids["robot"]
         self.wheel_ids = [self.body_ids[side + "_wheel"] for side in ("left", "right")]
@@ -462,6 +553,10 @@ class IsaacScene:
             self,
             cooked=self.physical_contract.get("collision_guard") is not None,
         )
+        if stop_readback is not None:
+            self.collision_readback["mechanical_stops"] = stop_readback
+        if solver is not None:
+            self.collision_readback["closed_chain_solver"] = solver_readback(self.sim, solver)
 
     def anchor(self, body, local):
         d = self.robot.data
@@ -471,12 +566,13 @@ class IsaacScene:
 
     def reset(self, ids, requests, initial):
         self.reset_epoch += 1
-        device_ids = torch.tensor(ids, device=self.device, dtype=torch.int32)
-        q = tensor(self.robot.data.default_joint_pos)[device_ids.long()].clone()
+        rows = torch.as_tensor(ids, device=self.device, dtype=torch.long)
+        device_ids = rows.int()
+        q = tensor(self.robot.data.default_joint_pos).index_select(0, rows)
         for name, value in initial.q.items():
             q[:, self.robot.joint_names.index(name)] = value
-        root = tensor(self.robot.data.default_root_state)[device_ids.long()].clone()
-        root[:, :3] = self.scene.env_origins[device_ids.long()]
+        root = tensor(self.robot.data.default_root_state).index_select(0, rows)
+        root[:, :3] = self.scene.env_origins[rows]
         root[:, 2] += initial.root_support_height_m + root.new_tensor(
             [r["drop_m"] for r in requests]
         )
@@ -491,10 +587,14 @@ class IsaacScene:
         )
         self.scene.reset(device_ids)
         self.scene.write_data_to_sim()
+        if self._ordered_reset:
+            torch.cuda.synchronize(self.device)
         self.sim.forward()
+        if self._ordered_reset:
+            torch.cuda.synchronize(self.device)
         self.scene.update(self.dt)
         self.derivatives.reset_rows(
-            device_ids.long(),
+            rows,
             self.actual_ticks,
             torch.cat(
                 (

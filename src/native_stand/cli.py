@@ -357,6 +357,12 @@ def _latest_checkpoint(run_dir: Path) -> Path | None:
 
 def cmd_export(args) -> int:
     run_dir = _run_dir(args.run)
+    record = read_json(run_dir / "run.json", {}) or {}
+    cfg = record.get("config") or {}
+    if cfg.get("task") == "stair":
+        raise CommandError("Stair 当前仅接入训练，未实现双策略部署", EXIT_INVALID)
+    if cfg.get("task") == "jump" and (cfg.get("assets") or {}).get("jump_contact_feedback"):
+        raise CommandError("该Jump控制合同依赖Isaac轮接触反馈，不能导出为实机部署包", EXIT_INVALID)
     if args.checkpoint:
         checkpoint = Path(args.checkpoint)
     else:
@@ -370,9 +376,6 @@ def cmd_export(args) -> int:
         checkpoint = Path(selected)
     if not checkpoint.is_file():
         raise CommandError(f"模型文件不存在: {checkpoint}", EXIT_INVALID)
-    record = read_json(run_dir / "run.json", {}) or {}
-    if record.get("config", {}).get("task") == "stair":
-        raise CommandError("Stair 当前仅接入训练，未实现双策略部署", EXIT_INVALID)
     output = (
         Path(args.output)
         if args.output

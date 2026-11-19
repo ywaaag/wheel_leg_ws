@@ -238,8 +238,8 @@
   },
   "contract_digest": "06b7e072d6e10000241a54b01d773cf718dea7c17784a3e32d7af225ead61b3b",
   "source_sha": {
-    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.c": "a5ff6eef57de563f36bb02eec416691417b4d3086e23d30f589468d4a4988b40",
-    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.h": "f6e67427da7cbebefbbcf26a9130cd90108fd965da97966da00b8dda51504724",
+    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.c": "b4c3da6c96b3d2df69639b0972678c6799b18d04c33833d3904ca9e3e8083a80",
+    "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.h": "9e994377d12758cbae64b21bfa11e2820a19c0b0a3892339966d7aeeda130940",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_platform.c": "196b2018158bbbcdfd19de4a650d3dd3a30aaff33b79fff610f4fcdc3d19b067",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_platform.h": "6eb85c1cf787e6769e5398c7c14ba9025d459dc8f84d56b00a2afbd61e0d0c59",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_motion31.c": "4a99e09b7ba87f68244151889dfd0f0caa633e3743f6a1d3cd7ed2dfd3d5082b",
@@ -255,7 +255,7 @@
   "branch": "jump/isaac-training",
   "default_hardware_output": false,
   "hardware_accepted": false,
-  "controller_revision": "stationary_attempt_entry_v5",
+  "controller_revision": "isaac_contact_after_entry_v6",
   "previous_source_sha": {
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.c": "4f804058959752a522347b773213662dcbb8ffebd0de6fedc1739c23c94506ca",
     "/home/kellen/combat-dm-balance-jump-unified48-v1/application/chassis/rl_jump_core.h": "afb7af992440ea0e97b3f6e9e0b241ae222555f992b30c3cc7ea80c5f8b84300",
@@ -275,6 +275,7 @@
     "legacy": 1241842689,
     "jump_unassisted_outcome_v1": 1241842690,
     "supported_attempt_entry_v1": 1241842691,
-    "stationary_supported_attempt_v1": 1241842692
+    "stationary_supported_attempt_v1": 1241842692,
+    "isaac_measured_contact_after_entry_v1": 1241842693
   }
 }

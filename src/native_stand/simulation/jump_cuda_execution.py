@@ -14,20 +14,15 @@ class CudaExecution(UnifiedV4Execution):
         self.gpu = CudaControl(self.c, cuda_output, self.v4.device)
 
     def reset(self, ids, q, dq):
-        rows = ids.detach().cpu().tolist()
-        self.gpu.sync_to_host(rows)
-        super().reset(ids, q, dq)
-        self.gpu.reset_host_rows(rows)
+        self.v4.reset(ids, q, dq)
+        self.gpu.restart_rows(ids, self.v4.adopted[ids], self.tick)
 
     def terminal_actor(self):
         """Encode current C input without advancing delayed V4 observation history."""
         self.gpu.launch(2, self.tick)
         return self.gpu.actor
 
-    def finalize_reset(self, ids):
-        self.gpu.reset_host_rows(ids)
-
-    def prepare_device(self, feedback, request, *, reset_ids=None, command=None):
+    def prepare_device(self, feedback, request, *, reset_ids=None, command=None, support_mask=3):
         g = self.gpu
         t = self.tick
         for name, value in feedback.items():
@@ -46,7 +41,7 @@ class CudaExecution(UnifiedV4Execution):
             motion_entry=feedback["motion_entry"],
             motion_success=1,
             support_tick=t,
-            support_mask=3,
+            support_mask=support_mask,
             support_model_valid=1,
             adopted_valid=1,
             adopted_sequence=g.field("adopted_sequence"),
@@ -64,18 +59,8 @@ class CudaExecution(UnifiedV4Execution):
             g.inputs.copy_(g.source_inputs)
             g.launch(1, t)
         else:
-            # FSM updates are skipped on untouched rows during a same-tick reset.
-            # Save/restore device rows around the identical scalar-C invocation.
             ids = torch.as_tensor(reset_ids, device=self.v4.device)
-            saved = g.states.clone()
-            oldinputs = g.inputs.clone()
-            g.inputs[ids] = g.source_inputs[ids]
-            if t % 5 == 0:
-                g.launch(1, t)
-            keep = torch.ones(self.c.n, dtype=torch.bool, device=self.v4.device)
-            keep[ids] = False
-            g.states[keep] = saved[keep]
-            g.inputs[keep] = oldinputs[keep]
+            g.prepare_rows(ids, t)
 
     def observe_device(self):
         g, v = self.gpu, self.v4

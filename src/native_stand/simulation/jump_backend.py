@@ -29,6 +29,9 @@ def validate_job(job):
         for ref in job.assets["jump_bindings"].values():
             if file_sha256(ref["path"]) != ref["sha256"]:
                 raise ValueError("Jump Isaac dependency identity: " + ref["path"])
+        from .jump_mechanical_stops import verify_geometry
+
+        verify_geometry(job.assets)
         validate_execution_sources(job)
         return
     build_task(job)

@@ -89,7 +89,8 @@ int RLJumpIdentity(const RLJumpConfig *c) {
          (c->config_id == RL_JUMP_CONFIG ||
           (RL_JUMP_DIRECT_V1 && (c->config_id == RL_JUMP_OUTCOME_CONFIG ||
                                 c->config_id == RL_JUMP_ATTEMPT_CONFIG ||
-                                c->config_id == RL_JUMP_STATIONARY_CONFIG))) &&
+                                c->config_id == RL_JUMP_STATIONARY_CONFIG ||
+                                c->config_id == RL_JUMP_ISAAC_CONTACT_CONFIG))) &&
          c->enabled && c->model_available && c->model_id &&
          c->model_input_id == RL_JUMP_CONTRACT &&
          c->model_output_id == RL_JUMP_OUTPUT
@@ -131,26 +132,30 @@ int RLJumpEstimateSupport(const RLJumpInput *i, float f[2], uint32_t valid[2]) {
   }
   return 0;
 }
-static int contacts(RLJumpState *s, const RLJumpInput *i) {
+static int contacts(RLJumpState *s, const RLJumpInput *i, int measured) {
   uint32_t v[2];
   float f[2];
   RLJumpEstimateSupport(i, f, v);
   for (unsigned k = 0; k < 2; ++k) {
     s->support_N[k] = f[k];
-    if (!v[k]) {
+    if (!measured && !v[k]) {
       s->contact_valid[k] = 0;
       s->candidate[k] = 2;
       s->off_valid[k] = 0;
       continue;
     }
-    const uint32_t c =
-        f[k] > 20.f
+    const uint32_t c = measured ?
+        ((i->support_mask >> (RL_JUMP_ISAAC_CONTACT_SHIFT + k)) & 1u ? 1u :
+         ((i->support_mask >> (RL_JUMP_ISAAC_CLEAR_SHIFT + k)) & 1u ? 0u : 2u)) :
+        (f[k] > 20.f
             ? 1u
-            : (f[k] < 8.f ? 0u : (s->contact_valid[k] ? s->contact[k] : 2u));
+            : (f[k] < 8.f ? 0u : (s->contact_valid[k] ? s->contact[k] : 2u)));
     if (c != s->candidate[k]) {
       s->candidate[k] = c;
       s->candidate_tick[k] = i->now;
     }
+    if (measured && c == 2u)
+      s->contact_valid[k] = 0;
     if (c < 2u && age(i->now, s->candidate_tick[k]) >= (c ? 5u : 8u)) {
       s->contact[k] = c;
       s->contact_valid[k] = 1;
@@ -162,10 +167,12 @@ static int contacts(RLJumpState *s, const RLJumpInput *i) {
     } else
       s->off_valid[k] = 0;
   }
-  return v[0] && v[1];
+  return measured || (v[0] && v[1]);
 }
 /* ABI4: one Jump actor owns balance, locomotion, passive drops and jumps.
- * Physical truth is never an input. Driver/internal-load support remains required.
+ * Driver/internal-load support is required for entry. The separate Isaac-only
+ * profile uses measured wheel contact after entry so hard stops do not look
+ * like external ground loads. Its input is unavailable on the current hardware.
  * Passive drop is not an active takeoff: airborne is set only by PUSH.
  */
 int RLJumpStep(RLJumpState *s, const RLJumpInput *i, const RLJumpConfig *c) {
@@ -173,7 +180,8 @@ int RLJumpStep(RLJumpState *s, const RLJumpInput *i, const RLJumpConfig *c) {
   if (s->initialized && (age(i->now,s->last_tick)==0u || age(i->now,s->last_tick)>10u))
     return fail(s,J_STALE_INPUT,i->now);
   s->initialized=1;s->last_tick=i->now;
-  const int stationary_limits=c->config_id==RL_JUMP_STATIONARY_CONFIG;
+  const int isaac_feedback=c->config_id==RL_JUMP_ISAAC_CONTACT_CONFIG;
+  const int stationary_limits=c->config_id==RL_JUMP_STATIONARY_CONFIG || isaac_feedback;
   const int attempt=c->config_id==RL_JUMP_ATTEMPT_CONFIG || stationary_limits;
   const int outcome=c->config_id==RL_JUMP_OUTCOME_CONFIG || attempt;
   const int rising=i->key_down && !s->last_key;s->last_key=!!i->key_down;
@@ -194,15 +202,23 @@ int RLJumpStep(RLJumpState *s, const RLJumpInput *i, const RLJumpConfig *c) {
   if (!jump_finite_array(i->command,3) || fabsf(i->command[0])>2.f ||
       fabsf(i->command[1])>1.f || i->command[2]<.30f || i->command[2]>.38f)
     return fail(s,J_BAD_INPUT,i->now);
+  if (isaac_feedback &&
+      (!(i->support_mask & RL_JUMP_ISAAC_CONTACT_VALID) ||
+       ((i->support_mask >> RL_JUMP_ISAAC_CONTACT_SHIFT) &
+        (i->support_mask >> RL_JUMP_ISAAC_CLEAR_SHIFT) & 3u)))
+    return fail(s,J_BAD_INPUT,i->now);
   for (unsigned k=0;k<2;++k)
     if (!isfinite(i->leg_length[k]) || i->leg_length[k]<=.126f || i->leg_length[k]>=.373f)
       return fail(s,J_MECHANICAL_RANGE,i->now);
   s->owner=J_JUMP;
-  const int support_available=contacts(s,i);
+  const int measured=isaac_feedback && s->epoch && s->phase>=J_PUSH && s->phase<=J_SETTLE;
+  const int support_available=contacts(s,i,measured);
   const int known=s->contact_valid[0] && s->contact_valid[1];
   const int both=known && s->contact[0] && s->contact[1];
   const int off=known && !s->contact[0] && !s->contact[1] &&
-    i->accel[0]*i->accel[0]+i->accel[1]*i->accel[1]+i->accel[2]*i->accel[2]<9.f;
+    ((measured && ((i->support_mask >> RL_JUMP_ISAAC_CLEAR_SHIFT) & 3u) == 3u) ||
+     (!measured &&
+      i->accel[0]*i->accel[0]+i->accel[1]*i->accel[1]+i->accel[2]*i->accel[2]<9.f));
   const int posture=i->gravity[1]<-.98f &&
     fabsf(i->gyro[0])+fabsf(i->gyro[1])+fabsf(i->gyro[2])<.3f;
   const uint32_t a=age(i->now,s->phase_tick);

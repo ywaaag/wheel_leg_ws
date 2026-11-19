@@ -127,6 +127,40 @@ def test_cross_directory_full_import_preserves_budget_window_warmup(tmp_path):
     assert file_sha256(manifest['checkpoint']['path'])==manifest['checkpoint']['sha256']
     assert load_source(target).sha256==imported.sha256
 
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_handoff_keeps_retired_review_but_requires_selected_candidate(tmp_path, selected):
+    manifest_file, manifest, mapping = fixture_handoff(tmp_path)
+    checkpoint = manifest["checkpoint"]["path"]
+    payload = load_source(checkpoint).payload
+    review = dict(
+        checkpoint=str(tmp_path / "old/checkpoints/model_update_6.pt"),
+        sha256="e" * 64,
+        update=6,
+    )
+    payload["training_candidates"] = dict(
+        candidates_by_objective={"active_jump": {"nominal": review} if selected else {}},
+        best_candidate=review if selected else None,
+        last_review=dict(through_update=6, checkpoint=review),
+    )
+    save_full(checkpoint, payload)
+    manifest["checkpoint"]["sha256"] = file_sha256(checkpoint)
+    write_json(manifest_file, manifest)
+    destination = tmp_path / "new/checkpoints/import.pt"
+    if selected:
+        with pytest.raises(CheckpointError, match="候选映射或身份缺失"):
+            import_checkpoint(
+                manifest_file, destination=destination, mapping=mapping, expected_run_id="logical"
+            )
+        assert not destination.exists()
+    else:
+        result = import_checkpoint(
+            manifest_file, destination=destination, mapping=mapping, expected_run_id="logical"
+        )
+        assert result.payload["training_candidates"]["last_review"]["checkpoint"] == review
+        assert result.payload["counters"] == payload["counters"]
+
+
 @pytest.mark.parametrize('change',[{'owner_terminated':False},{'run_id':'other'},{'budget':{'updates_used':8}},{'config_contract_sha256':'b'*64}])
 def test_handoff_refuses_unsafe_or_conflicting_import(tmp_path,change):
     file,manifest,mapping=fixture_handoff(tmp_path);manifest.update(change);write_json(file,manifest)

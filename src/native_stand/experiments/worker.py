@@ -797,7 +797,10 @@ def main(argv: list[str] | None = None) -> int:
                 if context.job.notifications.enabled:
                     with contextlib.suppress(Exception):
                         receipt = hapi.notify(
-                            run_dir, enabled=True, target=context.job.notifications.target
+                            run_dir,
+                            enabled=True,
+                            target=context.job.notifications.target,
+                            when=context.job.notifications.when,
                         )
                         write_json(context.output / "terminal_notification.json", receipt)
         _send(

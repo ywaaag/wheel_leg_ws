@@ -71,13 +71,15 @@ def test_full_reset_starts_new_velocity_baseline_without_moving_physics_tick():
     assert torch.count_nonzero(d.sample(52, velocity)) == 0
 
 
-def test_scene_partial_reset_wires_only_selected_physical_history_rows():
+@pytest.mark.parametrize("ordered", [False, True])
+def test_scene_partial_reset_wires_only_selected_physical_history_rows(monkeypatch, ordered):
     from types import SimpleNamespace
 
     from native_stand.simulation.jump_isaac_scene import IsaacScene
 
     scene = IsaacScene.__new__(IsaacScene)
     scene.device = "cpu"
+    scene._ordered_reset = ordered
     scene.dt = 0.001
     scene.reset_epoch = 0
     scene.actual_ticks = 129
@@ -110,14 +112,20 @@ def test_scene_partial_reset_wires_only_selected_physical_history_rows():
         write_root_com_velocity_to_sim_index=root_velocity,
         write_joint_state_to_sim_index=joint_state,
     )
+    order = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: order.append("fence"))
     scene.scene = SimpleNamespace(
         env_origins=torch.zeros(2, 3),
         reset=lambda ids: None,
-        write_data_to_sim=lambda: None,
-        update=lambda dt: None,
+        write_data_to_sim=lambda: order.append("write"),
+        update=lambda dt: order.append("read"),
     )
-    scene.sim = SimpleNamespace(forward=lambda: None)
+    scene.sim = SimpleNamespace(forward=lambda: order.append("forward"))
     scene.reset([0], [{"drop_m": 0.0}], SimpleNamespace(q={}, root_support_height_m=0.34))
+    expected_order = (
+        ["write", "fence", "forward", "fence", "read"] if ordered else ["write", "forward", "read"]
+    )
+    assert order == expected_order
     assert scene.reset_epoch == 1 and scene.actual_ticks == 129
     actual = scene.derivatives.acceleration
     assert torch.count_nonzero(actual[0]) == 0

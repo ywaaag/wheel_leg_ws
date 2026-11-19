@@ -75,15 +75,65 @@ class CudaControl:
             self.mask if mask is None else mask,
             self.rc,
         )
+        self._launch(op, args, self.n, tick)
+
+    def _launch(self, op, args, count, tick):
         code = self.lib.launch(
             op,
             *[x.data_ptr() for x in args],
-            self.n,
+            count,
             tick & 0xFFFFFFFF,
             torch.cuda.current_stream(self.device).cuda_stream,
         )
         if code:
             raise RuntimeError(f"CUDA firmware launch failed {code}")
+
+    def restart_rows(self, ids, adopted, tick):
+        """Identical C RLJumpInit and measured first hold, without a host snapshot."""
+        if not len(ids):
+            return
+        state = self.states.new_empty((len(ids), self.states.shape[1]))
+        self._launch(
+            0,
+            (
+                state,
+                self.inputs,
+                self.config,
+                self.frames,
+                self.snapshot,
+                self.actor,
+                self.mask,
+                self.rc,
+            ),
+            len(ids),
+            tick,
+        )
+        for name, value in (
+            ("adopted_valid", 1),
+            ("adopted_sequence", 1),
+            ("adopted_tick", C.c_int32(tick).value),
+            ("first_hold", 1),
+        ):
+            state[:, getattr(State, name).offset // 4].fill_(value)
+        self.write(state, State, "adopted", adopted)
+        self.states.index_copy_(0, ids, state)
+        self.source_inputs.index_copy_(0, ids, self.inputs.index_select(0, ids))
+
+    def prepare_rows(self, ids, tick):
+        """Run the existing C step only for the rows that reset at this tick."""
+        inputs = self.source_inputs.index_select(0, ids)
+        self.inputs.index_copy_(0, ids, inputs)
+        if len(ids) and tick % 5 == 0:
+            state = self.states.index_select(0, ids)
+            rc = self.rc.new_empty(len(ids))
+            self._launch(
+                1,
+                (state, inputs, self.config, self.frames, self.snapshot, self.actor, self.mask, rc),
+                len(ids),
+                tick,
+            )
+            self.states.index_copy_(0, ids, state)
+            self.rc.index_copy_(0, ids, rc)
 
     def sync_to_host(self, ids=None):
         """Read an explicit boundary snapshot, selecting reset/debug rows only."""

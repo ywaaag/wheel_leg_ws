@@ -223,6 +223,8 @@ Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CA
 
 监督跨目录导入使用现有handoff边界，保留BC Adam、RNG、数据/Teacher身份、轮数和原预算；目标阶段状态也必须是SHA核验依赖。活动run不得导入并行消费。云端依赖闭包只打包显式消费者和当前源码，不打包整个Conda或历史runs。
 
+PPO 跨目录恢复须迁移并核验仍在候选池或已选中的模型。最后一次候选审阅中的 checkpoint 若已退役，可保留原路径和 SHA 作为历史记录；若提供了该路径的映射，仍须验证映射文件的 SHA。
+
 ## 故障保存边界与诊断编排
 
 低高度补教复用`ActionLabels(kind="motion_support_teacher")`：原Teacher仍以自身推理/输出合同加载，`tasks/motion/support_teacher.py`只对其解码后的四腿物理目标施加显式、镜像、按命令高度分段线性的示范偏移。`support_shift`包含版本、0.20～0.40m节点、四腿rad偏移及研究证据SHA；不改变轮目标、输入或执行缓存，不能作为Student逆解合同。监督preflight在提交前构造标签codec并校验声明；Teacher SHA与偏移共同进入既有supervision语义身份，恢复时拒绝变化。
@@ -358,6 +360,8 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump_teaching`只声明专用命令、有效域及C补偿条件。TeacherConfig显式adapter把Jump37共享物理列映射到Motion31，并将Motion物理目标匹配Jump实际C执行器；条件、来源和变换进入恢复身份。Student执行仍是独立raw37 direct，不加入运行时Teacher或Motion切换。BC数学设备可由`assets.distillation_device`选择，未声明时沿原runtime.device；不是自动选择CPU。
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
+
+`scripts/build_jump_mechanical_stops.py`仅离线生成绑定原USD与实测弹簧锚点的派生USD及同一关节范围的FK描述；不改源资产，不启动引擎。有限步长的止挡响应须另经`jump_isaac_scene`实际位姿、接触及硬限位读回验收。
 
 ## 文档与交付归属
 

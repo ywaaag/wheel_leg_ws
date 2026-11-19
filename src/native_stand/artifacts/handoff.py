@@ -159,8 +159,9 @@ def import_checkpoint(manifest_path, *, destination, mapping, expected_run_id):
                 mapped(row)
         for field in ("best_candidate", "best_standing_candidate"):
             mapped(candidate.get(field))
-        if candidate.get("last_review"):
-            mapped(candidate["last_review"].get("checkpoint"))
+        historical_review = (candidate.get("last_review") or {}).get("checkpoint")
+        if historical_review is not None and historical_review["checkpoint"] in mapping:
+            mapped(historical_review)
         payload["training_candidates"] = candidate
     if legacy == "legacy_recovery_physical_v2":
         warmup = config["ppo"]["critic_warmup_updates"]

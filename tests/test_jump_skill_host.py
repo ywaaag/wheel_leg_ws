@@ -75,6 +75,7 @@ def test_actual_Isaac_reset_dispatches_objective_and_leaves_other_real_C_rows_un
     env.rewards = [scorer()] * 3
     env.starts, env.balance_s, env.balance_good = np.zeros(3), np.zeros(3), np.zeros(3)
     env.motor, env.NET, env.passive = (torch.zeros(3, 6) for _ in range(3))
+    env._total_mass_kg = np.full(3, 20.0)
     env.teaching_commands, env.prepared_tick, env._obs = None, -1, None
     env.reward_config = scorer().config
     env.inverse = SimpleNamespace(initial=None)

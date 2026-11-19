@@ -55,3 +55,20 @@ def test_transport_failure_preserves_training_terminal(tmp_path, monkeypatch, fa
     result = hapi.notify(tmp_path, enabled=True, target="session")
     assert result["status"] == "failed" and not result["sent"]
     assert p.read_bytes() == original
+
+
+@pytest.mark.parametrize("status", ["STOPPED_BOUNDED", "COMPLETED", "RUNNING", "FAILED"])
+def test_failure_subscription_wakes_only_for_settled_failure(tmp_path, status):
+    write_json(tmp_path / "state.json", dict(status=status, attempt_id="known"))
+    received = []
+    result = hapi.notify(
+        tmp_path,
+        enabled=True,
+        target="bound",
+        when="failed",
+        sender=lambda payload, target: received.append((payload, target)),
+    )
+    if status == "FAILED":
+        assert result["sent"] and received[0][0]["attempt_id"] == "known"
+    else:
+        assert result == {"status": "filtered", "sent": False} and not received
