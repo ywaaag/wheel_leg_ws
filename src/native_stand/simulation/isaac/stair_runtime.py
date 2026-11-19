@@ -9,11 +9,13 @@ import torch
 
 from native_stand.tasks.motion.stair_course import CRUISE_TIMING
 from native_stand.tasks.motion.stair_learning import (
+    CONTACT_TUCK_VERSION,
     CRUISE_VERSION,
     CRUISE_VERSIONS,
     PHASED_VERSIONS,
     SPEED_RECOVERY_VERSION,
     SUPPORT_VERSION,
+    ContactTuckStairLearning,
     CruiseStairLearning,
     QualifiedStairLearning,
     SpeedRecoveryStairLearning,
@@ -63,6 +65,16 @@ SPEED_FIELDS = (
     "precontact_speed_mean_mps",
     "tread_cruise_resumed_fraction",
 )
+TUCK_FIELDS = (
+    "tuck_obstruction_detected_fraction",
+    "tuck_and_lift_fraction",
+    "mean_peak_bilateral_shorten_m",
+    "mean_peak_bilateral_rear_m",
+    "tuck_shorten_progress",
+    "tuck_rear_swing_progress",
+    "tuck_near_face_lift_progress",
+    "tuck_tread_load_progress",
+)
 
 
 def command_program(age, target, goals, stair, wait, *, timing=None, foundation=None):
@@ -101,8 +113,10 @@ class StairRuntime:
             SUPPORT_VERSION: SupportedStairLearning,
             CRUISE_VERSION: CruiseStairLearning,
             SPEED_RECOVERY_VERSION: SpeedRecoveryStairLearning,
+            CONTACT_TUCK_VERSION: ContactTuckStairLearning,
         }.get(config["version"], QualifiedStairLearning if self.phased else StairLearning)
         self.model = learning(env.num_envs, env.device, config)
+        self.tuck = config.get("contact_tuck")
         self.speed_tracking = config.get("speed_tracking")
         self.speed_config = speed_config
         if self.speed_tracking is not None and self.speed_config is None:
@@ -147,6 +161,9 @@ class StairRuntime:
             self.extra_fields += SUPPORT_FIELDS
         if self.speed_tracking is not None:
             self.extra_fields += SPEED_FIELDS
+        if self.tuck is not None:
+            self.extra_fields += TUCK_FIELDS
+            self.tuck_anchors = None
         self.extra_sums = torch.zeros(
             len(env.stage_spec["commands"]), len(self.extra_fields), device=env.device
         )
@@ -352,6 +369,24 @@ class StairRuntime:
                 lateral_speed=data.root_lin_vel_w.torch[:, 0],
                 planar_speed=data.root_lin_vel_w.torch[:, :2].norm(dim=-1),
             )
+        if self.tuck is not None:
+            root = data.root_pos_w.torch
+            if self.tuck_anchors is None:
+                self.tuck_anchors = root.new_tensor(
+                    e.recovery_config["standing_task"]["hip_anchors_root_m"]
+                )
+            centers = data.body_link_pos_w.torch[:, e.wheel_body_ids] - root[:, None, :]
+            vectors = torch.cat((centers, data.root_ang_vel_w.torch[:, None, :]), dim=1)
+            local = quat_apply_inverse(
+                data.root_quat_w.torch[:, None, :].expand(-1, 3, -1), vectors
+            )
+            leg = local[:, :2] - self.tuck_anchors
+            # Native robot axes: X pitch rotation, +Y up, +Z rearward.
+            x.update(
+                tuck_hip_to_wheel=torch.stack((leg.norm(dim=-1), leg[..., 2]), dim=-1),
+                tuck_pitch_rate_rad_s=local[:, 2, 0],
+                tuck_wheel_front_m=high[:, self.wheel_shapes, 1] - edge[:, None],
+            )
         self.model.observe(x, active & e.motion_stair_rows)
         # Strict flat quality is measured on the same real1ms clock, with each
         # mirrored joint scored separately. It does not replace banking scoring.
@@ -477,6 +512,15 @@ class StairRuntime:
                 observed,
                 model.impact_speed[ids] * observed,
                 model.cruise_resumed[ids],
+            )
+        if self.tuck is not None:
+            t = model.tuck
+            values += (
+                t.recoil_m[ids] >= self.tuck["obstruction_rear_m"],
+                t.acquired[ids],
+                t.retracted_m[ids],
+                t.rear_both_m[ids],
+                *t.best[ids, 1:5].unbind(-1),
             )
         self.extra_sums.index_add_(0, index, torch.stack(values, -1) * weight[:, None])
         return full, quality, passed

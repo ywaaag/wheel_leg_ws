@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .split_course import STAIR_CONTACT_TUCK_VERSION as CONTACT_TUCK_VERSION
 from .split_course import STAIR_CRUISE_VERSION as CRUISE_VERSION
 from .split_course import STAIR_QUALIFIED_VERSION as QUALIFIED_VERSION
 from .split_course import STAIR_SPEED_RECOVERY_VERSION as SPEED_RECOVERY_VERSION
@@ -12,7 +13,8 @@ from .split_course import STAIR_VERSIONS, SplitCourse
 RISES = (0.06, 0.10, 0.14, 0.18, 0.20)
 QUALIFIED_RISES = (0.02, 0.04, *RISES)
 SUPPORT_PHASES = ("acquire_support", "transfer_to_main_wheels", "full_single_step")
-CRUISE_VERSIONS = (CRUISE_VERSION, SPEED_RECOVERY_VERSION)
+SPEED_RECOVERY_VERSIONS = (SPEED_RECOVERY_VERSION, CONTACT_TUCK_VERSION)
+CRUISE_VERSIONS = (CRUISE_VERSION, *SPEED_RECOVERY_VERSIONS)
 SUPPORT_VERSIONS = (SUPPORT_VERSION, *CRUISE_VERSIONS)
 CRUISE_TIMING = "motion_stair_hold_speed_v2"
 
@@ -42,7 +44,7 @@ def configuration(execution_sha256, version=VERSION):
         ("turn_bp", -2, 0.5),
         ("turn_bn", -2, -0.5),
     )
-    if version == SPEED_RECOVERY_VERSION:
+    if version in SPEED_RECOVERY_VERSIONS:
         shares.update(stair020=32.0, stair_approach_cruise=24.0)
         turns = ()
     for axis, vx, yaw in turns:
@@ -134,10 +136,15 @@ def configuration(execution_sha256, version=VERSION):
                 result["stair_approach_timing"] = dict(
                     version=CRUISE_TIMING, height_ramp_s=0.50, speed_ramp_s=0.75
                 )
+                phases = (
+                    ("tuck_and_lift", *SUPPORT_PHASES[1:])
+                    if version == CONTACT_TUCK_VERSION
+                    else SUPPORT_PHASES
+                )
                 result["stair_support_phases"] = [
                     dict(name=name, spawn_edge_distance_m=bounds)
                     for name, bounds in zip(
-                        SUPPORT_PHASES, ([3.0, 4.5], [3.0, 4.5], [3.75, 5.25]), strict=True
+                        phases, ([3.0, 4.5], [3.0, 4.5], [3.75, 5.25]), strict=True
                     )
                 ]
             else:
@@ -150,7 +157,7 @@ def configuration(execution_sha256, version=VERSION):
             result["stair_foundation_promotion"] = dict(
                 max_target_rise_m=0.06, nominal_anchors=anchors
             )
-    if version == SPEED_RECOVERY_VERSION:
+    if version in SPEED_RECOVERY_VERSIONS:
         result["stair_foundation_promotion"]["nominal_cruise_axis"] = "stair_approach_cruise"
         result["symmetry"] = "flat standing and straight only; stairs and rough may be asymmetric"
     return result
@@ -248,7 +255,7 @@ class StairCourse(SplitCourse):
                 and row["completed_episodes"] / row["ended_episodes"] >= limits["nominal_complete"]
             )
 
-        if axis == "stair020" and self.VERSION == SPEED_RECOVERY_VERSION:
+        if axis == "stair020" and self.VERSION in SPEED_RECOVERY_VERSIONS:
             cruise_rows = [
                 r
                 for r in rows
