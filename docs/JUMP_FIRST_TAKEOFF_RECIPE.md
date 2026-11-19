@@ -90,6 +90,8 @@ reset使用完整关节姿态、root支持高度约0.34m、腿长0.28m；未预�
 
 v4主动离地档仍在离地时支付首次离地事件，延至首次有效着地才结束并计课程成功。落稳和完整档仍要求各自的后续判据。因USD和终止条件都变化，启用v4后从离地到着地的新课程统计开始；旧课程RNG和累计计数保留，旧晋级窗口不作为新物理证据。
 
+v5使用 `configs/jobs/jump_landing_recovery_isaac_overrides.json` 的覆盖项。起跳档每两个主动跳回合有一个按落稳任务继续到触地后，正常参与PPO，但不进入起跳档晋降窗口。进入落稳档后，所有回合练落稳。回退也不会丢掉落地训练；依旧没有外助或空中放落回合。晋降窗口和连续200ms的最终落稳条件保持。已记录的触地、落稳、落稳进度和摔倒样本可用性独立于总分。
+
 `course_success`只推进当前技能目标，`success`用于完整Jump候选；balance、landing_only、active_jump分池。每更新保存同plant/DR/level/generation的精确分母、成功/故障及balance贡献，每组最多3示例；示例不是全量失败行普查。每100更新按原判据发布候选，游标、摘要、待发布窗口与引用保护沿公共checkpoint/ModelIndex恢复。
 
 37D Actor没有命令跳高输入，各高度是逐档最低验收条件；同一种更高跳跃可满足低档。带速度跳及运行时Motion专家切换尚未实现，需要另行合同和课程。
@@ -118,6 +120,8 @@ v3显式选择`jump_push_effort=leg_motor_upward_record_v1`。每1ms，仅在无
 
 姿态、角速度、对称、slip近似、冲击峰、行程边缘、向下落地速度和落稳误差仅扣分。v3在PUSH取消力矩／目标变化惩罚，其他阶段保留；v2的PUSH惩罚系数仍为0.05。空中漂移权重0.05，不强制回原地。纪录奖励假设有效的双腿正功与COM向上速度共同改善起跳；它不能单独认证离地或证明发力时序已学成。
 
+v5把双腿正功和向上速度奖励推迟到20ms真实离地确认；按这次离地的初始上升速度和紧邻离地的双侧motor正功各给最多3分。前一次压伸不发奖励，下降清除候选；单轮阶段的旧正功读数按20ms时间常数衰减。起跳后上升给最多6分，落地相关的任务分别给最多1分接地前姿态和减旋、1.5分接地后的缓冲、1.5分双轮承重及站稳进度。进度取回合记录、不重复支付，反弹速度和剧烈冲击不算缓冲。保留+10落稳、+42完整完成和−80故障／超时，完整档部分奖励仍乘0.25。离地确认前的真实空中高度峰值会记入该次起跳；通过离地确认才能承认已越过最高点。普通摔倒、机械范围或超时的有限终止样本可进入Actor损失，工程硬故障和C故障不因此放行。
+
 ## PPO、完整恢复与GPU边界
 
 | 参数 | 当前原地跳 |
@@ -134,6 +138,8 @@ v3显式选择`jump_push_effort=leg_motor_upward_record_v1`。每1ms，仅在无
 v2冻结配方来源为早期完整PPO u1，其Actor均值与BC60一致；Critic、双Adam、std、训练RNG及1次warmup完整继承。v3零额度prepared配置仅以BC60 Actor-only验证设计；正式接续须覆盖为原训练终态完整checkpoint，继承Actor、Critic、双Adam、std、RNG及已完成warmup，以新cohort开始奖励统计。不能将prepared Actor-only来源当成已完成接续。完整初始化可回退模型进度，预算不退款；原run/spec/checkpoint保留，禁止改写。
 
 跨奖励、控制或物理版本由`jump_physics_transition`显式绑定源checkpoint SHA、执行identity、源/目标learning/training semantics，并启动新cohort。环境扩缩容须显式授权并保持课程映射。PhysX物理总是fresh-reset，不恢复隐藏solver/contact manifold；这不等于裁剪学习状态。同run resume严格检查原版本，不允许用一次性迁移配置绕过。
+
+v4至v5的同物理接续保留档位、Actor/Critic、双Adam、RNG和warmup，重开晋降窗口。同一5593列与归一化保持；v5在既有 `dense.best.push` 列记录尚未确认的电机正功比例，已不代表v4的向上速度纪录。新语义绑定奖励版本与两端迁移记录，旧运行保持自己的冻结定义。
 
 显式CUDA compute复用共享固件C、Warp逆模型、device奖励、BatchCritic和首次terminal帧缓存。每环境控制→物理→测量→奖励按因果顺序，PPO仍先同策略采样再优化；没有异步旧策略采样。课程、持久化、动态结束索引和部分安全门仍有CPU边界，不宣称全进程零CPU或零同步。
 

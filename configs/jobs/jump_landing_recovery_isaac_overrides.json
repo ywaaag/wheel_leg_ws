@@ -1,0 +1,10 @@
+{
+  "preset": "jump_isaac_v1",
+  "name": "jump_landing_recovery_isaac",
+  "reward": {"version": "jump_stationary_landing_recovery_reward_v5"},
+  "assets": {
+    "jump_push_effort": "leg_motor_confirmed_launch_v2",
+    "jump_course": {"config": {"takeoff_landing_every": 2}}
+  },
+  "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null}
+}

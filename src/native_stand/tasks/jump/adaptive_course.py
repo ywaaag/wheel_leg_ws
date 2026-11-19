@@ -47,17 +47,25 @@ class CourseConfig:
     reservation_active_s: float = 1.5
     reservation_landing_s: float = 1.0
     require_landing_rehearsal: bool = True
+    takeoff_landing_every: int = 0
 
     def __post_init__(self):
         if any(not math.isfinite(v) for v in asdict(self).values()):
             raise ValueError("finite curriculum parameters required")
         if any(
             type(getattr(self, name)) is not int
-            for name in ("window_episodes", "promote_windows", "demote_windows")
+            for name in (
+                "window_episodes",
+                "promote_windows",
+                "demote_windows",
+                "takeoff_landing_every",
+            )
         ):
             raise ValueError("integer statistical windows required")
         if min(self.window_episodes, self.promote_windows, self.demote_windows) < 1:
             raise ValueError("positive statistical windows required")
+        if self.takeoff_landing_every not in (0, 2):
+            raise ValueError("landing practice is disabled or every second takeoff lesson")
         if not 0 < self.demote_below_fraction < self.pass_fraction <= 1:
             raise ValueError("separate advancement and fallback thresholds required")
         if not 0 <= self.maximum_fault_fraction < 1 or not 0 < self.landing_pass_fraction <= 1:
@@ -144,6 +152,15 @@ class AdaptiveCourse:
         )
         if hasattr(level, "objective"):
             request["objective"] = level.objective
+            from .skill_course import LANDING, TAKEOFF
+
+            if (
+                kind == "ground_active_jump"
+                and level.objective == TAKEOFF
+                and c.takeoff_landing_every
+                and self.serial % c.takeoff_landing_every == 0
+            ):
+                request.update(objective=LANDING, landing_practice=True)
         self.pending[self.serial] = copy.deepcopy(request)
         return request
 
@@ -161,6 +178,10 @@ class AdaptiveCourse:
             return dict(stale_generation=True, transition=None)
         kind = request["kind"]
         self.control_s[kind] += jump_control_s
+        if request.get("landing_practice"):
+            # Practice is real PPO experience but not an attempt at the easier
+            # takeoff objective. Neither its success nor its failures change it.
+            return dict(stale_generation=False, transition=None)
         self.buffers[kind].append(dict(success=bool(success), fault=bool(fault)))
         c = self.config
         transition = None

@@ -108,6 +108,36 @@ def test_explicit_engine_change_starts_new_evidence_with_same_layout_identity(tm
     for course, prior in zip(env.courses, state["courses"], strict=True):
         assert course.rng.bit_generator.state == prior["rng"]
         assert course.episodes == prior["episodes"]
+
+
+def test_landing_reward_migration_keeps_stage_but_not_qualification(tmp_path):
+    from dataclasses import asdict
+
+    from native_stand.tasks.jump import skill_course
+
+    env, state = transition_env(tmp_path)
+    env.supported_attempt = True
+    state["physical_contract"] = copy.deepcopy(env.physical_contract)
+    state["training_semantics"] = {"reward": skill_course.MECHANICAL_STOPS_REWARD}
+    env.training_semantics = {"reward": skill_course.LANDING_RECOVERY_REWARD}
+    for i, (course, prior) in enumerate(zip(env.courses, state["courses"], strict=True)):
+        prior["level"] = i
+        course.plant_id = prior["plant_id"]
+        course.config = type(course.config)(**dict(asdict(course.config), takeoff_landing_every=2))
+    transition = env.job.assets["jump_physics_transition"]
+    transition.update(
+        source_physical_contract=state["physical_contract"],
+        source_training_semantics=state["training_semantics"],
+        target_training_semantics=env.training_semantics,
+        course_restart=skill_course.LANDING_RESTART,
+    )
+    env.initialize_from_training_state(state)
+    assert [c.level for c in env.courses] == [0, 1]
+    assert [c.generation for c in env.courses] == [1, 1]
+    for course, prior in zip(env.courses, state["courses"], strict=True):
+        assert course.episodes == prior["episodes"] and course.serial == prior["serial"]
+        assert course.rng.bit_generator.state == prior["rng"]
+        assert not any(course.buffers.values()) and not any(course.windows.values())
         assert course.generation == prior["generation"] + 1
         assert not any(course.windows.values()) and not course.pending
     transition["source_checkpoint_sha256"] = "b" * 64

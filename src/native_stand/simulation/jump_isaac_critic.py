@@ -122,6 +122,9 @@ class BatchCritic:
             elif name in {"takeoff_COM_height_m", "peak_COM_height_m"}:
                 self.constant["reward." + name + ".known"] = np.asarray(1.0)
             self.constant["reward." + name] = np.asarray(value)
+        self.constant = {
+            key: torch.as_tensor(value, device=self.device) for key, value in self.constant.items()
+        }
 
     def pack(self, env, actor, *, ids=None):
         """Pack current rows on device, including exact first-terminal-tick rows."""
@@ -134,25 +137,44 @@ class BatchCritic:
             env._device_starts if hasattr(env, "_device_starts") else env.starts,
             device=self.device,
         )
-        active = (
+        active = select(
             env._active_requests
             if hasattr(env, "_active_requests")
             else self.scales.new_tensor([r["kind"] == "ground_active_jump" for r in env.requests])
         ).double()
+        starts = select(starts)
         values = {}
         from native_stand.simulation.jump_device_c import controller_device_fields
 
-        values.update(controller_device_fields(env.execution, self.device))
+        values.update(controller_device_fields(env.execution, self.device, ids=ids))
         if hasattr(env, "device_reward"):
-            values.update(env.device_reward.critic_values())
+            values.update(env.device_reward.critic_values(ids=ids))
         else:
-            rows = [r.critic_fields() for r in env.rewards]
+            rewards = env.rewards if ids is None else [env.rewards[i] for i in ids.cpu().tolist()]
+            rows = [r.critic_fields() for r in rewards]
             for key in rows[0]:
                 values[key] = torch.as_tensor(
                     np.stack([row[key][0] for row in rows]), device=self.device
                 )
-        values["Actor.delayed37"] = torch.as_tensor(actor, device=self.device)
-        m = env.scene.measured()
+        values["Actor.delayed37"] = select(torch.as_tensor(actor, device=self.device))
+        m = {
+            k: select(v)
+            for k, v in env.scene.measured().items()
+            if k
+            in {
+                "root",
+                "joint",
+                "COM",
+                "COMv",
+                "length",
+                "swing",
+                "spring",
+                "closure",
+                "normal",
+                "slip",
+                "clearance",
+            }
+        }
         values.update(
             {
                 "Isaac." + key: value
@@ -165,9 +187,11 @@ class BatchCritic:
                     wheel_normal_slip_clearance=torch.cat(
                         (m["normal"], m["slip"], m["clearance"]), -1
                     ),
-                    motor_NET_passive=torch.stack((env.motor, env.NET, env.passive), 1),
-                    root_mass_COM=self.root_mass_COM,
-                    material_min_max=self.material_bounds,
+                    motor_NET_passive=torch.stack(
+                        (select(env.motor), select(env.NET), select(env.passive)), 1
+                    ),
+                    root_mass_COM=select(self.root_mass_COM),
+                    material_min_max=select(self.material_bounds),
                     elapsed_request=torch.stack(
                         (
                             (tick - starts).double() * 0.001,
@@ -179,9 +203,7 @@ class BatchCritic:
                 ).items()
             }
         )
-        values["execution.subcycle"] = self.scales.new_tensor([tick % 5, tick % 10]).expand(
-            self.n, -1
-        )
+        values["execution.subcycle"] = self.scales.new_tensor([tick % 5, tick % 10]).expand(n, -1)
         histories = {"targets", "origins", "wheel_queue", "motors", "NETs"}
         policy = {
             "packet",
@@ -195,41 +217,51 @@ class BatchCritic:
             if not torch.is_tensor(value) or name in {"ids", "columns", "sign"}:
                 continue
             key = "V4." + name
+            if name in histories | policy:
+                period = len(value)
+                shift = -tick % period if name in histories else -(tick // 10 + 1) % period
+                value = select(value.movedim(1, 0))
+                if name == "origins":
+                    value = tick - value
+                if shift:
+                    value = torch.roll(value, shift, 1)
+                values[key] = value
+                continue
+            if name in {"theta", "omega"}:
+                value = value.reshape(self.n, 2, *value.shape[1:])
+            value = select(value)
             if name in stamps:
                 values[key + ".valid"] = value >= 0
                 value = torch.where(value >= 0, tick - value, 0).double()
-            elif name == "origins":
-                value = tick - value
-            if name in histories | policy:
-                shift = -tick % len(value) if name in histories else -(tick // 10 + 1) % len(value)
-                value = torch.roll(value, shift, 0).movedim(1, 0)
-            elif name in {"theta", "omega"}:
-                value = value.reshape(self.n, 2, *value.shape[1:])
             values[key] = value
         for name, value in vars(v.leg).items():
             if not torch.is_tensor(value) or name == "ids":
                 continue
             if name in {"qhist", "vhist", "queue"}:
-                value = torch.roll(value, -tick % len(value), 0)
-                value = value.reshape(len(value), self.n, 2, *value.shape[2:]).movedim(1, 0)
+                period = len(value)
+                value = select(value.reshape(period, self.n, 2, *value.shape[2:]).movedim(1, 0))
+                if shift := -tick % period:
+                    value = torch.roll(value, shift, 1)
             else:
-                value = value.reshape(self.n, 2, *value.shape[1:])
+                value = select(value.reshape(self.n, 2, *value.shape[1:]))
             values["response." + name] = value
         for key, value in self.constant.items():
-            values[key] = torch.as_tensor(value, device=self.device).expand(self.n, *value.shape)
+            values[key] = value.expand(n, *value.shape)
         if hasattr(env, "device_reward"):
-            values["task.horizon_s"] = env.device_reward.goals["horizon_s"]
-            values["task.landing_only"] = ~env.device_reward.active
+            values["task.horizon_s"] = select(env.device_reward.goals["horizon_s"])
+            values["task.landing_only"] = ~select(env.device_reward.active)
         else:
-            values["task.horizon_s"] = self.scales.new_tensor([r["seconds"] for r in env.requests])
-            values["task.landing_only"] = self.scales.new_tensor(
-                [r["kind"] == "landing_only" for r in env.requests]
+            values["task.horizon_s"] = select(
+                self.scales.new_tensor([r["seconds"] for r in env.requests])
+            )
+            values["task.landing_only"] = select(
+                self.scales.new_tensor([r["kind"] == "landing_only" for r in env.requests])
             )
         if set(values) != {f.name for f in self.fields}:
             raise ValueError("Batched Isaac Critic source fields differ")
         output = []
         for f in self.fields:
-            output.append(select(values[f.name]).reshape(n, -1).double())
+            output.append(values[f.name].reshape(n, -1).double())
         result = (torch.cat(output, -1) / self.scales).float()
         if not bool(torch.isfinite(result).all()):
             raise ValueError("Batched Isaac Critic nonfinite")
@@ -253,7 +285,7 @@ class TerminalBatch:
     def __init__(self, n, width, device):
         self.actor = torch.empty(n, 37, device=device)
         self.critic = torch.empty(n, width, device=device)
-        self.status = torch.empty(n, 3, device=device, dtype=torch.int64)
+        self.status = torch.empty(n, 5, device=device, dtype=torch.int64)
         self.physical = torch.empty(n, 12, device=device, dtype=torch.float64)
         self.flags = torch.empty(n, len(self.FLAGS), device=device, dtype=torch.bool)
 
@@ -262,7 +294,9 @@ class TerminalBatch:
         self.actor[ids] = actor[ids]
         self.critic[ids] = env.batch_critic.pack(env, actor, ids=ids)
         g, m = env.execution.gpu, env.scene.measured()
-        self.status[ids] = torch.stack([g.field(k) for k in ("phase", "owner", "fault")], -1)[ids]
+        self.status[ids] = torch.stack(
+            [g.field(k)[ids] for k in ("phase", "owner", "fault", "request_id", "epoch")], -1
+        )
         self.physical[ids] = torch.cat(
             (
                 m["root"][:, 2:3],
@@ -276,17 +310,16 @@ class TerminalBatch:
         )[ids].double()
         self.flags[ids] = torch.stack([result[k] for k in self.FLAGS], -1)[ids]
 
-    def metadata(self, env, ids):
+    def metadata(self, env, ids, host_ids):
         """One compact transfer, independent of the Critic's 5593 columns."""
-        g = env.execution.gpu
         data = (
             torch.cat(
                 (
-                    self.status[ids].double(),
+                    self.status[ids, :3].double(),
                     self.physical[ids].double(),
                     self.flags[ids].double(),
                     torch.stack((env.device_balance_s, env.device_balance_good), -1)[ids],
-                    torch.stack((g.field("request_id"), g.field("epoch")), -1)[ids].double(),
+                    self.status[ids, 3:].double(),
                 ),
                 -1,
             )
@@ -294,7 +327,7 @@ class TerminalBatch:
             .numpy()
         )
         rows = {}
-        for i, row in zip(ids.detach().cpu().tolist(), data, strict=True):
+        for i, row in zip(host_ids, data, strict=True):
             rows[i] = dict(
                 phase=int(row[0]),
                 owner=int(row[1]),

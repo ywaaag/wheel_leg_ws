@@ -14,6 +14,7 @@ import ctypes as C
 import sys
 import tempfile
 import traceback
+from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -339,6 +340,9 @@ class IsaacJump:
         )
         material = self.scene.physics.material.detach().cpu().numpy()
         self._material_bounds = np.stack((material.min(1), material.max(1)), 1)
+        # Mass is set once when this scene is constructed. Reset never changes
+        # it; use a single batched read instead of one CUDA scalar per episode.
+        self._total_mass_kg = self.scene.physics.mass.sum(-1).detach().cpu().numpy()
         execution_factory = UnifiedV4Execution
         execution_kwargs = {}
         if self.job.assets.get("jump_compute") == "cuda_firmware_warp_inverse_v1":
@@ -770,9 +774,11 @@ class IsaacJump:
                 owner = torch.tensor(
                     [[s.owner] for s in self.execution.c.states], device=self.device
                 )
-            schema = self.critics[0].schema.contract()
-            if json_digest(schema) != json_digest(self.job.assets["jump_critic_schema"]):
-                raise ValueError("Actual Isaac Critic schema differs from frozen job")
+            if not getattr(self, "_critic_schema_checked", False):
+                schema = self.critics[0].schema.contract()
+                if json_digest(schema) != json_digest(self.job.assets["jump_critic_schema"]):
+                    raise ValueError("Actual Isaac Critic schema differs from frozen job")
+                self._critic_schema_checked = True
             self._obs = TensorDict(
                 dict(
                     student_actor=torch.as_tensor(actor, device=self.device),
@@ -807,6 +813,8 @@ class IsaacJump:
             dq = self.scene.robot.data.joint_vel.torch[:, self.scene.ids][indices]
             self.execution.reset(indices, q, dq)
             adopted = self.execution.v4.adopted[indices].detach().cpu().numpy()
+            for value in (self.motor, self.NET, self.passive):
+                value.index_fill_(0, indices, 0)
             for row, i in enumerate(ids):
                 state = self.execution.c.states[i]
                 state.adopted_valid = 1
@@ -816,15 +824,20 @@ class IsaacJump:
                 state.first_hold = 1
                 self.starts[i] = self.execution.tick
                 self.balance_s[i] = self.balance_good[i] = 0
-                self.motor[i] = 0
-                self.NET[i] = 0
-                self.passive[i] = 0
             if hasattr(self.execution, "gpu"):
                 self.execution.finalize_reset(ids)
-                self._active_requests = torch.tensor(
-                    [r["kind"] == "ground_active_jump" for r in self.requests], device=self.device
+                if not hasattr(self, "_active_requests"):
+                    self._active_requests = torch.empty(
+                        self.num_envs, dtype=torch.bool, device=self.device
+                    )
+                    self._device_starts = torch.empty(
+                        self.num_envs, dtype=torch.int64, device=self.device
+                    )
+                self._active_requests[indices] = torch.tensor(
+                    [self.requests[i]["kind"] == "ground_active_jump" for i in ids],
+                    device=self.device,
                 )
-                self._device_starts = torch.as_tensor(self.starts.copy(), device=self.device)
+                self._device_starts.index_fill_(0, indices, self.execution.tick)
             self.prepared_tick = -1
             self._obs = None
             h = self.host()
@@ -837,7 +850,7 @@ class IsaacJump:
                 spec = (SkillTaskSpec if "objective" in r else TaskSpec)(
                     kind=r["kind"],
                     horizon_s=r["seconds"],
-                    mass_kg=float(self.scene.physics.mass[i].sum()),
+                    mass_kg=float(self._total_mass_kg[i]),
                     target_rise_m=r["target_rise_m"],
                     target_clearance_m=r["target_clearance_m"],
                     air_leg_m=r["air_leg_m"],
@@ -909,11 +922,13 @@ class IsaacJump:
         )
         reward = torch.zeros(self.num_envs, dtype=torch.float64, device=self.device)
         terminal = {}
-        terminal_batch = (
-            TerminalBatch(self.num_envs, start["student_critic"].shape[-1], self.device)
-            if gpu
-            else None
-        )
+        terminal_batch = None
+        if gpu:
+            if not hasattr(self, "_terminal_batch"):
+                self._terminal_batch = TerminalBatch(
+                    self.num_envs, start["student_critic"].shape[-1], self.device
+                )
+            terminal_batch = self._terminal_batch
         outcomes = [None] * self.num_envs
         for substep in range(10):
             if self.execution.tick % 5 == 0:
@@ -1010,17 +1025,16 @@ class IsaacJump:
                         ),
                     )
         if gpu:
-            device_done = done
-            ids = device_done.nonzero().flatten()
-            done = device_done.cpu().numpy()
+            ids = done.nonzero().flatten()
+            settled = torch.stack((done, valid_steps), dim=-1).cpu().numpy()
+            done, valid_steps = settled[:, 0].astype(bool), settled[:, 1]
             self.measurement.count("jump_reward_packets", int(valid_steps.sum()))
-            valid_steps = valid_steps.cpu().numpy()
-            if len(ids):
-                ended = ids.cpu().tolist()
+            ended = np.flatnonzero(done).tolist()
+            if ended:
                 with self.measurement.section("jump_terminal_metadata", synchronize=False):
                     self.device_reward.export(ended, self.rewards)
                     self.measurement.count("jump_reward_export_batches")
-                    terminal = terminal_batch.metadata(self, ids)
+                    terminal = terminal_batch.metadata(self, ids, ended)
                 for i in ended:
                     outcomes[i] = terminal[i]["outcome"]
                     self.balance_s[i] = terminal[i]["balance_s"]
@@ -1052,7 +1066,14 @@ class IsaacJump:
             # The sampled action caused a finite task boundary at this exact
             # substep. Learn its failure return with no bootstrap, rather than
             # masking every early speed violation out of Actor optimization.
-            if motion_failure and not terminal[i]["fault"]:
+            task_end = self.reward_config.landing_recovery_credit and (
+                rew.failure_paid or rew.timeout_paid
+            )
+            if (
+                (motion_failure or task_end)
+                and not terminal[i]["fault"]
+                and terminal[i]["phase"] != 8
+            ):
                 transition_valid[i] = True
             if self.teaching_commands is None:
                 self.courses[i].record(
@@ -1121,6 +1142,19 @@ class IsaacJump:
                         wheel_rad_s=[float(rew.previous.actual_dq_rad_s[k]) for k in (2, 5)],
                     ),
                 )
+            if self.reward_config.landing_recovery_credit:
+                row = self.completed[-1]
+                row["landing_training"] = dict(
+                    touched=rew.has_landed,
+                    best_settle_score=rew.best["settle"],
+                    actor_transition_valid=bool(transition_valid[i]),
+                )
+                if row.get("failure_kind") == "physical_task_failure":
+                    row["failure_kind"] = (
+                        "nonwheel_contact"
+                        if terminal[i]["physical"]["restricted"]
+                        else "mechanical_range"
+                    )
             if not gpu:
                 phases[i] = terminal[i]["phase"]
                 owners[i] = terminal[i]["owner"]
@@ -1238,6 +1272,15 @@ class IsaacJump:
                 and value.get("training_semantics") == self.training_semantics
                 and self.num_envs == source_envs
             )
+            landing_restart = transition.get("course_restart") == skill_course.LANDING_RESTART
+            keep_landing_stage = (
+                landing_restart
+                and self.training_semantics.get("reward") == skill_course.LANDING_RECOVERY_REWARD
+                and value.get("training_semantics")
+                == dict(self.training_semantics, reward=skill_course.MECHANICAL_STOPS_REWARD)
+                and old_physics == self.physical_contract
+                and self.num_envs == source_envs
+            )
             if (
                 self.job.initialization.mode != "full"
                 or transition.get("source_checkpoint_sha256") != self.job.initialization.sha256
@@ -1254,9 +1297,10 @@ class IsaacJump:
                     transition.get("course_restart") == "preserve_stage_new_solver"
                     and not keep_stage
                 )
+                or (landing_restart and not keep_landing_stage)
                 or (
                     any(c["level"] != 0 for c in value["courses"])
-                    and not (restart_course or keep_stage)
+                    and not (restart_course or keep_stage or keep_landing_stage)
                 )
             ):
                 raise ValueError("Explicit full-state Jump physics transition required")
@@ -1281,6 +1325,20 @@ class IsaacJump:
                     ):
                         raise ValueError("Jump solver transition cannot change course criteria")
                     course.level = old_course.level
+                if keep_landing_stage:
+                    cfg = asdict(course.config)
+                    old_cfg = asdict(AdaptiveCourse.restore(prior).config)
+                    if (
+                        old_cfg.pop("takeoff_landing_every") != 0
+                        or cfg.pop("takeoff_landing_every") != 2
+                        or cfg != old_cfg
+                        or course.plant_id != prior["plant_id"]
+                        or course.DR_id != prior["DR_id"]
+                        or [asdict(row) for row in course.levels] != prior["levels"]
+                        or not 0 <= prior["level"] < len(course.levels)
+                    ):
+                        raise ValueError("Jump landing migration may only add the practice quota")
+                    course.level = prior["level"]
                 course.rng.bit_generator.state = copy.deepcopy(prior["rng"])
                 course.serial = prior["serial"]
                 course.episodes = prior["episodes"]

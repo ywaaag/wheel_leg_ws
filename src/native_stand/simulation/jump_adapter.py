@@ -410,4 +410,20 @@ def episode_metrics(rows):
                 key: max((r["terminal_motion"][key] for r in group), default=0.0)
                 for key in ("horizontal_speed_m_s", "body_omega_rad_s")
             }
+        landing = [r for r in group if "landing_training" in r and r.get("objective") != 0]
+        if landing:
+            result[kind]["landing_training"] = dict(
+                episodes=len(landing),
+                takeoff_level_practice=sum(
+                    r["request"].get("landing_practice", False) for r in landing
+                ),
+                touchdowns=sum(r["landing_training"]["touched"] for r in landing),
+                stable=sum(r["landing_stable"] for r in landing),
+                maximum_settle_score=max(
+                    r["landing_training"]["best_settle_score"] for r in landing
+                ),
+                actor_usable_failures=sum(
+                    r["fault"] and r["landing_training"]["actor_transition_valid"] for r in landing
+                ),
+            )
     return result

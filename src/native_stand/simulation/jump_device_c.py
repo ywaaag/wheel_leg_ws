@@ -25,10 +25,12 @@ def abi_field(words, structure, name):
     return value[:, 0] if count == 1 else value
 
 
-def controller_device_fields(execution, device):
+def controller_device_fields(execution, device, *, ids=None):
     c = execution.c
     sw = execution.gpu.states if hasattr(execution, "gpu") else abi_words(c.states, State, device)
     iw = execution.gpu.inputs if hasattr(execution, "gpu") else abi_words(c.inputs, Input, device)
+    if ids is not None:
+        sw, iw = sw[ids], iw[ids]
 
     def s(name):
         return abi_field(sw, State, name)
