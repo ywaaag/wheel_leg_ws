@@ -4,6 +4,8 @@
 
 ## Motion单级20cm全程跟速
 
+公共集成：固定dev/motion至`7f4364c`已交付，当前集成包含固定20cm支撑转换、持续命令与速度恢复的版本化实现；新v5配方仅CPU准备/dry-run通过，未在本轮发布或切换训练。矩阵v3的新水平转弯/航向微调是目标，冻结旧评分保持原合同。集成回归与源码身份见数据根`history/branch_integration_20261119/motion_stair_speed/verification.json`；以下运行信息为领域交付快照，不是实时进度。
+
 负责人：Motion。`motion040_stair020_speed_recovery_local_v9`从v8正常停存的完整u329接续，冻结源码`7f4364c`。同run两次GPU检查正常结算，由完整u2恢复长训；已核u3实际优化及完整保存，warmup未重复。00:20交付快照原10000次累计用1264、余8736，墙钟不限，当前状态与消耗以run的state/budget为准。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#全程跟速与台面再加速v5)，启动与接续证据见数据根`history/motion_stair_speed_recovery_20261119/launch/continuous_verified.json`。完整上阶能力尚未验收。
 
 ## Jump有效蹬地配方与接续训练

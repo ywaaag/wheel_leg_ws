@@ -1805,7 +1805,10 @@ def test_new_grant_preserves_dual_Adam_std_RNG_and_never_refunds_unsaved_updates
     )
 
 
-def test_stair_reselection_uses_earlier_indexed_full_state_and_final_charges(tmp_path):
+@pytest.mark.parametrize("identity_mismatch", [None, "logical_run", "model_update", "run_path"])
+def test_stair_reselection_uses_earlier_indexed_full_state_and_final_charges(
+    tmp_path, identity_mismatch
+):
     from native_stand.artifacts.checkpoint import save_full
 
     job, source, _ = allocated(tmp_path, reward_version=CRUISE_REWARD)
@@ -1821,6 +1824,12 @@ def test_stair_reselection_uses_earlier_indexed_full_state_and_final_charges(tmp
     source.update(
         run_identity=str(parent), logical_run_id="old-stair", counters={"new_run_updates": 3000}
     )
+    if identity_mismatch == "logical_run":
+        source["logical_run_id"] = "another-stair-run"
+    elif identity_mismatch == "model_update":
+        source["counters"]["new_run_updates"] = 2999
+    elif identity_mismatch == "run_path":
+        source["run_identity"] = str(tmp_path / "another-stair-run")
     chosen = parent / "checkpoints/model_update_3000.pt"
     final = chosen.with_name("model_update_3055.pt")
     save_full(chosen, source)
@@ -1829,7 +1838,7 @@ def test_stair_reselection_uses_earlier_indexed_full_state_and_final_charges(tmp
     terminal = dict(checkpoint=str(final), sha256=file_sha256(final), update=3055)
     state["latest_model"] = terminal
     write_json(snapshot, state)
-    run_info["logical_run_id"] = source["logical_run_id"]
+    run_info["logical_run_id"] = "old-stair"
     original_reward = run_info["config"]["reward"]
     original_reward.update(version=SUPPORT_REWARD)
     original_reward["fields"]["stair"] = configuration(SUPPORT_REWARD)
@@ -1879,6 +1888,14 @@ def test_stair_reselection_uses_earlier_indexed_full_state_and_final_charges(tmp
         },
     )
     assert require_allocated(job)["formal_updates"] == 4945
+    if identity_mismatch is not None:
+        # Bind every file SHA to the supplied bytes: the production load boundary
+        # must reject actual source identity mismatch, not merely stale metadata.
+        before = {str(p): file_sha256(p) for p in tmp_path.rglob("*") if p.is_file()}
+        with pytest.raises(ValueError, match="逻辑run或模型进度不同"):
+            _resolve_source(job, None)
+        assert before == {str(p): file_sha256(p) for p in tmp_path.rglob("*") if p.is_file()}
+        return
     loaded = _resolve_source(job, None)
     assert loaded.path == chosen and read_json(snapshot)["latest_model"] == terminal
     assert loaded.payload["online_updates_including_smoke"] == 5097
