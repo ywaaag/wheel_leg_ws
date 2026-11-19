@@ -34,6 +34,7 @@ BINDINGS = (
 )
 LEARNER_SECTIONS = ("model", "observation", "action", "control", "ppo")
 CONTINUATION_KEY = "stair_tread_continuation"
+AFTER_FAULT = "stair_same_course_after_fault_v1"
 
 
 def available(job):
@@ -101,11 +102,15 @@ def validate_job(job):
 
 
 def tread_continuation(job):
-    """Bind the v1 final save and transfer only the unspent formal allocation."""
+    """Bind the latest full save; fully charge the old run even after a fault."""
     if job.reward.version != TREAD_REWARD or job.initialization.mode != "full":
         return None
     paths = RuntimePaths.from_assets(job.assets)
     refs = paths.view(job.assets[CONTINUATION_KEY])
+    mode = refs.pop("mode", None)
+    if mode not in (None, AFTER_FAULT):
+        raise ValueError("Unknown Stair continuation mode")
+    repair = mode == AFTER_FAULT
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Stair continuation needs run, terminal state and budget references")
     root = Path(refs["source_run"]["path"]).resolve().parent
@@ -120,13 +125,19 @@ def tread_continuation(job):
     used = budget["used"]["formal"]
     limit = budget["limits"]["formal"]
     latest = state["latest_model"] or {}
+    model_update = latest.get("update")
     init = job.initialization
+    stopped = state["status"] == "STOPPED_BOUNDED" and state["failure"] is None
+    failed = (
+        state["status"] == "FAILED"
+        and bool(state["failure"])
+        and budget["attempts"].get(state.get("attempt_id"), {}).get("status") == "FAILED"
+    )
     if (
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
-        or state["status"] != "STOPPED_BOUNDED"
+        or not (failed if repair else stopped)
         or state["stage"] != "formal"
-        or state["failure"] is not None
         or budget["authorized"] is not True
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
         or budget["used"]["smoke"] != 0
@@ -135,25 +146,34 @@ def tread_continuation(job):
         or not 0 < used < limit
         or state["updates_used"] != used
         or latest.get("stage") != "formal"
-        or latest.get("update") != used
+        or type(model_update) is not int
+        or not 0 < model_update <= used
+        or (not repair and model_update != used)
         or latest.get("sha256") != init.sha256
         or Path(paths.resolve(latest.get("checkpoint", ""))).resolve() != init.checkpoint.resolve()
         or init.checkpoint.resolve().parent != root / "checkpoints"
         or latest.get("bytes") != init.checkpoint.stat().st_size
         or job.limits.formal_updates != limit - used
     ):
-        raise ValueError("Stair continuation requires the final full save and exact unspent budget")
+        raise ValueError(
+            "Stair continuation requires the latest full save and exact unspent budget"
+        )
     old, current = run["config"], job.as_run_record()
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
+    if repair:
+        unchanged += ("reward", "curriculum")
     mutable_assets = {"source_release", CONTINUATION_KEY}
     if (
-        (old["reward"]["version"], old["curriculum"]["version"]) != (REWARD, COURSE)
+        (
+            not repair
+            and (old["reward"]["version"], old["curriculum"]["version"]) != (REWARD, COURSE)
+        )
         or any(paths.view(old[k]) != current[k] for k in unchanged)
         or {k: paths.view(v) for k, v in old["assets"].items() if k not in mutable_assets}
         != {k: v for k, v in current["assets"].items() if k not in mutable_assets}
     ):
         raise ValueError(
-            "Stair tread continuation may change the reward and course, not the learner or plant"
+            "Stair continuation differs from the declared reward/course transition or changes the learner or plant"
         )
     return run, state, refs
 
@@ -163,6 +183,8 @@ def validate_tread_source(continuation, payload, dependencies):
     config = run["config"]
     optimizer = payload["optimizer"]
     groups = optimizer["param_groups"]
+    saved = state["latest_model"]["update"]
+    samples_per_update = config["runtime"]["envs"] * config["runtime"]["steps_per_env"]
     if (
         payload.get("run_identity") != str(Path(refs["source_run"]["path"]).resolve().parent)
         or payload.get("logical_run_id") != run["logical_run_id"]
@@ -174,13 +196,15 @@ def validate_tread_source(continuation, payload, dependencies):
             payload.get("critic_privileged_version"),
         )
         != (INTERFACE, ACTION, CRITIC)
-        or payload["counters"].get("updates") != state["updates_used"]
-        or payload["counters"].get("samples") != state["samples_used"]
-        or payload.get("update") != state["updates_used"]
+        or payload["counters"].get("updates") != saved
+        or payload["counters"].get("samples") != saved * samples_per_update
+        or state["samples_used"] != state["updates_used"] * samples_per_update
+        or payload.get("update") != saved
         or payload.get("stage") != "formal"
         or payload.get("warmup_updates_done") != 0
         or payload.get("source_identity") != run["source"]
-        or payload.get("runtime_state", {}).get("course", {}).get("version") != COURSE
+        or payload.get("runtime_state", {}).get("course", {}).get("version")
+        != config["curriculum"]["version"]
         or not payload.get("training_rng")
         or payload.get("std") is None
         or len(groups) != 2
@@ -188,7 +212,7 @@ def validate_tread_source(continuation, payload, dependencies):
         or {k: v["sha256"] for k, v in payload.get("required_dependencies", {}).items()}
         != {k: v["sha256"] for k, v in dependencies.items()}
     ):
-        raise ValueError("Stair continuation source is not the bound complete v1 learner")
+        raise ValueError("Stair continuation source is not the bound complete learner")
 
 
 def _inputs(job):

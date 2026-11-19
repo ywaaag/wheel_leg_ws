@@ -32,7 +32,8 @@ from native_stand.tasks.stair.spec import (
     TARGET_BLEND_SECONDS,
 )
 
-from .stair_backend import tread_continuation, validate_tread_source
+from .stair_backend import CONTINUATION_KEY, tread_continuation, validate_tread_source
+from .stair_skill import StairStepFault
 
 
 class TrainingEnvironment:
@@ -139,6 +140,20 @@ class TrainingEnvironment:
 
 
 class StairAdapter(GenericPPOAdapter):
+    @staticmethod
+    def write_fault(context, fault):
+        try:
+            write_json(
+                context.output / "runtime_fault_detail.json",
+                {
+                    "update_before_fault": context.updates_used,
+                    "failure": str(fault),
+                    **fault.detail,
+                },
+            )
+        except Exception as err:
+            fault.add_note(f"Stair fault receipt failed: {err!r}")
+
     def build(self, context, stage, resume_from):
         seed = context.job.runtime.seed
         random.seed(seed)
@@ -154,7 +169,11 @@ class StairAdapter(GenericPPOAdapter):
             or "runtime_state" not in payload
         ):
             raise ValueError("Only a complete same-run Stair learner can resume")
-        super().build(context, stage, resume_from)
+        try:
+            super().build(context, stage, resume_from)
+        except StairStepFault as fault:
+            self.write_fault(context, fault)
+            raise
         self.ppo.critic_control_only = True
         self.binding = json_digest(
             {
@@ -179,8 +198,11 @@ class StairAdapter(GenericPPOAdapter):
             ancestry = {
                 "reward_continuation": {
                     **evidence,
-                    "previous_final_checkpoint": previous["latest_model"],
+                    "mode": context.job.assets[CONTINUATION_KEY].get("mode", "reward_transition"),
+                    "previous_checkpoint": previous["latest_model"],
                     "previous_updates_charged": previous["updates_used"],
+                    "charged_without_checkpoint": previous["updates_used"]
+                    - previous["latest_model"]["update"],
                     "allocated_updates": context.job.limits.formal_updates,
                     "source_course_restored": False,
                 }
@@ -229,9 +251,13 @@ class StairAdapter(GenericPPOAdapter):
 
     def update_once(self, context, index):
         start = time.monotonic()
-        with self.measurement.section("stair_approach_catchup"):
-            prime_steps = self.env.prepare_rollout()
-        metrics = super().update_once(context, index)
+        try:
+            with self.measurement.section("stair_approach_catchup"):
+                prime_steps = self.env.prepare_rollout()
+            metrics = super().update_once(context, index)
+        except StairStepFault as fault:
+            self.write_fault(context, fault)
+            raise
         metrics.update(
             stair_owned_samples=self.ppo.mask_summary["valid_actor_samples"],
             non_stair_samples=self.ppo.mask_summary["invalid_actor_samples"],

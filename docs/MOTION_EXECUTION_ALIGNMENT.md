@@ -86,6 +86,10 @@ Stair Actor为25D：原22列本体感知与实际采用的previous，加接管�
 
 `wheel-leg train --config configs/jobs/stair020_tread_support_prepared.json --dry-run`只解析零额度配方。正式接续需要SHA绑定的Motion接近模型、V4模板与冻结数值依赖、台阶、SDK、当次GPU声明，以及上一版run、终态、账本和最后一个完整保存点。新版接续Actor/Critic、Adam、std和RNG，保留原输入含义，只换奖励和课程；不继承旧课程窗口和碰撞姿态，formal上限使用旧run的余额。首轮GPU smoke用该账本的`--max-updates`串行限界；同run恢复新版完整checkpoint时保留新版课程，仍重新构造合法物理回合。旧`stair020_handoff_prepared.json`及其运行结果按冻结v1解释。GPU首更、固定checkpoint验证和实机能力分别留证。
 
+独立Stair的工程故障在自动复位前截取触发行，保存在当次attempt的`runtime_fault_detail.json`；台阶和下层净空是几何求值，不能当作PhysX实测接触深度。同配方故障修复经新run显式绑定旧失败终态、账本和登记的最新完整保存点，按真实更新数结算，模型回退不退款。物理回合和课程窗口重新开始。
+
+用户授权后，可在运行配方设置`notifications.enabled=true`和明确的HAPI `target`。公共worker结算并写出终态后发送一次，attempt中保留`terminal_notification.json`；通知失败不改变训练终态。不轮询日志，也不从通知自动提交一个新worker。
+
 实机不能直接读PhysX接触力。部署时借鉴传统控制的高底盘前进/用户使能门，以及由腿后摆、IMU俯仰和速度失配消抖确认的本体检测。台面站稳后，先恢复当前低速/站立指令和实际目标状态，再解除Stair锁、交回Motion；急停与硬保护优先。实机检测阈值、回切验证及双策略MuJoCo播放尚未接入，不能把训练真值触发或旧单Actor诊断当作部署合同。
 
 ## 历史：0.40m单阶与Motion共用Actor

@@ -19,7 +19,7 @@ from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KE
 from native_stand.recovery.domain import Mode
 from native_stand.simulation import dispatch
 from native_stand.simulation.isaac.stair_backend import validate_job
-from native_stand.simulation.isaac.stair_skill import StairSkill
+from native_stand.simulation.isaac.stair_skill import StairSkill, StairStepFault
 from native_stand.simulation.isaac.stair_training import StairAdapter, TrainingEnvironment
 from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
@@ -399,8 +399,10 @@ def test_broken_contact_pairs_raise_instead_of_triggering_or_counting_task_failu
         core.sample["wheel_riser_N"],
         torch.tensor([[-1, 0], [0, 0]]),
     )
-    with pytest.raises(RuntimeError, match="invalid stair contact buffer"):
+    with pytest.raises(StairStepFault, match="invalid stair contact buffer") as caught:
         env.step(torch.zeros(2, 6))
+    assert caught.value.detail["rows"] == [0]
+    assert caught.value.detail["contact_buffer_fault"] == [True]
     assert not core.skill.progress.impact.any()
     assert not core.skill.progress.ended.any()
 
@@ -637,3 +639,51 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     assert next_payload["stair_contract_sha256"] == saved.payload["stair_contract_sha256"]
     assert next_payload["runtime_state"]["course"]["version"] == TREAD_COURSE
     assert next_payload["warmup_updates_done"] == 0
+
+    terminal = write_json(
+        continued.run_dir / "state.json",
+        {
+            "run_id": continued.run_dir.name,
+            "status": "FAILED",
+            "stage": "formal",
+            "failure": "pre-reset fault fixture",
+            "attempt_id": "failed",
+            "latest_model": continued.saved,
+            "updates_used": 3,
+            "samples_used": 3 * new.runtime.samples_per_update,
+        },
+    )
+    settled = write_json(
+        continued.run_dir / "budget.json",
+        {
+            "authorized": True,
+            "limits": {"formal": 4, "smoke": 0},
+            "used": {"formal": 3, "smoke": 0},
+            "attempts": {"failed": {"status": "FAILED"}},
+        },
+    )
+    repair_refs = {
+        "mode": stair_backend.AFTER_FAULT,
+        **{
+            f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+            for path in (continued.run_dir / "run.json", terminal, settled)
+        },
+    }
+    latest = load_source(continued.saved["checkpoint"])
+    repair = replace(
+        new,
+        initialization=InitializationConfig(
+            mode="full", checkpoint=latest.path, sha256=latest.sha256
+        ),
+        limits=replace(new.limits, formal_updates=1),
+        assets={**new.assets, stair_backend.CONTINUATION_KEY: repair_refs},
+    )
+    retry = stair_backend.tread_continuation(repair)
+    stair_backend.validate_tread_source(
+        retry, latest.payload, latest.payload["required_dependencies"]
+    )
+    assert retry[1]["updates_used"] == 3 and latest.payload["update"] == 1
+    with pytest.raises(ValueError, match="unspent budget"):
+        stair_backend.tread_continuation(
+            replace(repair, limits=replace(new.limits, formal_updates=3))
+        )

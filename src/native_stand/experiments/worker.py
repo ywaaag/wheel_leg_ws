@@ -793,12 +793,13 @@ def main(argv: list[str] | None = None) -> int:
                 write_json(
                     run_dir / "terminal_error.json", {"error": repr(exc), "failure": failure}
                 )
-            with contextlib.suppress(Exception):
-                hapi.notify(
-                    run_dir,
-                    enabled=context.job.notifications.enabled,
-                    target=context.job.notifications.target,
-                )
+            else:
+                if context.job.notifications.enabled:
+                    with contextlib.suppress(Exception):
+                        receipt = hapi.notify(
+                            run_dir, enabled=True, target=context.job.notifications.target
+                        )
+                        write_json(context.output / "terminal_notification.json", receipt)
         _send(
             args.handshake_fd,
             {

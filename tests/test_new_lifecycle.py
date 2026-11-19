@@ -222,6 +222,37 @@ def test_notification_disabled_writes_nothing(tmp_path):
     assert set(p.name for p in run_dir.iterdir()) == before
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_records_notification_only_after_terminal_settlement(tmp_path, monkeypatch, fail):
+    target = "fixture-motion-session"
+    config = _config(tmp_path, notifications={"enabled": True, "target": target})
+    run_dir, _ = _prepare_inprocess(tmp_path, config)
+    expected = "FAILED" if fail else "STOPPED_BOUNDED"
+    sent = []
+
+    def sender(payload, confirmed_target):
+        state, budget = (read_json(run_dir / f"{name}.json") for name in ("state", "budget"))
+        assert payload["status"] == state["status"] == expected
+        assert confirmed_target == target
+        assert all(row["status"] == expected for row in budget["attempts"].values())
+        sent.append(payload)
+
+    def fault(*args):
+        raise RuntimeError("fixture transition fault")
+
+    monkeypatch.setattr(hapi, "cli_sender", sender)
+    if fail:
+        monkeypatch.setattr(worker, "_execute_stage", fault)
+    assert worker.main(["--run-dir", str(run_dir), "--max-updates", "1"]) == int(fail)
+    assert len(sent) == 1
+    attempt = next(iter(read_json(run_dir / "budget.json")["attempts"].values()))
+    assert read_json(Path(attempt["output_dir"]) / "terminal_notification.json") == {
+        "status": "sent",
+        "sent": True,
+        "target": target,
+    }
+
+
 def test_stop_request_sends_term_signal_and_keeps_history(tmp_path):
     config = _config(tmp_path)
     payload = json.loads(config.read_text())

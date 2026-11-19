@@ -22,6 +22,14 @@ from .handover import Handover
 from .stair_runtime import StairGeometry
 
 
+class StairStepFault(RuntimeError):
+    """An invalid transition, with bounded evidence from before any reset."""
+
+    def __init__(self, message, detail):
+        super().__init__(message)
+        self.detail = detail
+
+
 class StairSkill(StairGeometry):
     def __init__(self, motion_actor, motion_decoder, stair_decoder, *, reward_version=REWARD):
         self.reward_version = reward_version
@@ -249,6 +257,56 @@ class StairSkill(StairGeometry):
             },
         )
 
+    def fault_detail(self, invalid):
+        from math import isfinite
+
+        env = self.env
+        rows = invalid.nonzero(as_tuple=True)[0][:16]
+
+        def finite(value):
+            if isinstance(value, list):
+                return [finite(v) for v in value]
+            return str(value) if isinstance(value, float) and not isfinite(value) else value
+
+        def selected(tensor):
+            return finite(tensor[rows].detach().cpu().tolist())
+
+        summary = {
+            "physical_tick": env.motion_timing.base.tick,
+            "rows": rows.cpu().tolist(),
+            "recovery_state": selected(env.recovery_snapshot),
+            "impact": selected(self.progress.impact),
+            "stair_age_s": selected(self.stair_age),
+            "contact_buffer_fault": selected(self.progress.contact_fault),
+            "reward": selected(self.progress.reward),
+        }
+        if not hasattr(env, "robot"):
+            return summary
+        data = env.robot.data
+        gaps = env._stair_geometry_values
+        q = data.joint_pos.torch
+        margins = torch.minimum(q - env.joint_limits[:, 0], env.joint_limits[:, 1] - q)
+        summary.update(
+            severe_penetration_m=env.recovery_config["initialization"]["severe_penetration_m"],
+            closure_limit_m=env.cfg.closure_fault_m,
+            closure_each_m=selected(env.closure_each),
+            joint_limit_margin_rad=selected(margins),
+            joint_names=list(env.robot.joint_names),
+            q_rad=selected(q),
+            dq_rad_s=selected(data.joint_vel.torch),
+            effort_nm=selected(env.effort),
+            root_state=selected(data.root_state_w.torch),
+            causes={name: selected(value) for name, value in env.terminal_causes.items()},
+            geometry={name: selected(value) for name, value in gaps.items()},
+            colliders=[{**shape, "body_index": body} for shape, body, _ in env.geometry],
+            body_names=list(env.robot.body_names),
+            body_position_w=selected(data.body_pos_w.torch),
+            body_orientation_w=selected(data.body_quat_w.torch),
+            net_contact_forces_w=selected(env.sensor.data.net_forces_w.torch),
+            geometry_scope="pre-reset projection gaps, not PhysX contact separations",
+        )
+        return summary
+
     def environment_class(self, base):
         skill = self
 
@@ -265,14 +323,26 @@ class StairSkill(StairGeometry):
                 from native_stand.students.step_checks import StepChecks
 
                 checks = StepChecks()
-                checks.require(~self.recovery_snapshot[:, 4].bool(), "runtime fault")
-                checks.require(~self.recovery_snapshot[:, 30].bool(), "initialization rejected")
-                checks.require(~skill.progress.contact_fault, "invalid stair contact buffer")
-                checks.require(
-                    self.student_actor_valid == skill.stair_owned, "Stair owner mismatch"
+                guards = (
+                    ("runtime fault", self.recovery_snapshot[:, 4].bool()),
+                    ("initialization rejected", self.recovery_snapshot[:, 30].bool()),
+                    ("invalid stair contact buffer", skill.progress.contact_fault),
+                    ("Stair owner mismatch", self.student_actor_valid != skill.stair_owned),
+                    ("nonfinite Stair reward", ~torch.isfinite(skill.progress.reward)),
                 )
-                checks.require(torch.isfinite(skill.progress.reward), "nonfinite Stair reward")
-                checks.verify(RuntimeError)
+                for name, mask in guards:
+                    checks.require(~mask, name)
+                try:
+                    checks.verify(RuntimeError)
+                except RuntimeError as exc:
+                    detail = {}
+                    try:
+                        detail = skill.fault_detail(
+                            torch.stack([mask for _, mask in guards]).any(0)
+                        )
+                    except Exception as diagnostic_error:
+                        detail["capture_error"] = repr(diagnostic_error)
+                    raise StairStepFault(str(exc), detail) from exc
                 done, _ = skill.progress.finish(
                     terminated | truncated | self.motion_road_exit,
                     controlled=skill.stair_owned,
