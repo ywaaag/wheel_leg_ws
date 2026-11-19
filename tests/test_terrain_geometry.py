@@ -52,6 +52,30 @@ def test_saved_stair_lower_leg_has_positive_separating_axis(dtype):
     assert gap.item() == pytest.approx(0.03888996778716054, abs=2e-7)
 
 
+def test_authored_chassis_box_can_clear_riser_top_edge_with_world_bounds_overlapping():
+    from native_stand.simulation.terrain_geometry import primitive_box_gaps
+
+    # Authored chassis dimensions: 0.32 * 0.14 * 0.14 m. On row 0 the old
+    # four-axis proxy was -18.06 mm while the OBB is above and behind the edge.
+    # Row 1 has 7 mm of actual overlap through the riser face.
+    positions = torch.tensor(
+        [[[0.0055423786, -0.0578272045, 0.2913242954]], [[0.0, -0.063, 0.14]]],
+        dtype=torch.float64,
+    )
+    orientations = positions.new_tensor(
+        [[[-0.2267491799, -0.2011663173, 0.0478098988, 0.9517516145]], [[0, 0, 0, 1]]]
+    )
+    matrix = torch.diag(positions.new_tensor([0.32, 0.14, 0.14, 1.0]))
+    helper = GeometryGaps(
+        [(dict(body="robot", type="Cube", size=1.0), 0, matrix)], {}, "cpu", positions.dtype
+    )
+    low = positions.new_tensor([[-2.5, 0, 0]]).expand(2, -1)
+    high = positions.new_tensor([[2.5, 5, 0.20]]).expand(2, -1)
+    gaps = primitive_box_gaps(helper, positions, orientations, low, high, inverse, rotate)
+    assert gaps[0, 0] == pytest.approx(0.0227568713, abs=1e-7)
+    assert gaps[1, 0] == pytest.approx(-0.007, abs=1e-10)
+
+
 @pytest.mark.parametrize(
     "start,end,distance",
     [

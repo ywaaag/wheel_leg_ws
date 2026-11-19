@@ -670,8 +670,8 @@ def environment_class(base):
             low, high = self.stair_runtime.bounds()
             origin = self.scene.env_origins
             edge = self.motion_stair_edges
-            # Include closest Capsule/box features, retaining both riser and top.
-            # Other primitive projections remain a conservative clearance proxy.
+            # Include Capsule closest features and all oriented-box separating axes.
+            # Clearance proxies are distinct from actual solver contact depths.
             from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
             from native_stand.simulation.terrain_geometry import primitive_box_gaps
@@ -689,7 +689,8 @@ def environment_class(base):
                 quat_apply_inverse,
                 quat_apply,
             )
-            actual = torch.minimum(low[..., 2] - origin[:, None, 2], box)
+            floor = low[..., 2] - origin[:, None, 2]
+            actual = torch.minimum(floor, box)
             gaps = torch.where(self.motion_stair_rows[:, None], actual, gaps)
             self._stair_geometry_values = {
                 "box_lower_w": bottom,
@@ -697,6 +698,8 @@ def environment_class(base):
                 "floor_z_w": origin[:, 2],
                 "stair_rows": self.motion_stair_rows,
                 "gaps_m": gaps,
+                "floor_gaps_m": floor,
+                "box_gaps_m": box,
             }
             return gaps, gaps[:, self.DR_geometry_support.chassis].amin(-1)
 

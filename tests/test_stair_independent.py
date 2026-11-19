@@ -687,3 +687,33 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         stair_backend.tread_continuation(
             replace(repair, limits=replace(new.limits, formal_updates=3))
         )
+
+    # A source repair can also follow a clean, bounded diagnostic. In that
+    # case the selected full checkpoint must be at the final charged update.
+    normal_state = json.loads(terminal.read_text())
+    normal_state.update(status="STOPPED_BOUNDED", failure=None)
+    write_json(terminal, normal_state)
+    same_course = {
+        **repair_refs,
+        "mode": stair_backend.REPAIRED_SOURCE,
+        "source_state": {"path": str(terminal), "sha256": file_sha256(terminal)},
+    }
+    clean = replace(repair, assets={**repair.assets, stair_backend.CONTINUATION_KEY: same_course})
+    with pytest.raises(ValueError, match="latest full save"):
+        stair_backend.tread_continuation(clean)
+    normal_state.update(updates_used=1, samples_used=new.runtime.samples_per_update)
+    write_json(terminal, normal_state)
+    normal_budget = json.loads(settled.read_text())
+    normal_budget["used"]["formal"] = 1
+    normal_budget["attempts"]["failed"]["status"] = "STOPPED_BOUNDED"
+    write_json(settled, normal_budget)
+    same_course.update(
+        source_state={"path": str(terminal), "sha256": file_sha256(terminal)},
+        source_budget={"path": str(settled), "sha256": file_sha256(settled)},
+    )
+    assert (
+        stair_backend.tread_continuation(
+            replace(clean, limits=replace(new.limits, formal_updates=3))
+        )[1]["status"]
+        == "STOPPED_BOUNDED"
+    )

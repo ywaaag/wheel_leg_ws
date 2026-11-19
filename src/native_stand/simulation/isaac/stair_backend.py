@@ -35,6 +35,7 @@ BINDINGS = (
 LEARNER_SECTIONS = ("model", "observation", "action", "control", "ppo")
 CONTINUATION_KEY = "stair_tread_continuation"
 AFTER_FAULT = "stair_same_course_after_fault_v1"
+REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
 
 
 def available(job):
@@ -108,9 +109,9 @@ def tread_continuation(job):
     paths = RuntimePaths.from_assets(job.assets)
     refs = paths.view(job.assets[CONTINUATION_KEY])
     mode = refs.pop("mode", None)
-    if mode not in (None, AFTER_FAULT):
+    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE):
         raise ValueError("Unknown Stair continuation mode")
-    repair = mode == AFTER_FAULT
+    same_course = mode is not None
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Stair continuation needs run, terminal state and budget references")
     root = Path(refs["source_run"]["path"]).resolve().parent
@@ -136,7 +137,7 @@ def tread_continuation(job):
     if (
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
-        or not (failed if repair else stopped)
+        or not ((stopped and mode != AFTER_FAULT) or (failed and same_course))
         or state["stage"] != "formal"
         or budget["authorized"] is not True
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
@@ -148,7 +149,7 @@ def tread_continuation(job):
         or latest.get("stage") != "formal"
         or type(model_update) is not int
         or not 0 < model_update <= used
-        or (not repair and model_update != used)
+        or (stopped and model_update != used)
         or latest.get("sha256") != init.sha256
         or Path(paths.resolve(latest.get("checkpoint", ""))).resolve() != init.checkpoint.resolve()
         or init.checkpoint.resolve().parent != root / "checkpoints"
@@ -160,12 +161,12 @@ def tread_continuation(job):
         )
     old, current = run["config"], job.as_run_record()
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
-    if repair:
+    if same_course:
         unchanged += ("reward", "curriculum")
     mutable_assets = {"source_release", CONTINUATION_KEY}
     if (
         (
-            not repair
+            not same_course
             and (old["reward"]["version"], old["curriculum"]["version"]) != (REWARD, COURSE)
         )
         or any(paths.view(old[k]) != current[k] for k in unchanged)
