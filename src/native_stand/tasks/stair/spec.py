@@ -10,6 +10,9 @@ ACTION = "stair_contact_handoff_050_80_v1"
 CRITIC = "stair_v4_causal562_v1"
 REWARD = "stair_contact_tuck_tread_stand_v1"
 COURSE = "stair020_contact_stand_course_v1"
+TREAD_REWARD = "stair_retract_dual_tread_hold_v2"
+TREAD_COURSE = "stair020_dual_tread_then_stand_v2"
+TREAD_TICKS = 150
 FRAME_DIM = 22
 ACTOR_DIM = 25
 CRITIC_DIM = 562
@@ -31,6 +34,13 @@ CONTACT_PATCH = {"normal_min": 0.5, "point_margin_m": 0.015, "separation_m": 0.0
 # Unload, shorten, rearward swing, lift, cross, regain support; then posture,
 # effort against the riser, standing density, terminal success and failure.
 WEIGHTS = (0.35, 1.20, 0.75, 2.10, 2.50, 1.0, -0.6, -0.6, 2.0, 5.0, -3.0)
+# Six best-progress terms, then posture / wall motor costs, standing density
+# and terminal outcomes. V2 also has a one-time true load transfer award.
+TREAD_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 0.50, 3.0, -0.6, -1.0, 2.0, 5.0, -3.0, 3.0)
+REWARD_CONTRACTS = {
+    REWARD: (COURSE, WEIGHTS),
+    TREAD_REWARD: (TREAD_COURSE, TREAD_WEIGHTS),
+}
 CHANNELS = (
     "left_hip_pitch",
     "left_active_link_pitch",
@@ -59,6 +69,9 @@ class StairTask:
 
 
 def build_task(job):
+    course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
+    prepared = job.assets.get("preparation_only") is True
+    init_mode = "full" if job.reward.version == TREAD_REWARD and not prepared else "scratch"
     if (
         (job.task, job.algorithm, job.backend) != ("stair", "ppo", "isaac")
         or job.model.kind != "mlp"
@@ -96,17 +109,16 @@ def build_task(job):
             job.control.height_command_m,
         )
         != (PHYSICS_DT, 0.005, POLICY_DT, 40.0, 2.0, 0.2, STAND_HEIGHT)
-        or job.reward.version != REWARD
-        or job.reward.weights != WEIGHTS
+        or job.reward.weights != weights
         or job.reward.fields
-        or (job.curriculum.version, job.curriculum.stage) != (COURSE, 0)
+        or (job.curriculum.version, job.curriculum.stage) != (course, 0)
         or job.curriculum.stages
-        or job.initialization.mode != "scratch"
+        or job.initialization.mode != init_mode
         or job.ppo.critic_warmup_updates != 0
         or job.ppo.dq_gain_coefficient != 0
         or job.ppo.boundary_coefficient != 0
         or job.evaluation.protocol_version != "stair_training_only_v1"
         or job.evaluation.conditions
     ):
-        raise ValueError("独立 Stair 需要显式 25D／562D、050/80、有限训练和 scratch 合同")
+        raise ValueError("独立 Stair 需要显式 25D／562D、050/80 及匹配的奖励、课程与初始化合同")
     return StairTask(job)

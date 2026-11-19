@@ -14,7 +14,7 @@ from native_stand.artifacts.io import json_digest, write_json
 from native_stand.artifacts.model_refs import ModelReference, register_dependencies
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
-from native_stand.tasks.stair.course import FIELDS, Course
+from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
 from native_stand.tasks.stair.spec import (
     ACTION,
@@ -32,6 +32,8 @@ from native_stand.tasks.stair.spec import (
     TARGET_BLEND_SECONDS,
 )
 
+from .stair_backend import tread_continuation, validate_tread_source
+
 
 class TrainingEnvironment:
     infinite_horizon = False
@@ -40,7 +42,7 @@ class TrainingEnvironment:
         self.core, self.app, self.skill = core, app, skill
         self.framework, self.references = framework, references
         self.num_envs = core.num_envs
-        self.course = Course()
+        self.course = Course(skill.progress.course_version)
         self.output_contract = {
             "action_version": ACTION,
             "input_version": INTERFACE,
@@ -144,6 +146,7 @@ class StairAdapter(GenericPPOAdapter):
         torch.manual_seed(seed)
         payload = getattr(resume_from, "payload", None)
         self.first_optimization_verified = False
+        continuation = tread_continuation(context.job)
         if resume_from is not None and (
             not payload
             or payload.get("interface_version") != INTERFACE
@@ -165,11 +168,35 @@ class StairAdapter(GenericPPOAdapter):
         if resume_from is not None and payload.get("stair_contract_sha256") != self.binding:
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
         refs = self.env.references
+        ancestry = {}
+        if continuation is not None:
+            _, previous, evidence = continuation
+            if resume_from is None:
+                source = self._loaded_payload
+                validate_tread_source(continuation, source, refs)
+                if source.get("stair_contract_sha256") != self.binding:
+                    raise ValueError("Stair continuation output or observation contract differs")
+            ancestry = {
+                "reward_continuation": {
+                    **evidence,
+                    "previous_final_checkpoint": previous["latest_model"],
+                    "previous_updates_charged": previous["updates_used"],
+                    "allocated_updates": context.job.limits.formal_updates,
+                    "source_course_restored": False,
+                }
+            }
         motion = refs["motion_controller"]
         register_dependencies(
             context.refs,
             consumer=context.run_dir.name,
-            references={key: ref for key, ref in refs.items() if key != "motion_controller"},
+            references={
+                **{key: ref for key, ref in refs.items() if key != "motion_controller"},
+                **(
+                    {f"stair_{key}": ref for key, ref in evidence.items()}
+                    if continuation is not None
+                    else {}
+                ),
+            },
         )
         context.refs.register_many(
             [
@@ -196,6 +223,7 @@ class StairAdapter(GenericPPOAdapter):
                 "framework": self.env.framework,
                 "prefix_is_optimizer_data": False,
                 "physics_restored": False,
+                **ancestry,
             },
         )
 
@@ -219,7 +247,9 @@ class StairAdapter(GenericPPOAdapter):
         if not self.first_optimization_verified:
             context.verify_first_update()
             self.first_optimization_verified = True
-        metrics["stair_ended_episodes"] = [dict(zip(FIELDS, row, strict=True)) for row in rows]
+        metrics["stair_ended_episodes"] = [
+            dict(zip(env.course.fields, row, strict=True)) for row in rows
+        ]
         review = env.course.review(context.updates_used)
         if review is not None:
             metrics["stair_training_window"] = review

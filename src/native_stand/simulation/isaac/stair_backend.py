@@ -6,9 +6,17 @@ import importlib.util
 import os
 from pathlib import Path
 
-from native_stand.artifacts.io import file_sha256
+from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
-from native_stand.tasks.stair.spec import build_task
+from native_stand.tasks.stair.spec import (
+    ACTION,
+    COURSE,
+    CRITIC,
+    INTERFACE,
+    REWARD,
+    TREAD_REWARD,
+    build_task,
+)
 
 BINDINGS = (
     "motion_controller",
@@ -24,6 +32,8 @@ BINDINGS = (
     "motor_limits",
     "physical_gpu_uuid",
 )
+LEARNER_SECTIONS = ("model", "observation", "action", "control", "ppo")
+CONTINUATION_KEY = "stair_tread_continuation"
 
 
 def available(job):
@@ -43,7 +53,7 @@ def validate_job(job):
 
     build_task(job)
     if not re.fullmatch(r"cuda:[0-9]+", job.runtime.device) or not job.runtime.headless:
-        raise ValueError("Stair v1 requires an explicit headless CUDA device")
+        raise ValueError("Stair requires an explicit headless CUDA device")
     if REVIEW_EVERY % job.storage.metrics_every_updates:
         raise ValueError("Stair review update must also write normal PPO metrics")
     if job.limits.smoke_updates:
@@ -54,6 +64,8 @@ def validate_job(job):
         raise ValueError(
             "Stair preparation must have zero updates; execution needs positive limits"
         )
+    if (CONTINUATION_KEY in job.assets) != (runnable and job.reward.version == TREAD_REWARD):
+        raise ValueError("Stair tread reward requires an explicit terminal continuation")
     if job.assets.keys() == {"preparation_only"}:
         return
     missing = set(BINDINGS) - job.assets.keys()
@@ -86,6 +98,97 @@ def validate_job(job):
     from native_stand.simulation.stair_scene import load_scene
 
     load_scene(job.assets["stair_scene"])
+
+
+def tread_continuation(job):
+    """Bind the v1 final save and transfer only the unspent formal allocation."""
+    if job.reward.version != TREAD_REWARD or job.initialization.mode != "full":
+        return None
+    paths = RuntimePaths.from_assets(job.assets)
+    refs = paths.view(job.assets[CONTINUATION_KEY])
+    if set(refs) != {"source_run", "source_state", "source_budget"}:
+        raise ValueError("Stair continuation needs run, terminal state and budget references")
+    root = Path(refs["source_run"]["path"]).resolve().parent
+    values = []
+    for label, name in (("run", "run.json"), ("state", "state.json"), ("budget", "budget.json")):
+        ref = refs[f"source_{label}"]
+        path = Path(ref["path"]).resolve()
+        if path != root / name or file_sha256(path) != ref["sha256"]:
+            raise ValueError("Stair continuation source identity differs: " + label)
+        values.append(read_json(path))
+    run, state, budget = values
+    used = budget["used"]["formal"]
+    limit = budget["limits"]["formal"]
+    latest = state["latest_model"] or {}
+    init = job.initialization
+    if (
+        state["run_id"] != run["run_id"]
+        or not run.get("logical_run_id")
+        or state["status"] != "STOPPED_BOUNDED"
+        or state["stage"] != "formal"
+        or state["failure"] is not None
+        or budget["authorized"] is not True
+        or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+        or budget["used"]["smoke"] != 0
+        or budget["limits"]["smoke"] != 0
+        or limit != run["limits"]["formal_updates"]
+        or not 0 < used < limit
+        or state["updates_used"] != used
+        or latest.get("stage") != "formal"
+        or latest.get("update") != used
+        or latest.get("sha256") != init.sha256
+        or Path(paths.resolve(latest.get("checkpoint", ""))).resolve() != init.checkpoint.resolve()
+        or init.checkpoint.resolve().parent != root / "checkpoints"
+        or latest.get("bytes") != init.checkpoint.stat().st_size
+        or job.limits.formal_updates != limit - used
+    ):
+        raise ValueError("Stair continuation requires the final full save and exact unspent budget")
+    old, current = run["config"], job.as_run_record()
+    unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
+    mutable_assets = {"source_release", CONTINUATION_KEY}
+    if (
+        (old["reward"]["version"], old["curriculum"]["version"]) != (REWARD, COURSE)
+        or any(paths.view(old[k]) != current[k] for k in unchanged)
+        or {k: paths.view(v) for k, v in old["assets"].items() if k not in mutable_assets}
+        != {k: v for k, v in current["assets"].items() if k not in mutable_assets}
+    ):
+        raise ValueError(
+            "Stair tread continuation may change the reward and course, not the learner or plant"
+        )
+    return run, state, refs
+
+
+def validate_tread_source(continuation, payload, dependencies):
+    run, state, refs = continuation
+    config = run["config"]
+    optimizer = payload["optimizer"]
+    groups = optimizer["param_groups"]
+    if (
+        payload.get("run_identity") != str(Path(refs["source_run"]["path"]).resolve().parent)
+        or payload.get("logical_run_id") != run["logical_run_id"]
+        or payload.get("config_contract_sha256")
+        != json_digest({k: config[k] for k in (*LEARNER_SECTIONS, "reward", "curriculum")})
+        or (
+            payload.get("interface_version"),
+            payload.get("action_version"),
+            payload.get("critic_privileged_version"),
+        )
+        != (INTERFACE, ACTION, CRITIC)
+        or payload["counters"].get("updates") != state["updates_used"]
+        or payload["counters"].get("samples") != state["samples_used"]
+        or payload.get("update") != state["updates_used"]
+        or payload.get("stage") != "formal"
+        or payload.get("warmup_updates_done") != 0
+        or payload.get("source_identity") != run["source"]
+        or payload.get("runtime_state", {}).get("course", {}).get("version") != COURSE
+        or not payload.get("training_rng")
+        or payload.get("std") is None
+        or len(groups) != 2
+        or any(not any(i in optimizer["state"] for i in group["params"]) for group in groups)
+        or {k: v["sha256"] for k, v in payload.get("required_dependencies", {}).items()}
+        != {k: v["sha256"] for k, v in dependencies.items()}
+    ):
+        raise ValueError("Stair continuation source is not the bound complete v1 learner")
 
 
 def _inputs(job):
@@ -137,7 +240,12 @@ def preflight(job):
     validate_job(job)
     if job.assets.get("preparation_only"):
         raise ValueError("Stair preparation has no execution allocation")
-    _inputs(job)
+    _, references = _inputs(job)
+    continuation = tread_continuation(job)
+    if continuation is not None:
+        from native_stand.simulation.engine import initialization_payload
+
+        validate_tread_source(continuation, initialization_payload(job).payload, references)
     from .motion_backend import v4_resource_preflight
 
     card = job.runtime.device.rsplit(":", 1)[1]
@@ -154,11 +262,10 @@ def plant_spec(template, job, motion_source):
     """Only the plant survives; no Motion optimizer, counters, course or rewards are installed."""
     from native_stand.tasks.motion.legacy_spec_adapter import physical_environment_spec
     from native_stand.tasks.motion.progressive_course import stage_from_rows
-    from native_stand.tasks.stair.course import LEVELS
+    from native_stand.tasks.stair.course import COURSES
     from native_stand.tasks.stair.spec import (
         APPROACH_SECONDS,
         APPROACH_SPEED,
-        COURSE,
         STAIR_SECONDS,
     )
 
@@ -180,14 +287,14 @@ def plant_spec(template, job, motion_source):
                 endpoint=0,
             )
         ],
-        COURSE,
+        job.curriculum.version,
     )
     stage.update(
         terrain_families=["stair020"],
         stair_rise_m=0.20,
         stair_support_phase={
             "name": "contact_handoff_stand",
-            "spawn_edge_distance_m": list(LEVELS[0][1]),
+            "spawn_edge_distance_m": list(COURSES[job.curriculum.version][0][0][1]),
         },
     )
     state = {"DR_episode_counters": [0] * job.runtime.envs}
@@ -225,8 +332,6 @@ def make_measured_env(job, measurement):
     loaded = load_actor_source(motion["path"])
     if loaded.sha256 != motion["sha256"]:
         raise ValueError("Stair Motion controller SHA differs")
-    from native_stand.artifacts.io import read_json
-
     motion_run = read_json(references["motion_controller_run"]["path"])
     actor, decoder = load_motion_controller(loaded.payload, motion_run, template, job)
     spec = plant_spec(template, job, loaded.payload)
@@ -255,7 +360,7 @@ def make_measured_env(job, measurement):
 
         # Independent action version; the same physical center table is
         # intentionally reused for initial balance, and only Stair blends.
-        skill = StairSkill(actor, decoder, decoder)
+        skill = StairSkill(actor, decoder, decoder, reward_version=job.reward.version)
         core = environment(
             spec,
             "MotionZeroStudent",

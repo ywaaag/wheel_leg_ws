@@ -4,7 +4,7 @@ import torch
 
 from native_stand.tasks.motion.encoding import LEGS, WHEELS
 from native_stand.tasks.stair import observations
-from native_stand.tasks.stair.course import LEVELS
+from native_stand.tasks.stair.course import COURSES
 from native_stand.tasks.stair.progress import Progress
 from native_stand.tasks.stair.spec import (
     APPROACH_HEIGHT,
@@ -12,6 +12,7 @@ from native_stand.tasks.stair.spec import (
     HEIGHT_RAMP,
     PHYSICS_DT,
     POLICY_DT,
+    REWARD,
     SPEED_RAMP,
     STAND_HEIGHT,
     TARGET_BLEND_SECONDS,
@@ -22,7 +23,8 @@ from .stair_runtime import StairGeometry
 
 
 class StairSkill(StairGeometry):
-    def __init__(self, motion_actor, motion_decoder, stair_decoder):
+    def __init__(self, motion_actor, motion_decoder, stair_decoder, *, reward_version=REWARD):
+        self.reward_version = reward_version
         self.motion_actor = motion_actor
         self.motion_decoder = motion_decoder
         self.student_decoder = stair_decoder
@@ -33,7 +35,7 @@ class StairSkill(StairGeometry):
 
     def initialize(self, env, _info):
         self.env = env
-        self.progress = Progress(env.num_envs, env.device)
+        self.progress = Progress(env.num_envs, env.device, reward_version=self.reward_version)
         self.motion_actor.to(env.device).eval().requires_grad_(False)
         self.motion_owned = self.progress.impact.clone()
         self.stair_owned = self.motion_owned.clone()
@@ -56,7 +58,8 @@ class StairSkill(StairGeometry):
 
     def set_level(self, level):
         self.level = level
-        _, bounds, amp, _ = LEVELS[level]
+        levels, _ = COURSES[self.progress.course_version]
+        _, bounds, amp, _ = levels[level]
         self.env.stage_spec["stair_support_phase"] = {
             "name": "contact_handoff_stand",
             "spawn_edge_distance_m": list(bounds),
@@ -169,6 +172,7 @@ class StairSkill(StairGeometry):
             "whole_rear_rel_edge_m": low[..., 1].amin(-1) - edge,
             "leg_length_m": leg.norm(dim=-1),
             "leg_rear_m": leg[..., 2],  # Native +Z points rearward.
+            "leg_up_m": leg[..., 1],  # Native +Y points up.
             "angles_rad": angles,
             "speed_forward_mps": speed[:, 1],  # Reset heading along the single lane's +Y.
             "planar_speed_mps": speed[:, :2].norm(dim=-1),

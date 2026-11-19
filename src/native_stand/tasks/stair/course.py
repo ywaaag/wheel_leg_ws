@@ -1,6 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from .spec import COURSE
+from .spec import COURSE, TREAD_COURSE
 
 # Distance is a reset distribution, never an Actor column or a scheduled brake.
 LEVELS = (
@@ -9,17 +9,34 @@ LEVELS = (
     ("stood", (3.00, 4.60), 0.25, 0.70),
 )
 FIELDS = ("ended", "impact", "tuck_lift", "crossed", "stood", "impact_speed_sum_mps")
+TREAD_FIELDS = (
+    *FIELDS,
+    "dual_tread_touch",
+    "dual_tread_held",
+    "sum_peak_dual_tread_s",
+    "both_shortened",
+    "both_swung_back",
+    "both_lifted",
+)
+TREAD_LEVELS = (
+    ("dual_tread_held", (1.65, 2.45), 0.0, 0.55),
+    ("stood", (1.65, 2.45), 0.0, 0.55),
+    ("stood", (2.25, 4.60), 0.25, 0.70),
+)
+COURSES = {COURSE: (LEVELS, FIELDS), TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS)}
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
 CONFIRMATIONS = 2
 
 
 class Course:
-    def __init__(self):
+    def __init__(self, version=COURSE):
+        self.version = version
+        self.levels, self.fields = COURSES[version]
         self.level = 0
         self.confirmed = False
         self.streak = 0
-        self.window = [[0] * len(FIELDS) for _ in LEVELS]
+        self.window = [[0] * len(self.fields) for _ in self.levels]
         self.window_start = 1
 
     def record(self, rows):
@@ -31,8 +48,8 @@ class Course:
         if update % REVIEW_EVERY:
             return None
         level = self.level
-        gate, bounds, dr_strength, threshold = LEVELS[level]
-        results = [dict(zip(FIELDS, row, strict=True)) for row in self.window]
+        gate, bounds, dr_strength, threshold = self.levels[level]
+        results = [dict(zip(self.fields, row, strict=True)) for row in self.window]
         row = results[level]
         touches = int(row["impact"])
         # No approach speed threshold and no behavior penalty for low-speed impact.
@@ -43,13 +60,13 @@ class Course:
         passed = enough and fraction is not None and fraction >= threshold
         self.streak = self.streak + 1 if passed else 0
         if self.streak >= CONFIRMATIONS:
-            if level == len(LEVELS) - 1:
+            if level == len(self.levels) - 1:
                 self.confirmed = True
             else:
                 self.level += 1
             self.streak = 0
         review = {
-            "version": COURSE,
+            "version": self.version,
             "kind": "训练窗口",
             "from_update": self.window_start,
             "through_update": update,
@@ -66,12 +83,12 @@ class Course:
             "rows": results,
         }
         self.window_start = update + 1
-        self.window = [[0] * len(FIELDS) for _ in LEVELS]
+        self.window = [[0] * len(self.fields) for _ in self.levels]
         return review
 
     def state_dict(self):
         return {
-            "version": COURSE,
+            "version": self.version,
             "level": self.level,
             "confirmed": self.confirmed,
             "streak": self.streak,
@@ -85,29 +102,37 @@ class Course:
         level, streak = state["level"], state["streak"]
         rows = state["window"]
         if (
-            state.get("version") != COURSE
+            state.get("version") != self.version
             or type(level) is not int
-            or not 0 <= level < len(LEVELS)
+            or not 0 <= level < len(self.levels)
             or type(streak) is not int
             or not 0 <= streak < CONFIRMATIONS
             or type(state["window_start"]) is not int
             or state["window_start"] <= 0
             or type(state["confirmed"]) is not bool
-            or (state["confirmed"] and level != len(LEVELS) - 1)
-            or len(rows) != len(LEVELS)
+            or (state["confirmed"] and level != len(self.levels) - 1)
+            or len(rows) != len(self.levels)
             or any(
-                len(row) != len(FIELDS)
+                len(row) != len(self.fields)
                 or any(not math.isfinite(n) or n < 0 for n in row[:5])
                 or any(int(n) != n for n in row[:5])
                 or row[1] > row[0]
                 or row[2] > row[1]
                 or row[3] > row[1]
                 or row[4] > row[3]
-                or not math.isfinite(row[-1])
+                or not math.isfinite(row[5])
                 for row in rows
             )
         ):
             raise ValueError("Stair checkpoint course state differs or is invalid")
+        for row in rows if self.version == TREAD_COURSE else ():
+            if (
+                any(not math.isfinite(n) or n < 0 for n in row[6:])
+                or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
+                or not 0 <= row[4] <= row[7] <= row[6] <= row[3]
+                or any(row[i] > row[1] for i in (9, 10, 11))
+            ):
+                raise ValueError("Stair tread transfer counts are inconsistent")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

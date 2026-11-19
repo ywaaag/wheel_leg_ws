@@ -11,8 +11,9 @@ import pytest
 import torch
 
 from native_stand.artifacts.checkpoint import load_source, save_full
+from native_stand.artifacts.io import file_sha256, json_digest, write_json
 from native_stand.artifacts.model_refs import ModelIndex
-from native_stand.experiments.config import job_from_record, load_job_config
+from native_stand.experiments.config import InitializationConfig, job_from_record, load_job_config
 from native_stand.experiments.worker import _execute_stage
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.recovery.domain import Mode
@@ -33,10 +34,14 @@ from native_stand.tasks.stair.spec import (
     PHYSICS_DT,
     STAND_HEIGHT,
     STAND_TICKS,
+    TREAD_COURSE,
+    TREAD_REWARD,
+    TREAD_TICKS,
 )
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 RECIPE = Path(__file__).resolve().parents[1] / "configs/jobs/stair020_handoff_prepared.json"
+TREAD_RECIPE = RECIPE.with_name("stair020_tread_support_prepared.json")
 
 
 def physical(n=2):
@@ -51,6 +56,7 @@ def physical(n=2):
         angular_speed_rad_s=empty.clone(),
         leg_length_m=torch.full((n, 2), 0.36),
         leg_rear_m=torch.zeros(n, 2),
+        leg_up_m=torch.full((n, 2), -0.36),
         wheel_bottom_rel_tread_m=torch.full((n, 2), -0.20),
         wheel_front_rel_edge_m=torch.full((n, 2), 0.0),
         wheel_rear_rel_edge_m=torch.full((n, 2), -0.12),
@@ -61,8 +67,9 @@ def physical(n=2):
     )
 
 
-def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval():
-    job = load_job_config(RECIPE)
+@pytest.mark.parametrize("recipe", [RECIPE, TREAD_RECIPE])
+def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
+    job = load_job_config(recipe)
     validate_job(job)
     assert build_task_from_registry(job).actor_dim == ACTOR_DIM
     # A real worker reads the serialized run record, not the CLI config object.
@@ -169,6 +176,79 @@ def test_standing_after_true_top_support_and_continuous_quality():
     row = p.drain_counts()[0]
     assert row[:5] == [1, 1, 0, 1, 1]
     assert p.reward[0] >= 5
+
+
+def test_tread_reward_requires_unbroken_bilateral_load_and_keeps_critic_history():
+    p = Progress(2, "cpu", reward_version=TREAD_REWARD)
+    old = Progress(2, "cpu")
+    x = physical()
+    motion = torch.ones(2, dtype=torch.bool)
+    x["wheel_riser_N"].fill_(6)
+    for progress in (p, old):
+        progress.observe(x, approach=motion, stair=~motion)
+        assert not progress.reward.any()
+    x["wheel_riser_N"].zero_()
+    x["leg_length_m"] -= 0.06
+    x["leg_rear_m"] += 0.05
+    x["leg_up_m"] += 0.06
+    x["wheel_bottom_rel_tread_m"] += 0.10
+    for progress in (p, old):
+        progress.observe(x, approach=~motion, stair=motion)
+    assert p.reward[0] > 0 and p.tread.hints.all()
+    assert torch.equal(p.best, old.best)  # The checkpoint Critic's input columns stay stable.
+
+    x["wheel_rear_rel_edge_m"].fill_(0.04)
+    x["wheel_bottom_rel_tread_m"].zero_()
+    p.observe(x, approach=~motion, stair=motion)
+    assert p.crossed.all() and not p.tread.peak.any()
+    for wheel in (0, 1, 0, 1):
+        x["wheel_top_N"].zero_()
+        x["wheel_top_N"][:, wheel] = 40.0
+        p.observe(x, approach=~motion, stair=motion)
+    assert not p.tread.dwell.any()
+
+    x["wheel_top_N"].fill_(14.0)
+    for _ in range(TREAD_TICKS - 1):
+        p.observe(x, approach=~motion, stair=motion)
+    assert not p.tread.held.any()
+    x["wheel_top_N"][1, 1] = 0  # One missing 1 ms sample breaks the second row only.
+    p.begin_policy_step()
+    p.observe(x, approach=~motion, stair=motion)
+    assert p.tread.dwell.tolist() == [TREAD_TICKS, 0]
+    assert p.tread.held.tolist() == [True, False]
+    assert p.reward[0] >= 3.0 and p.reward[1] == 0
+    p.begin_policy_step()
+    p.observe(x, approach=~motion, stair=motion)
+    assert not p.reward.any()
+
+    done, stood = p.finish(motion, controlled=motion)
+    assert done.all() and not stood.any()  # Load transfer is a separate training milestone.
+    row = dict(zip(p.fields, p.drain_counts()[0], strict=True))
+    assert row["crossed"] == row["dual_tread_touch"] == 2
+    assert row["dual_tread_held"] == 1
+    p.reset(torch.tensor([0]), level=1)
+    assert p.tread.peak.tolist() == [0, TREAD_TICKS - 1]
+    assert not p.tread.held.any()
+
+
+def test_tread_course_confirms_load_before_standing_and_restores_its_own_window():
+    course = Course(TREAD_COURSE)
+    geometric_only = [100, 100, 100, 100, 0, 200.0, 0, 0, 0.0, 100, 100, 100]
+    support = [100, 100, 100, 100, 0, 200.0, 80, 55, 10.0, 100, 100, 100]
+    empty = [0] * len(support)
+    course.record([geometric_only, empty, empty])
+    assert course.review(50)["next_level"] == 0 and course.streak == 0
+    course.record([support, empty, empty])
+    assert course.review(100)["next_level"] == 0 and course.streak == 1
+    state = json.loads(json.dumps(course.state_dict()))
+    resumed = Course(TREAD_COURSE)
+    resumed.restore(state)
+    resumed.record([support, empty, empty])
+    review = resumed.review(150)
+    assert review["gate"] == "dual_tread_held" and review["next_level"] == 1
+    resumed.record([empty, support, empty])
+    review = resumed.review(200)
+    assert review["gate"] == "stood" and review["next_level"] == 1
 
 
 def decoder():
@@ -284,9 +364,9 @@ class Core:
         pass
 
 
-def make_fixture():
+def make_fixture(**skill_options):
     d = decoder()
-    skill = StairSkill(FrozenActor(), d, d)
+    skill = StairSkill(FrozenActor(), d, d, **skill_options)
     core = skill.environment_class(Core)(skill)
     return TrainingEnvironment(core, NS(close=lambda: None), skill, {}, {}, {"output_contract": {}})
 
@@ -360,13 +440,13 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         model=replace(job.model, actor_hidden_dims=(16,), critic_hidden_dims=(16,)),
         runtime=replace(job.runtime, device="cpu", envs=2, steps_per_env=4),
         ppo=replace(job.ppo, epochs=1, minibatches=1),
+        limits=replace(job.limits, formal_updates=5),
     )
     approach_model = tmp_path / "source.pt"
     approach_model.write_bytes(b"identified CPU fixture source")
-    from native_stand.artifacts.io import file_sha256
 
     def factory(job, measurement):
-        env = make_fixture()
+        env = make_fixture(reward_version=job.reward.version)
         env.references["motion_controller"] = {
             "path": str(approach_model),
             "sha256": file_sha256(approach_model),
@@ -380,15 +460,27 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     class Context:
         runtime_restored = False
 
-        def __init__(self):
+        def __init__(self, job, directory):
             self.job = job
-            self.run_dir = tmp_path
+            self.run_dir = directory
             self.refs = ModelIndex(tmp_path / "models.json")
             self.updates_used = self.samples_used = 0
             self.saved = None
             self.metrics = []
             self.first_update = 0
             self.source_identity = {}
+            self.config = job.as_run_record()
+            self.logical_run_id = directory.name + "-logical-id"
+            write_json(
+                directory / "run.json",
+                {
+                    "run_id": directory.name,
+                    "logical_run_id": self.logical_run_id,
+                    "limits": {"formal_updates": job.limits.formal_updates},
+                    "config": self.config,
+                    "source": self.source_identity,
+                },
+            )
 
         def stage_remaining(self, _):
             return 1
@@ -414,8 +506,37 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
 
         def save(self, payload, *, update, actor_changed, stage):
             assert actor_changed
-            path = save_full(tmp_path / f"u{update}.pt", {**payload, "run_identity": str(tmp_path)})
-            self.saved = {"checkpoint": str(path), "update": update}
+            path = save_full(
+                self.run_dir / "checkpoints" / f"u{update}.pt",
+                {
+                    **payload,
+                    "run_identity": str(self.run_dir),
+                    "logical_run_id": self.logical_run_id,
+                    "update": update,
+                    "stage": stage,
+                    "config_contract_sha256": json_digest(
+                        {
+                            k: self.config[k]
+                            for k in (
+                                "model",
+                                "observation",
+                                "action",
+                                "control",
+                                "reward",
+                                "curriculum",
+                                "ppo",
+                            )
+                        }
+                    ),
+                },
+            )
+            self.saved = {
+                "checkpoint": str(path),
+                "sha256": file_sha256(path),
+                "bytes": path.stat().st_size,
+                "update": update,
+                "stage": stage,
+            }
             return self.saved
 
         def latest_reference(self):
@@ -433,7 +554,7 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         def restore_runtime_state(self, state):
             self.runtime_restored = True
 
-    ctx = Context()
+    ctx = Context(job, tmp_path / "old")
     result = _execute_stage(ctx, "formal", None)
     assert ctx.updates_used == result.updates == ctx.first_update == 1
     assert ctx.metrics[0]["frozen_motion_catchup_steps"] == 1
@@ -456,3 +577,63 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         )
     finally:
         adapter.close()
+
+    state = write_json(
+        ctx.run_dir / "state.json",
+        {
+            "run_id": ctx.run_dir.name,
+            "status": "STOPPED_BOUNDED",
+            "stage": "formal",
+            "failure": None,
+            "latest_model": ctx.saved,
+            "updates_used": ctx.updates_used,
+            "samples_used": ctx.samples_used,
+        },
+    )
+    budget = write_json(
+        ctx.run_dir / "budget.json",
+        {
+            "authorized": True,
+            "limits": {"formal": 5, "smoke": 0},
+            "used": {"formal": 1, "smoke": 0},
+            "attempts": {"first": {"status": "STOPPED_BOUNDED"}},
+        },
+    )
+    lineage = {
+        f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+        for path in (ctx.run_dir / "run.json", state, budget)
+    }
+    recipe = load_job_config(TREAD_RECIPE)
+    new = replace(
+        job,
+        name=recipe.name,
+        reward=recipe.reward,
+        curriculum=recipe.curriculum,
+        initialization=InitializationConfig(
+            mode="full", checkpoint=saved.path, sha256=saved.sha256
+        ),
+        limits=replace(job.limits, formal_updates=4),
+        assets={**job.assets, stair_backend.CONTINUATION_KEY: lineage},
+    )
+    with pytest.raises(ValueError, match="unspent budget"):
+        stair_backend.tread_continuation(replace(new, limits=job.limits))
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(replace(new, ppo=replace(new.ppo, gamma=0.98)))
+    with pytest.raises(ValueError, match="source identity differs: state"):
+        wrong_state = {**lineage, "source_state": {**lineage["source_state"], "sha256": "0" * 64}}
+        stair_backend.tread_continuation(
+            replace(new, assets={**new.assets, stair_backend.CONTINUATION_KEY: wrong_state})
+        )
+
+    continued = Context(new, tmp_path / "tread")
+    result = _execute_stage(continued, "formal", None)
+    assert result.updates == continued.updates_used == continued.first_update == 1
+    assert not continued.runtime_restored and continued.metrics[0]["stair_owned_samples"] == 4
+    assert "dual_tread_held" in continued.metrics[0]["stair_ended_episodes"][0]
+    next_payload = load_source(continued.saved["checkpoint"]).payload
+    for parameter, item in saved.payload["optimizer"]["state"].items():
+        assert next_payload["optimizer"]["state"][parameter]["step"] == item["step"] + 1
+    assert torch.equal(next_payload["std"], saved.payload["std"])
+    assert next_payload["stair_contract_sha256"] == saved.payload["stair_contract_sha256"]
+    assert next_payload["runtime_state"]["course"]["version"] == TREAD_COURSE
+    assert next_payload["warmup_updates_done"] == 0
