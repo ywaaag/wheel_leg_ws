@@ -1,0 +1,15 @@
+{
+  "preset": "motion48_supported_v1",
+  "name": "motion040_stair020_contact_tuck_local_v10",
+  "curriculum": {
+    "version": "motion040_stair020_contact_tuck_branch_v6"
+  },
+  "reward": {
+    "version": "motion040_stair_contact_tuck_reward_v6"
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null
+  }
+}

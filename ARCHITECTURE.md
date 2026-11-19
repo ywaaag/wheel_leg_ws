@@ -303,6 +303,8 @@ Isaac合格接近 v2 沿用原Motion适配器与全状态接续：`stair_learnin
 
 全程跟速v5仍使用同一链路。`stair_runtime`在真实触阶前保留普通Motion奖励，触阶后复用速度函数按实际世界前向速度和承重阶段计分。`stair_learning`提供250ms再巡航和完整1秒门，`stair_course`用同命令平地巡航保护前进能力；新增指标随原结束回合窗口输出。配置和阶段定义见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#全程跟速与台面再加速v5)。
 
+接触收腿v6由`stair_runtime`在原物理时钟读取实际轮心、髋锚点与接触对，`stair_learning.ContactTuckProgress`维护触阶前几何基线并计分，`stair_course`只在真实收腿、后摆和前部承重同时达标后推进第一档。几何与接触不写入控制链，统计沿原训练窗口。见[接触收腿配方](docs/MOTION_EXECUTION_ALIGNMENT.md#触阶收腿后摆与换回承重v6)。
+
 Isaac在线配方`motion040_stair020_cloud10000_prepared.json`经原`train → owner/worker → MotionProductionAdapter → environment/fullchain`装配。`tasks.motion.stair_course`扩展原SplitCourse的正常PPO确认与复习，`stair_learning`只做Torch物理状态到奖励/结束信号的纯计算，`stair_candidates`给原训练候选增加完整20cm门。`simulation.isaac.stair_scene`构造逐环境竖直盒与有限下层地面、真实高度查询和合法reset；`stair_runtime`接唯一1ms物理循环、命令时序、奖励与结束回合统计，不接管动作。31D Actor/881D Critic、解码和完整V4链保持原合同；GPU驻留累积、低频CPU摘要和同run串行smoke/恢复均复用现有机制，无新增训练器、worker或例行独立PPO评估。参数及验证边界见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#同一actor的isaac台阶ppo)。
 
 050完整课程准备通过`tasks.motion.spec`的full来源声明，再由既有`artifacts.branch_initialization.validate_source`严格核验原Actor/Critic/双Adam/std/RNG、物理合同、课程SHA和实际预算；Actor-only仍须原wide准入。准备配置不能直接分配更新，也不能将未保存消耗退还。

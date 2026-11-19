@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from native_stand.learning.ppo.performance import Measurement
-from native_stand.simulation.isaac.contact_materials import write_native
+from native_stand.simulation.isaac.contact_materials import dr_factory, write_native
 from native_stand.simulation.isaac.critic_cache import CriticCache
 from native_stand.simulation.isaac.motion_backend import MotionProductionAdapter, _build_environment
 from native_stand.simulation.isaac.observability import rebuild_attribution, rebuild_inputs
@@ -47,15 +47,94 @@ def test_contact_counts_actual_full_pool_vs_selected_rows_without_extra_sync(mon
         return sum(v for k, v in counts.items() if k.startswith(prefix + ":"))
 
     assert counts["motion.contact_reset_rows"] == 1
-    assert getter("motion.material_getter_calls") == 12
-    assert getter("motion.material_getter_pool_rows") == 48
-    assert getter("motion.material_getter_used_rows") == 8
+    assert getter("motion.material_getter_calls") == 6
+    assert getter("motion.material_getter_pool_rows") == 24
+    assert "motion.material_getter_calls:frontend_probe" not in counts
+    assert getter("motion.material_getter_used_rows") == 6
     assert getter("motion.material_setter_calls") == 4
     assert getter("motion.material_setter_buffer_rows") == 16
     assert getter("motion.material_setter_used_rows") == 4
     assert getter("motion.material_setter_buffer_bytes") > 0
     assert not any(k.startswith("motion.explicit_transfer_bytes") for k in counts)
     assert all(clock == "cpu_wall" for clock in summary["clocks"].values())
+
+
+def test_contact_factory_reuses_host_properties_and_verifies_each_partial_reset(monkeypatch):
+    from test_motion_contact_terrain import contact_fixture
+
+    from native_stand.simulation.isaac import contact_materials
+
+    contact, dr, view, _ = contact_fixture()
+    t = Measurement(True)
+    dr.env.measurement = t
+    mass = torch.ones(4, 3)
+    com = torch.zeros(4, 3, 7)
+    com[..., 6] = 1
+    inertia = torch.eye(3).reshape(1, 1, 9).repeat(4, 3, 1)
+    caches = [x.clone() for x in (mass, com, inertia)]
+    writes = []
+    for name, value in zip(("masses", "coms", "inertias"), (mass, com, inertia), strict=True):
+        setattr(view, "get_" + name, lambda value=value: value)
+
+        def setter(buffer, ids, *, name=name, value=value):
+            assert buffer.shape == value.shape and ids.dtype == torch.int32
+            writes.append((name, ids.tolist(), buffer.data_ptr()))
+            value[ids.long()] = buffer[ids.long()]
+
+        setattr(view, "set_" + name, setter)
+    dr.env.robot.data = NS(
+        **{
+            name: NS(torch=buffer)
+            for name, buffer in zip(("body_mass", "body_com_pose_b", "body_inertia"), caches)
+        }
+    )
+    monkeypatch.setattr(contact_materials, "check_scene_materials", lambda env: None)
+
+    class FrozenDR:
+        def __init__(self):
+            vars(self).update(vars(dr))
+            self.mass0, self.com0, self.inertia0 = (x.clone() for x in (mass, com, inertia))
+            self.root_mass = torch.tensor([[1.0], [1.1], [1.0], [1.0]])
+            self.com = torch.zeros(4, 3)
+            self.com[1, 1] = 0.02
+            self.mu = torch.full((4, 2), 0.5)
+            self.body_ids = ([1], [2])
+            self.t = NS(leg=NS(x=torch.tensor([1.0, 0.9] * 4).reshape(8, 1)))
+
+        def _physics(self, ids):
+            pytest.fail("The selected adapter must not invoke the bulk-copy SDK setters")
+
+    def soft(counter, ids, width, stream):
+        return torch.full((len(ids), width), -0.5)
+
+    optimized = dr_factory(FrozenDR, contact.config, soft, optimize_reset=True)()
+    optimized._physics(torch.tensor([0, 1]))
+    assert [(s, ids) for s, ids, _ in writes] == [
+        ("masses", [0, 1]),
+        ("coms", [0, 1]),
+        ("inertias", [0, 1]),
+    ]
+    torch.testing.assert_close(mass[1], torch.tensor([1.1, 1.1, 0.99]))
+    torch.testing.assert_close(inertia[1, 2], optimized.inertia0[1, 2] * 0.99)
+    assert com[1, 0, 1] == 0.02 and torch.equal(com, caches[1])
+    assert (optimized.contact.actual[1] > 0).all() and not optimized.contact.actual[0].any()
+    assert not optimized.restitution[1].any()
+    assert (mass[2:] == 1).all() and not view.sd[2:].any()
+
+    optimized.profiles[1] = -1
+    view.mat[1, 2, 0] = 0.61  # a nonwheel value owned by the scene
+    optimized._physics(torch.tensor([1]))
+    assert len(writes) == 3 and not optimized.contact.actual[1].any()
+    assert view.mat[1, 2, 0] == pytest.approx(0.61)
+    optimized.root_mass[1] = 1.2
+    optimized._physics(torch.tensor([1]))
+    assert writes[3:] == [(name, [1], pointer) for name, _, pointer in writes[:3]]
+    assert t.counters["motion.model_property_unchanged_rows"] == 1
+    assert t.counters["motion.model_property_getters:inertias"] == 3
+
+    mass[1, 0] = 1  # native readback must still detect drift on skipped writes
+    with pytest.raises(RuntimeError, match="mass/inertia readback differs"):
+        optimized._physics(torch.tensor([1]))
 
 
 def test_native_setter_failure_is_counted_without_hiding_the_original():

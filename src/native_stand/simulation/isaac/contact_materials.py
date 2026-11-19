@@ -29,10 +29,13 @@ def read_native(view, name, *, measurement=None, used_rows=0, reason=None):
     return result
 
 
-def write_native(view, name, tensors, *, measurement=None):
-    original = read_native(
-        view, "get_material_properties", measurement=measurement, reason="frontend_probe"
-    )
+def write_native(view, name, tensors, *, measurement=None, material_source=None):
+    # The same view's already-required material read identifies its native frontend.
+    # Avoid rereading a full pool merely to inspect the Python wrapper type.
+    if material_source is None:
+        material_source = read_native(
+            view, "get_material_properties", measurement=measurement, reason="frontend_probe"
+        )
     count(measurement, "motion.material_setter_calls", reason=name)
     count(measurement, "motion.material_setter_buffer_rows", tensors[0].shape[0], reason=name)
     count(measurement, "motion.material_setter_used_rows", tensors[-1].numel(), reason=name)
@@ -42,15 +45,19 @@ def write_native(view, name, tensors, *, measurement=None):
         sum(x.numel() * x.element_size() for x in tensors),
         reason=name,
     )
-    if isinstance(original, torch.Tensor):
-        with section(measurement, "motion.material_setters"):
-            getattr(view, name)(*tensors)
-        return
+    converted = native_arguments(material_source, *tensors)
+    with section(measurement, "motion.material_setters"):
+        getattr(view, name)(*converted)
+
+
+def native_arguments(reference, *tensors):
+    if isinstance(reference, torch.Tensor):
+        return tensors
     import warp as wp
 
-    if not isinstance(original, wp.array):
-        raise TypeError("Unsupported native material frontend")
-    converted = [
+    if not isinstance(reference, wp.array):
+        raise TypeError("Unsupported native PhysX frontend")
+    return tuple(
         wp.from_torch(
             x.contiguous(),
             dtype={torch.float32: wp.float32, torch.uint8: wp.uint8, torch.int32: wp.int32}[
@@ -58,9 +65,7 @@ def write_native(view, name, tensors, *, measurement=None):
             ],
         )
         for x in tensors
-    ]
-    with section(measurement, "motion.material_setters"):
-        getattr(view, name)(*converted)
+    )
 
 
 def check_scene_materials(env):
@@ -102,62 +107,74 @@ class ContactMaterials:
                 raise RuntimeError("Wheel collision view row/shape mapping differs")
             self.wheels.append(view)
         self.actual = torch.zeros(dr.n, 4, device=dr.device)
+        self._compliant = torch.zeros(dr.n, 1, 4, device="cpu", dtype=torch.float32)
+        self._ordinary = torch.zeros(dr.n, 1, 3, device="cpu", dtype=torch.float32)
+        self._modes = torch.zeros(dr.n, 3, dtype=torch.uint8, device="cpu")
+        self._columns = torch.tensor(dr.columns, dtype=torch.long, device="cpu")
         self.last_readback = None
 
-    def reset(self, ids):
+    def reset(self, ids, *, host_plan=None):
         count(self.measurement, "motion.contact_reset_rows", len(ids))
         with section(self.measurement, "motion.contact_reset"):
-            return self._reset(ids)
+            if host_plan is None:
+                host = cpu(ids, self.measurement, reason="contact_reset_indices_to_host").long()
+                desired = cpu(
+                    self.request(ids), self.measurement, reason="contact_reset_values_to_host"
+                )
+            else:
+                host, desired = host_plan
+            self._reset(ids, host, desired)
 
-    def _reset(self, ids):
+    def request(self, ids):
         dr, config = self.dr, self.config
-        measurement = self.measurement
         expected = self.actual.new_zeros(len(ids), 4)
         active = (dr.profiles[ids] == 0) & (dr.amplitude[ids, 0] > 0)
         selected = ids[active]
         if len(selected):
             u = self.noise(dr.episodes[selected], selected, 5, 19031)
             expected[active] = sample(u, dr.amplitude[selected, 0], config)
-        host = cpu(ids, measurement, reason="contact_reset_indices_to_host").long()
-        desired = cpu(expected, measurement, reason="contact_reset_values_to_host")
+        return expected
+
+    def _reset(self, ids, host, desired):
+        dr, measurement = self.dr, self.measurement
         soft_mask = (desired[:, :2] > 0).any(-1)
         soft, rigid = host[soft_mask], host[~soft_mask]
+        index = host.to(torch.int32)
+        rigid_index = rigid.to(torch.int32)
+        data = self._compliant
         for side, view in enumerate(self.wheels):
+            material_source = read_native(
+                view, "get_material_properties", measurement=measurement, used_rows=len(ids)
+            )
             material = cpu(
-                self.tensor(
-                    read_native(
-                        view, "get_material_properties", measurement=measurement, used_rows=len(ids)
-                    )
-                ),
+                self.tensor(material_source),
                 measurement,
                 reason="wheel_material_to_host",
-            ).clone()
-            sd, _ = read_native(
-                view,
-                "get_compliant_material_properties",
-                measurement=measurement,
-                used_rows=len(ids),
             )
-            sd = cpu(self.tensor(sd), measurement, reason="wheel_compliance_to_host").clone()
-            sd[host, 0, 0] = desired[:, side]
-            sd[host, 0, 1] = desired[:, side + 2]
-            data = torch.cat((material[..., :2], sd), -1).contiguous()
+            # The native setter consumes only indexed rows, and each named
+            # wheel view has one shape. Both K/C columns are replaced there.
+            data[host, :, :2] = material[host, :, :2]
+            data[host, 0, 2] = desired[:, side]
+            data[host, 0, 3] = desired[:, side + 2]
+            if len(rigid):
+                self._ordinary[rigid] = material[rigid]
             # Native RigidBodyView uses [body_count,3] modes (articulation
             # setter uses an extra shape axis). Only wheel links are touched.
-            modes = torch.zeros(dr.n, 3, dtype=torch.uint8)
             write_native(
                 view,
                 "set_compliant_material_properties",
-                (data, modes, host.to(torch.int32)),
+                (data, self._modes, index),
                 measurement=measurement,
+                material_source=material_source,
             )
             if len(rigid):
                 # Clear residual damping first, then restore ordinary bounce.
                 write_native(
                     view,
                     "set_material_properties",
-                    (material.contiguous(), rigid.to(torch.int32)),
+                    (self._ordinary, rigid_index),
                     measurement=measurement,
+                    material_source=material_source,
                 )
             after = cpu(
                 self.tensor(
@@ -168,7 +185,7 @@ class ContactMaterials:
                 measurement,
                 reason="wheel_material_readback_to_host",
             )
-            if not torch.allclose(after[host, :, :2], material[host, :, :2], atol=1e-6, rtol=0):
+            if not torch.allclose(after[host, :, :2], data[host, :, :2], atol=1e-6, rtol=0):
                 raise RuntimeError("Compliance update changed wheel friction")
         # Cross-view readback from the original articulation proves the named
         # wheel setters reached the same shapes used by the existing DR.
@@ -184,7 +201,7 @@ class ContactMaterials:
         actual_modes = cpu(
             self.tensor(actual_modes), measurement, reason="articulation_modes_to_host"
         )
-        columns = torch.tensor(dr.columns, dtype=torch.long)
+        columns = self._columns
         actual = actual_sd[host[:, None], columns[None]]
         raw_stiffness = actual[..., 0]
         ordinary = cpu(
@@ -269,7 +286,7 @@ class ContactMaterials:
         dr.last_readback["wheel_contact"] = self.last_readback
 
 
-def dr_factory(base_class, config, noise):
+def dr_factory(base_class, config, noise, *, optimize_reset=False):
     validate(config)
 
     class ContactDR(base_class):
@@ -277,10 +294,23 @@ def dr_factory(base_class, config, noise):
             super().__init__(*args, **kwargs)
             check_scene_materials(self.env)
             self.contact = ContactMaterials(self, config, noise, physics_tensor)
+            self.model_property_reset = None
+            if optimize_reset:
+                from .model_property_reset import ModelPropertyReset
+
+                self.model_property_reset = ModelPropertyReset(
+                    self, physics_tensor, native_arguments
+                )
 
         def _physics(self, ids):
-            super()._physics(ids)
-            self.contact.reset(ids)
+            if self.model_property_reset is None:
+                super()._physics(ids)
+                self.contact.reset(ids)
+                return
+            plan = self.model_property_reset.reset(
+                self, ids, self.contact.request(ids), measurement=self.contact.measurement
+            )
+            self.contact.reset(ids, host_plan=plan)
 
         def summary(self):
             result = super().summary()
