@@ -4,7 +4,7 @@
 
 本流程支持 Motion `31→256→128→64→6`、050输出合同及原u2200支撑中心。固定物理参考为 `motion_vm1_mujoco_v1`，完整V4、腿PD40/2、轮Kv0.2、腿40/轮4.8Nm。仿真保留已声明的20/5/7/11ms时序，不叠实机弹簧软件补偿。实机适配另行验收。
 
-完整目标及用户确认的数值门槛见[Motion能力矩阵](MOTION_CAPABILITY_MATRIX.md)。新目标要求0.34m低速至±3.6m/s跟随及斜坡速度指令验收、平地水平/镜像门槛、原地±2rad/s自转与平面漂移≤1m/s；压弯允许内倾，地形允许不对称，其他高度随后扩展。本页模板与历史run仍使用各自冻结的case和评分门槛，不因目标文档更新而自动满足新矩阵；新配方须逐项接入覆盖、评分和选模。
+完整目标见[Motion能力矩阵](MOTION_CAPABILITY_MATRIX.md)：保留0.34m直线速度、水平/镜像及原地自转门槛，增加云台跟随航向微调下的抗横滚验收；行进转弯以水平姿态实测速度/yaw上限。新配方须逐项接入覆盖、评分和选模，本文模板与历史run仍使用各自冻结的case与判据。
 
 ## 启动
 
@@ -81,6 +81,8 @@ C权重导出在正式 `artifacts.c_weights` 内按FP32输出行优先W、bias�
 
 ## 四象限转弯专项补教
 
+本节为既有内倾补教协议的复现说明。现行水平转弯目标不继承本节的内倾标签、准入或通过成绩。
+
 转弯病例可显式声明 `turn_fidelity.version=motion_signed_bank_v1`。诊断仍使用同一 `motion_replication_probe_v2` 和冻结vM1物理参考，新增检查只作用于声明该合同的病例，旧协议和历史结果不改变。
 
 FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx命令×yaw命令)`。合同显式设置命令幅值下限、最小内倾角、内倾时间比例、实际行进/yaw方向正确比例、yaw响应增益范围和最小1kHz样本数。零内倾、向外倾、反向行驶或没有实际转向均不能通过。Teacher和Student使用相同门槛，并同时满足原支撑、跟踪、姿态和HF要求；配对比较核对转弯合同完全一致。稳态窗口之外的启动和突加失败仍按完整回合记录。
@@ -109,7 +111,7 @@ CLI `export`保留checkpoint绑定的`inference_spec`数值表示。与run重建
 
 `motion050_full_capability_auto_v2.json`复用本工作流，使用显式`capability`逐场景门槛、累计阶段和vM1纯yaw Teacher；旧`motion050_full_capability_auto.json`保留原实验身份。以v5完整BC提取Actor初始化，保持31D、256、050原中心与物理合同；不是完整恢复旧Adam或重新计费。每块8轮，比较offline best/latest，已通过的核心能力不能被后续学习丢失。失败状态由学生真实闭环产生，混入新train seed Teacher锚；来源box外UNKNOWN不训练。
 
-111项完整矩阵和门槛见能力矩阵文档及配方绑定cases SHA。基础全过才解锁压弯、再地形、再其他高度；全矩阵冻结后才做两新seed最终与0/30ms全矩阵压力，反馈不回训练。Teacher来源缺口保留并阻止最终接受；自动继续有价值补教，两块停滞结束SOURCE_GAP或PLATEAU_REVIEW。未完成的后续阶段明确UNKNOWN。
+这111项由配方绑定的cases SHA确定，属于原内倾转弯合同，不能用作现行水平转弯目标的验收集合。基础全过才解锁压弯、再地形、再其他高度；全矩阵冻结后才做两新seed最终与0/30ms全矩阵压力，反馈不回训练。Teacher来源缺口保留并阻止最终接受；自动继续有价值补教，两块停滞结束SOURCE_GAP或PLATEAU_REVIEW。未完成的后续阶段明确UNKNOWN。
 
 正式启动仍是`wheel-leg distill --config configs/jobs/motion050_full_capability_auto_v2.json --runs-root /home/kellen/wheel_leg_training_data --run-id motion050_full_capability_v2 --json`，先加`--dry-run`检查。无需外部launcher、watcher或人工轮询。空间不足自动停止保存，需正式resume；不自动删除旧run。
 
@@ -120,7 +122,7 @@ CLI `export`保留checkpoint绑定的`inference_spec`数值表示。与run重建
 Teacher资格检查独立于训练：不会靠增加相同监督轮次承诺修复Teacher未会的能力。新路由本身也必须作为闭环参考完整验收。H1引擎保留同一圆柱轮几何、2mm margin与vM1接触solver，地面patch和平面入口均为真实碰撞与mj_ray查询；Teacher地形失败原样保留，不能冒充能力通过。
 
 
-新版全能力配方使用`motion_capability_acceptance_v3`，旧v2评分和冻结run保持原身份。平地稳态roll/pitch各RMS≤3°、峰值≤5°；hip和active镜像误差分别RMS≤0.06rad，不允许合并平均掩盖单项超限。自转的漂移使用引擎实测世界水平面速度范数，全过程（起转、稳态、停转）逐样本≤1m/s；不要求腿对称。直线斜坡按方向及0–0.5/0.5–1/1–2/2–3/3–3.6m/s分段检查MAE≤max(.20m/s,15%该段平均绝对指令)，同时保留全斜坡MAE与峰值误差，不能只评平台或用高速容差掩盖低速。
+该全能力配方使用`motion_capability_acceptance_v3`；此版本指冻结评分协议，区别于现行目标矩阵。旧v2评分和冻结run保持原身份。平地稳态roll/pitch各RMS≤3°、峰值≤5°；hip和active镜像误差分别RMS≤0.06rad，不允许合并平均掩盖单项超限。自转的漂移使用引擎实测世界水平面速度范数，全过程（起转、稳态、停转）逐样本≤1m/s；不要求腿对称。直线斜坡按方向及0–0.5/0.5–1/1–2/2–3/3–3.6m/s分段检查MAE≤max(.20m/s,15%该段平均绝对指令)，同时保留全斜坡MAE与峰值误差，不能只评平台或用高速容差掩盖低速。
 
 Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34m零平移命令的站立和普通自转使用vM1，有平移命令或其他高度使用u2200；各自decoder转换为物理目标，不按瞬时实际速度、未来场景或最终成绩切换。保留完整站立锚，增加自转/直线斜坡采样，学生异常状态标签仍UNKNOWN。0.34m核心全部过门后，依次累计加入四象限压弯、四H1及其他高度；未完成全部111条件、独立两新seed和0/30ms完整矩阵不得accepted或自动导出。
 

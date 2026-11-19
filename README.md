@@ -40,7 +40,7 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 ## 主仓与本地依赖
 
-Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：0.34m站立、低速至±3.6m/s直线跟随及斜坡速度指令验收优先，原地±2rad/s自转的平面漂移速度≤1m/s；之后推进压弯、地形及0.20～0.40m高度。平地站立/直线要求机体水平及双腿对称，压弯允许内倾及不对称，地形尽量保持机体水平。目标与当前实现缺口在矩阵中分开列明；训练窗口、固定checkpoint验证与实机成绩分别记录，当前后端支持以实际实现为准。
+Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)：优先0.34m站立、低速至±3.6m/s直线跟随及斜坡速度指令验收，加入云台跟随的小幅yaw输入下直线抗横滚；原地±2rad/s自转的平面漂移速度≤1m/s。平地站立/直线要求水平和双腿对称；平地行进转弯以roll=0为参考，逐级实测速度/yaw上限。保留四H1、0.20～0.40m高度和单级20cm台阶目标。训练窗口、固定checkpoint验证与实机成绩分开，运行支持以各自实际配方为准。
 
 高速双向纯自转另见[Spin能力矩阵](docs/SPIN_CAPABILITY_MATRIX.md)：0.34m平地优先，正反方向独立探索有限端点，不预设最终yaw上限。现有Spin准备起点是015合同的共同u3000，区别于Motion050 Student；矩阵区分目标、拟议门槛及当前配方，不分配新额度或启动训练。
 

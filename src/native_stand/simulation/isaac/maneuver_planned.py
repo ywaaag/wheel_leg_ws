@@ -96,15 +96,7 @@ def readback(env, obs):
         )
         expected, rate = fn(age, env.target_xy, env.maneuver_goal_height)
         if getattr(env, "stair_runtime", None) is not None:
-            from .stair_runtime import command_program
-
-            expected, rate = command_program(
-                age,
-                env.target_xy,
-                env.maneuver_goal_height,
-                env.motion_stair_rows,
-                env.stair_runtime.wait,
-            )
+            expected, rate = env.stair_runtime.commands(age, env.target_xy)
         if env.maneuver_command_program_version not in (PROGRAM, EXTENDED_VERSION):
             raise RuntimeError("Shared command schedule did not reach actual environment")
         finite = bool(torch.isfinite(expected).all() and torch.isfinite(rate).all())
@@ -116,4 +108,6 @@ def readback(env, obs):
             current_schedule_finite=finite,
             actual_observed_command_verified=actual,
         )
+        if getattr(env, "stair_runtime", None) is not None and env.stair_runtime.timing:
+            result["stair_approach_timing"] = env.stair_runtime.timing
     return result

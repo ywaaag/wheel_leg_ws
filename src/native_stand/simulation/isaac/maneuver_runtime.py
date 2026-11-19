@@ -91,14 +91,7 @@ def append_critic(env, value):
 
         quiet, ramp = extended_phase_flags(age, env.maneuver_goal_height)
     if getattr(env, "stair_runtime", None) is not None:
-        wait = env.stair_runtime.wait
-        stair = env.motion_stair_rows
-        quiet = torch.where(stair, (age >= 4) & (age < 6 + wait), quiet)
-        ramp = torch.where(
-            stair,
-            ((age >= 6 + wait) & (age < 8 + wait)) | ((age >= 10.5 + wait) & (age < 11.5 + wait)),
-            ramp,
-        )
+        quiet, ramp = env.stair_runtime.phase_flags(age, quiet, ramp)
     extra = torch.stack(
         (
             cmd[:, 2] / 0.5,
@@ -162,12 +155,9 @@ def environment_class(base, config, *, reward_config=None):
                 else:
                     apply(self, config)
                 if stairs is not None:
+                    result = stairs.finish(*result)
                     stairs.apply_reward()
                     terminated, truncated = result
-                    timed = stairs.model.age >= stairs.model.config["episode_seconds"]
-                    terminated = terminated | stairs.model.failed
-                    truncated = torch.where(self.motion_stair_rows, timed & ~terminated, truncated)
-                    result = terminated, truncated
                     self.rise_hold.normal_timeout.copy_(truncated)
                     self.episode_result_snapshot[:, 0] = terminated
                     self.episode_result_snapshot[:, 1] = truncated

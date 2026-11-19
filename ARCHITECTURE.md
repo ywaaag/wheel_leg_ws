@@ -188,7 +188,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 ## Motion／Spin领域组合
 
-Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)，当前版本见该文档。涉及Motion课程、奖励/评分、播放器和部署的开发先按矩阵核对场景约束及证据等级；0.34m基础优先，平地直线须覆盖低速至±3.6m/s跟随及斜坡速度指令验收，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称，转弯允许内倾和腿长差，地形尽量保持机体水平；随后扩展0.20～0.40m高度。目标文档不表示运行实现已接通或模型已通过，当前缺口在同一矩阵内列明。
+Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)。0.34m基础优先，直线覆盖低速至±3.6m/s、斜坡速度指令和航向微调下的抗横滚，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称；水平转弯允许腿长差，按真实速度/yaw实测上限。地形、其他高度和单级20cm台阶各自评分。矩阵区分目标、已接通的合同及证据等级。
 
 配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前实现缺口见矩阵，下述v3准备配方保留其历史身份。
 
@@ -297,6 +297,12 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。
 
+Isaac合格接近 v2 沿用原Motion适配器与全状态接续：`stair_learning`输出合格触阶、几何推进、终止奖励，`stair_runtime`在原物理时钟汇总并和既有安全终止合并，再进入公共PPO；`stair_course`消费按原协议落盘的结束回合。显式接续记录绑定旧新奖励身份，只允许台阶奖励块和顶层版本变化。该切换不迁移旧课程统计或修改原运行记录，操作说明见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#合格接近与分段过棱v2)。
+
+固定20cm v3 在相同链路增加`simulation.isaac.stair_contacts`：按环境读取台阶接触对，以接触点和法线在GPU归约立面力、导轮/底盘承重及双主轮台面承重。`stair_course`按支撑转换阶段推进，`stair_learning`消费归约信号；阶段通过与完整单阶通过分开记录。接触真值不进入Actor，旧高度梯度继续按原合同恢复。
+
+全程跟速v5仍使用同一链路。`stair_runtime`在真实触阶前保留普通Motion奖励，触阶后复用速度函数按实际世界前向速度和承重阶段计分。`stair_learning`提供250ms再巡航和完整1秒门，`stair_course`用同命令平地巡航保护前进能力；新增指标随原结束回合窗口输出。配置和阶段定义见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#全程跟速与台面再加速v5)。
+
 Isaac在线配方`motion040_stair020_cloud10000_prepared.json`经原`train → owner/worker → MotionProductionAdapter → environment/fullchain`装配。`tasks.motion.stair_course`扩展原SplitCourse的正常PPO确认与复习，`stair_learning`只做Torch物理状态到奖励/结束信号的纯计算，`stair_candidates`给原训练候选增加完整20cm门。`simulation.isaac.stair_scene`构造逐环境竖直盒与有限下层地面、真实高度查询和合法reset；`stair_runtime`接唯一1ms物理循环、命令时序、奖励与结束回合统计，不接管动作。31D Actor/881D Critic、解码和完整V4链保持原合同；GPU驻留累积、低频CPU摘要和同run串行smoke/恢复均复用现有机制，无新增训练器、worker或例行独立PPO评估。参数及验证边界见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#同一actor的isaac台阶ppo)。
 
 050完整课程准备通过`tasks.motion.spec`的full来源声明，再由既有`artifacts.branch_initialization.validate_source`严格核验原Actor/Critic/双Adam/std/RNG、物理合同、课程SHA和实际预算；Actor-only仍须原wide准入。准备配置不能直接分配更新，也不能将未保存消耗退还。
@@ -378,7 +384,7 @@ Recovery逐条件保留指标在`tasks/recovery/distillation_metrics.paired_rete
 
 ## Motion全能力验收与分阶段补教
 
-`tasks/motion/capability_matrix.py`是纯物理样本评分，给原replication_metrics和replication_selection使用；模式限定平地对称、自转漂移/差速、内倾转弯和地形水平的不同约束。`teacher_domain.py`新显式v2仅以当前可见31D选择保留/扩展Teacher，旧合同只读保持。`experiments/iterative_supervision.py`读取SHA绑定cases里的累计stages，复用原采集、BC、选优、预算和最终导出；不新增worker/脚本入口。未覆盖阶段和来源失败不能得到accepted。
+`tasks/motion/capability_matrix.py`是纯物理样本评分，给原replication_metrics和replication_selection使用；现有评分保留各冻结合同，包括历史内倾转弯。新水平转弯与航向微调需在此链路显式接入版本。`teacher_domain.py`显式v2仅以当前可见31D选择保留/扩展Teacher。`experiments/iterative_supervision.py`读取SHA绑定cases里的累计stages，复用原采集、BC、选优、预算和最终导出；不新增worker/脚本入口。未覆盖阶段和来源失败不能得到accepted。
 
 H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPlayer，只把原vM1机器人的ground替换为声明的H1 atlas。机器人、V4、wheel接触参数和solver保持；这是明确地形扩展，非原平地证据继承。rough输入相同不能靠隐藏场景改变Teacher。
 

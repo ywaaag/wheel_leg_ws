@@ -1,0 +1,15 @@
+{
+  "preset": "motion48_supported_v1",
+  "name": "motion040_stair020_speed_recovery_local_v9",
+  "curriculum": {
+    "version": "motion040_stair020_speed_recovery_branch_v5"
+  },
+  "reward": {
+    "version": "motion040_stair_continuous_speed_reward_v5"
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null
+  }
+}

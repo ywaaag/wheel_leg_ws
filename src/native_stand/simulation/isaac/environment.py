@@ -193,7 +193,7 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
     if job.assets.get("stair_scene"):
         from .stair_runtime import attach as attach_stair
 
-        attach_stair(env, job.reward.fields["stair"])
+        attach_stair(env, job.reward.fields["stair"], speed_config=corrections)
     env.curriculum_training = False
     env.motion_height_range_m = router.student_decoder.center.height_range_m
     env.student_performance = performance
