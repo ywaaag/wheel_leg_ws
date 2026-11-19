@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -11,7 +12,7 @@ import torch
 
 from native_stand.artifacts.checkpoint import load_source, save_full
 from native_stand.artifacts.model_refs import ModelIndex
-from native_stand.experiments.config import load_job_config
+from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.experiments.worker import _execute_stage
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.recovery.domain import Mode
@@ -64,6 +65,9 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval():
     job = load_job_config(RECIPE)
     validate_job(job)
     assert build_task_from_registry(job).actor_dim == ACTOR_DIM
+    # A real worker reads the serialized run record, not the CLI config object.
+    worker_job = job_from_record(json.loads(json.dumps(job.as_run_record())))
+    assert build_task_from_registry(worker_job).actor_dim == ACTOR_DIM
     assert dispatch.execution_service(job)["module"].endswith("stair_backend")
     wrong = replace(job, action=replace(job.action, version=WIDE_OUTPUT_VERSION))
     assert dispatch.execution_service(wrong)["service"] == "unsupported"
@@ -72,6 +76,23 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval():
         dispatch.require_supported(job, "evaluate")
     with pytest.raises(ValueError, match="25D"):
         validate_job(replace(job, model=replace(job.model, interface="multiskill_mcu_v2")))
+
+
+def test_stair_window_and_ownership_reach_shared_metrics(tmp_path):
+    from native_stand.artifacts.metrics import MetricsWriter
+
+    path = tmp_path / "metrics.jsonl"
+    writer = MetricsWriter(path, every_updates=5, tensorboard=False)
+    row = {
+        "update": 50,
+        "stair_owned_samples": 20,
+        "non_stair_samples": 12,
+        "frozen_motion_catchup_steps": 4,
+        "stair_ended_episodes": [{"impact": 3}],
+        "stair_training_window": {"decision": "UNKNOWN"},
+    }
+    assert writer.write(row)
+    assert json.loads(path.read_text()) == row
 
 
 def test_actor_blind_to_true_stair_columns_and_keeps_motion_proprio_and_previous():

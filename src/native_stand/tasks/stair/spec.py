@@ -99,7 +99,8 @@ def build_task(job):
         or job.reward.version != REWARD
         or job.reward.weights != WEIGHTS
         or job.reward.fields
-        or (job.curriculum.version, job.curriculum.stage, job.curriculum.stages) != (COURSE, 0, ())
+        or (job.curriculum.version, job.curriculum.stage) != (COURSE, 0)
+        or job.curriculum.stages
         or job.initialization.mode != "scratch"
         or job.ppo.critic_warmup_updates != 0
         or job.ppo.dq_gain_coefficient != 0

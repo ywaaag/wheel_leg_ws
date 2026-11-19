@@ -39,6 +39,9 @@ SCALAR_KEYS = (
     "peak_memory_reserved_bytes",
     "actor_lr",
     "critic_lr",
+    "stair_owned_samples",
+    "non_stair_samples",
+    "frozen_motion_catchup_steps",
 )
 
 
@@ -55,6 +58,8 @@ PERFORMANCE_KEYS = (
     "stage_mean_wall_seconds",
     "jump_episode_window",
     "jump_phase_seconds",
+    "stair_ended_episodes",
+    "stair_training_window",
 )
 
 
