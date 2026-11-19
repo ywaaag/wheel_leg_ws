@@ -104,8 +104,18 @@ def plan(
     path = path.resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
-    if checkpoint_sha256 is not None and file_sha256(path) != checkpoint_sha256:
+    model_sha256 = file_sha256(path)
+    if checkpoint_sha256 is not None and model_sha256 != checkpoint_sha256:
         raise ValueError("播放checkpoint SHA不同")
+    if deployment is None:
+        candidate = read_json(path.parent / "manifest.json")
+        if candidate is not None and candidate.get("version") == "wheel_leg_deployment_v1":
+            deployment = candidate
+    model_assets = {"checkpoint_sha256": model_sha256}
+    if deployment is not None:
+        if deployment.get("files", {}).get(path.name) != model_sha256:
+            raise ValueError("部署Actor SHA与manifest不一致")
+        model_assets["deployment_manifest"] = deployment
     if terrain_map:
         if job.task != "motion":
             raise ValueError("H1交互地图只支持Motion")
@@ -123,6 +133,7 @@ def plan(
             path,
             job,
             dict(
+                **model_assets,
                 bindings=job.assets["jump_bindings"],
                 asset_sha256=job.assets["jump_bindings"]["asset"]["sha256"],
             ),
@@ -211,15 +222,7 @@ def plan(
         raise ValueError("未知MuJoCo求解器profile")
     assets["solver_profile"] = solver_profile
     assets["terrain_map"] = terrain_map
-    assets["checkpoint_sha256"] = checkpoint_sha256 or file_sha256(path)
-    if deployment is None:
-        candidate = read_json(path.parent / "manifest.json")
-        if candidate is not None and candidate.get("version") == "wheel_leg_deployment_v1":
-            deployment = candidate
-    if deployment is not None:
-        if deployment.get("files", {}).get(path.name) != file_sha256(path):
-            raise ValueError("部署Actor SHA与manifest不一致")
-        assets["deployment_manifest"] = deployment
+    assets.update(model_assets)
     if job.assets.get("motion_vm1_contract"):
         from .motion_vm1_plant import load_contract
 

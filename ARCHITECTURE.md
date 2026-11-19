@@ -341,6 +341,7 @@ DAgger来源引用可显式携带`observation_envelope`（`teacher_observation_b
 导出沿 `artifacts.deployment.export_package`；`artifacts/c_weights.py` 仅序列化明确256网络并生成C模板副本，`simulation/deployment_golden.py` 复用共享C和任务decoder做真实状态PT/ONNX/C/PD/配置头数值核对。正式模块不依赖日期脚本或电控工具脚本，源模板及电控代码不改。新工具脚本为0。用户入口和能力边界见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
 
 `playback.resolve_model_run`为播放入口的来源解析边界：祖先run或部署manifest来源，复用既有SHA与模型加载器。
+Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署manifest；`create_player`加载时复核同一身份，拒绝计划后被替换的模型。
 不创建新registry/播放器，不反序列化模型做dry-run。部署载荷缺少的顶层标签只在内存视图中由已核验manifest提供，推理/执行合同仍严格比对。
 
 `assets.value_files`可将具名JSON值写成 `{name: {path, sha256}}`，由 `experiments.config.load_job_config` 经 `artifacts.runtime_paths.asset_values` 在配置边界验SHA、读取一次并展开为具名asset；拒绝覆盖inline值和不完整引用。SHA引用路径相对所属配置／JSON解析，再应用显式RuntimePaths；普通字符串与USD prim路径不充当文件引用。已解析值及原path/SHA同时进入run记录和原有依赖闭包；worker／resume用 `job_from_record` 还原冻结值，不重读后来被修改的JSON。此接口不递归执行include、创建registry或改写原文档。
