@@ -155,6 +155,8 @@ def read_branch(assets):
         return record
     if record.get("version") in COURSE_RECORDS:
         return _read_preparation(record, paths)
+    if record.get("preserve_course") is True:
+        raise ValueError("保留课程进度需要显式同课程接续")
     if record.get("version") not in (VERSION, ALLOCATED, ALLOCATED_TRAINING) or record.get(
         "branch"
     ) not in (
@@ -241,8 +243,21 @@ def validate_source(job, loaded):
         stair_continuation = (
             record["version"] in (PREPARATION, CONTINUED_COURSE) and "reward_transition" in record
         )
-        if record.get("selected_checkpoint_inventory") is not None and (
-            not stair_continuation
+        preserve_course = record.get("preserve_course") is True
+        if preserve_course and (
+            record["version"] not in (PREPARATION, CONTINUED_COURSE)
+            or stair_continuation
+            or original["curriculum"] != current["curriculum"]
+            or source.get("motion_course_state", {}).get("configuration")
+            != job.assets["branch_course"]
+            or any(
+                original["runtime"][k] != current["runtime"][k] for k in ("envs", "steps_per_env")
+            )
+        ):
+            raise ValueError("保留课程进度必须使用同课程、奖励与采样布局的完整接续")
+        reselection = record.get("selected_checkpoint_inventory") is not None
+        if (preserve_course or reselection) and (
+            (reselection and not stair_continuation)
             or not source_run.get("logical_run_id")
             or source.get("logical_run_id") != source_run["logical_run_id"]
             or Path(paths.resolve(source.get("run_identity", ""))).resolve()
@@ -250,7 +265,7 @@ def validate_source(job, loaded):
             or source.get("counters", {}).get("new_run_updates")
             != record["selected"]["model_local_update"]
         ):
-            raise ValueError("Stair回选权重的实际逻辑run或模型进度不同")
+            raise ValueError("完整接续的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
             if key == "reward" and (
                 record["version"] == ALLOCATED_STAIR_COURSE or stair_continuation
@@ -296,7 +311,11 @@ def validate_source(job, loaded):
             "wheel_identification_sha256",
             "motion_execution_optimization",
             "framework_dependency",
-            *(("frozen_source_root", "frozen_bundle", "modal_basis") if stair_continuation else ()),
+            *(
+                ("frozen_source_root", "frozen_bundle", "modal_basis", "stair_scene")
+                if stair_continuation or preserve_course
+                else ()
+            ),
         ):
             if original["assets"].get(key) != job.assets.get(key):
                 raise ValueError("课程准备不得改变来源执行或保护: " + key)

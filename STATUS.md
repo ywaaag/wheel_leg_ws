@@ -6,7 +6,7 @@
 
 公共集成：固定`dev/motion`至`4f483a9`已合入；接触收腿v6沿用固定20cm课程与原执行合同，加入全程水平软目标和姿态统计。材质写入复用同一view已读取的前端类型，保留真实写入与DR读回。CPU回归和源码身份见数据根`history/branch_integration_20261119/motion_stair_contact_tuck/verification.json`；以下运行信息为领域交付快照，不是实时进度。
 
-负责人：Motion。`motion040_stair020_contact_tuck_local_v10`从v9正常停存的完整u787接续，冻结源码`b035d17`。真实触阶后学习卸载、收短后摆、贴面提轮及换回双轮承重；全程采用水平软目标，保持2m/s指令。10:31交付快照已核u1真实更新及完整保存，Actor/Critic各16次Adam，warmup未重复；原10000次累计用2049、余7951，墙钟不限。课程见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#触阶收腿后摆与换回承重v6)，当前状态与消耗以run的state/budget为准。启动、账本及实际恢复证据见数据根`history/motion_stair_contact_tuck_20261119/continuous_verified.json`。完整上阶能力与稳定吞吐尚未验收。
+负责人：Motion。`motion040_stair020_contact_tuck_reset_local_v11`从v10正常停存的完整u123接续，冻结源码`9d9560e`。课程、奖励与2m/s指令保留；重置复用PhysX主机缓冲，每批只传当前重置行，仍实际写入并读回物理属性。12:10交付快照已核u1真实更新与完整保存，Actor/Critic各16次Adam，warmup未重复；原10000次累计用2172、余7828，墙钟不限。当前状态与消耗以run的state/budget为准，启动与结算见数据根`history/motion_stair_reset_20261119/continuous_verified.json`。按授权直接接续；完整上阶能力和稳定吞吐尚未验收。
 
 ## Jump有效蹬地配方与接续训练
 

@@ -99,7 +99,12 @@ def environment(spec, role, *, envs, job, source, prefix, corrections, measureme
     if job.assets.get("wheel_contact_dr") is not None:
         from .contact_materials import dr_factory as contact_dr
 
-        timing = contact_dr(timing, job.assets["wheel_contact_dr"], runtime_support.noise)
+        timing = contact_dr(
+            timing,
+            job.assets["wheel_contact_dr"],
+            runtime_support.noise,
+            optimize_reset=job.assets.get("motion_model_property_reset") is not None,
+        )
     events = (
         transient_events.Events
         if strategy.legacy

@@ -42,6 +42,12 @@ def framework_binding(job, launcher):
 
 def validate_job(job):
     _validate_source_mode(job)
+    model_reset = job.assets.get("motion_model_property_reset")
+    if model_reset is not None:
+        from .model_property_reset import VERSION
+
+        if model_reset != VERSION or not job.assets.get("wheel_contact_dr"):
+            raise ValueError("Motion model property reset requires the native wheel contact DR")
     optimization = job.assets.get("motion_execution_optimization")
     if optimization is not None:
         from .response_acceleration import VERSION
@@ -804,6 +810,14 @@ class MotionProductionAdapter:
             readback["stair"]["reward_version"] = self.job.reward.fields["stair"]["version"]
             readback["stair"]["original_Actor31_and_Critic881"] = True
         readback["performance"] = performance_readback(self.env)
+        model_reset = getattr(self.env.identified_dr, "model_property_reset", None)
+        if model_reset is not None:
+            from .model_property_reset import VERSION
+
+            readback["model_property_reset"] = {
+                "version": VERSION,
+                "last_native_readback": self.env.identified_dr.last_readback,
+            }
         if job.assets.get("delayed_execution") is not None:
             from .delayed_execution import readback as timing_readback
 

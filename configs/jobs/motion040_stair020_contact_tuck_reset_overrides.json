@@ -1,0 +1,12 @@
+{
+  "preset": "motion48_supported_v1",
+  "name": "motion040_stair020_contact_tuck_reset_local_v11",
+  "assets": {
+    "motion_model_property_reset": "motion_physx_property_reset_v1"
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null
+  }
+}
