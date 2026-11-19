@@ -1957,6 +1957,96 @@ def test_new_grant_preserves_dual_Adam_std_RNG_and_never_refunds_unsaved_updates
     )
 
 
+def test_reset_optimization_full_continuation_keeps_course_and_starts_new_window(tmp_path):
+    from native_stand.artifacts.checkpoint import save_full
+
+    job, source, _ = allocated(tmp_path, reward_version=TUCK_REWARD)
+    loaded = _resolve_source(job, None)
+    record_path = Path(job.assets["branch_initialization"]["path"])
+    record = read_json(record_path)
+
+    def ref(path):
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    run_path = Path(record["source_run"]["path"])
+    state_path = Path(record["observed_state"]["path"])
+    parent = tmp_path / "old_stair"
+    cp = parent / "checkpoints/model_update_3055.pt"
+    payload = loaded.payload
+    payload.update(
+        update=3055,
+        run_identity=str(parent),
+        logical_run_id="v10_fixture",
+        counters={"new_run_updates": 3055},
+        course_updates=1100,
+        online_updates_including_smoke=5152,
+        completed_episode_statistics={"old": True},
+        pending_training_candidate={"old": True},
+    )
+    course = payload["motion_course_state"]
+    course["levels"]["stair020"] = 1
+    course.update(stage=5, last_training_update=1100)
+    course["DR_episode_counters"] = [2] * job.runtime.envs
+    save_full(cp, payload)
+    old_config = job.as_run_record()
+    # Existing parent consumed 3,055 updates after its 2,097 historical ones.
+    old_config["assets"].update(original_online_limit=10097, historical_online_updates=2097)
+    write_json(run_path, dict(run_id="previous", logical_run_id="v10_fixture", config=old_config))
+    state = read_json(state_path)
+    state["latest_model"] = dict(checkpoint=str(cp), sha256=file_sha256(cp), update=3055)
+    write_json(state_path, state)
+    record.pop("reward_transition")
+    record.pop("new_authorization")
+    record.update(
+        version=CONTINUED_COURSE,
+        preserve_course=True,
+        source_run=ref(run_path),
+        observed_state=ref(state_path),
+        source={**ref(cp), "model_local_update": 3055, "full_checkpoint": True},
+        source_model_online_updates=5152,
+        retired_remaining_updates=0,
+    )
+    settlement = Path(record["settlement"]["path"])
+    write_json(
+        settlement,
+        dict(
+            state=record["observed_state"],
+            budget=record["observed_budget"],
+            consumed_total=5152,
+            retired_remaining_updates=0,
+        ),
+    )
+    allocation = Path(record["allocation"]["path"])
+    plan = read_json(allocation)
+    plan.update(settlement_sha256=file_sha256(settlement), remaining_before_allocation=4945)
+    plan["allocations"][0].update(formal_updates=4945, source_sha256=file_sha256(cp))
+    write_json(allocation, plan)
+    record.update(settlement=ref(settlement), allocation=ref(allocation))
+    write_json(record_path, record)
+    job = replace(
+        job,
+        initialization=replace(job.initialization, checkpoint=cp, sha256=file_sha256(cp)),
+        limits=replace(job.limits, formal_updates=4945),
+        assets={
+            **job.assets,
+            "branch_initialization": ref(record_path),
+            "original_online_limit": 10097,
+            "new_independent_authorization": False,
+            "motion_model_property_reset": "motion_physx_property_reset_v1",
+        },
+    )
+    assert require_allocated(job)["formal_updates"] == 4945
+    actual = _resolve_source(job, None).payload
+    assert actual["motion_course_state"] == course and actual["course_updates"] == 1100
+    assert (
+        "completed_episode_statistics" not in actual and "pending_training_candidate" not in actual
+    )
+    for name in ("actor", "critic", "optimizer", "std", "training_rng", "warmup_updates_done"):
+        equal_tree(source[name], actual[name])
+    with pytest.raises(ValueError, match="同课程、奖励与采样布局"):
+        _resolve_source(replace(job, runtime=replace(job.runtime, envs=4096)), None)
+
+
 @pytest.mark.parametrize("identity_mismatch", [None, "logical_run", "model_update", "run_path"])
 def test_stair_reselection_uses_earlier_indexed_full_state_and_final_charges(
     tmp_path, identity_mismatch

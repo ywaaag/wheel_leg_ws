@@ -62,6 +62,7 @@ def rebuild_inputs(spec, job, *, stage=None):
                         "motor_limits",
                         "wheel_contact_dr",
                         "motion_execution_optimization",
+                        "motion_model_property_reset",
                     )
                     if k in job.assets
                 },

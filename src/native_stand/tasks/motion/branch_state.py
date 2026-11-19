@@ -77,14 +77,26 @@ def prepare_branch_source(source, job, record):
         raise ValueError("分支连续确认执行合同与实际作业不一致")
     value = dict(source)
     strategy = resolve(job.curriculum.version)
-    state = strategy.implementation.initial_state(configuration, source["motion_course_state"])
-    stage = strategy.stage_config(0, job.runtime.envs, state=state)
-    state["assessment_keys"] = stage["cohort_keys"]
+    if record.get("preserve_course") is True:
+        state = copy.deepcopy(source["motion_course_state"])
+        if state["configuration"] != configuration:
+            raise ValueError("保留课程进度要求相同课程配置")
+        # Carried course time addresses already consumed curriculum reviews.
+        # Fresh physical episodes and the new run's reporting window start below.
+        value["course_updates"] = source.get("course_updates", source["recipe_updates"])
+        for name in ("reward_refinement_state", "symmetry_mix_state"):
+            value[name] = copy.deepcopy(source[name])
+    else:
+        state = strategy.implementation.initial_state(configuration, source["motion_course_state"])
+        stage = strategy.stage_config(0, job.runtime.envs, state=state)
+        state["assessment_keys"] = stage["cohort_keys"]
+        value.update(
+            reward_refinement_state=strategy.implementation.mixtures(stage),
+            symmetry_mix_state=strategy.implementation.mixtures(stage, symmetry=True),
+            course_updates=0,
+        )
     value.update(
         motion_course_state=state,
-        reward_refinement_state=strategy.implementation.mixtures(stage),
-        symmetry_mix_state=strategy.implementation.mixtures(stage, symmetry=True),
-        course_updates=0,
         model_online_updates=record.get(
             "source_model_progress_updates", record["source_model_online_updates"]
         ),
@@ -95,7 +107,7 @@ def prepare_branch_source(source, job, record):
             evidence_is_legacy=True,
         ),
     )
-    # 新 run 不能承接旧窗口、部分回合、待发布排名或旧确认。
+    # 新 run 不承接旧窗口、部分回合或待发布排名。
     for key in (
         "completed_episode_statistics",
         "pending_training_candidate",
