@@ -1,0 +1,284 @@
+"""One-world Motion-to-Stair handoff on the shared V4 control path."""
+
+import torch
+
+from native_stand.tasks.motion.encoding import LEGS, WHEELS
+from native_stand.tasks.stair import observations
+from native_stand.tasks.stair.course import LEVELS
+from native_stand.tasks.stair.progress import Progress
+from native_stand.tasks.stair.spec import (
+    APPROACH_HEIGHT,
+    CONTACT_PATCH,
+    HEIGHT_RAMP,
+    PHYSICS_DT,
+    POLICY_DT,
+    SPEED_RAMP,
+    STAND_HEIGHT,
+    TARGET_BLEND_SECONDS,
+)
+
+from .handover import Handover
+from .stair_runtime import StairGeometry
+
+
+class StairSkill(StairGeometry):
+    def __init__(self, motion_actor, motion_decoder, stair_decoder):
+        self.motion_actor = motion_actor
+        self.motion_decoder = motion_decoder
+        self.student_decoder = stair_decoder
+        self.contact_pairs = None
+        self.bounds_cache = None
+        self.geometry_cache = None
+        self.last_tick = -1
+
+    def initialize(self, env, _info):
+        self.env = env
+        self.progress = Progress(env.num_envs, env.device)
+        self.motion_actor.to(env.device).eval().requires_grad_(False)
+        self.motion_owned = self.progress.impact.clone()
+        self.stair_owned = self.motion_owned.clone()
+        self.wheel_top = self.progress.anchor_load.clone()
+        self.wheel_wall = self.wheel_top.clone()
+        self.entry_target = self.wheel_top.new_zeros(env.num_envs, 6)
+        self.bridge_scale = self.entry_target.new_tensor([1.5, 1.5, 100, 1.5, 1.5, 100])
+        self.level = 0
+        self.angles_gravity = self.entry_target.new_tensor([0, 0, -1]).expand(env.num_envs, 3)
+        self.step_rewards = self.progress.reward.clone()
+
+    def attach(self, env):
+        env.stair_runtime = self
+        env.height_adapter.command = self.command
+        self.anchors = self.entry_target.new_tensor(
+            env.recovery_config["standing_task"]["hip_anchors_root_m"]
+        )
+        self.wheel_caps_columns = torch.as_tensor(WHEELS, device=env.device)
+        self.set_level(self.level)
+
+    def set_level(self, level):
+        self.level = level
+        _, bounds, amp, _ = LEVELS[level]
+        self.env.stage_spec["stair_support_phase"] = {
+            "name": "contact_handoff_stand",
+            "spawn_edge_distance_m": list(bounds),
+        }
+        self.env.stage_spec["identified_amplitudes"] = [amp]
+
+    def reset(self, env, ids):
+        # The shared V4 reset has already settled target buffers for these rows.
+        self.progress.reset(ids, self.level)
+        self.motion_owned[ids] = False
+        self.stair_owned[ids] = False
+        self.wheel_top[ids] = 0
+        self.wheel_wall[ids] = 0
+        self.entry_target[ids] = 0
+        self.geometry_cache = None
+
+    def ordinary(self, env):
+        return Handover.ordinary(self, env)
+
+    def actor_valid(self, env):
+        return self.ordinary(env) & self.progress.impact
+
+    @property
+    def stair_age(self):
+        return self.progress.stair_ticks.float() * PHYSICS_DT
+
+    def command(self, target, _age, _training):
+        # These are Motion's current joystick commands. Same ramp on consecutive
+        # rows regardless of riser distance. No planned braking/terrain input.
+        age = self.progress.approach_ticks.float() * PHYSICS_DT
+        height = STAND_HEIGHT + (APPROACH_HEIGHT - STAND_HEIGHT) * (age / HEIGHT_RAMP).clamp(0, 1)
+        speed_ramp = ((age - HEIGHT_RAMP) / SPEED_RAMP).clamp(0, 1)
+        self.env.height_adapter.target.copy_(height)
+        self.env.height_adapter.rate.copy_(
+            torch.where(age < HEIGHT_RAMP, (APPROACH_HEIGHT - STAND_HEIGHT) / HEIGHT_RAMP, 0)
+        )
+        return torch.cat((target * speed_ramp[:, None], height[:, None]), dim=-1)
+
+    def actions(self, env, raw):
+        from native_stand.students.step_checks import StepChecks
+
+        self.progress.begin_policy_step()
+        ordinary = self.ordinary(env)
+        stair = ordinary & self.progress.impact
+        motion = ordinary & ~stair
+        age = self.stair_age
+        adopted = env.motion_timing.base.adopted
+        first = stair & (self.progress.stair_ticks == 0)
+        checks = StepChecks()
+        with torch.no_grad():
+            motion_raw = self.motion_actor.mean(env.student_obs["student_actor"])
+        motion_targets = self.motion_decoder.decode(
+            motion_raw, env.height_adapter.target, checks=checks
+        )["requested_target"]
+        stair_targets = self.student_decoder.decode(
+            raw, observations.center_height(age), checks=checks
+        )["requested_target"]
+        fraction = ((age + POLICY_DT) / TARGET_BLEND_SECONDS).clamp(0, 1)
+        entry_target = torch.where(first[:, None], adopted, self.entry_target)
+        stairs = entry_target.lerp(stair_targets, fraction[:, None])
+        target = torch.where(stair[:, None], stairs, motion_targets)
+        target = torch.where(ordinary[:, None], target, adopted)
+        checks.verify(ValueError)
+        self.entry_target.copy_(entry_target)
+        self.motion_owned.copy_(motion)
+        self.stair_owned.copy_(stair)
+        # Convert only to the plant bridge units; the sampled raw and its old
+        # log-prob remain with PPO. The sole PD/FIFO owners are downstream.
+        return target / self.bridge_scale, stair
+
+    def _measure(self):
+        env = self.env
+        tick = env.motion_timing.base.tick
+        epoch = getattr(env, "_motion_reset_epoch", 0)
+        if self.geometry_cache is not None and self.geometry_cache[:2] == (tick, epoch):
+            return self.geometry_cache[2]
+        from isaaclab.utils.math import quat_apply_inverse
+
+        data = env.robot.data
+        low, high = self.bounds()
+        if not hasattr(self, "wheel_shapes"):
+            ids = env.wheel_body_ids
+            helper = env.DR_geometry_support
+            self.wheel_shapes = torch.as_tensor(
+                [int((helper.ids == body).nonzero(as_tuple=True)[0][0]) for body in ids],
+                device=env.device,
+            )
+        root = data.root_pos_w.torch
+        orient = data.root_quat_w.torch
+        wheel_vector = data.body_link_pos_w.torch[:, env.wheel_body_ids] - root[:, None, :]
+        leg = quat_apply_inverse(orient[:, None, :].expand(-1, 2, -1), wheel_vector) - self.anchors
+        gravity = quat_apply_inverse(orient, self.angles_gravity)
+        angles = torch.stack(
+            (
+                torch.atan2(gravity[:, 2], -gravity[:, 1]),
+                torch.atan2(gravity[:, 0], -gravity[:, 1]),
+            ),
+            -1,
+        )
+        speed = data.root_lin_vel_w.torch
+        wheels = self.wheel_shapes
+        edge = env.motion_stair_edges
+        tread_height = env.scene.env_origins[:, 2] + env.motion_stair_rise
+        wheel_up = env.sensor.data.net_forces_w.torch[:, env.wheel_sensor_ids, 2].clamp_min(0)
+        timing = env.motion_timing
+        result = {
+            "wheel_bottom_rel_tread_m": low[:, wheels, 2] - tread_height[:, None],
+            "wheel_rear_rel_edge_m": low[:, wheels, 1] - edge[:, None],
+            "wheel_front_rel_edge_m": high[:, wheels, 1] - edge[:, None],
+            "whole_rear_rel_edge_m": low[..., 1].amin(-1) - edge,
+            "leg_length_m": leg.norm(dim=-1),
+            "leg_rear_m": leg[..., 2],  # Native +Z points rearward.
+            "angles_rad": angles,
+            "speed_forward_mps": speed[:, 1],  # Reset heading along the single lane's +Y.
+            "planar_speed_mps": speed[:, :2].norm(dim=-1),
+            "angular_speed_rad_s": data.root_ang_vel_w.torch.norm(dim=-1),
+            "body_height_rel_tread_m": root[:, 2] - tread_height,
+            "wheel_up_N": wheel_up,
+            "wheel_motor_fraction": (
+                timing.base.motor_actual[:, self.wheel_caps_columns].abs()
+                / timing.dr.caps[:, self.wheel_caps_columns]
+            ),
+        }
+        self.geometry_cache = (tick, epoch, result)
+        return result
+
+    def sample(self):
+        env = self.env
+        tick = env.motion_timing.base.tick
+        # _get_dones samples the last PhysX tick before auto-reset; the next
+        # _apply_action at that same tick must not read stale contact pairs.
+        if tick == self.last_tick:
+            return
+        self.last_tick = tick
+        if self.contact_pairs is None:
+            from .stair_contacts import StairContactPairs
+
+            self.contact_pairs = StairContactPairs(env, CONTACT_PATCH, wheels_only=True)
+        top, wall, pair = self.contact_pairs.read()
+        self.wheel_top.copy_(top[:, env.wheel_sensor_ids])
+        self.wheel_wall.copy_(wall[:, env.wheel_sensor_ids])
+        self.progress.observe(
+            {
+                **self._measure(),
+                "wheel_top_N": self.wheel_top,
+                "wheel_riser_N": self.wheel_wall,
+                "invalid_pairs": (pair < 0).any(-1),
+            },
+            approach=self.motion_owned & ~self.progress.impact,
+            stair=self.stair_owned,
+        )
+
+    def actor_input(self, motion_obs):
+        age = self.stair_age
+        return observations.actor_input(motion_obs, age, observations.center_height(age))
+
+    def value_input(self, env, motion_obs):
+        from isaaclab.utils.math import quat_apply_inverse
+
+        from .fullchain import base511_critic
+
+        data = env.robot.data
+        velocity = quat_apply_inverse(data.root_quat_w.torch, data.root_lin_vel_w.torch)
+        causal = base511_critic(env, motion_obs, body_velocity=velocity)
+        return observations.critic_input(
+            causal,
+            self.actor_input(motion_obs),
+            {
+                **self._measure(),
+                "wheel_top_N": self.wheel_top,
+                "wheel_riser_N": self.wheel_wall,
+                "contact_latched": self.progress.impact,
+                "stand_dwell_s": (self.progress.hold.float() * PHYSICS_DT).clamp_max(0.5),
+                "impact_lengths_m": self.progress.anchor_length,
+                "impact_rear_m": self.progress.anchor_rear,
+                "impact_wheel_bottom_m": self.progress.anchor_bottom,
+                "impact_wheel_load_N": self.progress.anchor_load,
+                "completed_progress_by_wheel": self.progress.best,
+                "handoff_adopted_legs_rad": self.entry_target[:, LEGS],
+                "handoff_adopted_wheels_rad_s": self.entry_target[:, WHEELS],
+                "stand_roll_pitch_rms_rad": (
+                    self.progress.hold_angles2 / self.progress.hold[:, None].clamp_min(1)
+                ).sqrt(),
+                "tuck_lift_by_wheel": self.progress.tuck_lift,
+                "crossed": self.progress.crossed,
+            },
+        )
+
+    def environment_class(self, base):
+        skill = self
+
+        class StairEnvironment(base):
+            def _get_dones(self):
+                ready = getattr(self, "stair_runtime", None) is skill
+                if ready:
+                    skill.sample()
+                terminated, truncated = super()._get_dones()
+                if not ready:
+                    return terminated, truncated
+                # Legacy standing/scoring is bypassed, physical/reset safety is kept.
+                # A fault in sensor bounds/closure/initialization is not an episode.
+                from native_stand.students.step_checks import StepChecks
+
+                checks = StepChecks()
+                checks.require(~self.recovery_snapshot[:, 4].bool(), "runtime fault")
+                checks.require(~self.recovery_snapshot[:, 30].bool(), "initialization rejected")
+                checks.require(~skill.progress.contact_fault, "invalid stair contact buffer")
+                checks.require(
+                    self.student_actor_valid == skill.stair_owned, "Stair owner mismatch"
+                )
+                checks.require(torch.isfinite(skill.progress.reward), "nonfinite Stair reward")
+                checks.verify(RuntimeError)
+                done, _ = skill.progress.finish(
+                    terminated | truncated | self.motion_road_exit,
+                    controlled=skill.stair_owned,
+                )
+                skill.step_rewards.copy_(skill.progress.reward)
+                return done, torch.zeros_like(done)
+
+            def _get_rewards(self):
+                if getattr(self, "stair_runtime", None) is skill:
+                    return skill.step_rewards.clone()
+                return super()._get_rewards()
+
+        return StairEnvironment

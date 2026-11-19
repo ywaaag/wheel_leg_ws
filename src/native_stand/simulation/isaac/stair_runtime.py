@@ -110,7 +110,40 @@ def command_program(age, target, goals, stair, wait, *, timing=None, foundation=
     )
 
 
-class StairRuntime:
+class StairGeometry:
+    """Shared collider readback for the historical and independent stair policies."""
+
+    def bounds(self):
+        e = self.env
+        tick = e.motion_timing.base.tick
+        epoch = getattr(e, "_motion_reset_epoch", 0)
+        if self.bounds_cache is not None and self.bounds_cache[:2] == (tick, epoch):
+            return self.bounds_cache[2:]
+        from isaaclab.utils.math import quat_apply, quat_apply_inverse
+
+        from native_stand.simulation.terrain_geometry import primitive_bounds
+
+        helper = getattr(e, "DR_geometry_support", None)
+        if helper is None:
+            from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+            # Stair sampling precedes the first ordinary _get_dones geometry
+            # query. Build the same shared cache from actual authored colliders.
+            helper = e.DR_geometry_support = GeometryGaps(
+                e.geometry, e.body_ids, e.device, e.robot.data.body_pos_w.torch.dtype
+            )
+        low, high = primitive_bounds(
+            helper,
+            e.robot.data.body_pos_w.torch,
+            e.robot.data.body_quat_w.torch,
+            quat_apply_inverse,
+            quat_apply,
+        )
+        self.bounds_cache = (tick, epoch, low, high)
+        return low, high
+
+
+class StairRuntime(StairGeometry):
     def __init__(self, env, config, *, speed_config=None):
         self.env = env
         self.phased = config["version"] in PHASED_VERSIONS
@@ -225,35 +258,6 @@ class StairRuntime:
         self.wait[ids] = (jitter / 2) * (
             noise(self.env.motion_timing.dr.episodes[ids], ids, 1, 24802)[:, 0] + 1
         )
-
-    def bounds(self):
-        e = self.env
-        tick = e.motion_timing.base.tick
-        epoch = getattr(e, "_motion_reset_epoch", 0)
-        if self.bounds_cache is not None and self.bounds_cache[:2] == (tick, epoch):
-            return self.bounds_cache[2:]
-        from isaaclab.utils.math import quat_apply, quat_apply_inverse
-
-        from native_stand.simulation.terrain_geometry import primitive_bounds
-
-        helper = getattr(e, "DR_geometry_support", None)
-        if helper is None:
-            from native_stand.students.motion_runtime_reduction import GeometryGaps
-
-            # Stair sampling precedes the first ordinary _get_dones geometry
-            # query. Build the same shared cache from actual authored colliders.
-            helper = e.DR_geometry_support = GeometryGaps(
-                e.geometry, e.body_ids, e.device, e.robot.data.body_pos_w.torch.dtype
-            )
-        low, high = primitive_bounds(
-            helper,
-            e.robot.data.body_pos_w.torch,
-            e.robot.data.body_quat_w.torch,
-            quat_apply_inverse,
-            quat_apply,
-        )
-        self.bounds_cache = (tick, epoch, low, high)
-        return low, high
 
     def sample(self):
         e = self.env
@@ -632,9 +636,10 @@ def environment_class(base):
 
         def _reset_idx(self, ids):
             result = super()._reset_idx(ids)
-            if getattr(self, "stair_runtime", None) is not None:
+            runtime = getattr(self, "stair_runtime", None)
+            if isinstance(runtime, StairRuntime):
                 chosen = torch.arange(self.num_envs, device=self.device) if ids is None else ids
-                self.stair_runtime.reset(chosen)
+                runtime.reset(chosen)
             return result
 
         def _get_dones(self):

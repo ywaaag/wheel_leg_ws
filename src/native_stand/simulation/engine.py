@@ -372,4 +372,5 @@ def run_stage(
 ) -> StageResult:
     """通用PPO入口；真正的调度与保存交给公共驱动器。"""
     payload = resume_from or restore
-    return driver_run_stage(context, GenericPPOAdapter(backend), stage=stage, resume_from=payload)
+    factory = backend.stage_adapter_factory or GenericPPOAdapter
+    return driver_run_stage(context, factory(backend), stage=stage, resume_from=payload)

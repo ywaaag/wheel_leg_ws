@@ -60,6 +60,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 | `experiments/state.py` | `state.json` 单写入者协议 | 不从曲线反推消耗 |
 | `tasks/motion` | 31D 输入编码、6D 解码、支撑中心、语义记录 | 不做项目健康检查 |
 | `tasks/motion/replication_selection.py` | 配对条件校验、核心能力保护与固定优先级选优的纯计算 | 不读写文件、不创建任务 |
+| `tasks/stair` | 触阶后观测合同、收腿/过棱奖励、台面站稳和晋级 | 不读场景对象、不管理进程 |
 | `tasks/recovery` | 起身门槛、保持时间、进入条件 | 不复用 Motion 动作版本 |
 | `learning/ppo` | 显式隐层构造、受控PPO装配、warmup 语义 | 不读状态文件 |
 | `learning/distillation` | Teacher路由、单位转换、确定性BC数学循环 | 不创建worker、不消费holdout补教 |
@@ -188,7 +189,7 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 ## Motion／Spin领域组合
 
-Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)。0.34m基础优先，直线覆盖低速至±3.6m/s、斜坡速度指令和航向微调下的抗横滚，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称；水平转弯允许腿长差，按真实速度/yaw实测上限。地形、其他高度和单级20cm台阶各自评分。矩阵区分目标、已接通的合同及证据等级。
+Motion目标与能力证据的共同入口为[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md)。0.34m基础优先，直线覆盖低速至±3.6m/s、斜坡速度指令和航向微调下的抗横滚，原地±2rad/s自转检查平面漂移速度≤1m/s。只有平地站立/直线要求双腿对称；水平转弯允许腿长差，按真实速度/yaw实测上限。地形和其他高度各自评分，单级20cm台阶由独立Stair策略评分。矩阵区分目标、已接通的合同及证据等级。
 
 配方复用`configs/jobs`，课程/统计/候选复用`tasks/motion`，执行复用生产adapter，逐模型成绩和引用复用`artifacts`及ModelIndex；不新增平行训练、评估或模型索引。目标按配方及实际消费者逐项接线，不回写冻结训练；当前实现缺口见矩阵，下述v3准备配方保留其历史身份。
 
@@ -292,6 +293,12 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 新正式协议`motion_replication_probe_v2`强制显式`plant.motion_vm1_contract={path,sha256}`，输出实际model、gear、solver与时序身份。Teacher与Student同一配置，31D输入/previous语义、各自输出decoder及050原u2200中心不受物理参考选择影响。验收目标是保留MuJoCo中Teacher合格能力，无需超越Teacher；双轮各>2N的1kHz承重比例严格>0.60，跟踪、扰后恢复、HF和漂移逐项报告。Isaac和实机证据分别记录，不以该参考宣称跨引擎或硬件等价。
 
 `iterative_supervision`的可选`continuation`仍由原owner/worker驱动。任务域的资格/评分继续在`tasks.motion`；该编排层负责绑定旧开发证据、保存选中Actor与训练候选、完整矩阵比较及停滞后的显式补教配置。公共`supervision_flow`把源引用中的train episode质量写成有provenance的行采样质量；唯一BC数学循环仅对固定train划分加权抽样，验证与holdout保持独立。原完整BC恢复、诊断计费和停止边界复用，不创建第二个trainer、索引或进程管理器。物理/评分消费者SHA变化时拒绝复用旧Teacher结果，最终反馈不得转入续教。
+
+### 独立Stair装配
+
+Stair由任务注册表声明`stair/ppo/isaac`及独立动作版本。`dispatch`选择`simulation.isaac.stair_backend`，通过`Backend.stage_adapter_factory`将任务读回交给公共`GenericPPOAdapter`和`driver`，沿用唯一CLI、owner/worker、预算、完整保存与ModelIndex。共享V4环境接收实例级任务绑定，复用物理、PD、延迟与1ms轮阶接触，独立使用Stair评分。`stair_skill`在同一个物理世界从冻结Motion切到独立Stair，只有接管后的动作进入Stair Actor/Critic优化。各阶段统计只消费正常结束回合；训练模式暂不提供独立评估、播放或部署入口。合同见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#独立stair接触后交接与站稳)。
+
+### 历史Motion单Actor台阶
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。
 

@@ -203,7 +203,11 @@ class MotionStudentEnv(TrainingStudentEnv):
 
     def _get_dones(self):
         result = super()._get_dones()
-        if not getattr(self, "motion_training_enabled", False) or not self.task_ready:
+        if (
+            not getattr(self, "motion_training_enabled", False)
+            or not self.task_ready
+            or getattr(self, "motion_physics_only", False)
+        ):
             return result
         s = self.recovery_snapshot
         p = self.standing_snapshot

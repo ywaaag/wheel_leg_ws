@@ -103,6 +103,7 @@ def subclass(
     events_factory,
     terminal_critic_owner="fullchain",
     measurement=None,
+    value_encoder=None,
 ):
     from ground_height import VERSION
 
@@ -142,7 +143,7 @@ def subclass(
                 )
                 positions = points[..., :2]
                 self.motion_road_exit |= ~surface.contains(
-                    positions, margin=info["terrain_scene"]["boundary_margin_m"]
+                    positions, margin=info.get("terrain_scene", {}).get("boundary_margin_m", 0.12)
                 ).all(-1)
                 z, _ = surface.sample(positions, check=False)
                 rough = (surface.family_ids > 0)[:, None]
@@ -166,6 +167,7 @@ def subclass(
 
         def __init__(self, *args, **kwargs):
             self.measurement = measurement
+            self.motion_physics_only = value_encoder is not None
             self.identified_ready = False
             super().__init__(*args, **kwargs)
             self.mcu_override = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
@@ -206,7 +208,7 @@ def subclass(
             self.antiosc_physical_stats_post = torch.zeros(self.num_envs, 9, device=self.device)
             handover.initialize(self, info)
             self.identified_ready = True
-            self.onpolicy_episodes = episodes_factory(self)
+            self.onpolicy_episodes = episodes_factory(self) if episodes_factory else None
             self.transient_events = events_factory(self)
 
         def set_measurement(self, value):
@@ -287,13 +289,13 @@ def subclass(
             self.fullchain_prev_targets[ids] = t.base.adopted[ids]
             self.fullchain_prev_motor[ids] = t.base.motor_actual[ids]
             handover.reset(self, ids)
-            if hasattr(self, "onpolicy_episodes"):
+            if self.onpolicy_episodes is not None:
                 self.onpolicy_episodes.reset(ids)
             if hasattr(self, "transient_events"):
                 self.transient_events.reset(ids)
 
         def actor_valid_pre(self):
-            return handover.ordinary(self) & (self.r4_prefix_remaining == 0)
+            return handover.actor_valid(self)
 
         def _pre_physics_step(self, actions):
             if not self.identified_ready:
@@ -331,7 +333,8 @@ def subclass(
                 actor = obs["student_actor"].clone()
                 actor[:, :16] = self.identified_packets.read(actor[:, :16], self.motion_timing.tick)
                 obs["student_actor"] = noisy_actor_metadata(self, actor)
-                obs["student_critic"] = critic(self, obs["student_actor"])
+                encoder = critic if value_encoder is None else value_encoder
+                obs["student_critic"] = encoder(self, obs["student_actor"])
                 self.student_obs = obs
             return obs
 

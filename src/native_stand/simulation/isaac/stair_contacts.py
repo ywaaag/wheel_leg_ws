@@ -72,7 +72,7 @@ def _stair_pair_loads(
 class StairContactPairs:
     """Filter each sensor against exactly its own step, never the approach slab."""
 
-    def __init__(self, env, config):
+    def __init__(self, env, config, *, wheels_only=False):
         from isaaclab_physx.physics import PhysxManager
 
         self.env = env
@@ -80,12 +80,15 @@ class StairContactPairs:
         stair_ids = set(env.motion_stair_rows.nonzero(as_tuple=True)[0].cpu().tolist())
         names = {name: i for i, name in enumerate(env.sensor.body_names)}
         self.num_bodies = len(names)
+        bodies = set(env.wheel_sensor_ids) if wheels_only else set(names.values())
         paths = {}
         for path in env.sensor.body_physx_view.prim_paths:
             row = int(re.search(r"/env_(\d+)/", path)[1])
             if row in stair_ids:
-                paths[path] = row, names[path.rsplit("/", 1)[-1]]
-        if set(paths.values()) != {(r, b) for r in stair_ids for b in names.values()}:
+                body = names[path.rsplit("/", 1)[-1]]
+                if body in bodies:
+                    paths[path] = row, body
+        if set(paths.values()) != {(r, b) for r in stair_ids for b in bodies}:
             raise RuntimeError("Stair contact sensors are missing stage body identities")
 
         def step(row):
@@ -130,6 +133,7 @@ class StairContactPairs:
             version="physx_step_patch_load_v1",
             geometry=config,
             includes_approach_slab=False,
+            wheels_only=wheels_only,
         )
 
     def read(self):

@@ -64,7 +64,10 @@ def physical(n=2):
     )
 
 
-def test_formal_stair_scene_authors_closed_exact_triangle_boxes_and_isolated_groups(tmp_path):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_formal_stair_scene_authors_closed_exact_triangle_boxes_and_isolated_groups(
+    tmp_path, standalone
+):
     import numpy as np
     from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
     from test_motion_stair_curriculum import scene
@@ -95,6 +98,10 @@ def test_formal_stair_scene_authors_closed_exact_triangle_boxes_and_isolated_gro
         motion_surface=NS(origins=origins, family_ids=torch.zeros(2, dtype=torch.long)),
         motion_flat_terrain=torch.ones(2, dtype=torch.bool),
     )
+    if standalone:
+        del e.motion_surface
+        del e.motion_flat_terrain
+        e.stage_spec["sampling_slots"] = [1, 1]
     setup(e, scene(tmp_path))
     for name, low, high in (
         ("approach", [-12.5, 0.5, -0.1], [-7.5, 11.5, 0.0]),
@@ -121,8 +128,19 @@ def test_formal_stair_scene_authors_closed_exact_triangle_boxes_and_isolated_gro
     stair_group = UsdPhysics.CollisionGroup.Get(stage, "/World/MotionStairs/row_1/collision_group")
     assert stair_group.GetFilteredGroupsRel().GetTargets() == [groups[1].GetPath()]
     assert groups[1].GetFilteredGroupsRel().GetTargets() == [stair_group.GetPath()]
-    assert plane.GetFilteredGroupsRel().GetTargets() == [groups[0].GetPath()]
-    assert groups[0].GetFilteredGroupsRel().GetTargets() == [plane.GetPath()]
+    if standalone:
+        assert plane.GetFilteredGroupsRel().GetTargets() == []
+        assert e.motion_stair_rows.all() and not e.motion_flat_terrain.any()
+        assert (e.motion_terrain_ids == 5).all()
+        assert not e.motion_road_exit.any()
+        positions = torch.tensor([[10.0, 1.49], [-10.0, 6.51]])
+        heights, gradients = e.motion_surface.sample(positions)
+        torch.testing.assert_close(heights, torch.tensor([0.0, 0.2]))
+        assert not gradients.any()
+        assert e.motion_surface.contains(positions).all()
+    else:
+        assert plane.GetFilteredGroupsRel().GetTargets() == [groups[0].GetPath()]
+        assert groups[0].GetFilteredGroupsRel().GetTargets() == [plane.GetPath()]
     assert e.motion_stair_readback["version"] == "motion040_isaac_stair_triangle_boxes_v2"
 
 

@@ -19,6 +19,25 @@ TASKS: dict[str, dict] = {
             "action_valid": "recovery_actor_valid",
         },
     },
+    "stair": {
+        "build_module": "native_stand.tasks.stair.spec",
+        "build_symbol": "build_task",
+        "supported_algorithms": ("ppo",),
+        "supported_backends": ("isaac",),
+        "training_only": True,
+        "explicit_execution_required": True,
+        "execution_contracts": {
+            "stair_contact_handoff_050_80_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
+        },
+        "observation_keys": {
+            "actor": "student_actor",
+            "critic": "student_critic",
+            "action_valid": "recovery_actor_valid",
+        },
+    },
     "recovery": {
         "build_module": "native_stand.tasks.recovery.spec",
         "build_symbol": "build_task",
