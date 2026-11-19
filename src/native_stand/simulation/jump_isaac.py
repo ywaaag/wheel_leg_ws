@@ -1327,12 +1327,15 @@ class IsaacJump:
                 and self.num_envs == source_envs
             )
             old_physics = value.get("physical_contract") or {}
+            from .jump_isaac_scene import solver_only_transition
+
             keep_stage = (
                 transition.get("course_restart") == "preserve_stage_new_solver"
-                and "solver" not in old_physics
-                and self.physical_contract.get("solver") is not None
-                and {k: v for k, v in self.physical_contract.items() if k != "solver"}
-                == old_physics
+                and solver_only_transition(
+                    old_physics,
+                    self.physical_contract,
+                    self.job.assets.get("jump_isaac", {}).get("solver_profile"),
+                )
                 and value.get("training_semantics") == self.training_semantics
                 and self.num_envs == source_envs
             )

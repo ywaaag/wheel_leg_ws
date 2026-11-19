@@ -6,7 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from native_stand.simulation.jump_isaac import IsaacJump
-from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT
+from native_stand.simulation.jump_isaac_scene import (
+    CLOSURE_SOLVER,
+    IMPACT_SOLVER,
+    PHYSICAL_CONTRACT,
+    physical_contract,
+)
 from native_stand.tasks.jump.adaptive_course import AdaptiveCourse
 from native_stand.tasks.jump.isaac_contract import TRAINING
 
@@ -145,14 +150,21 @@ def test_landing_reward_migration_keeps_stage_but_not_qualification(tmp_path):
         env.initialize_from_training_state(state)
 
 
-def test_solver_only_transition_retains_current_stage_but_drops_old_evidence(tmp_path):
+@pytest.mark.parametrize(
+    "old_profile,new_profile", [(None, CLOSURE_SOLVER), (CLOSURE_SOLVER, IMPACT_SOLVER)]
+)
+def test_solver_only_transition_retains_current_stage_but_drops_old_evidence(
+    tmp_path, old_profile, new_profile
+):
     env, state = transition_env(tmp_path)
-    old_physics = copy.deepcopy(PHYSICAL_CONTRACT)
-    new_physics = dict(old_physics, solver={"version": "native_plane_tgs64_v1"})
+    inputs = dict(ground="native_plane_v1", mechanical_stops={"asset_sha256": "fixture"})
+    old_physics = physical_contract(2, solver_profile=old_profile, **inputs)
+    new_physics = physical_contract(2, solver_profile=new_profile, **inputs)
     state.update(physical_contract=old_physics, training_semantics={"reward": "same"})
     state["courses"][0]["level"] = 1
     env.training_semantics = state["training_semantics"]
     env.physical_contract = new_physics
+    env.job.assets["jump_isaac"] = dict(solver_profile=new_profile)
     env.job.assets["jump_physics_transition"].update(
         source_physical_contract=old_physics,
         target_physical_contract=new_physics,
@@ -163,6 +175,10 @@ def test_solver_only_transition_retains_current_stage_but_drops_old_evidence(tmp
     assert not any(env.courses[0].buffers.values())
     assert env.courses[0].episodes == state["courses"][0]["episodes"]
     assert env.courses[0].rng.bit_generator.state == state["courses"][0]["rng"]
+    with pytest.raises(ValueError, match="full-state Jump physics transition"):
+        new_physics["solver"]["position_iterations"] -= 1
+        env.initialize_from_training_state(state)
+    new_physics["solver"]["position_iterations"] += 1
     new_physics["maximum_closure_residual_m"] = 0.003
     with pytest.raises(ValueError, match="full-state Jump physics transition"):
         env.initialize_from_training_state(state)

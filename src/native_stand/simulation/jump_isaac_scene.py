@@ -12,6 +12,8 @@ from .jump_collision_readback import convex_clearance, guarded_clearance
 
 ORDERED_TENSOR_IO = "ordered_torch_warp_reset_v1"
 CLOSURE_SOLVER = "native_plane_tgs64_v1"
+IMPACT_SOLVER = "native_plane_tgs128_v2"
+_SOLVER_POSITION_ITERATIONS = {CLOSURE_SOLVER: 64, IMPACT_SOLVER: 128}
 
 PHYSICAL_CONTRACT = {
     "version": "jump_PhysX_tiled_flat_ground_grid_coverage_v4",
@@ -24,6 +26,30 @@ PHYSICAL_CONTRACT = {
     "maximum_wheel_penetration_m": 0.001,
     "maximum_closure_residual_m": 0.002,
 }
+
+
+def _solver_contract(profile):
+    return dict(
+        version=profile,
+        position_iterations=_SOLVER_POSITION_ITERATIONS[profile],
+        velocity_iterations=8,
+    )
+
+
+def solver_only_transition(source, target, profile):
+    """Match the precise solver change; all other physical fields stay identical."""
+    if profile == CLOSURE_SOLVER:
+        known_source = "solver" not in source
+    elif profile == IMPACT_SOLVER:
+        known_source = source.get("solver") == _solver_contract(CLOSURE_SOLVER)
+    else:
+        return False
+    return (
+        known_source
+        and target.get("solver") == _solver_contract(profile)
+        and {k: v for k, v in source.items() if k != "solver"}
+        == {k: v for k, v in target.items() if k != "solver"}
+    )
 
 
 def physical_contract(
@@ -67,14 +93,12 @@ def physical_contract(
         result["mechanical_stops"] = mechanical_stops
     if solver_profile is not None:
         if (
-            solver_profile != CLOSURE_SOLVER
+            solver_profile not in _SOLVER_POSITION_ITERATIONS
             or ground != "native_plane_v1"
             or mechanical_stops is None
         ):
             raise ValueError("Unsupported Jump closed-chain solver profile")
-        result["solver"] = dict(
-            version=CLOSURE_SOLVER, position_iterations=64, velocity_iterations=8
-        )
+        result["solver"] = _solver_contract(solver_profile)
     return result
 
 

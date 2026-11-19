@@ -74,7 +74,7 @@ Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX �
 
 `jump_contact_feedback=isaac_measured_contact_after_entry_v1`显式选择Isaac专用C/FSM。起跳入口仍要求逆模型估计的双轮支撑；接受后，C用实测轮法向力>1N标记接触，无接触且该轮净空>2mm标记离地，其余为未确认。保留原去抖、阶段超时、数据年龄、腿长保护、37D观测和电机限矩。止挡反力不会经逆模型误成接地判定；逆模型读数仍可作为诊断。使用这个合同的checkpoint只在配套Isaac回放/训练中有效，MuJoCo播放器和部署导出明确拒绝。
 
-原生Plane与机械止挡组合可显式选用`assets.jump_isaac.solver_profile=native_plane_tgs64_v1`：TGS位置迭代64次、速度迭代8次，1ms步长及闭链2mm／轮地1mm保护不变。启动核对USD的articulation迭代值和scene上限。工程故障保存实际超限行及其闭链编号；最小轮地净空行另记，不能当作闭链故障行。只改变此求解参数的完整学习迁移可显式保留课程档位，重新累计该物理版本的课程窗口。
+原生Plane与机械止挡组合可显式选择 `assets.jump_isaac.solver_profile`。`native_plane_tgs128_v2` 使用 TGS 位置迭代 128 次，改善非轮部件触地时的闭链约束收敛。`native_plane_tgs64_v1` 保留 64 次供旧运行复用。两者速度迭代均为 8 次，物理步长 1 ms，闭链 2 mm、轮地 1 mm 的保护不变。启动核对 articulation 迭代值及场景上限；故障收据分别保存实际超限行与最小轮地净空行。64→128 的完整接续可保留课程档位和 RNG，从新物理世界重新累计课程窗口。
 
 ## 课程与成功判据
 
