@@ -10,6 +10,9 @@ from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.tasks.stair.spec import (
     ACTION,
+    ATOMIC_ACTION,
+    ATOMIC_REWARD,
+    CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
     INTERFACE,
@@ -43,6 +46,7 @@ AFTER_FAULT = "stair_same_course_after_fault_v1"
 REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
 RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
 NEW_BUDGET_KEY = "new_stair_budget_transfer"
+ATOMIC_BUDGET_KEY = "stair_atomic_budget_transfer"
 
 
 def available(job):
@@ -79,7 +83,15 @@ def validate_job(job):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
     if (NEW_BUDGET_KEY in job.assets) != (runnable and job.reward.version == NEW_REWARD):
         raise ValueError("New Stair requires the previous settled allowance and its BC admission")
-    solver = STAIR_IMPACT_SOLVER if job.reward.version in (RECENTER_REWARD, NEW_REWARD) else None
+    if (ATOMIC_BUDGET_KEY in job.assets) != (runnable and job.reward.version == ATOMIC_REWARD):
+        raise ValueError(
+            "Atomic Stair requires the exact unspent allowance of its settled predecessor"
+        )
+    solver = (
+        STAIR_IMPACT_SOLVER
+        if job.reward.version in (RECENTER_REWARD, *CONTINUOUS_REWARDS)
+        else None
+    )
     if job.assets.get("stair_impact_solver") != solver:
         raise ValueError("Stair impact solver must match the recipe's physical contract")
     if prepared and job.assets.keys() <= {"preparation_only", "stair_impact_solver"}:
@@ -202,6 +214,84 @@ def new_stair_dependencies(job):
         "new_stair_closed_loop": proof,
         "new_stair_seed": {"path": str(init.checkpoint), "sha256": init.sha256},
         "new_stair_old_save": {"path": latest["checkpoint"], "sha256": latest["sha256"]},
+    }
+
+
+def atomic_dependencies(job):
+    """Retire the settled timed run's balance; initialize only the new 31D Actor."""
+    if job.action.version != ATOMIC_ACTION:
+        return {}
+    table = job.assets[ATOMIC_BUDGET_KEY]
+    names = ("run", "state", "budget")
+    if set(table) != {*names, "allocation"}:
+        raise ValueError("Atomic Stair transfer requires prior run, terminal state and budget")
+    root = Path(table["run"]["path"]).resolve().parent
+    for name in names:
+        ref = table[name]
+        if (
+            set(ref) != {"path", "sha256"}
+            or Path(ref["path"]).resolve() != root / f"{name}.json"
+            or file_sha256(ref["path"]) != ref["sha256"]
+        ):
+            raise ValueError("Atomic Stair predecessor record differs: " + name)
+    run, state, budget = (read_json(table[k]["path"]) for k in names)
+    allocation = table["allocation"]
+    if (
+        set(allocation) != {"path", "sha256"}
+        or file_sha256(allocation["path"]) != allocation["sha256"]
+    ):
+        raise ValueError("Atomic Stair allocation identity differs")
+    target = read_json(allocation["path"])
+    old = run["config"]
+    used, limit = budget["used"]["formal"], budget["limits"]["formal"]
+    latest = state.get("latest_model") or {}
+    path = Path(latest.get("checkpoint", "")).resolve()
+    if (
+        old["reward"]["version"] != NEW_REWARD
+        or old["action"]["version"] != NEW_ACTION
+        or not run.get("logical_run_id")
+        or state["run_id"] != run["run_id"]
+        or state["stage"] != "formal"
+        or state["status"] != "STOPPED_BOUNDED"
+        or state["failure"] is not None
+        or budget["authorized"] is not True
+        or budget["used"]["smoke"] != 0
+        or budget["limits"]["smoke"] != 0
+        or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or not 0 < used < limit
+        or limit != run["limits"]["formal_updates"]
+        or used != state["updates_used"]
+        or used != latest.get("update")
+        or latest.get("stage") != "formal"
+        or path.parent != root / "checkpoints"
+        or path.stat().st_size != latest.get("bytes")
+        or file_sha256(path) != latest.get("sha256")
+        or job.limits.formal_updates != limit - used
+        or job.limits.chain_wall_s is not None
+        or target
+        != {
+            "predecessor_run": str(root),
+            "predecessor_charged_updates": used,
+            "new_run": str(Path(target["new_run"]).resolve()),
+            "remaining_updates": limit - used,
+        }
+        or Path(target["new_run"]).name != job.name
+    ):
+        raise ValueError(
+            "Atomic Stair requires a settled predecessor with a complete save and its exact remaining budget"
+        )
+    paths = RuntimePaths.from_assets(job.assets)
+    for name in (*BINDINGS, "motion_execution_optimization", "stair_impact_solver"):
+        if paths.view(old["assets"].get(name)) != job.assets.get(name):
+            raise ValueError("Atomic Stair physical or frozen controller source differs: " + name)
+    return {
+        **{f"atomic_stair_old_{k}": v for k, v in table.items()},
+        "atomic_stair_old_save": {"path": str(path), "sha256": latest["sha256"]},
+        "atomic_stair_seed": {
+            "path": str(job.initialization.checkpoint),
+            "sha256": job.initialization.sha256,
+        },
     }
 
 
@@ -367,6 +457,7 @@ def _inputs(job):
         },
         "V4": {"path": response["contract"], "sha256": response["contract_sha256"]},
         **new_stair_dependencies(job),
+        **atomic_dependencies(job),
     }
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
@@ -402,6 +493,11 @@ def preflight(job):
         from native_stand.learning.ppo.stair_continuous import build_actor
 
         build_actor(job, load_actor_source(references["new_stair_seed"]["path"]))
+    if job.action.version == ATOMIC_ACTION:
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.ppo.stair_atomic import build_actor
+
+        build_actor(job, load_actor_source(references["atomic_stair_seed"]["path"]))
     from .motion_backend import v4_resource_preflight
 
     card = job.runtime.device.rsplit(":", 1)[1]
@@ -456,7 +552,7 @@ def plant_spec(template, job, motion_source):
     state = {"DR_episode_counters": [0] * job.runtime.envs}
     spec["student_training"]["height_dr_state"] = state
     spec["motion_height_dr"]["state"] = state
-    timeout = NEW_STAIR_SECONDS if job.reward.version == NEW_REWARD else STAIR_SECONDS
+    timeout = NEW_STAIR_SECONDS if job.reward.version in CONTINUOUS_REWARDS else STAIR_SECONDS
     spec["curriculum"].update(episode_length_s=APPROACH_SECONDS + timeout + 2, stages=[stage])
     spec["curriculum"].pop("episode_curriculum", None)
     spec["action_output"] = motion_source["output_contract"]
@@ -491,6 +587,16 @@ def make_measured_env(job, measurement):
         raise ValueError("Stair Motion controller SHA differs")
     motion_run = read_json(references["motion_controller_run"]["path"])
     actor, decoder = load_motion_controller(loaded.payload, motion_run, template, job)
+    if job.action.version == ATOMIC_ACTION:
+        import torch
+
+        from native_stand.learning.ppo.stair_atomic import inference_spec
+
+        center = decoder.center.centers(torch.tensor([job.control.height_command_m]))[0].tolist()
+        if center != inference_spec(job).output_contract["center_rad"]:
+            raise ValueError(
+                "Atomic Stair decoder center must match the frozen 0.25 m support center"
+            )
     spec = plant_spec(template, job, loaded.payload)
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys

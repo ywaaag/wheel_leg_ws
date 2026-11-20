@@ -12,7 +12,7 @@ from native_stand.tasks.stair.spec import (
     APPROACH_HEIGHT,
     CONTACT_PATCH,
     HEIGHT_RAMP,
-    NEW_ACTION,
+    PHYSICAL_ACTIONS,
     PHYSICS_DT,
     POLICY_DT,
     REWARD,
@@ -65,6 +65,9 @@ class StairSkill(StairGeometry):
     def initialize(self, env, _info):
         self.env = env
         self.progress = Progress(env.num_envs, env.device, reward_version=self.reward_version)
+        if self.progress.atomic:
+            self.body_weight_N = torch.ones_like(self.progress.reward)
+            self.gravity_mps2 = -env.cfg.sim.gravity[2]
         self.motion_actor.to(env.device).eval().requires_grad_(False)
         self.motion_owned = self.progress.impact.clone()
         self.stair_owned = self.motion_owned.clone()
@@ -112,6 +115,12 @@ class StairSkill(StairGeometry):
     def reset(self, env, ids):
         # The shared V4 reset has already settled target buffers for these rows.
         self.progress.reset(ids, self.level)
+        if self.progress.atomic:
+            # The shared DR applies and verifies masses before invoking this reset.
+            # Reuse the updated GPU cache, once per reset instead of per physics tick.
+            self.body_weight_N[ids] = (
+                env.robot.data.body_mass.torch[ids].sum(-1) * self.gravity_mps2
+            )
         self.motion_owned[ids] = False
         self.stair_owned[ids] = False
         self.wheel_top[ids] = 0
@@ -165,7 +174,7 @@ class StairSkill(StairGeometry):
         motion_targets = self.motion_decoder.decode(
             motion_raw, env.height_adapter.target, checks=checks
         )["requested_target"]
-        if self.action_version == NEW_ACTION:
+        if self.action_version in PHYSICAL_ACTIONS:
             # PPO stores the original physical sample/log-prob. Only the
             # transport path applies the declared target envelope.
             checks.require(torch.isfinite(raw), "new Stair physical sample")
@@ -254,6 +263,8 @@ class StairSkill(StairGeometry):
             )
         if self.progress.continuous is not None:
             result["tilt_speed_rad_s"] = data.root_ang_vel_w.torch[:, :2].norm(dim=-1)
+        if self.progress.atomic:
+            result["body_weight_N"] = self.body_weight_N
         self.geometry_cache = (tick, epoch, result)
         return result
 
@@ -285,7 +296,12 @@ class StairSkill(StairGeometry):
 
     def actor_input(self, motion_obs):
         age = self.stair_age
-        return observations.actor_input(motion_obs, age, observations.center_height(age))
+        return observations.actor_input(
+            motion_obs,
+            age,
+            observations.center_height(age),
+            stand_goal_m=self.progress.stand_height,
+        )
 
     def value_input(self, env, motion_obs):
         from isaaclab.utils.math import quat_apply_inverse

@@ -414,6 +414,10 @@ def execute(
                 data = load_dataset(ref["path"])
                 with np.load(ref["path"], allow_pickle=False) as raw:
                     valid, roles = raw["valid"], raw["roles"]
+                if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
+                    from native_stand.tasks.stair.atomic import validate_label_batch
+
+                    validate_label_batch(job, data, valid, roles)
                 for key in (
                     "states",
                     "teacher_actions",

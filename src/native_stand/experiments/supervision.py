@@ -129,7 +129,12 @@ class SupervisionConfig:
             raise ValueError("Supervision requires a real fit phase")
         if (
             self.student.get("kind")
-            in ("recovery_physical", "stair_recovery_physical", "stair_autonomous_physical")
+            in (
+                "recovery_physical",
+                "stair_recovery_physical",
+                "stair_autonomous_physical",
+                "stair_atomic_physical",
+            )
             and self.student_labels.get("kind") != "physical"
         ):
             raise ValueError("Recovery deterministic Actor already emits physical labels")
@@ -151,7 +156,18 @@ class SupervisionConfig:
             ):
                 raise ValueError("Recovery Teacher output must not be cubic-decoded twice")
         final_seen = False
-        labelled = False
+        labelled = self.dataset.get("kind") == "precomputed_physical_labels_v1"
+        if labelled and (
+            self.student.get("kind") != "stair_atomic_physical"
+            or len(self.teachers) != 1
+            or tuple(p.operation for p in self.phases) != ("fit",)
+            or self.repetitions != 1
+            or self.rehearsal
+            or self.iteration is not None
+        ):
+            raise ValueError(
+                "Precomputed Stair labels require one bounded fit and a source identity"
+            )
         fitted = False
         for phase in self.phases:
             if final_seen and phase.operation != "export":
@@ -265,6 +281,16 @@ def preflight(job):
         ActionLabels(**teacher.labels)
     ActionLabels(**recipe.student_labels)
     student = InferenceSpec.from_record(recipe.student)
+    if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
+        import numpy as np
+
+        from native_stand.learning.distillation.loop import load_dataset
+        from native_stand.tasks.stair.atomic import validate_label_batch
+
+        with np.load(recipe.dataset["path"], allow_pickle=False) as labels:
+            validate_label_batch(
+                job, load_dataset(recipe.dataset["path"]), labels["valid"], labels["roles"]
+            )
     if student.kind == "stair_autonomous_physical":
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.inference import load_model

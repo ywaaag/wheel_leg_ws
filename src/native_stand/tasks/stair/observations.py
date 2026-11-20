@@ -49,12 +49,12 @@ def center_height(age_s):
     return APPROACH_HEIGHT + (STAND_HEIGHT - APPROACH_HEIGHT) * phase
 
 
-def actor_input(motion_proprio, time_since_handoff_s, height_m):
+def actor_input(motion_proprio, time_since_handoff_s, height_m, *, stand_goal_m=STAND_HEIGHT):
     context = torch.stack(
         (
             time_since_handoff_s.clamp(0, STAIR_SECONDS) / STAIR_SECONDS,
             height_m / 0.50,
-            torch.full_like(height_m, STAND_HEIGHT / 0.50),
+            torch.full_like(height_m, stand_goal_m / 0.50),
         ),
         dim=-1,
     )

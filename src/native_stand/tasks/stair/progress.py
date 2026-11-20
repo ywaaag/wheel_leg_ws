@@ -8,8 +8,11 @@ from .continuous_support import ContinuousSupport
 from .course import COURSES
 from .spec import (
     APPROACH_SECONDS,
+    ATOMIC_REWARD,
+    ATOMIC_STAND_HEIGHT,
+    ATOMIC_STAND_TOLERANCE_M,
     CONTACT_MIN_N,
-    NEW_REWARD,
+    CONTINUOUS_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
     RECENTER_REWARD,
@@ -205,6 +208,8 @@ class RecenterManeuver:
 
 class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
+        self.atomic = reward_version == ATOMIC_REWARD
+        self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
         f = torch.zeros(n, device=device)
@@ -229,14 +234,16 @@ class Progress:
         self.weights = f.new_tensor(self.reward_weights[:6])
         self.tread = (
             TreadTransfer(self.stair_ticks, self.anchor_length)
-            if reward_version in (TREAD_REWARD, RECENTER_REWARD, NEW_REWARD)
+            if reward_version in (TREAD_REWARD, RECENTER_REWARD, *CONTINUOUS_REWARDS)
             else None
         )
         self.recenter = (
             RecenterManeuver(self.stair_ticks, f) if reward_version == RECENTER_REWARD else None
         )
         self.continuous = (
-            ContinuousSupport(self.stair_ticks) if reward_version == NEW_REWARD else None
+            ContinuousSupport(self.stair_ticks, atomic=self.atomic)
+            if reward_version in CONTINUOUS_REWARDS
+            else None
         )
 
     def reset(self, ids, level):
@@ -338,7 +345,8 @@ class Progress:
                 gap=gap,
                 unload=unload,
             )
-            self.reward.add_(first * self.reward_weights[11])
+            if not self.atomic:
+                self.reward.add_(first * self.reward_weights[11])
             next_best = torch.maximum(self.tread.best, torch.where(active, scores, 0))
             gains = next_best - self.tread.best
             self.tread.best.copy_(next_best)
@@ -350,18 +358,20 @@ class Progress:
         ) & (valid & safe_pose)[:, None]
         bilateral = ((sample["wheel_top_N"] >= 2.0) & (trailing >= -0.005)).all(-1)
         on_tread = bilateral & (sample["whole_rear_rel_edge_m"] >= 0)
-        h = sample["body_height_rel_tread_m"] - STAND_HEIGHT
+        h = sample["body_height_rel_tread_m"] - self.stand_height
         speed = sample["planar_speed_mps"]
         omega = sample["angular_speed_rad_s"]
         standing = (
             on_tread
-            & (h.abs() <= 0.035)
+            & (h.abs() <= (ATOMIC_STAND_TOLERANCE_M if self.atomic else 0.035))
             & (speed <= 0.25)
             & (omega <= 0.35)
             & (pitched <= math.radians(5))
             & (rolled <= math.radians(5))
             & valid
         )
+        if self.atomic:
+            standing &= across.all(-1) & (sample["wheel_fore_offset_m"].abs().amax(-1) <= 0.10)
         if self.recenter is not None:
             extra, under = self.recenter.observe(
                 self,
@@ -422,6 +432,8 @@ class Progress:
         stood = controlled & (self.hold >= STAND_TICKS) & rms_ok & self.crossed & ~safety_end
         if self.tread is not None:
             stood &= self.tread.held
+        if self.atomic:
+            stood &= self.continuous.stood_with_body_load(self.hold)
         timed = torch.where(
             self.impact,
             self.stair_ticks

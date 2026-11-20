@@ -30,6 +30,7 @@ TASKS: dict[str, dict] = {
             "stair_recovery_cubic_mean_v1": "native_stand.tasks.stair.bridge_supervision",
             "stair_autonomous_recovery_cubic_v1": "native_stand.tasks.stair.autonomous_supervision",
             "stair_autonomous_dual_prior_cubic_v2": "native_stand.tasks.stair.autonomous_supervision",
+            "stair_atomic_physical025_v1": "native_stand.tasks.stair.atomic",
         },
         "policy_contracts": {
             "stair_new_continuous_physical_v1": {
@@ -37,9 +38,18 @@ TASKS: dict[str, dict] = {
                 "symbol": "build_policy",
                 "interface": "stair_causal49_v1",
             },
+            "stair_atomic_physical025_v1": {
+                "module": "native_stand.learning.ppo.stair_atomic",
+                "symbol": "build_policy",
+                "interface": "stair_mcu31_goal025_v1",
+            },
         },
         "execution_contracts": {
             "stair_new_continuous_physical_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
+            "stair_atomic_physical025_v1": {
                 "module": "native_stand.simulation.isaac.stair_backend",
                 "backends": ("isaac",),
             },

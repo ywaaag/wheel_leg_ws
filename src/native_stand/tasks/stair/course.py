@@ -1,7 +1,8 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
+from .continuous_support import BODY_LOAD_FIELDS
 from .continuous_support import FIELDS as CONTINUOUS_FIELDS
-from .spec import COURSE, NEW_COURSE, RECENTER_COURSE, TREAD_COURSE
+from .spec import ATOMIC_COURSE, COURSE, NEW_COURSE, RECENTER_COURSE, TREAD_COURSE
 
 # Distance is a reset distribution, never an Actor column or a scheduled brake.
 LEVELS = (
@@ -49,6 +50,7 @@ COURSES = {
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
     RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
     NEW_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS)),
+    ATOMIC_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS)),
 }
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
@@ -151,7 +153,11 @@ class Course:
             )
         ):
             raise ValueError("Stair checkpoint course state differs or is invalid")
-        for row in rows if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE) else ():
+        for row in (
+            rows
+            if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, ATOMIC_COURSE)
+            else ()
+        ):
             if (
                 any(n < 0 for n in row[6:12])
                 or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
@@ -168,7 +174,7 @@ class Course:
                     or any(n < 0 for n in row[16:])
                 ):
                     raise ValueError("Stair wheel recenter counts are inconsistent")
-        if self.version == NEW_COURSE:
+        if self.version in (NEW_COURSE, ATOMIC_COURSE):
             for row in rows:
                 parsed = dict(zip(self.fields, row, strict=True))
                 for k in CONTINUOUS_FIELDS:
@@ -186,6 +192,12 @@ class Course:
                     and parsed["safety_ended"] <= parsed["impact"]
                 ):
                     raise ValueError("New Stair continuity count hierarchy differs")
+                if self.version == ATOMIC_COURSE and not (
+                    0 <= parsed["body_load_held"] <= parsed["edge_transfer"]
+                    and int(parsed["body_load_held"]) == parsed["body_load_held"]
+                    and parsed["edge_to_body_load_sum_s"] >= 0
+                ):
+                    raise ValueError("Atomic Stair actual body-support statistic differs")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

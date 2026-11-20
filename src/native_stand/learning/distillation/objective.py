@@ -10,6 +10,7 @@ def validate_objective(config, student_kind):
         "recovery_physical",
         "stair_recovery_physical",
         "stair_autonomous_physical",
+        "stair_atomic_physical",
     ):
         raise ValueError("Physical Huber requires the Recovery physical decoder")
     if set(config) != {"kind", "scales", "phase_weights", "updates_per_round"}:

@@ -1,0 +1,147 @@
+"""Single-task, clock-free Actor contract for a 20 cm Stair and 0.25 m finish."""
+
+from math import isfinite
+
+import torch
+
+from native_stand.tasks.motion.encoding import ACTOR_DIM as MCU_DIM
+from native_stand.tasks.motion.encoding import INPUT_VERSION as MCU_INPUT
+from native_stand.tasks.motion.encoding import encode_task
+
+from .spec import ATOMIC_ACTION, ATOMIC_STAND_HEIGHT, CHANNELS, FRAME_DIM
+
+INPUT = "stair_mcu31_goal025_v1"
+KIND = "stair_atomic_physical"
+LABELS = "precomputed_physical_labels_v1"
+DIM = MCU_DIM
+
+
+def input_contract():
+    return dict(
+        version=INPUT,
+        frame_encoding=MCU_INPUT,
+        fields=[
+            dict(name="v4_motion22_proprio_with_adopted_previous", width=FRAME_DIM),
+            dict(name="vx_yaw_height_mcu_commands", width=3),
+            dict(name="mcu_skill_and_jump_onehots", width=6),
+        ],
+        period_s=0.01,
+        history_lag_ticks=[],
+        stand_command=[0.0, 0.0, ATOMIC_STAND_HEIGHT],
+        height_reference="body root above tread",
+        skill="Recovery",
+        jump="NONE",
+        leg_q_and_previous_scale_rad=1.5,
+        wheel_previous_scale_rad_s=100.0,
+    )
+
+
+def task_vector(like):
+    """A constant 9D MCU context throughout ownership; no inner stage bit."""
+    return encode_task(
+        like.new_tensor([0.0, 0.0, ATOMIC_STAND_HEIGHT]), skill="Recovery", jump="NONE"
+    )
+
+
+def actor_input(proprio, task):
+    """Use the existing validated frame and MCU column ordering without a new host sync."""
+    return torch.cat((proprio[:, :FRAME_DIM], task.expand(len(proprio), -1)), dim=-1)
+
+
+def output_contract(center_rad):
+    center = [float(x) for x in center_rad]
+    if len(center) != 4 or any(not isfinite(x) or abs(x) >= 1.35 for x in center):
+        raise ValueError("Stair requires four finite low-stance centers inside cubic reach")
+    return dict(
+        action_version=ATOMIC_ACTION,
+        input_version=INPUT,
+        stand_height_command_m=ATOMIC_STAND_HEIGHT,
+        height_reference="body root above tread",
+        decoder="recovery_centered_cubic_v1",
+        center_rad=center,
+        center_slope_rad=0.15,
+        leg_lower_rad=[-1.5] * 4,
+        leg_upper_rad=[1.5] * 4,
+        wheel_scale_rad_s=100.0,
+        output_order_model=list(CHANNELS),
+        raw_action="physical Gaussian before execution protection",
+        previous="actual_adopted_physical_target",
+    )
+
+
+def validate_inference(spec):
+    if (
+        (spec.input_dim, spec.output_dim) != (DIM, 6)
+        or spec.input_contract != input_contract()
+        or spec.output_contract != output_contract(spec.output_contract["center_rad"])
+    ):
+        raise ValueError("Atomic Stair input or output contract differs")
+
+
+def validate_job(job):
+    from native_stand.learning.inference import InferenceSpec
+
+    fit = job.supervision
+    if (
+        (job.task, job.algorithm, job.backend) != ("stair", "distillation", "cpu")
+        or job.runtime.device != "cpu"
+        or job.initialization.mode != "scratch"
+        or job.limits.smoke_updates
+        or job.limits.formal_updates
+        or job.model.interface != INPUT
+        or job.model.action_version != ATOMIC_ACTION
+        or job.model.actor_input != DIM
+        or job.observation.actor_dim != DIM
+        or job.observation.frame_dim != FRAME_DIM
+        or (job.observation.leg_input_scale_rad, job.observation.wheel_input_scale_rad_s)
+        != (1.5, 100.0)
+        or job.action.order != CHANNELS
+        or (job.action.leg_scale_rad, job.action.wheel_scale_rad_s) != (0.15, 100.0)
+        or job.control.height_command_m != ATOMIC_STAND_HEIGHT
+        or fit is None
+        or fit.dataset.get("kind") != LABELS
+        or fit.student.get("kind") != KIND
+        or fit.student_labels != {"kind": "physical"}
+        or tuple(fit.student["hidden_dims"]) != job.model.actor_hidden_dims
+        or fit.objective is None
+        or fit.initial_student is not None
+    ):
+        raise ValueError("Atomic Stair fit requires SHA-bound physical labels, without online PPO")
+    InferenceSpec.from_record(fit.student)
+
+
+def validate_label_batch(job, data, valid, roles):
+    """Check the fixed split, target domain, and the single source before fitting."""
+    import numpy as np
+
+    from native_stand.learning.distillation.loop import check_label_provenance
+    from native_stand.learning.distillation.splits import EpisodeSplit
+
+    fit = job.supervision
+    validate_job(job)
+    label_meta = check_label_provenance(data, fit.teachers[0].sha256, job, "dataset")
+    n = len(data["states"])
+    x, y = data["states"], data["teacher_actions"]
+    if (
+        label_meta["input_version"] != INPUT
+        or "teachers" in label_meta
+        or x.shape != (n, DIM)
+        or y is None
+        or y.shape != (n, len(CHANNELS))
+        or valid.shape != (n,)
+        or valid.dtype != np.bool_
+        or roles.shape != (n,)
+        or set(roles) != {"train", "development", "holdout"}
+        or not (np.isfinite(x).all() and np.isfinite(y).all())
+        or not (x[:, FRAME_DIM:] == task_vector(torch.from_numpy(x)).numpy()).all()
+        or (np.abs(y) > [1.5, 1.5, 100.0, 1.5, 1.5, 100.0]).any()
+        or data["phases"] is None
+        or data["phases"].shape != (n,)
+        or any(str(k) not in fit.objective["phase_weights"] for k in set(data["phases"]))
+    ):
+        raise ValueError("Atomic Stair supervised physical labels or command differ")
+    episodes = np.asarray(data["episodes"])
+    split = [tuple(set(episodes[roles == role])) for role in ("train", "development", "holdout")]
+    EpisodeSplit(*split)
+    if not all(np.any(valid & (roles == role)) for role in ("train", "development", "holdout")):
+        raise ValueError("Atomic Stair needs usable rows from three independent splits")

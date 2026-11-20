@@ -9,6 +9,8 @@ INTERFACE = "stair_proprio25_v1"
 ACTION = "stair_contact_handoff_050_80_v1"
 TUCK_ACTION = "stair_contact_handoff_tuck060_80_v1"
 NEW_ACTION = "stair_new_continuous_physical_v1"
+ATOMIC_ACTION = "stair_atomic_physical025_v1"
+PHYSICAL_ACTIONS = (NEW_ACTION, ATOMIC_ACTION)
 CRITIC = "stair_v4_causal562_v1"
 REWARD = "stair_contact_tuck_tread_stand_v1"
 COURSE = "stair020_contact_stand_course_v1"
@@ -18,6 +20,9 @@ RECENTER_REWARD = "stair_coordinated_tuck_recenter_v3"
 RECENTER_COURSE = "stair020_recenter_then_stand_v3"
 NEW_REWARD = "stair020_continuous_support_v1"
 NEW_COURSE = "stair020_edge_to_stand_v1"
+ATOMIC_REWARD = "stair020_supported_rise025_v1"
+ATOMIC_COURSE = "stair020_edge_to_stand025_v1"
+CONTINUOUS_REWARDS = (NEW_REWARD, ATOMIC_REWARD)
 STAIR_IMPACT_SOLVER = {
     "version": "stair_impact_tgs64_v1",
     "position_iterations": 64,
@@ -30,6 +35,8 @@ CRITIC_DIM = 562
 PHYSICS_DT = 0.001
 POLICY_DT = 0.01
 STAND_HEIGHT = 0.34
+ATOMIC_STAND_HEIGHT = 0.25
+ATOMIC_STAND_TOLERANCE_M = 0.025
 APPROACH_HEIGHT = 0.40
 APPROACH_SPEED = 2.0
 APPROACH_SECONDS = 6.0
@@ -50,11 +57,13 @@ WEIGHTS = (0.35, 1.20, 0.75, 2.10, 2.50, 1.0, -0.6, -0.6, 2.0, 5.0, -3.0)
 # and terminal outcomes. V2 also has a one-time true load transfer award.
 TREAD_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 0.50, 3.0, -0.6, -1.0, 2.0, 5.0, -3.0, 3.0)
 NEW_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 1.25, 3.0, -0.6, -1.0, 0.40, 8.0, -5.0, 2.0)
+ATOMIC_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 1.25, 0.75, -0.85, -1.0, 0.50, 8.0, -5.0, 0.0)
 REWARD_CONTRACTS = {
     REWARD: (COURSE, WEIGHTS),
     TREAD_REWARD: (TREAD_COURSE, TREAD_WEIGHTS),
     RECENTER_REWARD: (RECENTER_COURSE, TREAD_WEIGHTS),
     NEW_REWARD: (NEW_COURSE, NEW_WEIGHTS),
+    ATOMIC_REWARD: (ATOMIC_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -85,6 +94,11 @@ class StairTask:
 
 def build_task(job):
     if job.algorithm == "distillation":
+        if job.action.version == ATOMIC_ACTION:
+            from .atomic import validate_job
+
+            validate_job(job)
+            return StairTask(job)
         from . import autonomous_supervision, bridge_supervision
 
         contract = (
@@ -97,12 +111,17 @@ def build_task(job):
         return StairTask(job)
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
-    new = job.reward.version == NEW_REWARD
+    new = job.reward.version in CONTINUOUS_REWARDS
+    atomic = job.reward.version == ATOMIC_REWARD
     interface, actor_dim, action, leg, wheel = INTERFACE, ACTOR_DIM, ACTION, 0.50, 80.0
     if new:
         from .autonomous_supervision import DIM, INPUT
 
         interface, actor_dim, action, leg, wheel = INPUT, DIM, NEW_ACTION, 0.15, 100.0
+        if atomic:
+            from . import atomic as atomic_contract
+
+            interface, actor_dim, action = atomic_contract.INPUT, atomic_contract.DIM, ATOMIC_ACTION
     elif job.reward.version == RECENTER_REWARD:
         action = TUCK_ACTION
     init_mode = (
@@ -148,7 +167,15 @@ def build_task(job):
             job.control.wheel_kv,
             job.control.height_command_m,
         )
-        != (PHYSICS_DT, 0.005, POLICY_DT, 40.0, 2.0, 0.2, STAND_HEIGHT)
+        != (
+            PHYSICS_DT,
+            0.005,
+            POLICY_DT,
+            40.0,
+            2.0,
+            0.2,
+            ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT,
+        )
         or job.reward.weights != weights
         or job.reward.fields
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
@@ -161,6 +188,6 @@ def build_task(job):
         or job.evaluation.conditions
     ):
         raise ValueError(
-            "独立 Stair 需要与 25D 或 49D 配方匹配的观测、动作、奖励、课程与初始化合同"
+            "独立 Stair 需要与配方匹配的观测、动作、奖励、课程与初始化合同（25D / 49D / 31D）"
         )
     return StairTask(job)

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 
-from native_stand.artifacts.io import json_digest, write_json
+from native_stand.artifacts.io import json_digest, read_json, write_json
 from native_stand.artifacts.model_refs import ModelReference, register_dependencies
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
@@ -20,6 +20,7 @@ from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELD
 from native_stand.tasks.stair.spec import (
     ACTION,
     APPROACH_SECONDS,
+    ATOMIC_ACTION,
     CRITIC,
     CRITIC_DIM,
     INTERFACE,
@@ -27,7 +28,12 @@ from native_stand.tasks.stair.spec import (
     POLICY_DT,
 )
 
-from .stair_backend import CONTINUATION_KEY, tread_continuation, validate_tread_source
+from .stair_backend import (
+    ATOMIC_BUDGET_KEY,
+    CONTINUATION_KEY,
+    tread_continuation,
+    validate_tread_source,
+)
 from .stair_skill import StairStepFault
 
 
@@ -42,7 +48,14 @@ class TrainingEnvironment:
         self.inference_spec = None
         self.interface = INTERFACE
         self.history = None
-        if skill.action_version == NEW_ACTION:
+        self.atomic_task = None
+        if skill.action_version == ATOMIC_ACTION:
+            from native_stand.learning.ppo.stair_atomic import inference_spec
+
+            self.inference_spec = inference_spec(job)
+            self.output_contract = self.inference_spec.output_contract
+            self.interface = job.model.interface
+        elif skill.action_version == NEW_ACTION:
             from native_stand.learning.inference import InferenceSpec
             from native_stand.learning.ppo.stair_continuous import inference_spec
 
@@ -65,9 +78,17 @@ class TrainingEnvironment:
         self._obs = self._pack(self.core.reset()[0])
 
     def _pack(self, obs):
-        actor = self.skill.actor_input(obs[ACTOR_KEY])
+        raw = obs[ACTOR_KEY]
         owned = self.core.actor_valid_pre()
-        if self.inference_spec is not None:
+        if self.skill.action_version == ATOMIC_ACTION:
+            from native_stand.tasks.stair import atomic
+
+            if self.atomic_task is None:
+                self.atomic_task = atomic.task_vector(raw)
+            actor = atomic.actor_input(raw, self.atomic_task)
+        else:
+            actor = self.skill.actor_input(raw)
+        if self.skill.action_version == NEW_ACTION:
             if self.history is None:
                 from native_stand.tasks.stair.autonomous_supervision import History
 
@@ -158,6 +179,10 @@ class StairAdapter(GenericPPOAdapter):
             fault.add_note(f"Stair fault receipt failed: {err!r}")
 
     def build(self, context, stage, resume_from):
+        if context.job.action.version == ATOMIC_ACTION:
+            allocation = read_json(context.job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"])
+            if allocation["new_run"] != str(context.run_dir.resolve()):
+                raise ValueError("Atomic Stair budget is assigned to a different run")
         seed = context.job.runtime.seed
         random.seed(seed)
         np.random.seed(seed)
@@ -196,7 +221,14 @@ class StairAdapter(GenericPPOAdapter):
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
         refs = self.env.references
         ancestry = {}
-        if self.env.inference_spec is not None:
+        if self.env.skill.action_version == ATOMIC_ACTION:
+            ancestry = {
+                "actor_initialization": refs["atomic_stair_seed"],
+                "old_budget_transfer": context.job.assets[ATOMIC_BUDGET_KEY],
+                "stand_height_command_m": context.job.control.height_command_m,
+                "actor_phase_or_clock_input": False,
+            }
+        elif self.env.inference_spec is not None:
             from .stair_backend import NEW_BUDGET_KEY
 
             ancestry = {

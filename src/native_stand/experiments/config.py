@@ -979,9 +979,18 @@ def _validate_cross_section(job: JobConfig) -> None:
         or motion_c0
         or (
             (job.task, job.backend, job.algorithm) == ("stair", "isaac", "ppo")
-            and job.action.version == "stair_new_continuous_physical_v1"
-            and job.assets.get("new_stair_policy")
-            and job.assets.get("new_stair_budget_transfer")
+            and (
+                (
+                    job.action.version == "stair_new_continuous_physical_v1"
+                    and job.assets.get("new_stair_policy")
+                    and job.assets.get("new_stair_budget_transfer")
+                )
+                or (
+                    job.action.version == "stair_atomic_physical025_v1"
+                    and job.assets.get("stair_atomic_policy")
+                    and job.assets.get("stair_atomic_budget_transfer")
+                )
+            )
         )
         or (
             job.task == "jump"

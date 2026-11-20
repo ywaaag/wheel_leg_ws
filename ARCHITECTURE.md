@@ -306,6 +306,8 @@ Stair与Recovery的合并补教复用`wheel-leg distill`、原owner/worker、`su
 
 新 Stair 的`stair_new_continuous_physical_v1`通过同一任务注册表装配公共受控PPO。`TrainingEnvironment`在每个实际策略步组装49D本体历史，`StairSkill`只在真实撞阶后交接一次并保护实际物理目标。`learning.ppo.stair_continuous`从固定闭环通过的BC Actor初始化连续均值和可学习过渡；`tasks.stair.continuous_support`在1ms物理时钟结算过棱、主轮承重、起身和水平度。初始化身份与旧PPO余额分别验证；后续以新run的完整checkpoint恢复。
 
+`stair_atomic_physical025_v1`复用同一 `StairSkill` 与受控PPO。任务层沿用MCU 31D布局，单个 `StairAtomicActor` 根据本体和固定台面指令输出物理目标，不使用历史帧或阶段状态。台面真实支撑只用于课程、统计与奖励，Motion撞阶交接是唯一外部控制权变化。Actor-only初始化可复用公共监督流程的SHA绑定预计算物理标签，形成一份独立权重；完整PPO恢复仍由原owner链校验。
+
 ### 历史Motion单Actor台阶
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。

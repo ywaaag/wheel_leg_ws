@@ -27,6 +27,103 @@ from native_stand.tasks.stair.spec import ACTION
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
+def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path):
+    from native_stand.tasks.stair import atomic
+
+    base = load_job_config("configs/jobs/stair_atomic025_prepared.json")
+    spec = InferenceSpec(
+        atomic.KIND,
+        atomic.DIM,
+        (8,),
+        6,
+        atomic.input_contract(),
+        atomic.output_contract([0.18, 0.14, -0.18, 0.14]),
+    )
+    teacher = tmp_path / "source.pt"
+    torch.save({"actor": build_actor(spec).state_dict(), "inference_spec": spec.record()}, teacher)
+    td = TeacherConfig(
+        "identified_label_source",
+        str(teacher),
+        file_sha256(teacher),
+        spec.record(),
+        {"kind": "physical"},
+    )
+    states = np.zeros((9, atomic.DIM), dtype=np.float32)
+    states[:, 22:] = [0, 0, 0.5, 0, 1, 0, 1, 0, 0]
+    path = tmp_path / "labels.npz"
+    provenance = dict(
+        teacher_sha256=td.sha256,
+        input_version=atomic.INPUT,
+        action_version=base.action.version,
+        action_units="policy_output",
+        action_dim=6,
+    )
+    payload = dict(
+        states=states,
+        teacher_actions=np.zeros((9, 6), dtype=np.float32),
+        episodes=np.arange(9) // 3,
+        valid=np.ones(9, dtype=bool),
+        roles=np.repeat(["train", "development", "holdout"], 3),
+        condition_recovery_phase=np.zeros(9, dtype=np.int64),
+    )
+
+    def write_labels():
+        import json
+
+        np.savez(path, **payload, label_provenance=np.array(json.dumps(provenance)))
+
+    write_labels()
+    job = replace(
+        base,
+        algorithm="distillation",
+        backend="cpu",
+        model=replace(base.model, actor_hidden_dims=(8,)),
+        runtime=replace(base.runtime, device="cpu"),
+        supervision=SupervisionConfig(
+            teachers=(td,),
+            phases=(PhaseConfig("fit", rounds=2),),
+            student=spec.record(),
+            student_labels={"kind": "physical"},
+            dataset={"kind": atomic.LABELS, "path": str(path), "sha256": file_sha256(path)},
+            objective={
+                "kind": "physical_huber",
+                "scales": [0.05, 0.05, 10.0] * 2,
+                "phase_weights": {"0": 1.0},
+                "updates_per_round": 2,
+            },
+            batch_size=3,
+        ),
+    )
+    require_supported(job, "distill")
+    preflight(job)
+    used = []
+    state, completed = execute(
+        job,
+        tmp_path / "supervision",
+        stop_requested=lambda: False,
+        on_round_complete=lambda row: used.append(row["round"]),
+        on_round_saved=None,
+    )
+    assert completed and state["rounds"] == 2 and used == [1, 2]
+    saved = load_actor_source(tmp_path / "supervision/phase_000_fit/student_actor.pt")
+    assert "optimizer" not in saved.payload
+    assert from_source(saved, spec).mean(torch.from_numpy(states)).shape == (9, 6)
+    payload["roles"][0] = "holdout"
+    write_labels()
+    job = replace(
+        job,
+        supervision=replace(
+            job.supervision,
+            dataset={
+                **job.supervision.dataset,
+                "sha256": file_sha256(path),
+            },
+        ),
+    )
+    with pytest.raises(ValueError, match="跨集合"):
+        preflight(job)
+
+
 @pytest.mark.parametrize("mode", ["request", "residual", "composed"])
 def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, mode):
     autonomous = mode != "request"
