@@ -195,6 +195,18 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
         result = deployed.mean(torch.from_numpy(sample))
         torch.testing.assert_close(result[owner == 0], reference[owner == 0], rtol=0, atol=0)
         assert not torch.equal(result[owner == 1], reference[owner == 1])
+        reseeded = build_actor(
+            replace(
+                student,
+                output_contract={**output, "correction_envelope_s": list(auto.SETTLE_TAPER)},
+            )
+        )
+        reseeded.load_state_dict(deployed.actor.state_dict(), strict=True)
+        mid = torch.from_numpy(sample.copy())
+        mid[:, 22] = 1.2 / 3.0
+        torch.testing.assert_close(
+            reseeded({"student_actor": mid}), seeded({"student_actor": mid}), atol=0, rtol=0
+        )
         with pytest.raises(ValueError, match="unsupported or pre-edge"):
             auto.require_late_admission(
                 np.ones(18, bool),

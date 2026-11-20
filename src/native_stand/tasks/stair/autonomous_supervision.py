@@ -16,6 +16,7 @@ LAGS = (8, 24)
 SENSOR_COLUMNS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15)
 DIM = ACTOR_DIM + len(LAGS) * len(SENSOR_COLUMNS)
 PRIOR_TAPER = (0.55, 1.15)
+SETTLE_TAPER = (1.72, 1.89)
 ADMISSION_CONDITIONS = ("stair_supported", "stair_whole_over")
 
 
@@ -123,7 +124,9 @@ def teacher_observation(observation, view):
     )
 
 
-def student_output(recovery, prior, prior_dimensions, prior_sha256, hidden_dims):
+def student_output(
+    recovery, prior, prior_dimensions, prior_sha256, hidden_dims, *, taper=PRIOR_TAPER
+):
     result = bridge.student_output(recovery, hidden_dims)
     result.pop("request_transition_blend_s")
     if (
@@ -134,6 +137,7 @@ def student_output(recovery, prior, prior_dimensions, prior_sha256, hidden_dims)
         or len(prior_dimensions) < 3
         or prior_dimensions[0] != ACTOR_DIM
         or prior_dimensions[-1] != 6
+        or tuple(taper) not in (PRIOR_TAPER, SETTLE_TAPER)
     ):
         raise ValueError("Autonomous Student needs a bound 25D/050 Stair initialization")
     result.update(
@@ -142,7 +146,7 @@ def student_output(recovery, prior, prior_dimensions, prior_sha256, hidden_dims)
         actor_dimensions=[DIM, *hidden_dims, 6],
         decoder="recovery_cubic_with_continuous_residual_about_stair_prior_v1",
         prior=dict(sha256=prior_sha256, dimensions=list(prior_dimensions), output_contract=prior),
-        correction_envelope_s=list(PRIOR_TAPER),
+        correction_envelope_s=list(taper),
     )
     return result
 
@@ -160,6 +164,7 @@ def validate_inference(spec):
             p["dimensions"],
             p["sha256"],
             spec.hidden_dims,
+            taper=o["correction_envelope_s"],
         )
     ):
         raise ValueError("Autonomous Stair inference contract differs")
@@ -216,6 +221,7 @@ def validate_job(job):
             [sd["input_dim"], *sd["hidden_dims"], sd["output_dim"]],
             stair.sha256,
             job.model.actor_hidden_dims,
+            taper=recipe.student["output_contract"]["correction_envelope_s"],
         )
     ):
         raise ValueError("Autonomous Stair Teacher views or physical contracts differ")
