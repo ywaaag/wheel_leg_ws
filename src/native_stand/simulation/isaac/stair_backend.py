@@ -12,6 +12,7 @@ from native_stand.tasks.stair.spec import (
     ACTION,
     ATOMIC_ACTION,
     ATOMIC_REWARDS,
+    ATOMIC_ROLLING_REWARD,
     CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
@@ -218,7 +219,7 @@ def new_stair_dependencies(job):
 
 
 def atomic_dependencies(job):
-    """Retire the settled timed run's balance; initialize only the new 31D Actor."""
+    """Adopt the settled predecessor's balance for a new 31D Actor-only attempt."""
     if job.action.version != ATOMIC_ACTION:
         return {}
     table = job.assets[ATOMIC_BUDGET_KEY]
@@ -243,12 +244,16 @@ def atomic_dependencies(job):
         raise ValueError("Atomic Stair allocation identity differs")
     target = read_json(allocation["path"])
     old = run["config"]
+    timed_source = (old["action"]["version"], old["reward"]["version"]) == (NEW_ACTION, NEW_REWARD)
+    rolling_reseed = (
+        old["action"]["version"] == ATOMIC_ACTION
+        and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
+    )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
     path = Path(latest.get("checkpoint", "")).resolve()
     if (
-        old["reward"]["version"] != NEW_REWARD
-        or old["action"]["version"] != NEW_ACTION
+        not (timed_source or rolling_reseed)
         or not run.get("logical_run_id")
         or state["run_id"] != run["run_id"]
         or state["stage"] != "formal"
@@ -282,6 +287,35 @@ def atomic_dependencies(job):
             "Atomic Stair requires a settled predecessor with a complete save and its exact remaining budget"
         )
     paths = RuntimePaths.from_assets(job.assets)
+    if rolling_reseed:
+        current = job.as_run_record()
+        prior_init = old["initialization"]
+        prior_ppo = old["ppo"]
+        if (
+            prior_init["mode"] != "actor_only"
+            or job.initialization.mode != "actor_only"
+            or prior_init["sha256"] != job.initialization.sha256
+            or any(
+                json_digest(old[key]) != json_digest(current[key])
+                for key in (
+                    "model",
+                    "observation",
+                    "action",
+                    "control",
+                    "reward",
+                    "curriculum",
+                    "runtime",
+                )
+            )
+            or job.ppo.learning_rate > prior_ppo["learning_rate"]
+            or json_digest(current["ppo"])
+            != json_digest({**prior_ppo, "learning_rate": job.ppo.learning_rate})
+            or json_digest(paths.view(old["assets"]["stair_atomic_policy"]))
+            != json_digest(job.assets["stair_atomic_policy"])
+        ):
+            raise ValueError(
+                "Stair rolling reseed must keep the original Actor and execution contract"
+            )
     for name in (*BINDINGS, "motion_execution_optimization", "stair_impact_solver"):
         if paths.view(old["assets"].get(name)) != job.assets.get(name):
             raise ValueError("Atomic Stair physical or frozen controller source differs: " + name)

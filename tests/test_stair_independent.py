@@ -519,13 +519,37 @@ def test_stair_rolling_course_rewards_forward_support_without_requiring_a_stop()
     assert row["stance_forward_speed_sum_mps"] == pytest.approx(0.80, abs=1e-5)
 
 
-def test_atomic_budget_adopts_only_the_settled_timed_run_balance(tmp_path):
+@pytest.mark.parametrize("reseed", [False, True])
+def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, reseed):
     from native_stand.simulation.isaac.stair_backend import ATOMIC_BUDGET_KEY, atomic_dependencies
 
     def reference(p):
         return {"path": str(p), "sha256": file_sha256(p)}
 
-    job = load_job_config(ATOMIC_RECIPE)
+    if reseed:
+        from native_stand.learning.inference import InferenceSpec
+        from native_stand.tasks.stair import atomic
+
+        spec = InferenceSpec(
+            atomic.KIND,
+            atomic.DIM,
+            (256, 256, 128),
+            6,
+            atomic.input_contract(),
+            atomic.output_contract([0.18, 0.14, -0.18, 0.14]),
+        )
+        original = load_job_config(ATOMIC_RECIPE.with_name("stair_atomic025_fast_prepared.json"))
+        actor = tmp_path / "original_actor.pt"
+        actor.write_bytes(b"identified actor fixture")
+        original = replace(
+            original,
+            assets={**original.assets, "stair_atomic_policy": spec.record()},
+            initialization=InitializationConfig("actor_only", actor, file_sha256(actor)),
+        )
+        job = replace(original, ppo=replace(original.ppo, learning_rate=7.5e-6))
+    else:
+        original = load_job_config(NEW_RECIPE)
+        job = load_job_config(ATOMIC_RECIPE)
     previous = tmp_path / "timed"
     save = previous / "checkpoints/model_update_8.pt"
     save.parent.mkdir(parents=True)
@@ -542,7 +566,7 @@ def test_atomic_budget_adopts_only_the_settled_timed_run_balance(tmp_path):
             "run_id": previous.name,
             "logical_run_id": "source-run",
             "limits": {"formal_updates": 20},
-            "config": load_job_config(NEW_RECIPE).as_run_record(),
+            "config": original.as_run_record(),
         },
         "state": {
             "run_id": previous.name,
@@ -581,6 +605,13 @@ def test_atomic_budget_adopts_only_the_settled_timed_run_balance(tmp_path):
         atomic_dependencies(replace(job, limits=replace(job.limits, formal_updates=20)))
     with pytest.raises(ValueError, match="remaining budget"):
         atomic_dependencies(replace(job, name="another_run"))
+    if reseed:
+        with pytest.raises(ValueError, match="original Actor"):
+            atomic_dependencies(
+                replace(job, initialization=replace(job.initialization, sha256="0" * 64))
+            )
+        with pytest.raises(ValueError, match="execution contract"):
+            atomic_dependencies(replace(job, ppo=replace(job.ppo, learning_rate=9e-5)))
 
 
 class FrozenActor(torch.nn.Module):
