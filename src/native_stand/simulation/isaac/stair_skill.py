@@ -12,6 +12,7 @@ from native_stand.tasks.stair.spec import (
     APPROACH_HEIGHT,
     CONTACT_PATCH,
     HEIGHT_RAMP,
+    NEW_ACTION,
     PHYSICS_DT,
     POLICY_DT,
     REWARD,
@@ -75,6 +76,9 @@ class StairSkill(StairGeometry):
         self.angles_gravity = self.entry_target.new_tensor([0, 0, -1]).expand(env.num_envs, 3)
         self.local_forward = self.entry_target.new_tensor([0, 0, -1])
         self.step_rewards = self.progress.reward.clone()
+        self.previous_adopted = (
+            self.entry_target.clone() if self.progress.continuous is not None else None
+        )
 
     def attach(self, env):
         env.stair_runtime = self
@@ -87,7 +91,7 @@ class StairSkill(StairGeometry):
             from .stair_scene import solver_readback
 
             env.motion_stair_readback["solver"] = solver_readback(env, self.solver)
-        if self.progress.recenter is not None:
+        if self.progress.recenter is not None or self.progress.continuous is not None:
             self.non_main_contact = torch.tensor(
                 [i for i in range(len(env.sensor.body_names)) if i not in env.wheel_sensor_ids],
                 dtype=torch.long,
@@ -113,6 +117,8 @@ class StairSkill(StairGeometry):
         self.wheel_top[ids] = 0
         self.wheel_wall[ids] = 0
         self.entry_target[ids] = 0
+        if self.previous_adopted is not None:
+            self.previous_adopted[ids] = 0
         self.geometry_cache = None
 
     def ordinary(self, env):
@@ -147,15 +153,27 @@ class StairSkill(StairGeometry):
         age = self.stair_age
         adopted = env.motion_timing.base.adopted
         first = stair & (self.progress.stair_ticks == 0)
+        if self.previous_adopted is not None:
+            delta = (adopted - self.previous_adopted) / (0.08 * self.bridge_scale)
+            self.progress.reward.sub_(
+                POLICY_DT * 0.65 * delta.square().clamp_max(4).mean(-1) * stair * ~first
+            )
+            self.previous_adopted.copy_(adopted)
         checks = StepChecks()
         with torch.no_grad():
             motion_raw = self.motion_actor.mean(env.student_obs["student_actor"])
         motion_targets = self.motion_decoder.decode(
             motion_raw, env.height_adapter.target, checks=checks
         )["requested_target"]
-        stair_targets = self.student_decoder.decode(
-            raw, observations.center_height(age), checks=checks
-        )["requested_target"]
+        if self.action_version == NEW_ACTION:
+            # PPO stores the original physical sample/log-prob. Only the
+            # transport path applies the declared target envelope.
+            checks.require(torch.isfinite(raw), "new Stair physical sample")
+            stair_targets = raw.clamp(-self.bridge_scale, self.bridge_scale)
+        else:
+            stair_targets = self.student_decoder.decode(
+                raw, observations.center_height(age), checks=checks
+            )["requested_target"]
         if self.action_version == TUCK_ACTION:
             stair_targets[:, LEGS] += tuck_offset(raw[:, LEGS].clamp(-1, 1), age)
         fraction = ((age + POLICY_DT) / TARGET_BLEND_SECONDS).clamp(0, 1)
@@ -226,7 +244,7 @@ class StairSkill(StairGeometry):
                 / timing.dr.caps[:, self.wheel_caps_columns]
             ),
         }
-        if self.progress.recenter is not None:
+        if self.progress.recenter is not None or self.progress.continuous is not None:
             forward = torch.nn.functional.normalize(
                 self.local_forward + gravity[:, 2:3] * gravity, dim=-1
             )
@@ -234,6 +252,8 @@ class StairSkill(StairGeometry):
             result["other_up_N"] = (
                 forces[:, :, 2].index_select(1, self.non_main_contact).clamp_min(0).sum(-1)
             )
+        if self.progress.continuous is not None:
+            result["tilt_speed_rad_s"] = data.root_ang_vel_w.torch[:, :2].norm(dim=-1)
         self.geometry_cache = (tick, epoch, result)
         return result
 

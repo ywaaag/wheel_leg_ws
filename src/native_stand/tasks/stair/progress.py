@@ -4,10 +4,13 @@ import math
 
 import torch
 
+from .continuous_support import ContinuousSupport
 from .course import COURSES
 from .spec import (
     APPROACH_SECONDS,
     CONTACT_MIN_N,
+    NEW_REWARD,
+    NEW_STAIR_SECONDS,
     PHYSICS_DT,
     RECENTER_REWARD,
     REWARD,
@@ -226,11 +229,14 @@ class Progress:
         self.weights = f.new_tensor(self.reward_weights[:6])
         self.tread = (
             TreadTransfer(self.stair_ticks, self.anchor_length)
-            if reward_version in (TREAD_REWARD, RECENTER_REWARD)
+            if reward_version in (TREAD_REWARD, RECENTER_REWARD, NEW_REWARD)
             else None
         )
         self.recenter = (
             RecenterManeuver(self.stair_ticks, f) if reward_version == RECENTER_REWARD else None
+        )
+        self.continuous = (
+            ContinuousSupport(self.stair_ticks) if reward_version == NEW_REWARD else None
         )
 
     def reset(self, ids, level):
@@ -258,6 +264,8 @@ class Progress:
             self.tread.reset(ids)
         if self.recenter is not None:
             self.recenter.reset(ids)
+        if self.continuous is not None:
+            self.continuous.reset(ids)
 
     def begin_policy_step(self):
         self.reward.zero_()
@@ -368,6 +376,12 @@ class Progress:
             )
             self.reward.add_(extra)
             standing &= under
+        if self.continuous is not None:
+            self.reward.add_(
+                self.continuous.observe(
+                    self, sample, valid=valid, wheel_over=across.all(-1), standing=standing
+                )
+            )
         self.crossed |= across.all(-1) & valid
         self.hold.copy_(torch.where(standing, self.hold + 1, 0))
         self.hold_angles2.copy_(
@@ -410,7 +424,10 @@ class Progress:
             stood &= self.tread.held
         timed = torch.where(
             self.impact,
-            self.stair_ticks >= round(STAIR_SECONDS / PHYSICS_DT),
+            self.stair_ticks
+            >= round(
+                (STAIR_SECONDS if self.continuous is None else NEW_STAIR_SECONDS) / PHYSICS_DT
+            ),
             self.approach_ticks >= round(APPROACH_SECONDS / PHYSICS_DT),
         )
         done = safety_end | timed | stood
@@ -428,6 +445,12 @@ class Progress:
             values += self.tread.ended_values(done)
         if self.recenter is not None:
             values += self.recenter.ended_values(done, self.impact_speed)
+        if self.continuous is not None:
+            reward, extra = self.continuous.terminal(
+                self, done=done, stood=stood, safety_end=safety_end, controlled=controlled
+            )
+            self.reward.add_(reward)
+            values += extra
         self.ended.index_add_(0, self.course_level, torch.stack(values, -1).to(self.ended))
         return done, stood
 

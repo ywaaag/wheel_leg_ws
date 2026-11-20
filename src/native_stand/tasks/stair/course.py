@@ -1,6 +1,7 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from .spec import COURSE, RECENTER_COURSE, TREAD_COURSE
+from .continuous_support import FIELDS as CONTINUOUS_FIELDS
+from .spec import COURSE, NEW_COURSE, RECENTER_COURSE, TREAD_COURSE
 
 # Distance is a reset distribution, never an Actor column or a scheduled brake.
 LEVELS = (
@@ -38,10 +39,16 @@ RECENTER_LEVELS = (
     ("stood", (1.65, 2.45), 0.0, 0.55),
     ("stood", (2.25, 4.60), 0.25, 0.70),
 )
+NEW_LEVELS = (
+    ("stood", (1.65, 2.45), 0.0, 0.75),
+    ("quick_stood", (1.65, 2.45), 0.0, 0.70),
+    ("quick_stood", (1.65, 2.85), 0.25, 0.70),
+)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
     RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
+    NEW_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS)),
 }
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
@@ -144,7 +151,7 @@ class Course:
             )
         ):
             raise ValueError("Stair checkpoint course state differs or is invalid")
-        for row in rows if self.version in (TREAD_COURSE, RECENTER_COURSE) else ():
+        for row in rows if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE) else ():
             if (
                 any(n < 0 for n in row[6:12])
                 or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
@@ -161,6 +168,24 @@ class Course:
                     or any(n < 0 for n in row[16:])
                 ):
                     raise ValueError("Stair wheel recenter counts are inconsistent")
+        if self.version == NEW_COURSE:
+            for row in rows:
+                parsed = dict(zip(self.fields, row, strict=True))
+                for k in CONTINUOUS_FIELDS:
+                    if parsed[k] < 0 or (
+                        not k.endswith(("_s", "_rad")) and int(parsed[k]) != parsed[k]
+                    ):
+                        raise ValueError("Invalid Stair continuity statistic: " + k)
+                if not (
+                    0 <= parsed["quick_stood"] <= parsed["edge_to_stand_count"] <= parsed["stood"]
+                    and 0
+                    <= parsed["edge_to_load_count"]
+                    <= parsed["edge_transfer"]
+                    <= parsed["crossed"]
+                    and parsed["underbody_support"] <= parsed["edge_transfer"]
+                    and parsed["safety_ended"] <= parsed["impact"]
+                ):
+                    raise ValueError("New Stair continuity count hierarchy differs")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

@@ -121,16 +121,10 @@ class AutonomousStairActor(nn.Module):
         x = observation["student_actor"]
         if x.ndim != 2:
             raise ValueError("Autonomous Stair requires a batch of causal Actor rows")
-        base = self.output.decode(self.prior.mean(x[:, :ACTOR_DIM]), x[:, 23] * 0.5)[
-            "requested_target"
-        ]
+        base, age, scale = self.approach_targets(x)
         residual = self.residual(x).tanh()
-        start, end = self.prior_taper
-        scale = smoothstep((local_age(x) - start) / (end - start))[:, None]
         if self.tail_prior is not None:
-            mean = self.tail_prior.mlp(x[:, :FRAME_DIM])
-            corrected = (mean + self.tail_correction * residual).tanh()
-            return base.lerp(cubic_targets(corrected, self.center, self.lower, self.upper), scale)
+            return base.lerp(self.recovery_targets(x, residual), scale)
         coordinate = self._cubic_coordinate(base)
         reach = torch.where(residual >= 0, 1 - coordinate, 1 + coordinate)
         moved = coordinate + scale * residual * reach
@@ -143,3 +137,16 @@ class AutonomousStairActor(nn.Module):
         q[:, LEGS] = q[:, LEGS].clamp(self.lower, self.upper)
         q[:, WHEELS] = q[:, WHEELS].clamp(-100.0, 100.0)
         return q
+
+    def approach_targets(self, x, *, checks=None):
+        base = self.output.decode(self.prior.mean(x[:, :ACTOR_DIM]), x[:, 23] * 0.5, checks=checks)[
+            "requested_target"
+        ]
+        start, end = self.prior_taper
+        age = local_age(x)
+        return base, age, smoothstep((age - start) / (end - start))[:, None]
+
+    def recovery_targets(self, x, residual):
+        mean = self.tail_prior.mlp(x[:, :FRAME_DIM])
+        corrected = (mean + self.tail_correction * residual).tanh()
+        return cubic_targets(corrected, self.center, self.lower, self.upper)

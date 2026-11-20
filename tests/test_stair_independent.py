@@ -36,6 +36,8 @@ from native_stand.tasks.stair.spec import (
     ACTOR_DIM,
     APPROACH_SECONDS,
     CRITIC_DIM,
+    NEW_COURSE,
+    NEW_REWARD,
     PHYSICS_DT,
     RECENTER_COURSE,
     RECENTER_REWARD,
@@ -51,6 +53,7 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 RECIPE = Path(__file__).resolve().parents[1] / "configs/jobs/stair020_handoff_prepared.json"
 TREAD_RECIPE = RECIPE.with_name("stair020_tread_support_prepared.json")
 RECENTER_RECIPE = RECIPE.with_name("stair020_recenter_prepared.json")
+NEW_RECIPE = RECIPE.with_name("new_stair_ppo_prepared.json")
 
 
 def physical(n=2):
@@ -63,6 +66,7 @@ def physical(n=2):
         speed_forward_mps=empty + 0.65,
         planar_speed_mps=empty + 0.65,
         angular_speed_rad_s=empty.clone(),
+        tilt_speed_rad_s=empty.clone(),
         leg_length_m=torch.full((n, 2), 0.36),
         leg_rear_m=torch.zeros(n, 2),
         leg_up_m=torch.full((n, 2), -0.36),
@@ -78,14 +82,15 @@ def physical(n=2):
     )
 
 
-@pytest.mark.parametrize("recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE])
+@pytest.mark.parametrize("recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE, NEW_RECIPE])
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
     job = load_job_config(recipe)
     validate_job(job)
-    assert build_task_from_registry(job).actor_dim == ACTOR_DIM
+    expected = 49 if recipe == NEW_RECIPE else ACTOR_DIM
+    assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
     worker_job = job_from_record(json.loads(json.dumps(job.as_run_record())))
-    assert build_task_from_registry(worker_job).actor_dim == ACTOR_DIM
+    assert build_task_from_registry(worker_job).actor_dim == expected
     assert dispatch.execution_service(job)["module"].endswith("stair_backend")
     wrong = replace(job, action=replace(job.action, version=WIDE_OUTPUT_VERSION))
     assert dispatch.execution_service(wrong)["service"] == "unsupported"
@@ -321,6 +326,42 @@ def decoder():
             "support_offset_table": {"height_m": [0.2, 0.4], "offset_rad": [[0.0, 0.0]] * 2},
         }
     )
+
+
+def test_new_stair_rewards_a_faster_supported_rise_and_charges_abort():
+    p = Progress(2, "cpu", reward_version=NEW_REWARD)
+    x = physical()
+    active = torch.ones(2, dtype=torch.bool)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=active, stair=~active)
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    p.observe(x, approach=~active, stair=active)
+    assert (p.continuous.edge == 1).all() and (p.continuous.load == -1).all()
+    assert not p.tread.held.any() and not p.hold.any()
+    p.begin_policy_step()
+    x["wheel_fore_offset_m"][0] = 0.05
+    x["wheel_top_N"][0] = 90
+    x["body_height_rel_tread_m"][0] = STAND_HEIGHT
+    x["whole_rear_rel_edge_m"][0] = 0.1
+    x["planar_speed_mps"][0] = 0
+    x["angles_rad"][1] = torch.tensor([0.55, 0.12])
+    for _ in range(STAND_TICKS):
+        p.observe(x, approach=~active, stair=active)
+    assert p.reward[0] > 0 > p.reward[1]
+    _, stood = p.finish(torch.tensor([False, True]), controlled=active)
+    assert stood.tolist() == [True, False]
+    assert p.reward[1] < -10
+    c = Course(NEW_COURSE)
+    c.record(p.drain_counts())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["edge_transfer"] == 2 and row["edge_to_load_count"] == row["quick_stood"] == 1
+    assert row["edge_to_stand_sum_s"] == pytest.approx(0.50)
+    assert row["impact_pitch_rms_sum_rad"] > 0.50
+    c.restore(c.state_dict())
+    p.reset(torch.tensor([0]), 0)
+    assert p.continuous.load[0] == -1 and p.continuous.edge[1] >= 0
 
 
 class FrozenActor(torch.nn.Module):

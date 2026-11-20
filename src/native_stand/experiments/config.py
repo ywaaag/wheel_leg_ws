@@ -978,6 +978,12 @@ def _validate_cross_section(job: JobConfig) -> None:
         recovery_cubic
         or motion_c0
         or (
+            (job.task, job.backend, job.algorithm) == ("stair", "isaac", "ppo")
+            and job.action.version == "stair_new_continuous_physical_v1"
+            and job.assets.get("new_stair_policy")
+            and job.assets.get("new_stair_budget_transfer")
+        )
+        or (
             job.task == "jump"
             and job.action.version
             in ("jump_unified_raw37_wheel48_v1", "jump_isaac_ABI4_raw37_wheel48_v1")
@@ -985,7 +991,7 @@ def _validate_cross_section(job: JobConfig) -> None:
     ):
         raise ConfigError(
             "actor_only只接入：Recovery物理Gaussian（isaac_recovery/mujoco，含训练合同）"
-            "、显式准入的Isaac Motion 015/80或050/80，或显式ABI4 Jump作业"
+            "、显式准入的Isaac Motion 015/80或050/80、ABI4 Jump或新Stair作业"
         )
     if job.storage.save_traces and job.storage.trace_max_bytes == 0:
         raise ConfigError("storage.save_traces=true 需要正的trace_max_bytes")

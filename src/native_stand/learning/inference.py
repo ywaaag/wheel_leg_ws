@@ -30,6 +30,7 @@ class InferenceSpec:
                 "recovery_physical",
                 "stair_recovery_physical",
                 "stair_autonomous_physical",
+                "stair_continuous_physical",
             )
             or self.activation != "ELU"
         ):
@@ -49,6 +50,10 @@ class InferenceSpec:
             validate_inference(self)
         if self.kind == "stair_autonomous_physical":
             from native_stand.tasks.stair.autonomous_supervision import validate_inference
+
+            validate_inference(self)
+        if self.kind == "stair_continuous_physical":
+            from native_stand.learning.ppo.stair_continuous import validate_inference
 
             validate_inference(self)
 
@@ -94,6 +99,10 @@ def spec_for_job(job, output_contract):
 
 
 def build_actor(spec):
+    if spec.kind == "stair_continuous_physical":
+        from native_stand.learning.ppo.stair_continuous import StairPhysicalActor
+
+        return StairPhysicalActor(InferenceSpec.from_record(spec.output_contract["base_inference"]))
     if spec.kind == "stair_autonomous_physical":
         from native_stand.learning.distillation.stair_autonomous import AutonomousStairActor
 

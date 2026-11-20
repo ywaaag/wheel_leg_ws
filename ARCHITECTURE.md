@@ -304,6 +304,8 @@ Stair由任务注册表声明`stair/ppo/isaac`及独立动作版本。`dispatch`
 
 Stair与Recovery的合并补教复用`wheel-leg distill`、原owner/worker、`supervision_flow`和物理目标BC。`tasks.stair.autonomous_supervision`定义49D因果本体观测和两个仅用于训练的Teacher输入视图；`learning.distillation.stair_autonomous`从冻结Stair入阶动作初始化同一个Actor，在Recovery三次解码坐标中学习一条连续修正。已落盘的闭环回合按整回合划分，Student自己的失败轨迹可追加到train，接触证据只用于标签准入和评分。该入口不开PPO或发布实机控制器。历史`bridge_supervision`的26D恢复请求协议只用于解释旧权重。
 
+新 Stair 的`stair_new_continuous_physical_v1`通过同一任务注册表装配公共受控PPO。`TrainingEnvironment`在每个实际策略步组装49D本体历史，`StairSkill`只在真实撞阶后交接一次并保护实际物理目标。`learning.ppo.stair_continuous`从固定闭环通过的BC Actor初始化连续均值和可学习过渡；`tasks.stair.continuous_support`在1ms物理时钟结算过棱、主轮承重、起身和水平度。初始化身份与旧PPO余额分别验证；后续以新run的完整checkpoint恢复。
+
 ### 历史Motion单Actor台阶
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。

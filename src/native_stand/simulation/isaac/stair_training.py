@@ -19,11 +19,11 @@ from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
 from native_stand.tasks.stair.spec import (
     ACTION,
-    ACTOR_DIM,
     APPROACH_SECONDS,
     CRITIC,
     CRITIC_DIM,
     INTERFACE,
+    NEW_ACTION,
     POLICY_DT,
 )
 
@@ -34,28 +34,50 @@ from .stair_skill import StairStepFault
 class TrainingEnvironment:
     infinite_horizon = False
 
-    def __init__(self, core, app, skill, framework, references, motion_source):
+    def __init__(self, core, app, skill, framework, references, motion_source, *, job=None):
         self.core, self.app, self.skill = core, app, skill
         self.framework, self.references = framework, references
         self.num_envs = core.num_envs
         self.course = Course(skill.progress.course_version)
-        self.output_contract = output_contract(
-            motion_source["output_contract"], skill.action_version
-        )
+        self.inference_spec = None
+        self.interface = INTERFACE
+        self.history = None
+        if skill.action_version == NEW_ACTION:
+            from native_stand.learning.inference import InferenceSpec
+            from native_stand.learning.ppo.stair_continuous import inference_spec
+
+            self.inference_spec = inference_spec(
+                InferenceSpec.from_record(job.assets["new_stair_policy"])
+            )
+            self.output_contract = self.inference_spec.output_contract
+            self.interface = job.model.interface
+        else:
+            self.output_contract = output_contract(
+                motion_source["output_contract"], skill.action_version
+            )
         core.student_fault_diagnostics_enabled = False
         core.curriculum_training = True
         core.select_initial_family("motion_native_normal", "train")
         self.reset()
 
     def reset(self):
+        self.history = None
         self._obs = self._pack(self.core.reset()[0])
 
     def _pack(self, obs):
+        actor = self.skill.actor_input(obs[ACTOR_KEY])
+        owned = self.core.actor_valid_pre()
+        if self.inference_spec is not None:
+            if self.history is None:
+                from native_stand.tasks.stair.autonomous_supervision import History
+
+                self.history = History(actor)
+            actor = self.history.observe(actor, owned)
         value = TensorDict(
             {
-                ACTOR_KEY: self.skill.actor_input(obs[ACTOR_KEY]),
+                ACTOR_KEY: actor,
                 CRITIC_KEY: obs[CRITIC_KEY],
-                CONTROL_KEY: self.core.actor_valid_pre()[:, None],
+                CONTROL_KEY: owned[:, None],
             },
             batch_size=[self.num_envs],
         )
@@ -89,7 +111,7 @@ class TrainingEnvironment:
 
     def runtime_state(self):
         return {
-            "version": INTERFACE,
+            "version": self.interface,
             "course": self.course.state_dict(),
             "reset_counters": self.core.identified_dr.episodes.detach().cpu().clone(),
             "physical_resume": False,
@@ -98,7 +120,7 @@ class TrainingEnvironment:
     def load_runtime_state(self, state):
         counter = state["reset_counters"]
         if (
-            state["version"] != INTERFACE
+            state["version"] != self.interface
             or state["physical_resume"] is not False
             or not torch.is_tensor(counter)
             or counter.shape != (self.num_envs,)
@@ -145,7 +167,7 @@ class StairAdapter(GenericPPOAdapter):
         continuation = tread_continuation(context.job)
         if resume_from is not None and (
             not payload
-            or payload.get("interface_version") != INTERFACE
+            or payload.get("interface_version") != context.job.model.interface
             or payload.get("action_version") != context.job.action.version
             or "runtime_state" not in payload
         ):
@@ -158,7 +180,11 @@ class StairAdapter(GenericPPOAdapter):
         self.ppo.critic_control_only = True
         self.binding_fields = {
             "dependencies": {name: ref["sha256"] for name, ref in self.env.references.items()},
-            "actor_fields": ACTOR_FIELDS,
+            "actor_fields": (
+                ACTOR_FIELDS
+                if self.env.inference_spec is None
+                else self.env.inference_spec.input_contract
+            ),
             "crit": CRITIC,
             "privileged_fields": PRIVILEGED_FIELDS,
         }
@@ -170,6 +196,13 @@ class StairAdapter(GenericPPOAdapter):
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
         refs = self.env.references
         ancestry = {}
+        if self.env.inference_spec is not None:
+            from .stair_backend import NEW_BUDGET_KEY
+
+            ancestry = {
+                "ppo_seed": refs["new_stair_seed"],
+                "old_budget_transfer": context.job.assets[NEW_BUDGET_KEY],
+            }
         if continuation is not None:
             _, previous, evidence = continuation
             if resume_from is None:
@@ -228,8 +261,8 @@ class StairAdapter(GenericPPOAdapter):
             {
                 "contract_sha256": self.binding,
                 "output": self.env.output_contract,
-                "actor_input": ACTOR_DIM,
-                "actor_fields": ACTOR_FIELDS,
+                "actor_input": context.job.model.actor_input,
+                "actor_fields": self.binding_fields["actor_fields"],
                 "critic_input": CRITIC_DIM,
                 "critic_privileged_fields": PRIVILEGED_FIELDS,
                 "motion_controller": motion,
@@ -279,9 +312,11 @@ class StairAdapter(GenericPPOAdapter):
         state.update(
             stair_contract_sha256=self.binding,
             action_version=self.env.skill.action_version,
-            interface_version=INTERFACE,
+            interface_version=self.env.interface,
             critic_privileged_version=CRITIC,
             output_contract=self.env.output_contract,
             required_dependencies=self.env.references,
         )
+        if self.env.inference_spec is not None:
+            state["inference_spec"] = self.env.inference_spec.record()
         return state

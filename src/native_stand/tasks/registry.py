@@ -31,7 +31,18 @@ TASKS: dict[str, dict] = {
             "stair_autonomous_recovery_cubic_v1": "native_stand.tasks.stair.autonomous_supervision",
             "stair_autonomous_dual_prior_cubic_v2": "native_stand.tasks.stair.autonomous_supervision",
         },
+        "policy_contracts": {
+            "stair_new_continuous_physical_v1": {
+                "module": "native_stand.learning.ppo.stair_continuous",
+                "symbol": "build_policy",
+                "interface": "stair_causal49_v1",
+            },
+        },
         "execution_contracts": {
+            "stair_new_continuous_physical_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
             "stair_contact_handoff_050_80_v1": {
                 "module": "native_stand.simulation.isaac.stair_backend",
                 "backends": ("isaac",),

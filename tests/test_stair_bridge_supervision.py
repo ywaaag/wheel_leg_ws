@@ -3,6 +3,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import torch
+from tensordict import TensorDict
 
 from native_stand.artifacts.checkpoint import load_actor_source
 from native_stand.artifacts.io import file_sha256
@@ -15,6 +16,7 @@ from native_stand.experiments.supervision import (
 )
 from native_stand.experiments.supervision_flow import execute
 from native_stand.learning.inference import InferenceSpec, build_actor, from_source
+from native_stand.learning.ppo import assembly, stair_continuous
 from native_stand.simulation.dispatch import DispatchError, require_supported
 from native_stand.tasks.registry import build_task_from_registry
 from native_stand.tasks.stair import autonomous_supervision as auto
@@ -239,6 +241,7 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, mo
         )
         if composed:
             deployed.actor.verify_recovery(recovery_source)
+            ppo_from_selected(tmp_path, student, deployed, state["selected"], sample)
         with pytest.raises(ValueError, match="unsupported or pre-edge"):
             auto.require_late_admission(
                 np.ones(18, bool),
@@ -262,3 +265,60 @@ def test_autonomous_stair_history_reads_only_prior_rows_and_warm_fills_after_han
     x.fill_(50)
     y = h.observe(x, torch.tensor([True, True]))
     torch.testing.assert_close(y[0, 25:], torch.full((24,), 50.0))
+
+
+def ppo_from_selected(tmp_path, spec, deployed, selection, sample):
+    prepared = load_job_config("configs/jobs/new_stair_ppo_prepared.json")
+    selected = load_actor_source(selection["path"])
+    job = replace(
+        prepared,
+        model=replace(prepared.model, actor_hidden_dims=spec.hidden_dims),
+        initialization=replace(
+            prepared.initialization,
+            mode="actor_only",
+            checkpoint=selected.path,
+            sha256=selected.sha256,
+        ),
+        assets={**prepared.assets, "new_stair_policy": spec.record()},
+        runtime=replace(prepared.runtime, envs=8, steps_per_env=2, device="cpu"),
+        ppo=replace(prepared.ppo, critic_warmup_updates=0, epochs=1, minibatches=2),
+    )
+    x = torch.from_numpy(sample[:8].copy())
+    x[:, 22] = torch.linspace(1.95 / 3, 2.05 / 3, 8)
+    obs = TensorDict(
+        {
+            assembly.ACTOR_KEY: x,
+            assembly.CRITIC_KEY: torch.randn(8, 562),
+            assembly.CONTROL_KEY: (torch.arange(8).reshape(-1, 1) < 6),
+        },
+        batch_size=[8],
+    )
+    learner = stair_continuous.build_policy(job, obs, source=selected)["ppo"]
+    initial = learner.actor(obs)
+    torch.testing.assert_close(initial, deployed.mean(x), rtol=0, atol=0)
+    seed = {k: v.clone() for k, v in learner.actor.seed.state_dict().items()}
+    learner.critic_control_only = True
+    for _ in range(2):
+        original = learner.act(obs)
+        old_log_prob = learner.transition.actions_log_prob.clone()
+        assert torch.equal(learner.actor.get_output_log_prob(original), old_log_prob)
+        learner.process_env_step(obs, original[:, 0], torch.zeros(8, dtype=torch.bool), {})
+    learner.compute_returns(obs)
+    learner.update()
+    assert learner.mask_summary["actor_optimizer_steps"] == 2
+    assert learner.mask_summary["critic_optimizer_steps"] == 2
+    assert any(learner.actor.transition_offset.weight.flatten() != 0)
+    for k, v in learner.actor.seed.state_dict().items():
+        assert torch.equal(v, seed[k])
+    full = assembly.capture_full(learner, counters={"updates": 1})
+    current = stair_continuous.inference_spec(spec)
+    p = tmp_path / "full_ppo.pt"
+    torch.save(
+        {**full, "output_contract": current.output_contract, "inference_spec": current.record()}, p
+    )
+    source = load_actor_source(p)
+    rebound = stair_continuous.build_policy(job, obs, source=source)["ppo"]
+    assembly.restore_full(rebound, full)
+    torch.testing.assert_close(learner.actor(obs), rebound.actor(obs), rtol=0, atol=0)
+    restored = from_source(source, current)
+    torch.testing.assert_close(restored.mean(x), rebound.actor(obs), rtol=0, atol=0)
