@@ -14,7 +14,7 @@ import ctypes as C
 import sys
 import tempfile
 import traceback
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -1348,6 +1348,17 @@ class IsaacJump:
                 and old_physics == self.physical_contract
                 and self.num_envs == source_envs
             )
+            complete_restart = (
+                transition.get("course_restart") == skill_course.COMPLETE_PRACTICE_RESTART
+            )
+            keep_complete_stage = (
+                complete_restart
+                and transition.get("force_new_cohort") is True
+                and self.training_semantics.get("reward") == skill_course.LANDING_RECOVERY_REWARD
+                and value.get("training_semantics") == self.training_semantics
+                and old_physics == self.physical_contract
+                and self.num_envs == source_envs
+            )
             if (
                 self.job.initialization.mode != "full"
                 or transition.get("source_checkpoint_sha256") != self.job.initialization.sha256
@@ -1365,9 +1376,12 @@ class IsaacJump:
                     and not keep_stage
                 )
                 or (landing_restart and not keep_landing_stage)
+                or (complete_restart and not keep_complete_stage)
                 or (
                     any(c["level"] != 0 for c in value["courses"])
-                    and not (restart_course or keep_stage or keep_landing_stage)
+                    and not (
+                        restart_course or keep_stage or keep_landing_stage or keep_complete_stage
+                    )
                 )
             ):
                 raise ValueError("Explicit full-state Jump physics transition required")
@@ -1381,16 +1395,23 @@ class IsaacJump:
             for course, prior in zip(self.courses[:source_envs], selected_courses, strict=True):
                 # Preserve scheduling RNG and episode identity. Previous
                 # physics never contributes to the new promotion windows.
-                if keep_stage:
+                if keep_stage or keep_complete_stage:
                     old_course = AdaptiveCourse.restore(prior)
+                    plant_changed = course.plant_id != old_course.plant_id
+                    expected_config = (
+                        replace(course.config, landing_complete_every=0)
+                        if keep_complete_stage
+                        else course.config
+                    )
                     if (
-                        course.config != old_course.config
+                        expected_config != old_course.config
                         or course.levels != old_course.levels
                         or course.DR_id != old_course.DR_id
-                        or course.plant_id == old_course.plant_id
+                        or plant_changed != keep_stage
+                        or (keep_complete_stage and course.config.landing_complete_every < 2)
                         or not 0 <= old_course.level < len(course.levels)
                     ):
-                        raise ValueError("Jump solver transition cannot change course criteria")
+                        raise ValueError("Jump stage transfer cannot change course criteria")
                     course.level = old_course.level
                 if keep_landing_stage:
                     cfg = asdict(course.config)

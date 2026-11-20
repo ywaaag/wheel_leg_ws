@@ -115,7 +115,8 @@ def test_explicit_engine_change_starts_new_evidence_with_same_layout_identity(tm
         assert course.episodes == prior["episodes"]
 
 
-def test_landing_reward_migration_keeps_stage_but_not_qualification(tmp_path):
+@pytest.mark.parametrize("practice", [False, True])
+def test_landing_course_migration_keeps_stage_but_not_qualification(tmp_path, practice):
     from dataclasses import asdict
 
     from native_stand.tasks.jump import skill_course
@@ -123,18 +124,33 @@ def test_landing_reward_migration_keeps_stage_but_not_qualification(tmp_path):
     env, state = transition_env(tmp_path)
     env.supported_attempt = True
     state["physical_contract"] = copy.deepcopy(env.physical_contract)
-    state["training_semantics"] = {"reward": skill_course.MECHANICAL_STOPS_REWARD}
+    state["training_semantics"] = {
+        "reward": skill_course.LANDING_RECOVERY_REWARD
+        if practice
+        else skill_course.MECHANICAL_STOPS_REWARD
+    }
     env.training_semantics = {"reward": skill_course.LANDING_RECOVERY_REWARD}
     for i, (course, prior) in enumerate(zip(env.courses, state["courses"], strict=True)):
         prior["level"] = i
         course.plant_id = prior["plant_id"]
-        course.config = type(course.config)(**dict(asdict(course.config), takeoff_landing_every=2))
+        old = dict(prior["config"], takeoff_landing_every=2) if practice else prior["config"]
+        prior["config"] = old
+        course.config = type(course.config)(
+            **dict(
+                asdict(course.config),
+                takeoff_landing_every=2,
+                landing_complete_every=4 if practice else 0,
+            )
+        )
     transition = env.job.assets["jump_physics_transition"]
     transition.update(
         source_physical_contract=state["physical_contract"],
         source_training_semantics=state["training_semantics"],
         target_training_semantics=env.training_semantics,
-        course_restart=skill_course.LANDING_RESTART,
+        force_new_cohort=True,
+        course_restart=skill_course.COMPLETE_PRACTICE_RESTART
+        if practice
+        else skill_course.LANDING_RESTART,
     )
     env.initialize_from_training_state(state)
     assert [c.level for c in env.courses] == [0, 1]

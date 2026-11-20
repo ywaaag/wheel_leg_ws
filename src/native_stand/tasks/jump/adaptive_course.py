@@ -48,6 +48,7 @@ class CourseConfig:
     reservation_landing_s: float = 1.0
     require_landing_rehearsal: bool = True
     takeoff_landing_every: int = 0
+    landing_complete_every: int = 0
 
     def __post_init__(self):
         if any(not math.isfinite(v) for v in asdict(self).values()):
@@ -59,6 +60,7 @@ class CourseConfig:
                 "promote_windows",
                 "demote_windows",
                 "takeoff_landing_every",
+                "landing_complete_every",
             )
         ):
             raise ValueError("integer statistical windows required")
@@ -66,6 +68,8 @@ class CourseConfig:
             raise ValueError("positive statistical windows required")
         if self.takeoff_landing_every not in (0, 2):
             raise ValueError("landing practice is disabled or every second takeoff lesson")
+        if self.landing_complete_every != 0 and self.landing_complete_every < 2:
+            raise ValueError("complete practice must leave regular landing lessons")
         if not 0 < self.demote_below_fraction < self.pass_fraction <= 1:
             raise ValueError("separate advancement and fallback thresholds required")
         if not 0 <= self.maximum_fault_fraction < 1 or not 0 < self.landing_pass_fraction <= 1:
@@ -80,6 +84,13 @@ class CourseConfig:
             <= 0
         ):
             raise ValueError("positive episode and reservation durations required")
+
+    def record(self):
+        """Keep the serialized config unchanged when optional practice is disabled."""
+        data = asdict(self)
+        if not self.landing_complete_every:
+            del data["landing_complete_every"]
+        return data
 
 
 class AdaptiveCourse:
@@ -152,7 +163,7 @@ class AdaptiveCourse:
         )
         if hasattr(level, "objective"):
             request["objective"] = level.objective
-            from .skill_course import LANDING, TAKEOFF
+            from .skill_course import COMPLETE, LANDING, TAKEOFF
 
             if (
                 kind == "ground_active_jump"
@@ -161,6 +172,14 @@ class AdaptiveCourse:
                 and self.serial % c.takeoff_landing_every == 0
             ):
                 request.update(objective=LANDING, landing_practice=True)
+            elif (
+                choose_active
+                and level.objective == LANDING
+                and c.landing_complete_every
+                and self.serial % c.landing_complete_every == 0
+            ):
+                # Same entry and goals; only the terminal objective grows.
+                request.update(objective=COMPLETE, complete_practice=True)
         self.pending[self.serial] = copy.deepcopy(request)
         return request
 
@@ -178,9 +197,9 @@ class AdaptiveCourse:
             return dict(stale_generation=True, transition=None)
         kind = request["kind"]
         self.control_s[kind] += jump_control_s
-        if request.get("landing_practice"):
-            # Practice is real PPO experience but not an attempt at the easier
-            # takeoff objective. Neither its success nor its failures change it.
+        if request.get("landing_practice") or request.get("complete_practice"):
+            # Train on these episodes; the scheduled objective differs from the
+            # current level's normal lesson, so keep the promotion sample pure.
             return dict(stale_generation=False, transition=None)
         self.buffers[kind].append(dict(success=bool(success), fault=bool(fault)))
         c = self.config
@@ -264,7 +283,7 @@ class AdaptiveCourse:
         return copy.deepcopy(
             dict(
                 version=VERSION,
-                config=asdict(self.config),
+                config=self.config.record(),
                 plant_id=self.plant_id,
                 DR_id=self.DR_id,
                 levels=[asdict(x) for x in self.levels],

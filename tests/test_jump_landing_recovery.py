@@ -8,7 +8,7 @@ import pytest
 import torch
 from test_jump_push_effort import drive, effort_job
 from test_jump_skill_consumer import scripted_env
-from test_jump_skill_course import jump_packet, scorer
+from test_jump_skill_course import episode, jump_packet, scorer
 from test_jump_skill_policy import equal, sample, update
 from test_jump_unified import packet
 
@@ -185,6 +185,45 @@ def test_takeoff_fallback_keeps_every_other_real_episode_for_landing_without_fal
     assert course.level == 0 and course.next_episode()["landing_practice"]
 
 
+def test_landing_stage_practices_complete_jump_without_moving_its_own_gate():
+    template = reward(skill_course.LANDING)
+    course = AdaptiveCourse(
+        seed=3,
+        plant_id="measured",
+        DR_id="nominal",
+        config=CourseConfig(
+            window_episodes=4, require_landing_rehearsal=False, landing_complete_every=4
+        ),
+        levels=[skill_course.SkillLevel(str(k), 1, 0.02, 0.005, 0.18, k) for k in range(3)],
+    )
+    course.level = 1
+    for i in range(8):
+        course = AdaptiveCourse.restore(course.state_dict())
+        r = course.next_episode()
+        is_practice = i % 4 == 3
+        assert r["kind"] == "ground_active_jump" and r["drop_m"] == 0.0 and r["level"] == 1
+        assert r.get("complete_practice", False) == is_practice
+        assert r["objective"] == (skill_course.COMPLETE if is_practice else skill_course.LANDING)
+        assert r["target_rise_m"] == 0.02
+        course.record(r, jump_control_s=1.0, success=not is_practice, fault=is_practice)
+
+    assert course.level == 1 and course.generation == 0
+    assert course.windows["ground_active_jump"] == [
+        {"success_fraction": 1.0, "fault_fraction": 0.0, "episodes": 4}
+    ]
+    assert len(course.buffers["ground_active_jump"]) == 2  # Six normal lessons, two practices.
+    assert course.episodes == course.control_s["ground_active_jump"] == 8
+
+    # Exercise the real existing success and terminal contract, not a new score.
+    regular = episode(template)
+    complete = episode(reward(skill_course.COMPLETE))
+    assert len(complete) > len(regular)
+    assert regular[-1]["landing_stable"] and not regular[-1]["active_jump_success"]
+    assert complete[-1]["active_jump_success"] and complete[-1]["terms"]["own_completion"] == 42
+    failed = episode(reward(skill_course.COMPLETE), fault_tick=len(regular) + 1)
+    assert len(failed) == len(regular) + 2 and not failed[-1]["active_jump_success"]
+
+
 @pytest.mark.parametrize("c_fault", [0, 9])
 def test_midstep_physical_fall_is_learnable_but_controller_failure_is_not(c_fault):
     env = scripted_env(fault=True)
@@ -202,8 +241,23 @@ def test_midstep_physical_fall_is_learnable_but_controller_failure_is_not(c_faul
     assert env.completed[0]["failure_kind"] == ("C_fault" if c_fault else "nonwheel_contact")
 
 
-def test_v5_learning_migration_preserves_checkpoint_members_and_rejects_unrelated_changes():
-    prev, target, obs = job(False), job(), sample()
+@pytest.mark.parametrize("practice", [False, True])
+def test_learning_migration_preserves_checkpoint_members_and_rejects_unrelated_changes(practice):
+    prev, target, obs = job(practice), job(), sample()
+    course_restart = skill_course.LANDING_RESTART
+    if practice:
+        old_course = target.assets["jump_course"]
+        target = replace(
+            target,
+            assets=dict(
+                target.assets,
+                jump_statistics="cohort_sufficient_statistics_v1",
+                jump_course=dict(
+                    old_course, config=dict(old_course["config"], landing_complete_every=4)
+                ),
+            ),
+        )
+        course_restart = skill_course.COMPLETE_PRACTICE_RESTART
     h = build_policy(prev, obs)
     update(h, obs)
     physical = {"solver": {"position_iterations": 64}}
@@ -217,7 +271,7 @@ def test_v5_learning_migration_preserves_checkpoint_members_and_rejects_unrelate
     declared = new["capture"]({"updates": 0})["jump_learning_semantics"]
     transition = dict(
         force_new_cohort=True,
-        course_restart=skill_course.LANDING_RESTART,
+        course_restart=course_restart,
         source_checkpoint_sha256="a" * 64,
         source_execution_identity="source",
         source_training_semantics=execution["training_semantics"],
@@ -243,10 +297,26 @@ def test_v5_learning_migration_preserves_checkpoint_members_and_rejects_unrelate
         ("source_checkpoint_sha256", "0" * 64),
         ("target_physical_contract", {}),
         ("course_restart", "preserve_stage_new_solver"),
+        ("force_new_cohort", False),
     ):
         bad = replace(
             target,
             assets=dict(target.assets, jump_physics_transition=dict(transition, **{key: value})),
+        )
+        with pytest.raises(ValueError, match="semantics differ"):
+            build_policy(bad, obs)["restore"](saved)
+    if practice:
+        course = copy.deepcopy(target.assets["jump_course"])
+        course["config"]["window_episodes"] = 17
+        bad = replace(
+            target,
+            assets=dict(
+                target.assets,
+                jump_course=course,
+                jump_physics_transition=dict(
+                    transition, target_learning_semantics=dict(declared, course=course)
+                ),
+            ),
         )
         with pytest.raises(ValueError, match="semantics differ"):
             build_policy(bad, obs)["restore"](saved)

@@ -8,6 +8,7 @@ Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回�
 
 | 配方 | 用途与版本 |
 |---|---|
+| `configs/jobs/jump_complete_practice_isaac_overrides.json` | 应用于已绑定的 v5 配方：落稳档混入完整跳跃；零额度 |
 | `configs/jobs/jump_effective_push_isaac_prepared.json` | 有效蹬地设计：4096×64，显式stationary控制、有效腿电机奖励v3；零额度，正式接续须绑定终态完整学习来源与原授权剩额 |
 | `configs/jobs/jump_stationary_local4096.json` | 原地跳v2冻结配方：4096×64，显式stationary控制、有界候选统计；绑定原学习来源和额度 |
 | `configs/jobs/jump_supported_attempt_local4096.json` | 前版supported-attempt门禁，保留其控制与恢复来源 |
@@ -94,7 +95,11 @@ Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX �
 
 v4主动离地档仍在离地时支付首次离地事件，延至首次有效着地才结束并计课程成功。落稳和完整档仍要求各自的后续判据。因USD和终止条件都变化，启用v4后从离地到着地的新课程统计开始；旧课程RNG和累计计数保留，旧晋级窗口不作为新物理证据。
 
-v5使用 `configs/jobs/jump_landing_recovery_isaac_overrides.json` 的覆盖项。起跳档每两个主动跳回合有一个按落稳任务继续到触地后，正常参与PPO，但不进入起跳档晋降窗口。进入落稳档后，所有回合练落稳。回退也不会丢掉落地训练；依旧没有外助或空中放落回合。晋降窗口和连续200ms的最终落稳条件保持。已记录的触地、落稳、落稳进度和摔倒样本可用性独立于总分。
+v5使用 `configs/jobs/jump_landing_recovery_isaac_overrides.json` 的覆盖项。起跳档每两个主动跳回合有一个按落稳任务继续到触地后，正常参与PPO，但不进入起跳档晋降窗口。回退也不会丢掉落地训练；依旧没有外助或空中放落回合。已记录的触地、落稳、落稳进度和摔倒样本可用性独立于总分。
+
+落稳档默认仍按连续200ms结束。新run可在已绑定的v5配方上应用 `configs/jobs/jump_complete_practice_isaac_overrides.json` 的零额度覆盖项：`assets.jump_course.config.landing_complete_every=4` 时，每四个落稳档回合有一个走原完整2cm目标，允许越过200ms里程碑继续训练到C自身回到BALANCE、失败或超时。普通落稳和完整任务各用原本的奖励及终止条件；完整练习进PPO，但不填落稳档的晋降窗。`jump_episode_window.ground_active_jump.complete_trials` 单列本更结束的完整任务回合、来自落稳档的练习数、真实离地、落稳、完整成功、故障及超时。完整候选只使用同队列真实结束的完整任务，普通落稳回合的偶然完整通过仍可在总指标中看到。
+
+旧v5完整状态可用 `course_restart=preserve_stage_add_complete_practice` 明确绑定来源与目标课程、物理和学习身份。现有网络、37D输入、6路raw输出、双Adam、RNG和warmup继承；新物理世界重新reset，保留档位，重新累计不同比例下的课程证据。阈值、控制、机械和奖励系数保持原版。
 
 `course_success`只推进当前技能目标，`success`用于完整Jump候选；balance、landing_only、active_jump分池。每更新保存同plant/DR/level/generation的精确分母、成功/故障及balance贡献，每组最多3示例；示例不是全量失败行普查。每100更新按原判据发布候选，游标、摘要、待发布窗口与引用保护沿公共checkpoint/ModelIndex恢复。
 

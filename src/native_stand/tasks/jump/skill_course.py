@@ -16,6 +16,7 @@ MECHANICAL_STOPS_REWARD = "jump_stationary_mechanical_stops_reward_v4"
 CONFIRMED_LAUNCH = "leg_motor_confirmed_launch_v2"
 LANDING_RECOVERY_REWARD = "jump_stationary_landing_recovery_reward_v5"
 LANDING_RESTART = "preserve_stage_new_landing_scoring"
+COMPLETE_PRACTICE_RESTART = "preserve_stage_add_complete_practice"
 CRITIC = "jump_isaac_skill_execution_critic_v2"
 EXPLORATION = "fixed_physical_Normal_v1"
 TAKEOFF, LANDING, COMPLETE = range(3)
@@ -169,8 +170,24 @@ def landing_scoring_source(source_course, target_course):
     return source_course == dict(target_course, config=cfg)
 
 
+def complete_practice_source(source_course, target_course):
+    """Only change sampling frequency; preserve goals, windows and plant/DR."""
+    if not isinstance(source_course, dict) or not isinstance(target_course, dict):
+        return False
+    old, new = dict(source_course.get("config", {})), dict(target_course.get("config", {}))
+    every = new.pop("landing_complete_every", 0)
+    return (
+        old.pop("landing_complete_every", 0) == 0
+        and type(every) is int
+        and every >= 2
+        and dict(source_course, config=old) == dict(target_course, config=new)
+    )
+
+
 def validate(job):
     if not enabled(job):
+        if job.assets.get("jump_course", {}).get("config", {}).get("landing_complete_every"):
+            raise ValueError("Complete practice requires the explicit Jump skill course")
         return
     course = job.assets["jump_course"]
     validated_course = AdaptiveCourse(seed=0, **course)
@@ -199,6 +216,12 @@ def validate(job):
         raise ValueError(
             "Landing recovery requires every second takeoff lesson to practice landing"
         )
+    if validated_course.config.landing_complete_every and (
+        job.reward.version != LANDING_RECOVERY_REWARD
+        or job.assets.get("jump_statistics") != "cohort_sufficient_statistics_v1"
+        or replace(levels[1], name=levels[2].name, objective=COMPLETE) != levels[2]
+    ):
+        raise ValueError("Complete practice requires v5, bounded statistics and matching low goals")
     partial = (
         c.w_push
         + c.w_push_effort
