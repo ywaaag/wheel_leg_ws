@@ -24,16 +24,28 @@ BODY_LOAD_FIELDS = (
     "body_load_held",
     "edge_to_body_load_sum_s",
 )
+IMPACT_TIMING_FIELDS = (
+    "whole_clear_count",
+    "impact_to_whole_clear_sum_s",
+    "supported_clear_count",
+    "impact_to_supported_clear_sum_s",
+    "impact_to_stand_count",
+    "impact_to_stand_sum_s",
+    "impact_to_stance_entry_sum_s",
+    "impact_to_stand_within_1s",
+)
 WAIT_RATE = 1.25
 STALL_RATE = 0.65
 BODY_LOAD_FRACTION = 0.60
 MAIN_SUPPORT_SHARE = 0.70
 BODY_LOAD_TICKS = 60
+IMPACT_STAND_TARGET_S = 1.0
 
 
 class ContinuousSupport:
-    def __init__(self, age, *, atomic=False):
+    def __init__(self, age, *, atomic=False, impact_timing=False):
         self.atomic = atomic
+        self.impact_timing = impact_timing
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -49,6 +61,10 @@ class ContinuousSupport:
             self.body_dwell = torch.zeros_like(age)
             self.load_average = self.best[:, :2].clone()
             self.stand_load = self.load_average.clone()
+        if self.impact_timing:
+            self.impact_ticks = torch.zeros_like(age)
+            self.whole_clear = self.edge.clone()
+            self.supported_clear = self.edge.clone()
 
     def reset(self, ids):
         for timer in (self.edge, self.load, self.underbody):
@@ -60,8 +76,12 @@ class ContinuousSupport:
             self.body_load[ids] = -1
             for value in (self.body_dwell, self.load_average, self.stand_load):
                 value[ids] = 0
+        if self.impact_timing:
+            self.impact_ticks[ids] = 0
+            self.whole_clear[ids] = -1
+            self.supported_clear[ids] = -1
 
-    def observe(self, p, sample, *, valid, wheel_over, standing):
+    def observe(self, p, sample, *, valid, wheel_over, standing, touch):
         from .progress import wide_narrow
 
         crossed = valid & wheel_over
@@ -126,6 +146,22 @@ class ContinuousSupport:
         if self.atomic:
             reward *= 1 + 0.8 * torch.exp(-elapsed / 0.55)
             reward += new_load * (0.75 + 1.10 * torch.exp(-elapsed / 0.65))
+        if self.impact_timing:
+            # Start at the first collision tick, including the transport up
+            # to the next policy tick when Stair actually owns the actuator.
+            self.impact_ticks.add_(p.impact & ~touch)
+            whole = crossed & (sample["whole_rear_rel_edge_m"] >= 0)
+            self.whole_clear.copy_(
+                torch.where(whole & (self.whole_clear < 0), self.impact_ticks, self.whole_clear)
+            )
+            supported = whole & (self.body_dwell >= BODY_LOAD_TICKS) & (foreground <= 0.10)
+            first_support = supported & (self.supported_clear < 0)
+            self.supported_clear.copy_(
+                torch.where(first_support, self.impact_ticks, self.supported_clear)
+            )
+            # Small early signal only for a complete over-edge, supported
+            # state. The stronger speed objective pays after the full hold.
+            reward += 0.8 * torch.exp(-self.impact_ticks * (PHYSICS_DT / 0.85)) * first_support
 
         first_load = active & p.tread.held & crossed & (force.amin(-1) >= 2) & (self.load < 0)
         self.load.copy_(torch.where(first_load, p.stair_ticks, self.load))
@@ -184,5 +220,26 @@ class ContinuousSupport:
             result += (
                 carries,
                 torch.where(carries, (self.body_load - self.edge) * PHYSICS_DT, 0.0),
+            )
+        if self.impact_timing:
+            from .progress import wide_narrow
+
+            impact_s = self.impact_ticks * PHYSICS_DT
+            late = (impact_s - IMPACT_STAND_TARGET_S).clamp_min(0)
+            bonus += (
+                2 * wide_narrow(late, 1.40, 0.45) + 0.75 * torch.exp(-impact_s / 2)
+            ) * valid_stand
+            whole = done & (self.whole_clear >= 0)
+            supported = done & (self.supported_clear >= 0)
+            stance_entry = (self.impact_ticks - p.hold + 1).clamp_min(0) * PHYSICS_DT
+            result += (
+                whole,
+                torch.where(whole, self.whole_clear * PHYSICS_DT, 0.0),
+                supported,
+                torch.where(supported, self.supported_clear * PHYSICS_DT, 0.0),
+                valid_stand,
+                torch.where(valid_stand, impact_s, 0.0),
+                torch.where(valid_stand, stance_entry, 0.0),
+                valid_stand & (self.impact_ticks <= round(IMPACT_STAND_TARGET_S / PHYSICS_DT)),
             )
         return bonus - tail * failed, result

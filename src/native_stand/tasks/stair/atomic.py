@@ -109,10 +109,19 @@ def validate_job(job):
     InferenceSpec.from_record(fit.student)
 
 
+def label_teachers(teachers):
+    """Ordered physical-label sources; the owner column indexes this table."""
+    return [
+        dict(name=t.name, sha256=t.sha256, inference=t.inference, label_transform=t.labels)
+        for t in teachers
+    ]
+
+
 def validate_label_batch(job, data, valid, roles):
-    """Check the fixed split, target domain, and the single source before fitting."""
+    """Check fixed splits, physical targets, and per-row source identity before fitting."""
     import numpy as np
 
+    from native_stand.artifacts.io import identified_digest
     from native_stand.learning.distillation.loop import check_label_provenance
     from native_stand.learning.distillation.splits import EpisodeSplit
 
@@ -123,7 +132,6 @@ def validate_label_batch(job, data, valid, roles):
     x, y = data["states"], data["teacher_actions"]
     if (
         label_meta["input_version"] != INPUT
-        or "teachers" in label_meta
         or x.shape != (n, DIM)
         or y is None
         or y.shape != (n, len(CHANNELS))
@@ -139,6 +147,32 @@ def validate_label_batch(job, data, valid, roles):
         or any(str(k) not in fit.objective["phase_weights"] for k in set(data["phases"]))
     ):
         raise ValueError("Atomic Stair supervised physical labels or command differ")
+    owner = data.get("teacher_owner")
+    if "teachers" in label_meta:
+        records = label_teachers(fit.teachers)
+        identity = identified_digest(records)
+        if (
+            identified_digest(label_meta["teachers"]) != identity
+            or label_meta["teacher_set"] != identity
+            or label_meta.get("label_space") != fit.student_labels
+            or owner is None
+            or owner.shape != (n,)
+            or owner.dtype.kind not in "iu"
+            or (owner[~valid] != -1).any()
+            or (owner[valid] < 0).any()
+            or (owner[valid] >= len(records)).any()
+            or set(owner[valid & (roles == "train")]) != set(range(len(records)))
+        ):
+            raise ValueError("Atomic Stair label owner or ordered Teacher identity differs")
+        # Recorded eligibility can reject a row, but the same visible frame
+        # may never assign different Teachers to two admitted targets.
+        _, keys, ids = np.unique(x[valid], axis=0, return_index=True, return_inverse=True)
+        if (owner[valid][keys][ids] != owner[valid]).any():
+            raise ValueError(
+                "Atomic Stair Teacher route differs for identical visible observations"
+            )
+    elif len(fit.teachers) != 1 or owner is not None:
+        raise ValueError("Atomic Stair needs one valid label owner per admitted row")
     episodes = np.asarray(data["episodes"])
     split = [tuple(set(episodes[roles == role])) for role in ("train", "development", "holdout")]
     EpisodeSplit(*split)

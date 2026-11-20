@@ -37,6 +37,8 @@ from native_stand.tasks.stair.spec import (
     APPROACH_SECONDS,
     ATOMIC_ACTION,
     ATOMIC_COURSE,
+    ATOMIC_FAST_COURSE,
+    ATOMIC_FAST_REWARD,
     ATOMIC_REWARD,
     ATOMIC_STAND_HEIGHT,
     CRITIC_DIM,
@@ -413,6 +415,70 @@ def test_atomic_stair_pays_early_real_body_load_and_finishes_at_025():
     c.restore(c.state_dict())
     p.reset(torch.tensor([0, 3]), 0)
     assert (p.continuous.body_load[[0, 3]] == -1).all()
+
+
+def test_impact_to_stand_clock_includes_handoff_and_full_hold():
+    job = load_job_config("configs/jobs/stair_atomic025_fast_prepared.json")
+    validate_job(job)
+    assert job.reward.version == ATOMIC_FAST_REWARD
+    p = Progress(3, "cpu", reward_version=job.reward.version)
+    x = physical(3)
+    owned = torch.ones(3, dtype=torch.bool)
+    x["body_weight_N"] = torch.full((3,), 200.0)
+    x["tilt_speed_rad_s"] = torch.zeros(3)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=owned, stair=~owned)
+    assert p.continuous.impact_ticks.eq(0).all()
+
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    x["whole_rear_rel_edge_m"].fill_(-0.10)
+    x["wheel_top_N"].fill_(20)  # Wheels only, rest of the weight on the hull.
+    x["other_up_N"].fill_(160)
+    for _ in range(5):
+        p.observe(x, approach=~owned, stair=~owned)
+    p.observe(x, approach=~owned, stair=owned)
+    assert p.continuous.impact_ticks.eq(6).all() and p.stair_ticks.eq(1).all()
+    assert p.continuous.whole_clear.eq(-1).all()
+
+    # Row 0 finishes exactly at the 1,000th tick; row 1 one tick late;
+    # row 2 clears the whole vehicle but ends without bearing body weight.
+    x["planar_speed_mps"].zero_()
+    x["angular_speed_rad_s"].zero_()
+    x["body_height_rel_tread_m"].fill_(0.25)
+    x["angles_rad"].zero_()
+    x["wheel_fore_offset_m"].fill_(0.05)
+    for tick in range(7, 1002):
+        if tick == 501:
+            x["whole_rear_rel_edge_m"][[0, 2]] = 0.1
+            x["wheel_top_N"][0] = 100
+            x["other_up_N"][0] = 0
+        if tick == 502:
+            x["whole_rear_rel_edge_m"][1] = 0.1
+            x["wheel_top_N"][1] = 100
+            x["other_up_N"][1] = 0
+        if tick == 1001:
+            owned[0] = False  # Stop advancing the already-ended row.
+        p.observe(x, approach=torch.zeros_like(owned), stair=owned)
+        if tick == 1000:
+            done, stood = p.finish(torch.zeros_like(owned), controlled=owned)
+            assert done.tolist() == stood.tolist() == [True, False, False]
+            p.reset(torch.tensor([0]), 0)
+    assert p.continuous.whole_clear.tolist() == [-1, 502, 501]
+    assert p.continuous.supported_clear.tolist() == [-1, 561, -1]
+    done, stood = p.finish(torch.tensor([False, False, True]), controlled=owned)
+    assert done.tolist() == [False, True, True]
+    assert stood.tolist() == [False, True, False]
+    c = Course(ATOMIC_FAST_COURSE)
+    c.record(p.drain_counts())
+    c.restore(c.state_dict())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["whole_clear_count"] == 3
+    assert row["supported_clear_count"] == row["impact_to_stand_count"] == 2
+    assert row["impact_to_stand_within_1s"] == 1
+    assert row["impact_to_stand_sum_s"] == pytest.approx(2.001)
+    assert row["impact_to_stance_entry_sum_s"] == pytest.approx(1.003)
 
 
 def test_atomic_budget_adopts_only_the_settled_timed_run_balance(tmp_path):

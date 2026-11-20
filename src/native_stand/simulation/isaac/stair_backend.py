@@ -11,7 +11,7 @@ from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.tasks.stair.spec import (
     ACTION,
     ATOMIC_ACTION,
-    ATOMIC_REWARD,
+    ATOMIC_REWARDS,
     CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
@@ -83,7 +83,7 @@ def validate_job(job):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
     if (NEW_BUDGET_KEY in job.assets) != (runnable and job.reward.version == NEW_REWARD):
         raise ValueError("New Stair requires the previous settled allowance and its BC admission")
-    if (ATOMIC_BUDGET_KEY in job.assets) != (runnable and job.reward.version == ATOMIC_REWARD):
+    if (ATOMIC_BUDGET_KEY in job.assets) != (runnable and job.reward.version in ATOMIC_REWARDS):
         raise ValueError(
             "Atomic Stair requires the exact unspent allowance of its settled predecessor"
         )

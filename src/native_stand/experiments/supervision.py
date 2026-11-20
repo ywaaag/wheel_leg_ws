@@ -159,14 +159,13 @@ class SupervisionConfig:
         labelled = self.dataset.get("kind") == "precomputed_physical_labels_v1"
         if labelled and (
             self.student.get("kind") != "stair_atomic_physical"
-            or len(self.teachers) != 1
             or tuple(p.operation for p in self.phases) != ("fit",)
             or self.repetitions != 1
             or self.rehearsal
             or self.iteration is not None
         ):
             raise ValueError(
-                "Precomputed Stair labels require one bounded fit and a source identity"
+                "Precomputed Stair labels require one bounded fit and explicit source identities"
             )
         fitted = False
         for phase in self.phases:

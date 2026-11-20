@@ -22,7 +22,10 @@ NEW_REWARD = "stair020_continuous_support_v1"
 NEW_COURSE = "stair020_edge_to_stand_v1"
 ATOMIC_REWARD = "stair020_supported_rise025_v1"
 ATOMIC_COURSE = "stair020_edge_to_stand025_v1"
-CONTINUOUS_REWARDS = (NEW_REWARD, ATOMIC_REWARD)
+ATOMIC_FAST_REWARD = "stair020_fluent_rise025_v2"
+ATOMIC_FAST_COURSE = "stair020_impact_to_stand025_v2"
+ATOMIC_REWARDS = (ATOMIC_REWARD, ATOMIC_FAST_REWARD)
+CONTINUOUS_REWARDS = (NEW_REWARD, *ATOMIC_REWARDS)
 STAIR_IMPACT_SOLVER = {
     "version": "stair_impact_tgs64_v1",
     "position_iterations": 64,
@@ -64,6 +67,7 @@ REWARD_CONTRACTS = {
     RECENTER_REWARD: (RECENTER_COURSE, TREAD_WEIGHTS),
     NEW_REWARD: (NEW_COURSE, NEW_WEIGHTS),
     ATOMIC_REWARD: (ATOMIC_COURSE, ATOMIC_WEIGHTS),
+    ATOMIC_FAST_REWARD: (ATOMIC_FAST_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -112,7 +116,7 @@ def build_task(job):
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
     new = job.reward.version in CONTINUOUS_REWARDS
-    atomic = job.reward.version == ATOMIC_REWARD
+    atomic = job.reward.version in ATOMIC_REWARDS
     interface, actor_dim, action, leg, wheel = INTERFACE, ACTOR_DIM, ACTION, 0.50, 80.0
     if new:
         from .autonomous_supervision import DIM, INPUT

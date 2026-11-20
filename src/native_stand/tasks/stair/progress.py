@@ -8,7 +8,8 @@ from .continuous_support import ContinuousSupport
 from .course import COURSES
 from .spec import (
     APPROACH_SECONDS,
-    ATOMIC_REWARD,
+    ATOMIC_FAST_REWARD,
+    ATOMIC_REWARDS,
     ATOMIC_STAND_HEIGHT,
     ATOMIC_STAND_TOLERANCE_M,
     CONTACT_MIN_N,
@@ -208,7 +209,7 @@ class RecenterManeuver:
 
 class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
-        self.atomic = reward_version == ATOMIC_REWARD
+        self.atomic = reward_version in ATOMIC_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
@@ -241,7 +242,11 @@ class Progress:
             RecenterManeuver(self.stair_ticks, f) if reward_version == RECENTER_REWARD else None
         )
         self.continuous = (
-            ContinuousSupport(self.stair_ticks, atomic=self.atomic)
+            ContinuousSupport(
+                self.stair_ticks,
+                atomic=self.atomic,
+                impact_timing=reward_version == ATOMIC_FAST_REWARD,
+            )
             if reward_version in CONTINUOUS_REWARDS
             else None
         )
@@ -389,7 +394,12 @@ class Progress:
         if self.continuous is not None:
             self.reward.add_(
                 self.continuous.observe(
-                    self, sample, valid=valid, wheel_over=across.all(-1), standing=standing
+                    self,
+                    sample,
+                    valid=valid,
+                    wheel_over=across.all(-1),
+                    standing=standing,
+                    touch=touch,
                 )
             )
         self.crossed |= across.all(-1) & valid

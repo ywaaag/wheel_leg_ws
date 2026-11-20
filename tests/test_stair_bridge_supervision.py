@@ -6,7 +6,7 @@ import torch
 from tensordict import TensorDict
 
 from native_stand.artifacts.checkpoint import load_actor_source
-from native_stand.artifacts.io import file_sha256
+from native_stand.artifacts.io import file_sha256, identified_digest
 from native_stand.experiments.config import load_job_config
 from native_stand.experiments.supervision import (
     PhaseConfig,
@@ -27,7 +27,8 @@ from native_stand.tasks.stair.spec import ACTION
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
-def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path):
+@pytest.mark.parametrize("routed", (False, True))
+def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path, routed):
     from native_stand.learning.distillation.objective import STAIR_WHEEL_LOGIT_HUBER
     from native_stand.tasks.stair import atomic
 
@@ -67,6 +68,24 @@ def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path)
         roles=np.repeat(["train", "development", "holdout"], 3),
         condition_recovery_phase=np.zeros(9, dtype=np.int64),
     )
+    teachers = [td]
+    if routed:
+        for name in ("support", "brake"):
+            src = tmp_path / f"{name}.pt"
+            torch.save(
+                {"actor": build_actor(spec).state_dict(), "inference_spec": spec.record()}, src
+            )
+            teachers.append(replace(td, name=name, path=str(src), sha256=file_sha256(src)))
+        states[:, 0] = np.tile([0.0, 0.1, 0.2], 3)
+        payload["teacher_owner"] = np.tile(np.arange(3), 3)
+        records = atomic.label_teachers(teachers)
+        provenance.pop("teacher_sha256")
+        provenance.update(
+            teachers=records,
+            actual_owner_column="teacher_owner",
+            teacher_set=identified_digest(records),
+            label_space={"kind": "physical"},
+        )
 
     def write_labels():
         import json
@@ -81,7 +100,7 @@ def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path)
         model=replace(base.model, actor_hidden_dims=(8,)),
         runtime=replace(base.runtime, device="cpu"),
         supervision=SupervisionConfig(
-            teachers=(td,),
+            teachers=tuple(teachers),
             phases=(PhaseConfig("fit", rounds=2),),
             student=spec.record(),
             student_labels={"kind": "physical"},
@@ -169,7 +188,20 @@ def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path)
     )
     with pytest.raises(ValueError, match="contract differs"):
         preflight(wrong_spec)
-    payload["roles"][0] = "holdout"
+    if routed:
+        payload["teacher_owner"][3] = 2  # Same visible row as row 0, different source.
+        write_labels()
+        mismatched = replace(
+            job,
+            supervision=replace(
+                job.supervision,
+                dataset={**job.supervision.dataset, "sha256": file_sha256(path)},
+            ),
+        )
+        with pytest.raises(ValueError, match="identical visible observations"):
+            preflight(mismatched)
+        payload["teacher_owner"][3] = 0
+    payload["roles"][3] = "holdout"
     write_labels()
     job = replace(
         job,

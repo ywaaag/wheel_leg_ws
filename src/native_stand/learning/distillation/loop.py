@@ -148,6 +148,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
             if "condition_recovery_phase" in payload
             else None
         )
+        label_owner = payload["teacher_owner"].copy() if "teacher_owner" in payload else None
         provenance = None
         local_response = {
             k: np.asarray(payload[k], dtype="float32")
@@ -168,6 +169,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
         "label_provenance": provenance,
         **local_response,
         "phases": phases,
+        "teacher_owner": label_owner,
     }
 
 
