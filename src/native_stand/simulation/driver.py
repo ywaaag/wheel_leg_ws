@@ -17,6 +17,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -95,7 +96,6 @@ def run_stage(
     critic_only = 0
     reward_total = 0.0
     last_saved_update: int | None = None
-    last_state: dict[str, Any] | None = None
     completed = 0
     from native_stand.learning.ppo.performance import Measurement
 
@@ -107,9 +107,33 @@ def run_stage(
     consistent_update = False
     save_failed = False
     update_baseline = context.updates_used
+    background = (
+        getattr(getattr(context.job, "storage", None), "background_checkpoints", False) is True
+    )
+    writer = None
+    pending = None
 
-    def save_now(update: int, actor_steps: int) -> None:
-        nonlocal last_saved_update, last_state, save_failed
+    def finish_checkpoint(*, wait: bool) -> None:
+        nonlocal pending, last_saved_update, save_failed
+        if pending is None or (not wait and not pending[1].done()):
+            return
+        update, future = pending
+        pending = None
+        try:
+            with timer.section("checkpoint_io_wait", synchronize=False):
+                reference, candidates, error = context.accept_checkpoint_io(future.result())
+                last_saved_update = reference["update"]
+                if candidates is not None:
+                    adapter.accept_checkpoint_publication(context, reference, candidates)
+                if error is not None:
+                    raise error
+        except Exception as exc:
+            save_failed = True
+            context.checkpoint_error(update, exc)
+            raise SaveFailed(f"后台checkpoint失败: update={update} stage={stage}") from exc
+
+    def save_now(update: int, actor_steps: int, *, defer=False) -> None:
+        nonlocal last_saved_update, save_failed, writer, pending
         counters = {
             "stage_updates": completed,
             "updates": update,
@@ -119,10 +143,25 @@ def run_stage(
         }
         try:
             with timer.section("checkpoint_capture"):
-                last_state = adapter.capture(context, counters)
+                state = adapter.capture(context, counters)
+                if defer:
+                    publication, published_paths = adapter.checkpoint_publication(context, state)
+                    write = context.checkpoint_io(
+                        state,
+                        update=update,
+                        stage=stage,
+                        actor_changed=actor_steps > 0,
+                        publication=publication,
+                        published_paths=published_paths,
+                    )
+            if defer:
+                if writer is None:
+                    writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-io")
+                pending = update, writer.submit(write)
+                return
             with timer.section("checkpoint_save_SHA"):
                 reference = context.save(
-                    last_state, update=update, actor_changed=actor_steps > 0, stage=stage
+                    state, update=update, actor_changed=actor_steps > 0, stage=stage
                 )
         except BaseException:
             save_failed = True
@@ -147,6 +186,7 @@ def run_stage(
         initialization_measurement = timer.summary()
         for index in range(1, stage_limit + 1):
             if context.stop_requested():
+                finish_checkpoint(wait=True)
                 # A resumed attempt stopped before its first update must retain
                 # the immutable existing point, not overwrite the same filename
                 # with a freshly constructed world's state.
@@ -166,11 +206,13 @@ def run_stage(
             update_baseline = context.updates_used
             timer.reset()
             update_started = time.monotonic()
+            finish_checkpoint(wait=False)
             outcome = adapter.update_once(context, index)
             if outcome.get("incomplete"):
                 # Preserve the last published full point. The current env/storage
                 # may already contain partial rollout state and is not certified.
                 # Completed updates remain charged, even if that point is older.
+                finish_checkpoint(wait=True)
                 return _result(
                     context,
                     completed,
@@ -191,6 +233,11 @@ def run_stage(
             completed += 1
             update = context.updates_used
             reward_total += float(outcome.get("reward_mean") or 0.0)
+            at_stage_end = index == stage_limit
+            due = index == 1 or context.save_due(update, stage=stage) or at_stage_end
+            if due:
+                # Publish the old candidate window before another update can replace it.
+                finish_checkpoint(wait=True)
 
             # 任务后处理（生产：课程推进）在计费之后、写指标与保存之前执行。
             after = getattr(adapter, "after_update", None)
@@ -219,10 +266,10 @@ def run_stage(
             if not timer.enabled:
                 context.record(record)
 
-            at_stage_end = index == stage_limit
             # 首个更新落一份可恢复状态；其余按周期与阶段末尾保存。
-            if index == 1 or context.save_due(update, stage=stage) or at_stage_end:
-                save_now(update, actor_steps)
+            enqueued = due and background and index > 1 and not at_stage_end
+            if due:
+                save_now(update, actor_steps, defer=enqueued)
             if timer.enabled:
                 record["performance_seconds"] = {
                     **record.get("performance_seconds", {}),
@@ -252,6 +299,7 @@ def run_stage(
                         dict(
                             update=update,
                             saved_this_update=last_saved_update == update,
+                            **({"checkpoint_enqueued": enqueued} if background else {}),
                             phase_seconds={
                                 **record["performance_seconds"],
                                 "metrics_write": last_metrics_write,
@@ -272,12 +320,17 @@ def run_stage(
                 )
 
             limit = _limit_reached(context, wall_limit, space_limit, started)
+            if limit and pending is not None:
+                finish_checkpoint(wait=True)
+                # A staged file may temporarily increase output bytes before retention.
+                limit = _limit_reached(context, wall_limit, space_limit, started)
             if limit:
                 _final(adapter, context, save_now, last_saved_update, actor_steps=actor_steps)
                 return _result(
                     context, completed, actor_updates, critic_only, reward_total, limit=limit
                 )
 
+        finish_checkpoint(wait=True)
         _final(adapter, context, save_now, last_saved_update)
         return _result(context, completed, actor_updates, critic_only, reward_total)
     except BaseException as primary:
@@ -292,6 +345,10 @@ def run_stage(
                 primary.add_note(
                     "Completed optimization requires ledger reconciliation: " + repr(charging)
                 )
+        try:
+            finish_checkpoint(wait=True)
+        except BaseException as saving:
+            primary.add_note("Pending checkpoint failed: " + repr(saving))
         if consistent_update and not save_failed and last_saved_update != context.updates_used:
             try:
                 save_now(context.updates_used, int(outcome.get("actor_steps") or 0))
@@ -303,6 +360,8 @@ def run_stage(
             primary.add_note("Adapter cleanup failed: " + repr(closing))
         raise
     finally:
+        if writer is not None:
+            writer.shutdown(wait=True)
         # The exception path already closed resources while preserving primary.
         if sys.exc_info()[0] is None:
             adapter.close()

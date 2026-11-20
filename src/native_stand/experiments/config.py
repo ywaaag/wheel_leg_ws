@@ -182,8 +182,11 @@ class StorageConfig:
     milestones: tuple[int, ...] = ()
     max_output_bytes: int | None = None
     terminal_reserve_bytes: int = 0
+    background_checkpoints: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.background_checkpoints) is not bool:
+            raise ConfigError("storage.background_checkpoints 必须为布尔值")
         if self.checkpoint_every_updates < 1:
             raise ConfigError("storage.checkpoint_every_updates 必须至少为1")
         if self.keep_recent_checkpoints < 1:
@@ -308,6 +311,14 @@ class JobConfig:
     experiment_variables: Mapping[str, Any] = field(default_factory=dict)
     supervision: Any = None
 
+    def __post_init__(self) -> None:
+        if self.storage.background_checkpoints and (
+            (self.task, self.backend, self.algorithm) != ("jump", "isaac", "ppo")
+            or not self.runtime.device.startswith("cuda:")
+            or 100 % self.storage.checkpoint_every_updates != 0
+        ):
+            raise ConfigError("后台保存当前支持 CUDA Jump Isaac PPO，保存间隔须整除 100 更候选周期")
+
     def as_run_record(self) -> dict[str, Any]:
         """写入run.json的解析后配置；路径保留绝对形式。"""
 
@@ -322,6 +333,10 @@ class JobConfig:
                 return [encode(item) for item in value]
             return value
 
+        storage = encode(self.storage)
+        if not self.storage.background_checkpoints:
+            # Keep the default record readable by already published runtimes.
+            del storage["background_checkpoints"]
         return {
             "schema_version": CONFIG_SCHEMA_VERSION,
             "name": self.name,
@@ -341,7 +356,7 @@ class JobConfig:
             "curriculum": encode(self.curriculum),
             "evaluation": encode(self.evaluation),
             "limits": encode(self.limits),
-            "storage": encode(self.storage),
+            "storage": storage,
             "runtime": encode(self.runtime),
             "ppo": encode(self.ppo),
             "notifications": encode(self.notifications),

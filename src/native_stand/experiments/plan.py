@@ -120,7 +120,10 @@ def build_plan(job: JobConfig) -> dict[str, Any]:
         },
         "stages": stages,
         "total_updates": sum(row["updates"] for row in stages),
-        "storage": estimated_storage(job),
+        "storage": {
+            **estimated_storage(job),
+            **({"background_checkpoints": True} if job.storage.background_checkpoints else {}),
+        },
         "writes": False,
         "starts_engine": False,
         "notifies": False,

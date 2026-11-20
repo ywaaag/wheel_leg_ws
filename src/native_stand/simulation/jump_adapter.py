@@ -227,20 +227,46 @@ class JumpAdapter(GenericPPOAdapter):
             self._after_save(context, reference)
 
     def _after_save(self, context, reference):
-        if self.pending is None:
-            return
-        if self.pending["end_update"] != reference["update"]:
+        if self.pending is not None:
+            candidates = _publish_window(
+                reference, context.run_dir, context.refs, self.pending, self.candidates
+            )
+            self.accept_checkpoint_publication(context, reference, candidates)
+
+    def checkpoint_publication(self, context, state):
+        pending = state["jump_pending_publication"]
+        if pending is None:
+            return None, ()
+        previous = state["training_candidates"]
+        publish = partial(
+            _publish_window,
+            run=context.run_dir,
+            refs=context.refs,
+            pending=pending,
+            fallback=previous,
+        )
+        still_visible = {
+            row["checkpoint"]
+            for pool in previous["candidates_by_objective"].values()
+            for row in pool.values()
+        }
+        return publish, still_visible
+
+    def accept_checkpoint_publication(self, context, reference, candidates):
+        if self.pending is None or self.pending["end_update"] != reference["update"]:
             raise ValueError("Jump统计窗口/保存点不同")
-        current = context.refs.candidate_index(context.run_dir.name) or self.candidates
-        last = current.get("last_review")
-        if last and last.get("window") == self.pending:
-            self.candidates = current
-        else:
-            self.candidates = consider(current, self.pending, reference)
-            self.candidates = context.refs.publish_candidates(context.run_dir.name, self.candidates)
-        write_json(context.run_dir / "training_candidates.json", self.candidates)
-        context.store.update(writer_pid=os.getpid(), training_candidates=self.candidates)
-        self.pending = None
+        context.store.update(writer_pid=os.getpid(), training_candidates=candidates)
+        self.candidates, self.pending = candidates, None
+
+
+def _publish_window(reference, run, refs, pending, fallback):
+    if pending["end_update"] != reference["update"]:
+        raise ValueError("Jump统计窗口/保存点不同")
+    current = refs.candidate_index(run.name) or fallback
+    if (current.get("last_review") or {}).get("window") != pending:
+        current = refs.publish_candidates(run.name, consider(current, pending, reference))
+    write_json(run / "training_candidates.json", current)
+    return current
 
 
 def consider(index, window, reference):
