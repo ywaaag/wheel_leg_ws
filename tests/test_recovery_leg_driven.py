@@ -26,6 +26,7 @@ def test_worker_and_full_checkpoint_share_mapped_training_dependency_protection(
 
     from native_stand.artifacts.checkpoint import load_source
     from native_stand.artifacts.io import file_sha256, write_json
+    from native_stand.artifacts.retention import SavePolicy
     from native_stand.experiments import worker
     from native_stand.simulation import driver
 
@@ -78,9 +79,20 @@ def test_worker_and_full_checkpoint_share_mapped_training_dependency_protection(
     assert required["prior_attempt_0_budget"] == proof_budget
     paths = {row["path"] for row in required.values()}
     assert paths <= context.refs.consumer_paths()
-    context.source_identity, context.checkpoints, context.actor_changed = {}, [], False
-    context.samples_used = 0
-    saved = worker.RunContext.save(context, state, update=0, stage="formal")
+    checkpoint_context = worker.RunContext(
+        job=context.job,
+        task=None,
+        run_dir=context.run_dir,
+        stage="formal",
+        attempt_id="fixture",
+        budget=None,
+        store=context.store,
+        metrics=None,
+        policy=SavePolicy(),
+        output=context.output,
+        refs=context.refs,
+    )
+    saved = checkpoint_context.save(state, update=0, stage="formal")
     loaded = load_source(saved["checkpoint"])
     assert loaded.payload["required_dependencies"] == required
 

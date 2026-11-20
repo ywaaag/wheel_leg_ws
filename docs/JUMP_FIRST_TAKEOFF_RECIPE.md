@@ -76,6 +76,8 @@ Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX �
 
 原生Plane与机械止挡组合可显式选择 `assets.jump_isaac.solver_profile`。`native_plane_tgs128_v2` 使用 TGS 位置迭代 128 次，改善非轮部件触地时的闭链约束收敛。`native_plane_tgs64_v1` 保留 64 次供旧运行复用。两者速度迭代均为 8 次，物理步长 1 ms，闭链 2 mm、轮地 1 mm 的保护不变。启动核对 articulation 迭代值及场景上限；故障收据分别保存实际超限行与最小轮地净空行。64→128 的完整接续可保留课程档位和 RNG，从新物理世界重新累计课程窗口。
 
+新建 Jump Isaac PPO 运行可显式设置 `storage.background_checkpoints=true`。保存间隔须整除 100 更的候选统计周期，例如 `checkpoint_every_updates=25`。周期保存仍包含完整学习状态，写盘、登记和清理可与后续采样重叠；开始和正常停训等待完整保存。`performance.jsonl` 的 `checkpoint_enqueued` 表示进入写入队列，已完成写入及分段耗时见 `checkpoint_io.jsonl`。旧运行沿用冻结设置。
+
 ## 课程与成功判据
 
 100%主动跳，无被动下落复习。每32个正常结束回合形成一窗；连续两窗成功率≥80%且故障率<5%晋级，连续两窗成功率<40%降一级。旧generation回合可结算，不能填充新档窗口；课程RNG、计数、generation与pending均随完整状态保存。

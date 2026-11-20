@@ -20,6 +20,32 @@ class CheckpointError(ValueError):
     """checkpoint缺少完整恢复状态或字段语义不符。"""
 
 
+def cpu_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    """Detach a full training record before another update can mutate it."""
+    from copy import deepcopy
+
+    import torch
+
+    seen, copies = set(), {}
+
+    def visit(value):
+        key = id(value)
+        if key in seen:
+            return
+        seen.add(key)
+        if torch.is_tensor(value):
+            copies[key] = value.detach().to(device="cpu", copy=True)
+        elif isinstance(value, Mapping):
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list | tuple):
+            for child in value:
+                visit(child)
+
+    visit(state)
+    return deepcopy(state, copies)
+
+
 def save_full(path: str | Path, state: Mapping[str, Any], *, exclusive: bool = False) -> Path:
     """写入完整恢复状态；先校验字段，再原子替换。"""
     missing = [key for key in FULL_STATE_KEYS if key not in state]

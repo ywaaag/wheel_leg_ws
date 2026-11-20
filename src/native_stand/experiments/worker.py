@@ -23,8 +23,8 @@ from typing import Any
 
 from native_stand.artifacts import evaluation as evaluation_index
 from native_stand.artifacts import source_identity
-from native_stand.artifacts.checkpoint import save_full
-from native_stand.artifacts.io import file_sha256, new_dir, read_json, write_json
+from native_stand.artifacts.checkpoint import cpu_snapshot, save_full
+from native_stand.artifacts.io import append_jsonl, file_sha256, new_dir, read_json, write_json
 from native_stand.artifacts.metrics import MetricsWriter
 from native_stand.artifacts.model_refs import ModelIndex, ModelReference, register_model
 from native_stand.artifacts.report import write_report
@@ -234,17 +234,7 @@ class RunContext:
     def save_due(self, update: int, *, stage: str) -> bool:
         return self.policy.due(update)
 
-    def save(
-        self,
-        state: dict[str, Any],
-        *,
-        update: int,
-        actor_changed: bool = False,
-        stage: str,
-        final: bool = False,
-    ) -> dict | None:
-        """写完整恢复checkpoint；失败时保留上一个有效状态并记录。"""
-        path = self.run_dir / "checkpoints" / f"model_update_{update}.pt"
+    def _checkpoint_payload(self, state, *, update, stage, final):
         payload = dict(state)
         payload.setdefault("counters", {})
         names = (
@@ -290,52 +280,116 @@ class RunContext:
         record = read_json(self.run_dir / "run.json", {})
         if record.get("logical_run_id") is not None:
             payload["logical_run_id"] = record["logical_run_id"]
-        try:
-            save_full(path, payload, exclusive=True)
-        except BaseException as exc:
-            self.save_failures.append(f"update {update}: {exc!r}")
-            write_json(
-                self.run_dir / "save_error.json",
-                {
-                    "update": update,
-                    "error": repr(exc),
-                    "last_valid": self.latest_reference(),
-                    "updates_completed": self.updates_used,
-                },
-            )
-            return None
-        reference = {
-            "checkpoint": str(path.resolve()),
-            "sha256": file_sha256(path),
-            "bytes": path.stat().st_size,
-            "update": update,
-            "stage": stage,
-        }
-        keys = {Path(row["checkpoint"]).resolve() for row in self.checkpoints}
-        if path.resolve() not in keys:
-            self.checkpoints.append(reference)
-        else:
-            self.checkpoints = [
-                reference if Path(row["checkpoint"]).resolve() == path.resolve() else row
-                for row in self.checkpoints
-            ]
+        return payload
+
+    def checkpoint_error(self, update, exc):
+        self.save_failures.append(f"update {update}: {exc!r}")
+        write_json(
+            self.run_dir / "save_error.json",
+            {
+                "update": update,
+                "error": repr(exc),
+                "last_valid": self.latest_reference(),
+                "updates_completed": self.updates_used,
+            },
+        )
+
+    def _accept_checkpoint(self, reference, actor_changed, rows):
+        self.checkpoints = rows
         self.actor_changed = self.actor_changed or actor_changed
         self.store.update(
             writer_pid=os.getpid(),
             status="RUNNING",
-            stage=stage,
+            stage=reference["stage"],
             updates_used=self.updates_used,
             samples_used=self.samples_used,
             latest_model=reference,
         )
-        write_inventory(self.run_dir, self.checkpoints)
-        self.refs.register_output(
-            ModelReference(
-                reference["sha256"], reference["checkpoint"], (), owner=str(self.run_dir.resolve())
-            ),
-            consumer=self.run_dir.name,
+
+    def save(
+        self,
+        state: dict[str, Any],
+        *,
+        update: int,
+        actor_changed: bool = False,
+        stage: str,
+        final: bool = False,
+    ) -> dict | None:
+        """写完整恢复checkpoint；失败时保留上一个有效状态并记录。"""
+        payload = self._checkpoint_payload(state, update=update, stage=stage, final=final)
+        try:
+            reference = _write_checkpoint(self.run_dir, payload)
+        except BaseException as exc:
+            self.checkpoint_error(update, exc)
+            return None
+        self._accept_checkpoint(
+            reference, actor_changed, _add_checkpoint(self.checkpoints, reference)
         )
+        write_inventory(self.run_dir, self.checkpoints)
+        _register_checkpoint(self.refs, self.run_dir, reference)
         return reference
+
+    def checkpoint_io(self, state, *, update, stage, actor_changed, publication):
+        """Prepare a CPU-only job; only the training thread writes live run state."""
+        snapshot = cpu_snapshot(
+            self._checkpoint_payload(state, update=update, stage=stage, final=False)
+        )
+        # Until the training thread adopts the new pointer, readers may still use this one.
+        latest = self.latest_reference()
+        protect = set(self.protected)
+        if latest:
+            protect.add(latest["checkpoint"])
+        registered = self._selected_checkpoint_paths()
+        run, policy, refs = self.run_dir, self.policy, self.refs
+
+        def write():
+            started = time.monotonic()
+            reference = _write_checkpoint(run, snapshot)
+            saved = time.monotonic()
+            _register_checkpoint(refs, run, reference)
+            write_inventory(run, _add_checkpoint(read_inventory(run), reference))
+            indexed = time.monotonic()
+            candidates = None
+            error = None
+            published = indexed
+            try:
+                if publication is not None:
+                    candidates = publication(reference)
+                published = time.monotonic()
+                prune(run, policy, protected=protect, registered=registered, index=refs)
+            except Exception as exc:
+                # The full checkpoint is already recoverable; report any later failure separately.
+                error = exc
+            return (
+                reference,
+                actor_changed,
+                candidates,
+                error,
+                {
+                    "write_and_sha_s": saved - started,
+                    "register_and_inventory_s": indexed - saved,
+                    "candidate_publication_s": published - indexed,
+                    "retention_s": time.monotonic() - published,
+                },
+            )
+
+        return write
+
+    def accept_checkpoint_io(self, result):
+        reference, actor_changed, candidates, error, seconds = result
+        self._accept_checkpoint(reference, actor_changed, read_inventory(self.run_dir))
+        append_jsonl(
+            self.run_dir / "checkpoint_io.jsonl",
+            [
+                dict(
+                    update=reference["update"],
+                    sha256=reference["sha256"],
+                    seconds=seconds,
+                    post_save_error=repr(error) if error else None,
+                )
+            ],
+        )
+        return reference, candidates, error
 
     def latest_reference(self) -> dict[str, Any] | None:
         rows = [row for row in self.checkpoints if Path(row["checkpoint"]).is_file()]
@@ -399,16 +453,15 @@ class RunContext:
         counters = restored.get("counters") or {}
         self.stage_updates_done = int(counters.get("stage_updates", 0))
 
+    def _selected_checkpoint_paths(self):
+        return {reference["checkpoint"] for reference in (self.best, self.selected) if reference}
+
     def prune_checkpoints(self) -> dict[str, Any]:
-        registered = self.refs.consumer_paths()
-        for reference in (self.best, self.selected):
-            if reference:
-                registered.add(reference["checkpoint"])
         report = prune(
             self.run_dir,
             self.policy,
             protected=self.protected,
-            registered=registered,
+            registered=self._selected_checkpoint_paths(),
             index=self.refs,
         )
         self.checkpoints = [
@@ -420,6 +473,35 @@ class RunContext:
     selected: dict[str, Any] | None = None
     evaluations: list[dict[str, Any]] = field(default_factory=list)
     _started: float = field(default_factory=time.monotonic)
+
+
+def _add_checkpoint(rows, reference):
+    path = Path(reference["checkpoint"]).resolve()
+    for i, row in enumerate(rows):
+        if Path(row["checkpoint"]).resolve() == path:
+            return [*rows[:i], reference, *rows[i + 1 :]]
+    return [*rows, reference]
+
+
+def _write_checkpoint(run_dir, payload):
+    path = run_dir / "checkpoints" / f"model_update_{payload['update']}.pt"
+    save_full(path, payload, exclusive=True)
+    return {
+        "checkpoint": str(path.resolve()),
+        "sha256": file_sha256(path),
+        "bytes": path.stat().st_size,
+        "update": payload["update"],
+        "stage": payload["stage"],
+    }
+
+
+def _register_checkpoint(refs, run_dir, reference):
+    refs.register_output(
+        ModelReference(
+            reference["sha256"], reference["checkpoint"], (), owner=str(run_dir.resolve())
+        ),
+        consumer=run_dir.name,
+    )
 
 
 def _new_context(

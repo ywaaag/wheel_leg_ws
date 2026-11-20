@@ -158,6 +158,162 @@ def test_save_failure_fails_run_and_blocks_next_stage(tmp_path, monkeypatch):
     assert not (run_dir / "formal").exists(), "保存失败后不得启动下一阶段"
 
 
+@pytest.mark.parametrize("failure_at", [None, "write", "retention"])
+def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
+    tmp_path, monkeypatch, failure_at
+):
+    from dataclasses import asdict
+    from threading import Event, get_ident
+    from types import SimpleNamespace
+
+    from native_stand.artifacts.checkpoint import load_source
+    from native_stand.artifacts.model_refs import ModelIndex
+    from native_stand.artifacts.retention import read_inventory
+    from native_stand.simulation.jump_adapter import JumpAdapter
+    from native_stand.tasks.jump.adaptive_course import CourseConfig
+
+    config = _config(
+        tmp_path,
+        task="jump",
+        backend="isaac",
+        limits={"smoke_updates": 0, "formal_updates": 4},
+        runtime={"device": "cuda:0"},
+        storage={
+            "background_checkpoints": True,
+            "keep_recent_checkpoints": 1,
+            "tensorboard": False,
+            "milestones": [],
+        },
+    )
+    job = load_job_config(config)
+    run = create_run(job, runs_root=tmp_path, run_id="async_jump")
+    Budget.create(run / "budget.json", smoke_updates=0, formal_updates=4)
+    store = RunStateStore(run)
+    store.create(run_id=run.name, owner={"pid": 0}, stage="formal")
+    learner = get_ident()
+    writing, mutated, cleaning, checked = (Event() for _ in range(4))
+    orig_save, orig_prune = worker.save_full, worker.prune
+
+    def save(path, payload, **kwargs):
+        if payload["update"] == 2:
+            assert get_ident() != learner
+            writing.set()
+            assert mutated.wait(10), "next update did not overlap checkpoint write"
+            if failure_at == "write":
+                raise OSError("simulated disk failure")
+        else:
+            assert get_ident() == learner
+        return orig_save(path, payload, **kwargs)
+
+    def prune(*args, **kwargs):
+        report = orig_prune(*args, **kwargs)
+        if get_ident() != learner:
+            cleaning.set()
+            assert checked.wait(10), "retention did not overlap the next update"
+            if failure_at == "retention":
+                raise OSError("simulated retention failure")
+        return report
+
+    class Adapter(JumpAdapter):
+        def build(self, *args):
+            self.weight = torch.tensor([0.0])
+            self.pending = None
+            self.candidates = dict(
+                comparison_sha256="fixture",
+                candidates_by_objective=dict(balance={}, landing_only={}, active_jump={}),
+            )
+
+        def update_once(self, context, index):
+            self.weight.fill_(index)
+            if index == 3:
+                assert writing.wait(10)
+                assert store.read()["latest_model"]["update"] == 1
+                assert not (run / "checkpoints/model_update_2.pt").exists()
+                mutated.set()
+                if failure_at != "write":
+                    try:
+                        assert cleaning.wait(10)
+                        assert store.read()["latest_model"]["update"] == 1
+                        assert (run / "checkpoints/model_update_1.pt").is_file()
+                    finally:
+                        checked.set()
+            return {"actor_steps": 1, "reward_mean": 1.0}
+
+        def after_update(self, context, index, metrics):
+            if index == 2:
+                episode = dict(
+                    request=dict(
+                        kind="landing_only", plant_id="test", DR_id="nominal", level=0, generation=0
+                    ),
+                    success=True,
+                    fault=False,
+                    balance_seconds=0.0,
+                    balance_good_seconds=0.0,
+                )
+                self.pending = dict(
+                    end_update=2, selection=asdict(CourseConfig()), rows=[episode] * 32
+                )
+
+        def capture(self, context, counters):
+            return dict(
+                actor={"w": self.weight},
+                critic={"w": self.weight},
+                optimizer={"w": self.weight},
+                std=torch.ones(1),
+                rng=torch.get_rng_state(),
+                counters=counters,
+                training_candidates=self.candidates,
+                jump_pending_publication=self.pending,
+            )
+
+        def close(self):
+            self.closed = True
+
+    adapter = Adapter(SimpleNamespace())
+    monkeypatch.setattr(worker, "build_task", lambda _: None)
+    monkeypatch.setattr(worker.dispatch, "execution_service", lambda _: {"service": "generic"})
+    monkeypatch.setattr(
+        worker,
+        "_execute_stage",
+        lambda ctx, stage, src: driver.run_stage(ctx, adapter, stage=stage, resume_from=src),
+    )
+    monkeypatch.setattr(worker, "save_full", save)
+    monkeypatch.setattr(worker, "prune", prune)
+    rc = worker.main(["--run-dir", str(run), "--max-updates", "3"])
+    state = store.read()
+    assert (
+        adapter.closed
+        and state["updates_used"] == Budget(run / "budget.json").used()["formal"] == 3
+    )
+    if failure_at == "write":
+        assert rc != 0 and state["status"] == "FAILED" and state["latest_model"]["update"] == 1
+        failure = read_json(run / "save_error.json")
+        assert failure["update"] == 2 and "simulated disk failure" in failure["error"]
+        assert [r["update"] for r in read_inventory(run)] == [1]
+    else:
+        if failure_at == "retention":
+            assert rc != 0 and state["status"] == "FAILED"
+            assert state["latest_model"]["update"] == 2
+            failure = read_json(run / "save_error.json")
+            assert failure["last_valid"]["update"] == 2 and "retention failure" in failure["error"]
+        else:
+            assert rc == 0 and state["status"] == "STOPPED_BOUNDED"
+            assert state["latest_model"]["update"] == state["continuation_model"]["update"] == 3
+        rows = read_inventory(run)
+        assert [r["update"] for r in rows] == ([2] if failure_at else [2, 3])
+        saved = load_source(rows[0]["checkpoint"])
+        assert saved.payload["counters"]["updates"] == 2
+        assert saved.payload["actor"]["w"].item() == saved.payload["optimizer"]["w"].item() == 2
+        idx = ModelIndex(tmp_path / "models.json")
+        assert str(saved.path) in idx.consumer_paths()
+        candidates = idx.candidate_index(run.name)
+        assert state["training_candidates"] == candidates
+        assert candidates["last_review"]["checkpoint"] == rows[0]
+        timing = read_jsonl(run / "checkpoint_io.jsonl")[0]
+        assert timing["sha256"] == saved.sha256
+        assert bool(timing["post_save_error"]) is bool(failure_at)
+
+
 def test_public_checkpoint_save_preserves_adapter_required_dependencies(tmp_path):
     from native_stand.artifacts.checkpoint import load_source
 

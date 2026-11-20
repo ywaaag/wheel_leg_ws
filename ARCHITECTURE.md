@@ -127,6 +127,8 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 | 播放、sim2sim、部署 | `learning/inference.py`公共推理factory，`simulation/playback.py`与`simulation/sim2sim.py` | 任务合同/执行适配，复用唯一GUI/headless循环与部署golden |
 | 模型/数据、恢复与保留 | `artifacts`；`ModelIndex`、`RuntimePaths`、LoadedSource/checkpoint/handoff | 唯一引用权威与加载边界；预算不随路径搬迁重置 |
 
+PPO 后台保存沿用同一 `simulation/driver` 和 `experiments/worker`。周期到点时，训练线程取已计费更新的完整 CPU 快照；一个写入线程串行落盘、登记 ModelIndex、写 inventory、发布对应候选，再按保护规则清理。训练线程继续采样，在更新边界接收最新模型和候选，不由写入线程改训练状态或课程。首更与终态仍同步验收；最多积压一份快照，停止或出错前收齐在途写入，保存失败保留最后可用点并记录错误。不同任务仍按各自既有模式工作，当前仅允许 Jump Isaac PPO 显式开启。
+
 实现前说明所属模块、复用能力和新增必要性。完成必须同时具有实现、正式入口/注册、必要配置/合同、实际消费者测试及当前文档。helper/独立演示不是正式接通证据。替换旧实现须审阅剩余消费者：无用途分支退役，冻结历史依赖保持原身份；不因抽象一致而合并不同控制语义。
 
 新增配方在`configs/jobs`使用preset加显式覆盖，入口严格拒绝未知字段；执行`wheel-leg train --config ... --dry-run`检查计划，不复制旧spec或日期trainer。公开CLI/任务/后端支持变化必须一起审阅help、配置示例或当前说明，内部bug不要求机械修改README。
