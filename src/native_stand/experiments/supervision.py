@@ -284,13 +284,26 @@ def preflight(job):
     if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
         import numpy as np
 
+        from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.distillation.loop import load_dataset
+        from native_stand.learning.inference import from_source
         from native_stand.tasks.stair.atomic import validate_label_batch
 
         with np.load(recipe.dataset["path"], allow_pickle=False) as labels:
             validate_label_batch(
                 job, load_dataset(recipe.dataset["path"]), labels["valid"], labels["roles"]
             )
+        if recipe.initial_student:
+            previous = load_actor_source(recipe.initial_student["path"])
+            if (
+                previous.sha256 != recipe.initial_student["sha256"]
+                or previous.payload.get("inference_spec") is None
+                or "optimizer" in previous.payload
+            ):
+                raise ValueError(
+                    "A new Stair supervision domain starts from an identified Actor-only state"
+                )
+            from_source(previous, student)
     if student.kind == "stair_autonomous_physical":
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.inference import load_model

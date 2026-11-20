@@ -104,7 +104,6 @@ def validate_job(job):
         or fit.student_labels != {"kind": "physical"}
         or tuple(fit.student["hidden_dims"]) != job.model.actor_hidden_dims
         or fit.objective is None
-        or fit.initial_student is not None
     ):
         raise ValueError("Atomic Stair fit requires SHA-bound physical labels, without online PPO")
     InferenceSpec.from_record(fit.student)

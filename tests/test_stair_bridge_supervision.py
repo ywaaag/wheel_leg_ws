@@ -108,6 +108,37 @@ def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path)
     saved = load_actor_source(tmp_path / "supervision/phase_000_fit/student_actor.pt")
     assert "optimizer" not in saved.payload
     assert from_source(saved, spec).mean(torch.from_numpy(states)).shape == (9, 6)
+    followup = replace(
+        job,
+        supervision=replace(
+            job.supervision,
+            phases=(PhaseConfig("fit", rounds=1),),
+            initial_student={"path": str(saved.path), "sha256": saved.sha256},
+        ),
+    )
+    preflight(followup)
+    state, completed = execute(
+        followup,
+        tmp_path / "followup",
+        stop_requested=lambda: False,
+        on_round_complete=None,
+        on_round_saved=None,
+    )
+    assert completed and state["rounds"] == 1
+    wrong = tmp_path / "other.pt"
+    different = replace(spec, hidden_dims=(9,))
+    torch.save(
+        {"actor": build_actor(different).state_dict(), "inference_spec": different.record()}, wrong
+    )
+    wrong_spec = replace(
+        followup,
+        supervision=replace(
+            followup.supervision,
+            initial_student={"path": str(wrong), "sha256": file_sha256(wrong)},
+        ),
+    )
+    with pytest.raises(ValueError, match="contract differs"):
+        preflight(wrong_spec)
     payload["roles"][0] = "holdout"
     write_labels()
     job = replace(
