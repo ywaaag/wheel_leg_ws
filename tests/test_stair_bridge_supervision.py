@@ -11,6 +11,7 @@ from native_stand.experiments.supervision import PhaseConfig, SupervisionConfig,
 from native_stand.experiments.supervision_flow import execute
 from native_stand.learning.inference import InferenceSpec, build_actor, from_source
 from native_stand.simulation.dispatch import DispatchError, require_supported
+from native_stand.tasks.registry import build_task_from_registry
 from native_stand.tasks.stair import bridge_supervision as bridge
 from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.spec import ACTION
@@ -115,6 +116,7 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
         ),
     )
     require_supported(job, "distill")
+    assert build_task_from_registry(job).actor_dim == 26
     with pytest.raises(DispatchError):
         require_supported(job, "train")
     charged = []

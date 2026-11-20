@@ -66,11 +66,11 @@ class StairTask:
 
     @property
     def actor_dim(self):
-        return ACTOR_DIM
+        return self.job.model.actor_input
 
     @property
     def critic_dim(self):
-        return CRITIC_DIM
+        return self.job.model.critic_input
 
     @property
     def action_dim(self):
@@ -78,6 +78,11 @@ class StairTask:
 
 
 def build_task(job):
+    if job.algorithm == "distillation":
+        from .bridge_supervision import validate_job
+
+        validate_job(job)
+        return StairTask(job)
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
     init_mode = (
