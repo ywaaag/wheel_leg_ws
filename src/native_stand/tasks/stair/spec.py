@@ -83,7 +83,8 @@ def build_task(job):
 
         contract = (
             autonomous_supervision
-            if job.action.version == autonomous_supervision.OUTPUT
+            if job.action.version
+            in (autonomous_supervision.OUTPUT, autonomous_supervision.COMPOSED_OUTPUT)
             else bridge_supervision
         )
         contract.validate_job(job)

@@ -25,8 +25,10 @@ from native_stand.tasks.stair.spec import ACTION
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
-@pytest.mark.parametrize("autonomous", [False, True])
-def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, autonomous):
+@pytest.mark.parametrize("mode", ["request", "residual", "composed"])
+def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, mode):
+    autonomous = mode != "request"
+    composed = mode == "composed"
     contract = auto if autonomous else bridge
     dims = auto.DIM if autonomous else 26
     base = load_job_config("configs/jobs/stair020_recenter_prepared.json")
@@ -48,6 +50,7 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
     )
     recovery = dict(
         action_version=bridge.RECOVERY_OUTPUT,
+        actor_dimensions=[31, 12, 6],
         center_rad=[-0.1, -0.2, 0.1, -0.2],
         leg_lower_rad=[-1.5] * 4,
         leg_upper_rad=[1.5] * 4,
@@ -82,7 +85,7 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
     sample = np.zeros((18, dims), dtype=np.float32)
     sample[:, 23:25] = [0.8, 0.68]
     owner = np.arange(18) % 2
-    sample[:, 25 if not autonomous else 22] = owner * (0.65 if autonomous else 1.0)
+    sample[:, 25 if not autonomous else 22] = owner * (0.8 if autonomous else 1.0)
     phase = auto.sampling_phase(torch.from_numpy(sample)).numpy() if autonomous else owner
     valid = np.ones(len(sample), bool)
     extra = {}
@@ -94,7 +97,16 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
         extra = dict(condition_stair_supported=valid, condition_stair_whole_over=valid)
         prior = load_actor_source(teachers[0].path)
         output = auto.student_output(
-            recovery, stair_spec.output_contract, [25, 12, 6], prior.sha256, [8]
+            recovery,
+            stair_spec.output_contract,
+            [25, 12, 6],
+            prior.sha256,
+            [8],
+            **(
+                dict(taper=auto.COMPOSED_TAPER, recovery_sha256=teachers[1].sha256)
+                if composed
+                else {}
+            ),
         )
     else:
         output = bridge.student_output(recovery, [8])
@@ -102,6 +114,9 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
     if autonomous:
         seeded = build_actor(student)
         seeded.initialize_prior(prior)
+        if composed:
+            recovery_source = load_actor_source(teachers[1].path)
+            seeded.initialize_recovery(recovery_source)
         init_path = tmp_path / "seed.pt"
         torch.save(
             dict(
@@ -115,9 +130,20 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
         reference = bridge.stair_teacher_target(
             old, torch.from_numpy(sample[:, :25]), stair_spec.output_contract
         )
-        torch.testing.assert_close(
-            seeded({"student_actor": torch.from_numpy(sample)}), reference, rtol=0, atol=0
-        )
+        initial_target = seeded({"student_actor": torch.from_numpy(sample)})
+        if composed:
+            teacher_frame = auto.teacher_observation(
+                torch.from_numpy(sample[owner == 1]), auto.RECOVERY_VIEW
+            )
+            teacher_model = from_source(recovery_source, recovery_spec)
+            torch.testing.assert_close(
+                initial_target[owner == 1], teacher_model.mean(teacher_frame), atol=1e-5, rtol=1e-6
+            )
+            torch.testing.assert_close(
+                initial_target[owner == 0], reference[owner == 0], rtol=0, atol=0
+            )
+        else:
+            torch.testing.assert_close(initial_target, reference, rtol=0, atol=0)
     data = tmp_path / "collected.npz"
     np.savez(
         data,
@@ -137,11 +163,14 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
             actor_input=dims,
             actor_hidden_dims=(8,),
             interface=contract.INPUT,
-            action_version=contract.OUTPUT,
+            action_version=output["action_version"],
         ),
         observation=replace(base.observation, actor_dim=dims),
         action=replace(
-            base.action, version=contract.OUTPUT, leg_scale_rad=0.15, wheel_scale_rad_s=100.0
+            base.action,
+            version=output["action_version"],
+            leg_scale_rad=0.15,
+            wheel_scale_rad_s=100.0,
         ),
         runtime=replace(base.runtime, device="cpu"),
         supervision=SupervisionConfig(
@@ -195,10 +224,11 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
         result = deployed.mean(torch.from_numpy(sample))
         torch.testing.assert_close(result[owner == 0], reference[owner == 0], rtol=0, atol=0)
         assert not torch.equal(result[owner == 1], reference[owner == 1])
+        envelope = auto.COMPOSED_TAPER if composed else auto.SETTLE_TAPER
         reseeded = build_actor(
             replace(
                 student,
-                output_contract={**output, "correction_envelope_s": list(auto.SETTLE_TAPER)},
+                output_contract={**output, "correction_envelope_s": list(envelope)},
             )
         )
         reseeded.load_state_dict(deployed.actor.state_dict(), strict=True)
@@ -207,6 +237,8 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, au
         torch.testing.assert_close(
             reseeded({"student_actor": mid}), seeded({"student_actor": mid}), atol=0, rtol=0
         )
+        if composed:
+            deployed.actor.verify_recovery(recovery_source)
         with pytest.raises(ValueError, match="unsupported or pre-edge"):
             auto.require_late_admission(
                 np.ones(18, bool),

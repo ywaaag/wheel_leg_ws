@@ -8,6 +8,7 @@ from .spec import ACTION, ACTOR_DIM, CHANNELS, FRAME_DIM, INTERFACE, STAIR_SECON
 
 INPUT = "stair_causal49_v1"
 OUTPUT = "stair_autonomous_recovery_cubic_v1"
+COMPOSED_OUTPUT = "stair_autonomous_dual_prior_cubic_v2"
 KIND = "stair_autonomous_physical"
 STAIR_VIEW = "stair49_to_stair25_v1"
 RECOVERY_VIEW = "stair49_to_recovery31_v1"
@@ -17,6 +18,8 @@ SENSOR_COLUMNS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15)
 DIM = ACTOR_DIM + len(LAGS) * len(SENSOR_COLUMNS)
 PRIOR_TAPER = (0.55, 1.15)
 SETTLE_TAPER = (1.72, 1.89)
+COMPOSED_TAPER = (1.98, 2.02)
+TAIL_CORRECTION = 0.018
 ADMISSION_CONDITIONS = ("stair_supported", "stair_whole_over")
 
 
@@ -125,7 +128,14 @@ def teacher_observation(observation, view):
 
 
 def student_output(
-    recovery, prior, prior_dimensions, prior_sha256, hidden_dims, *, taper=PRIOR_TAPER
+    recovery,
+    prior,
+    prior_dimensions,
+    prior_sha256,
+    hidden_dims,
+    *,
+    taper=PRIOR_TAPER,
+    recovery_sha256=None,
 ):
     result = bridge.student_output(recovery, hidden_dims)
     result.pop("request_transition_blend_s")
@@ -137,7 +147,8 @@ def student_output(
         or len(prior_dimensions) < 3
         or prior_dimensions[0] != ACTOR_DIM
         or prior_dimensions[-1] != 6
-        or tuple(taper) not in (PRIOR_TAPER, SETTLE_TAPER)
+        or tuple(taper)
+        not in ((COMPOSED_TAPER,) if recovery_sha256 else (PRIOR_TAPER, SETTLE_TAPER))
     ):
         raise ValueError("Autonomous Student needs a bound 25D/050 Stair initialization")
     result.update(
@@ -148,6 +159,19 @@ def student_output(
         prior=dict(sha256=prior_sha256, dimensions=list(prior_dimensions), output_contract=prior),
         correction_envelope_s=list(taper),
     )
+    if recovery_sha256:
+        if (
+            len(recovery_sha256) != 64
+            or recovery["actor_dimensions"][0] != 31
+            or recovery["actor_dimensions"][-1] != 6
+        ):
+            raise ValueError("Autonomous Stair requires a bound Recovery31 source")
+        result.update(
+            action_version=COMPOSED_OUTPUT,
+            decoder="continuous_physical_blend_of_embedded_priors_v2",
+            recovery_prior=dict(sha256=recovery_sha256, dimensions=recovery["actor_dimensions"]),
+            max_cubic_coordinate_correction=TAIL_CORRECTION,
+        )
     return result
 
 
@@ -159,12 +183,17 @@ def validate_inference(spec):
         or spec.input_contract != student_input()
         or o
         != student_output(
-            {**o, "action_version": bridge.RECOVERY_OUTPUT},
+            {
+                **o,
+                "action_version": bridge.RECOVERY_OUTPUT,
+                "actor_dimensions": o.get("recovery_prior", {}).get("dimensions", []),
+            },
             p["output_contract"],
             p["dimensions"],
             p["sha256"],
             spec.hidden_dims,
             taper=o["correction_envelope_s"],
+            recovery_sha256=o.get("recovery_prior", {}).get("sha256"),
         )
     ):
         raise ValueError("Autonomous Stair inference contract differs")
@@ -175,8 +204,8 @@ def validate_job(job):
     if (
         (job.algorithm, job.backend) != ("distillation", "cpu")
         or job.model.interface != INPUT
-        or job.model.action_version != OUTPUT
-        or job.action.version != OUTPUT
+        or job.action.version not in (OUTPUT, COMPOSED_OUTPUT)
+        or job.model.action_version != job.action.version
         or (job.model.actor_input, job.action.dim) != (DIM, 6)
         or job.observation.frame_dim != FRAME_DIM
         or (job.observation.leg_input_scale_rad, job.observation.wheel_input_scale_rad_s)
@@ -213,6 +242,7 @@ def validate_job(job):
         or rd["input_contract"].get("version") != bridge.RECOVERY_INPUT
         or recovery.labels != {"kind": "physical"}
         or recipe.student.get("kind") != KIND
+        or recipe.student["output_contract"]["action_version"] != job.action.version
         or list(recipe.student.get("hidden_dims", ())) != list(job.model.actor_hidden_dims)
         or recipe.student["output_contract"]
         != student_output(
@@ -222,6 +252,7 @@ def validate_job(job):
             stair.sha256,
             job.model.actor_hidden_dims,
             taper=recipe.student["output_contract"]["correction_envelope_s"],
+            recovery_sha256=recovery.sha256 if job.action.version == COMPOSED_OUTPUT else None,
         )
     ):
         raise ValueError("Autonomous Stair Teacher views or physical contracts differ")

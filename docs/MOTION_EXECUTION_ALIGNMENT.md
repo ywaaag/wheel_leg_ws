@@ -102,6 +102,8 @@ Stair Actor为25D：原22列本体感知与实际采用的previous，加接管�
 
 `stair_autonomous_recovery_cubic_v1`把原Stair前25列及其目标解码固化进同一个Actor作为动作基线；初始目标逐项相等。其余网络学习Recovery三次坐标中的连续修正，按冻结合同中的触阶后时间区间平滑放开修正余量。绝对目标最大为腿±1.5rad、轮±100rad/s，时序、实际采用previous及机械保护保持原执行约束。补教在真实Student闭环状态上标注，保留早期Stair与后期Recovery示范。Teacher按同一份本体观测选择；后段标签还须证明整机已过棱并建立双轮承重，未知状态拒标。通过`wheel-leg distill`补教；使用新初态固定权重闭环评价过棱、承重和站稳。实机撞阶检测与部署验收仍独立。
 
+`stair_autonomous_dual_prior_cubic_v2`另外将冻结Recovery在0.34m站立任务下的权重编入同一模型，固定任务向量折入第一层偏置。内部在撞阶计时1.98～2.02s连续混合两端物理目标，再由同一模型的历史分支学习有界修正。运行只读49D本体输入，比照的Teacher、台面真值和恢复请求不参与执行。验证限于对应单级台阶和执行合同。
+
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：
 
 `stair_proprio26_recovery_request_v1`在原25D Stair输入后加一个显式恢复请求位。接近仍由冻结Motion控制。Stair接管后，请求为0时用Stair Teacher的实际物理解码标注过棱；请求锁存为1时，用同一帧22列本体感知和0.34m站立指令构造Recovery的原31D输入，并用Recovery自身解码标注起身。每行一个完整Teacher，不混合个别通道。仿真试验由整机过棱与双轮台面承重150ms发出请求；Actor不读取该真值，实机如何产生请求仍需单独验收。

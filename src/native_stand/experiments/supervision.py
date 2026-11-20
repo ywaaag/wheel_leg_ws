@@ -268,13 +268,16 @@ def preflight(job):
     if student.kind == "stair_autonomous_physical":
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.inference import load_model
-        from native_stand.tasks.stair.autonomous_supervision import STAIR_VIEW
+        from native_stand.tasks.stair.autonomous_supervision import RECOVERY_VIEW, STAIR_VIEW
 
         prior = next(t for t in recipe.teachers if t.observation_adapter == STAIR_VIEW)
         model = load_model(
             recipe.initial_student["path"], student, sha256=recipe.initial_student["sha256"]
         )
         model.actor.verify_prior(load_actor_source(prior.path))
+        if model.actor.tail_prior is not None:
+            recovery = next(t for t in recipe.teachers if t.observation_adapter == RECOVERY_VIEW)
+            model.actor.verify_recovery(load_actor_source(recovery.path))
     if recipe.iteration is not None:
         from .iterative_supervision import preflight as iteration_preflight
 
