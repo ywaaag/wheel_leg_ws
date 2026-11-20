@@ -28,6 +28,7 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 
 
 def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path):
+    from native_stand.learning.distillation.objective import STAIR_WHEEL_LOGIT_HUBER
     from native_stand.tasks.stair import atomic
 
     base = load_job_config("configs/jobs/stair_atomic025_prepared.json")
@@ -107,13 +108,36 @@ def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path)
     assert completed and state["rounds"] == 2 and used == [1, 2]
     saved = load_actor_source(tmp_path / "supervision/phase_000_fit/student_actor.pt")
     assert "optimizer" not in saved.payload
-    assert from_source(saved, spec).mean(torch.from_numpy(states)).shape == (9, 6)
+    observations = torch.from_numpy(states)
+    assert from_source(saved, spec).mean(observations).shape == (9, 6)
+
+    # Reproduce the failure as a real warm start. Both wheel logits are deep
+    # in tanh saturation; the ordinary physical loss alone has a tiny gradient.
+    saturated = build_actor(spec)
+    saturated.load_state_dict(saved.payload["actor"], strict=True)
+    with torch.no_grad():
+        saturated.mlp[-1].weight[[2, 5]] = 0
+        saturated.mlp[-1].bias[[2, 5]] = torch.tensor([9.0, -9.0])
+        prior_logits = saturated.mlp(observations)[:, [2, 5]].abs()
+    saturation_source = tmp_path / "saturated_actor.pt"
+    torch.save(
+        {"actor": saturated.state_dict(), "inference_spec": spec.record()}, saturation_source
+    )
     followup = replace(
         job,
         supervision=replace(
             job.supervision,
             phases=(PhaseConfig("fit", rounds=1),),
-            initial_student={"path": str(saved.path), "sha256": saved.sha256},
+            initial_student={
+                "path": str(saturation_source),
+                "sha256": file_sha256(saturation_source),
+            },
+            objective={
+                **job.supervision.objective,
+                "kind": STAIR_WHEEL_LOGIT_HUBER,
+                "wheel_logit_weight": 0.25,
+            },
+            learning_rate=0.01,
         ),
     )
     preflight(followup)
@@ -125,6 +149,12 @@ def test_atomic_actor_uses_existing_fit_with_prelabelled_physical_data(tmp_path)
         on_round_saved=None,
     )
     assert completed and state["rounds"] == 1
+    selected = load_actor_source(tmp_path / "followup/phase_000_fit/student_actor.pt")
+    learned = from_source(selected, spec)
+    with torch.no_grad():
+        physical, logits = learned.actor.mean_and_logits(observations)
+    assert (prior_logits - logits[:, [2, 5]].abs() > 0.05).all()
+    torch.testing.assert_close(physical, learned.mean(observations), rtol=0, atol=0)
     wrong = tmp_path / "other.pt"
     different = replace(spec, hidden_dims=(9,))
     torch.save(

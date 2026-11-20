@@ -28,7 +28,11 @@ class StairAtomicActor(StudentNetwork):
             self.register_buffer(key, torch.tensor(contract[name]), persistent=False)
 
     def mean(self, inputs):
-        return cubic_targets(super().mean(inputs), self.center, self.lower, self.upper)
+        return self.mean_and_logits(inputs)[0]
+
+    def mean_and_logits(self, inputs):
+        logits = self.mlp(inputs)
+        return cubic_targets(logits.tanh(), self.center, self.lower, self.upper), logits
 
     def distribution(self, inputs):
         return torch.distributions.Normal(

@@ -116,6 +116,8 @@ Stair Actor为25D：原22列本体感知与实际采用的previous，加接管�
 
 可用公共 `wheel-leg distill --config CONFIG` 的固定物理标签配方初始化单网络。固定标签须绑定来源、数据SHA与完整回合划分；加入真实失败轨迹补教时，可加载同合同Actor-only并用新Adam拟合新的数据划分，最终闭环留出不回流。PPO使用此Actor-only权重、新Critic与Adam；原49D PPO的完整状态只用于原run恢复，累计额度按正常结算后的余额承接。统一推理工厂验证新版权重，部署仍须另外验收。
 
+Stair 固定标签补教可使用 `stair_wheel_logit_huber_v1`：保留六路物理目标 Huber，从教师轮速反算两个轮通道的有限 `tanh` 前目标（`atanh(clamp(轮速/100, ±0.995))`），由 `wheel_logit_weight` 加权。损失只影响监督训练；验证与推理仍用原单网络及物理动作包络。离线误差与越棱后实际接重、站稳用同一权重分别报告。
+
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：
 
 `stair_proprio26_recovery_request_v1`在原25D Stair输入后加一个显式恢复请求位。接近仍由冻结Motion控制。Stair接管后，请求为0时用Stair Teacher的实际物理解码标注过棱；请求锁存为1时，用同一帧22列本体感知和0.34m站立指令构造Recovery的原31D输入，并用Recovery自身解码标注起身。每行一个完整Teacher，不混合个别通道。仿真试验由整机过棱与双轮台面承重150ms发出请求；Actor不读取该真值，实机如何产生请求仍需单独验收。
