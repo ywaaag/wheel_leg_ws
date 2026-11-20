@@ -167,6 +167,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     from types import SimpleNamespace
 
     from native_stand.artifacts.checkpoint import load_source
+    from native_stand.artifacts.io import json_digest
     from native_stand.artifacts.model_refs import ModelIndex
     from native_stand.artifacts.retention import read_inventory
     from native_stand.simulation.jump_adapter import JumpAdapter
@@ -215,13 +216,24 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
         return report
 
     class Adapter(JumpAdapter):
-        def build(self, *args):
+        def build(self, context, *args):
             self.weight = torch.tensor([0.0])
             self.pending = None
             self.candidates = dict(
                 comparison_sha256="fixture",
                 candidates_by_objective=dict(balance={}, landing_only={}, active_jump={}),
             )
+            if failure_at is None:
+                prior = context.save(
+                    self.capture(context, {"updates": 0}), update=0, stage="formal"
+                )
+                key = json_digest(["test", "nominal", 0, 0])
+                self.candidates["candidates_by_objective"]["landing_only"][key] = dict(
+                    prior, rank=[0.9, 0.0]
+                )
+                self.candidates["last_review"] = dict(through_update=0, checkpoint=prior)
+                context.refs.publish_candidates(run.name, self.candidates)
+                context.store.update(writer_pid=os.getpid(), training_candidates=self.candidates)
 
         def update_once(self, context, index):
             self.weight.fill_(index)
@@ -235,6 +247,18 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                         assert cleaning.wait(10)
                         assert store.read()["latest_model"]["update"] == 1
                         assert (run / "checkpoints/model_update_1.pt").is_file()
+                        if failure_at is None:
+                            assert (
+                                store.read()["training_candidates"]["last_review"]["through_update"]
+                                == 0
+                            )
+                            assert (
+                                context.refs.candidate_index(run.name)["last_review"][
+                                    "through_update"
+                                ]
+                                == 2
+                            )
+                            assert (run / "checkpoints/model_update_0.pt").is_file()
                     finally:
                         checked.set()
             return {"actor_steps": 1, "reward_mean": 1.0}

@@ -236,14 +236,21 @@ class JumpAdapter(GenericPPOAdapter):
     def checkpoint_publication(self, context, state):
         pending = state["jump_pending_publication"]
         if pending is None:
-            return None
-        return partial(
+            return None, ()
+        previous = state["training_candidates"]
+        publish = partial(
             _publish_window,
             run=context.run_dir,
             refs=context.refs,
             pending=pending,
-            fallback=state["training_candidates"],
+            fallback=previous,
         )
+        still_visible = {
+            row["checkpoint"]
+            for pool in previous["candidates_by_objective"].values()
+            for row in pool.values()
+        }
+        return publish, still_visible
 
     def accept_checkpoint_publication(self, context, reference, candidates):
         if self.pending is None or self.pending["end_update"] != reference["update"]:

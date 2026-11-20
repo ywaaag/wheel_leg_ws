@@ -145,13 +145,14 @@ def run_stage(
             with timer.section("checkpoint_capture"):
                 state = adapter.capture(context, counters)
                 if defer:
-                    publication = adapter.checkpoint_publication(context, state)
+                    publication, published_paths = adapter.checkpoint_publication(context, state)
                     write = context.checkpoint_io(
                         state,
                         update=update,
                         stage=stage,
                         actor_changed=actor_steps > 0,
                         publication=publication,
+                        published_paths=published_paths,
                     )
             if defer:
                 if writer is None:

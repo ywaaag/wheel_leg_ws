@@ -329,14 +329,14 @@ class RunContext:
         _register_checkpoint(self.refs, self.run_dir, reference)
         return reference
 
-    def checkpoint_io(self, state, *, update, stage, actor_changed, publication):
+    def checkpoint_io(self, state, *, update, stage, actor_changed, publication, published_paths):
         """Prepare a CPU-only job; only the training thread writes live run state."""
         snapshot = cpu_snapshot(
             self._checkpoint_payload(state, update=update, stage=stage, final=False)
         )
-        # Until the training thread adopts the new pointer, readers may still use this one.
+        # Until the training thread adopts the new pointers, readers still see the old ones.
         latest = self.latest_reference()
-        protect = set(self.protected)
+        protect = set(self.protected).union(published_paths)
         if latest:
             protect.add(latest["checkpoint"])
         registered = self._selected_checkpoint_paths()
