@@ -128,12 +128,17 @@ class SupervisionConfig:
         if not self.phases or not any(p.operation == "fit" for p in self.phases):
             raise ValueError("Supervision requires a real fit phase")
         if (
-            self.student.get("kind") == "recovery_physical"
+            self.student.get("kind") in ("recovery_physical", "stair_recovery_physical")
             and self.student_labels.get("kind") != "physical"
         ):
             raise ValueError("Recovery deterministic Actor already emits physical labels")
         for teacher in self.teachers:
-            if teacher.observation_adapter not in (None, "jump37_to_motion31_v1"):
+            if teacher.observation_adapter not in (
+                None,
+                "jump37_to_motion31_v1",
+                "stair26_to_stair25_v1",
+                "stair26_to_recovery31_v1",
+            ):
                 raise ValueError("Unsupported Teacher observation adapter")
             if teacher.action_adapter not in (None, "motion_no_C_spring_to_jump_C_spring_v1"):
                 raise ValueError("Unsupported Teacher executor adapter")

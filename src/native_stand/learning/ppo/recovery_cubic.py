@@ -18,9 +18,13 @@ LEGS = (0, 1, 3, 4)
 
 
 class PhysicalActor(StudentNetwork):
-    def __init__(self, contract, hidden_dims=(2048, 1024, 512)):
+    def __init__(self, contract, hidden_dims=(2048, 1024, 512), *, input_dim=31):
         super().__init__(
-            actor=True, input_dim=31, hidden_dims=hidden_dims, output_dim=6, init_std=torch.ones(6)
+            actor=True,
+            input_dim=input_dim,
+            hidden_dims=hidden_dims,
+            output_dim=6,
+            init_std=torch.ones(6),
         )
         del self.log_std
         self.contract = copy.deepcopy(contract)

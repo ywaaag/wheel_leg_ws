@@ -26,6 +26,9 @@ TASKS: dict[str, dict] = {
         "supported_backends": ("isaac",),
         "training_only": True,
         "explicit_execution_required": True,
+        "supervision_contracts": {
+            "stair_recovery_cubic_mean_v1": "native_stand.tasks.stair.bridge_supervision",
+        },
         "execution_contracts": {
             "stair_contact_handoff_050_80_v1": {
                 "module": "native_stand.simulation.isaac.stair_backend",

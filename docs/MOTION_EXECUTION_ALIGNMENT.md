@@ -96,6 +96,12 @@ Stair Actor为25D：原22列本体感知与实际采用的previous，加接管�
 
 实机不能直接读PhysX接触力。部署时借鉴传统控制的高底盘前进/用户使能门，以及由腿后摆、IMU俯仰和速度失配消抖确认的本体检测。台面站稳后，先恢复当前低速/站立指令和实际目标状态，再解除Stair锁、交回Motion；急停与硬保护优先。实机检测阈值、回切验证及双策略MuJoCo播放尚未接入，不能把训练真值触发或旧单Actor诊断当作部署合同。
 
+### Stair与Recovery补教
+
+`stair_proprio26_recovery_request_v1`在原25D Stair输入后加一个显式恢复请求位。接近仍由冻结Motion控制。Stair接管后，请求为0时用Stair Teacher的实际物理解码标注过棱；请求锁存为1时，用同一帧22列本体感知和0.34m站立指令构造Recovery的原31D输入，并用Recovery自身解码标注起身。每行一个完整Teacher，不混合个别通道。仿真试验由整机过棱与双轮台面承重150ms发出请求；Actor不读取该真值，实机如何产生请求仍需单独验收。
+
+Student使用`stair_recovery_cubic_mean_v1`：复用冻结Recovery的固定四腿中心、中心斜率0.15rad的三次解码、绝对腿目标±1.5rad和轮±100rad/s；切换请求时仍从上一实际采用的物理目标插值30ms。六通道顺序、输入1.5/100、原V4/PD和机械保护不变。用`wheel-leg distill --config CONFIG --dry-run`审阅SHA绑定的Teacher和离线数据配方。物理Huber分腿和轮归一，按完整回合划分训练、开发和留出。输出为单个Student Actor及独立完整BC恢复点；不直接覆盖旧Stair权重或将其作为PPO恢复点。固定新权重须另验过棱与站稳，训练误差不代替闭环结果。
+
 ## 历史：0.40m单阶与Motion共用Actor
 
 以下保留原31D、050、881D的运行与诊断协议，供旧checkpoint解释和恢复。旧配方中的资格门、压弯复习及台面巡航目标仍按各自冻结版本解释。

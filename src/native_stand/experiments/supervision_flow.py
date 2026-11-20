@@ -232,6 +232,10 @@ def execute(
                 conditions = {
                     key: np.concatenate([c["conditions"][key] for c in chunks]) for key in names
                 }
+                if recipe.student["kind"] == "stair_recovery_physical":
+                    from native_stand.tasks.stair.bridge_supervision import phase_columns
+
+                    phase_columns(data["states"], conditions["recovery_phase"])
                 behavior_valid = np.concatenate(
                     [
                         c["behavior_valid"]
