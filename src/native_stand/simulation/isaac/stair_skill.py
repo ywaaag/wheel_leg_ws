@@ -4,9 +4,11 @@ import torch
 
 from native_stand.tasks.motion.encoding import LEGS, WHEELS
 from native_stand.tasks.stair import observations
+from native_stand.tasks.stair.action import tuck_offset
 from native_stand.tasks.stair.course import COURSES
 from native_stand.tasks.stair.progress import Progress
 from native_stand.tasks.stair.spec import (
+    ACTION,
     APPROACH_HEIGHT,
     CONTACT_PATCH,
     HEIGHT_RAMP,
@@ -16,6 +18,7 @@ from native_stand.tasks.stair.spec import (
     SPEED_RAMP,
     STAND_HEIGHT,
     TARGET_BLEND_SECONDS,
+    TUCK_ACTION,
 )
 
 from .handover import Handover
@@ -31,8 +34,19 @@ class StairStepFault(RuntimeError):
 
 
 class StairSkill(StairGeometry):
-    def __init__(self, motion_actor, motion_decoder, stair_decoder, *, reward_version=REWARD):
+    def __init__(
+        self,
+        motion_actor,
+        motion_decoder,
+        stair_decoder,
+        *,
+        reward_version=REWARD,
+        action_version=ACTION,
+        solver=None,
+    ):
         self.reward_version = reward_version
+        self.action_version = action_version
+        self.solver = solver
         self.motion_actor = motion_actor
         self.motion_decoder = motion_decoder
         self.student_decoder = stair_decoder
@@ -40,6 +54,12 @@ class StairSkill(StairGeometry):
         self.bounds_cache = None
         self.geometry_cache = None
         self.last_tick = -1
+
+    def configure_plant(self, cfg):
+        if self.solver is not None:
+            from .stair_scene import configure_solver
+
+            configure_solver(cfg, self.solver)
 
     def initialize(self, env, _info):
         self.env = env
@@ -53,6 +73,7 @@ class StairSkill(StairGeometry):
         self.bridge_scale = self.entry_target.new_tensor([1.5, 1.5, 100, 1.5, 1.5, 100])
         self.level = 0
         self.angles_gravity = self.entry_target.new_tensor([0, 0, -1]).expand(env.num_envs, 3)
+        self.local_forward = self.entry_target.new_tensor([0, 0, -1])
         self.step_rewards = self.progress.reward.clone()
 
     def attach(self, env):
@@ -62,6 +83,16 @@ class StairSkill(StairGeometry):
             env.recovery_config["standing_task"]["hip_anchors_root_m"]
         )
         self.wheel_caps_columns = torch.as_tensor(WHEELS, device=env.device)
+        if self.solver is not None:
+            from .stair_scene import solver_readback
+
+            env.motion_stair_readback["solver"] = solver_readback(env, self.solver)
+        if self.progress.recenter is not None:
+            self.non_main_contact = torch.tensor(
+                [i for i in range(len(env.sensor.body_names)) if i not in env.wheel_sensor_ids],
+                dtype=torch.long,
+                device=env.device,
+            )
         self.set_level(self.level)
 
     def set_level(self, level):
@@ -125,6 +156,8 @@ class StairSkill(StairGeometry):
         stair_targets = self.student_decoder.decode(
             raw, observations.center_height(age), checks=checks
         )["requested_target"]
+        if self.action_version == TUCK_ACTION:
+            stair_targets[:, LEGS] += tuck_offset(raw[:, LEGS].clamp(-1, 1), age)
         fraction = ((age + POLICY_DT) / TARGET_BLEND_SECONDS).clamp(0, 1)
         entry_target = torch.where(first[:, None], adopted, self.entry_target)
         stairs = entry_target.lerp(stair_targets, fraction[:, None])
@@ -171,7 +204,8 @@ class StairSkill(StairGeometry):
         wheels = self.wheel_shapes
         edge = env.motion_stair_edges
         tread_height = env.scene.env_origins[:, 2] + env.motion_stair_rise
-        wheel_up = env.sensor.data.net_forces_w.torch[:, env.wheel_sensor_ids, 2].clamp_min(0)
+        forces = env.sensor.data.net_forces_w.torch
+        wheel_up = forces[:, env.wheel_sensor_ids, 2].clamp_min(0)
         timing = env.motion_timing
         result = {
             "wheel_bottom_rel_tread_m": low[:, wheels, 2] - tread_height[:, None],
@@ -192,6 +226,14 @@ class StairSkill(StairGeometry):
                 / timing.dr.caps[:, self.wheel_caps_columns]
             ),
         }
+        if self.progress.recenter is not None:
+            forward = torch.nn.functional.normalize(
+                self.local_forward + gravity[:, 2:3] * gravity, dim=-1
+            )
+            result["wheel_fore_offset_m"] = ((leg + self.anchors) * forward[:, None, :]).sum(-1)
+            result["other_up_N"] = (
+                forces[:, :, 2].index_select(1, self.non_main_contact).clamp_min(0).sum(-1)
+            )
         self.geometry_cache = (tick, epoch, result)
         return result
 

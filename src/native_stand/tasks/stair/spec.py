@@ -7,11 +7,19 @@ from native_stand.tasks.motion.execution_limits import MotorLimits
 
 INTERFACE = "stair_proprio25_v1"
 ACTION = "stair_contact_handoff_050_80_v1"
+TUCK_ACTION = "stair_contact_handoff_tuck060_80_v1"
 CRITIC = "stair_v4_causal562_v1"
 REWARD = "stair_contact_tuck_tread_stand_v1"
 COURSE = "stair020_contact_stand_course_v1"
 TREAD_REWARD = "stair_retract_dual_tread_hold_v2"
 TREAD_COURSE = "stair020_dual_tread_then_stand_v2"
+RECENTER_REWARD = "stair_coordinated_tuck_recenter_v3"
+RECENTER_COURSE = "stair020_recenter_then_stand_v3"
+STAIR_IMPACT_SOLVER = {
+    "version": "stair_impact_tgs64_v1",
+    "position_iterations": 64,
+    "velocity_iterations": 6,
+}
 TREAD_TICKS = 150
 FRAME_DIM = 22
 ACTOR_DIM = 25
@@ -40,6 +48,7 @@ TREAD_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 0.50, 3.0, -0.6, -1.0, 2.0, 5.0, -3.0, 
 REWARD_CONTRACTS = {
     REWARD: (COURSE, WEIGHTS),
     TREAD_REWARD: (TREAD_COURSE, TREAD_WEIGHTS),
+    RECENTER_REWARD: (RECENTER_COURSE, TREAD_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -71,7 +80,12 @@ class StairTask:
 def build_task(job):
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
-    init_mode = "full" if job.reward.version == TREAD_REWARD and not prepared else "scratch"
+    init_mode = (
+        "full"
+        if job.reward.version in (TREAD_REWARD, RECENTER_REWARD) and not prepared
+        else "scratch"
+    )
+    action = TUCK_ACTION if job.reward.version == RECENTER_REWARD else ACTION
     if (
         (job.task, job.algorithm, job.backend) != ("stair", "ppo", "isaac")
         or job.model.kind != "mlp"
@@ -82,7 +96,7 @@ def build_task(job):
             job.model.critic_privileged_version,
             job.model.action_version,
         )
-        != (INTERFACE, ACTOR_DIM, CRITIC_DIM, CRITIC, ACTION)
+        != (INTERFACE, ACTOR_DIM, CRITIC_DIM, CRITIC, action)
         or (
             job.observation.frame_dim,
             job.observation.actor_dim,
@@ -97,7 +111,7 @@ def build_task(job):
             job.action.leg_scale_rad,
             job.action.wheel_scale_rad_s,
         )
-        != (ACTION, CHANNELS, 0.50, 80.0)
+        != (action, CHANNELS, 0.50, 80.0)
         or job.control.effort_limits_nm != MotorLimits().caps
         or (
             job.control.physics_dt_s,
@@ -120,5 +134,5 @@ def build_task(job):
         or job.evaluation.protocol_version != "stair_training_only_v1"
         or job.evaluation.conditions
     ):
-        raise ValueError("独立 Stair 需要显式 25D／562D、050/80 及匹配的奖励、课程与初始化合同")
+        raise ValueError("独立 Stair 需要显式 25D／562D 及匹配的动作、奖励、课程与初始化合同")
     return StairTask(job)

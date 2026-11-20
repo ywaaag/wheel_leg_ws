@@ -13,7 +13,9 @@ from native_stand.tasks.stair.spec import (
     COURSE,
     CRITIC,
     INTERFACE,
+    RECENTER_REWARD,
     REWARD,
+    STAIR_IMPACT_SOLVER,
     TREAD_REWARD,
     build_task,
 )
@@ -36,6 +38,7 @@ LEARNER_SECTIONS = ("model", "observation", "action", "control", "ppo")
 CONTINUATION_KEY = "stair_tread_continuation"
 AFTER_FAULT = "stair_same_course_after_fault_v1"
 REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
+RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
 
 
 def available(job):
@@ -66,9 +69,14 @@ def validate_job(job):
         raise ValueError(
             "Stair preparation must have zero updates; execution needs positive limits"
         )
-    if (CONTINUATION_KEY in job.assets) != (runnable and job.reward.version == TREAD_REWARD):
+    if (CONTINUATION_KEY in job.assets) != (
+        runnable and job.reward.version in (TREAD_REWARD, RECENTER_REWARD)
+    ):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
-    if job.assets.keys() == {"preparation_only"}:
+    solver = STAIR_IMPACT_SOLVER if job.reward.version == RECENTER_REWARD else None
+    if job.assets.get("stair_impact_solver") != solver:
+        raise ValueError("Stair impact solver must match the recipe's physical contract")
+    if prepared and job.assets.keys() <= {"preparation_only", "stair_impact_solver"}:
         return
     missing = set(BINDINGS) - job.assets.keys()
     if missing:
@@ -104,14 +112,18 @@ def validate_job(job):
 
 def tread_continuation(job):
     """Bind the latest full save; fully charge the old run even after a fault."""
-    if job.reward.version != TREAD_REWARD or job.initialization.mode != "full":
+    if (
+        job.reward.version not in (TREAD_REWARD, RECENTER_REWARD)
+        or job.initialization.mode != "full"
+    ):
         return None
     paths = RuntimePaths.from_assets(job.assets)
     refs = paths.view(job.assets[CONTINUATION_KEY])
     mode = refs.pop("mode", None)
-    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE):
+    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE, RECENTER_TRANSITION):
         raise ValueError("Unknown Stair continuation mode")
-    same_course = mode is not None
+    same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE)
+    recenter = mode == RECENTER_TRANSITION
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Stair continuation needs run, terminal state and budget references")
     root = Path(refs["source_run"]["path"]).resolve().parent
@@ -137,7 +149,7 @@ def tread_continuation(job):
     if (
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
-        or not ((stopped and mode != AFTER_FAULT) or (failed and same_course))
+        or not ((stopped and mode != AFTER_FAULT) or (failed and (same_course or recenter)))
         or state["stage"] != "formal"
         or budget["authorized"] is not True
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
@@ -163,10 +175,28 @@ def tread_continuation(job):
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
     if same_course:
         unchanged += ("reward", "curriculum")
+    if recenter:
+        if old["reward"]["version"] != TREAD_REWARD or job.reward.version != RECENTER_REWARD:
+            raise ValueError("Stair recenter requires the previous dual tread recipe")
+        if old["model"]["action_version"] != ACTION or old["action"]["version"] != ACTION:
+            raise ValueError("Stair recenter requires the unmodified source 050 action contract")
+        current = {
+            **current,
+            "model": {**current["model"], "action_version": ACTION},
+            "action": {**current["action"], "version": ACTION},
+        }
     mutable_assets = {"source_release", CONTINUATION_KEY}
+    if recenter:
+        if (
+            "stair_impact_solver" in old["assets"]
+            or job.assets.get("stair_impact_solver") != STAIR_IMPACT_SOLVER
+        ):
+            raise ValueError("Stair recenter requires the declared impact solver transition")
+        mutable_assets.add("stair_impact_solver")
     if (
         (
             not same_course
+            and not recenter
             and (old["reward"]["version"], old["curriculum"]["version"]) != (REWARD, COURSE)
         )
         or any(paths.view(old[k]) != current[k] for k in unchanged)
@@ -196,7 +226,7 @@ def validate_tread_source(continuation, payload, dependencies):
             payload.get("action_version"),
             payload.get("critic_privileged_version"),
         )
-        != (INTERFACE, ACTION, CRITIC)
+        != (INTERFACE, config["action"]["version"], CRITIC)
         or payload["counters"].get("updates") != saved
         or payload["counters"].get("samples") != saved * samples_per_update
         or state["samples_used"] != state["updates_used"] * samples_per_update
@@ -385,7 +415,14 @@ def make_measured_env(job, measurement):
 
         # Independent action version; the same physical center table is
         # intentionally reused for initial balance, and only Stair blends.
-        skill = StairSkill(actor, decoder, decoder, reward_version=job.reward.version)
+        skill = StairSkill(
+            actor,
+            decoder,
+            decoder,
+            reward_version=job.reward.version,
+            action_version=job.action.version,
+            solver=job.assets.get("stair_impact_solver"),
+        )
         core = environment(
             spec,
             "MotionZeroStudent",

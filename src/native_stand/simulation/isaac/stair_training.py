@@ -14,22 +14,17 @@ from native_stand.artifacts.io import json_digest, write_json
 from native_stand.artifacts.model_refs import ModelReference, register_dependencies
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
+from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
 from native_stand.tasks.stair.spec import (
     ACTION,
     ACTOR_DIM,
-    APPROACH_HEIGHT,
     APPROACH_SECONDS,
-    CENTER_HOLD_SECONDS,
-    CENTER_RAMP_SECONDS,
-    CHANNELS,
     CRITIC,
     CRITIC_DIM,
     INTERFACE,
     POLICY_DT,
-    STAND_HEIGHT,
-    TARGET_BLEND_SECONDS,
 )
 
 from .stair_backend import CONTINUATION_KEY, tread_continuation, validate_tread_source
@@ -44,23 +39,9 @@ class TrainingEnvironment:
         self.framework, self.references = framework, references
         self.num_envs = core.num_envs
         self.course = Course(skill.progress.course_version)
-        self.output_contract = {
-            "action_version": ACTION,
-            "input_version": INTERFACE,
-            "output_order_model": list(CHANNELS),
-            "leg_halfwidth_rad": 0.50,
-            "wheel_halfwidth_rad_s": 80.0,
-            "center_definition": motion_source["output_contract"],
-            "center_schedule": {
-                "entry_m": APPROACH_HEIGHT,
-                "standing_m": STAND_HEIGHT,
-                "hold_s": CENTER_HOLD_SECONDS,
-                "ramp_s": CENTER_RAMP_SECONDS,
-                "height_reference": "root_relative_to_support_surface",
-            },
-            "handoff_blend_seconds": TARGET_BLEND_SECONDS,
-            "previous_source": "actual_locally_adopted_target",
-        }
+        self.output_contract = output_contract(
+            motion_source["output_contract"], skill.action_version
+        )
         core.student_fault_diagnostics_enabled = False
         core.curriculum_training = True
         core.select_initial_family("motion_native_normal", "train")
@@ -165,7 +146,7 @@ class StairAdapter(GenericPPOAdapter):
         if resume_from is not None and (
             not payload
             or payload.get("interface_version") != INTERFACE
-            or payload.get("action_version") != ACTION
+            or payload.get("action_version") != context.job.action.version
             or "runtime_state" not in payload
         ):
             raise ValueError("Only a complete same-run Stair learner can resume")
@@ -175,15 +156,16 @@ class StairAdapter(GenericPPOAdapter):
             self.write_fault(context, fault)
             raise
         self.ppo.critic_control_only = True
-        self.binding = json_digest(
-            {
-                "output": self.env.output_contract,
-                "dependencies": {name: ref["sha256"] for name, ref in self.env.references.items()},
-                "actor_fields": ACTOR_FIELDS,
-                "crit": CRITIC,
-                "privileged_fields": PRIVILEGED_FIELDS,
-            }
-        )
+        self.binding_fields = {
+            "dependencies": {name: ref["sha256"] for name, ref in self.env.references.items()},
+            "actor_fields": ACTOR_FIELDS,
+            "crit": CRITIC,
+            "privileged_fields": PRIVILEGED_FIELDS,
+        }
+        solver = context.job.assets.get("stair_impact_solver")
+        if solver is not None:
+            self.binding_fields["impact_solver"] = solver
+        self.binding = json_digest({**self.binding_fields, "output": self.env.output_contract})
         if resume_from is not None and payload.get("stair_contract_sha256") != self.binding:
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
         refs = self.env.references
@@ -193,7 +175,17 @@ class StairAdapter(GenericPPOAdapter):
             if resume_from is None:
                 source = self._loaded_payload
                 validate_tread_source(continuation, source, refs)
-                if source.get("stair_contract_sha256") != self.binding:
+                old_output = output_contract(
+                    self.env.output_contract["center_definition"], source["action_version"]
+                )
+                fields = {**self.binding_fields, "output": old_output}
+                if source["action_version"] == ACTION:
+                    fields.pop("impact_solver", None)
+                source_binding = json_digest(fields)
+                if (
+                    source.get("stair_contract_sha256") != source_binding
+                    or source.get("output_contract") != old_output
+                ):
                     raise ValueError("Stair continuation output or observation contract differs")
             ancestry = {
                 "reward_continuation": {
@@ -286,7 +278,7 @@ class StairAdapter(GenericPPOAdapter):
         state = super().capture(context, counters)
         state.update(
             stair_contract_sha256=self.binding,
-            action_version=ACTION,
+            action_version=self.env.skill.action_version,
             interface_version=INTERFACE,
             critic_privileged_version=CRITIC,
             output_contract=self.env.output_contract,

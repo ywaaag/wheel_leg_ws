@@ -1,6 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from .spec import COURSE, TREAD_COURSE
+from .spec import COURSE, RECENTER_COURSE, TREAD_COURSE
 
 # Distance is a reset distribution, never an Actor column or a scheduled brake.
 LEVELS = (
@@ -23,7 +23,26 @@ TREAD_LEVELS = (
     ("stood", (1.65, 2.45), 0.0, 0.55),
     ("stood", (2.25, 4.60), 0.25, 0.70),
 )
-COURSES = {COURSE: (LEVELS, FIELDS), TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS)}
+RECENTER_FIELDS = (
+    *TREAD_FIELDS,
+    "underbody_held",
+    "speed_at_200ms_count",
+    "speed_at_200ms_entry_sum_mps",
+    "speed_at_200ms_sum_mps",
+    "first_cross_time_sum_s",
+    "riser_impulse_sum_Ns",
+    "stand_peak_sum_s",
+)
+RECENTER_LEVELS = (
+    ("underbody_held", (1.65, 2.45), 0.0, 0.55),
+    ("stood", (1.65, 2.45), 0.0, 0.55),
+    ("stood", (2.25, 4.60), 0.25, 0.70),
+)
+COURSES = {
+    COURSE: (LEVELS, FIELDS),
+    TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
+    RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
+}
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
 CONFIRMATIONS = 2
@@ -114,25 +133,34 @@ class Course:
             or len(rows) != len(self.levels)
             or any(
                 len(row) != len(self.fields)
-                or any(not math.isfinite(n) or n < 0 for n in row[:5])
+                or any(not math.isfinite(n) for n in row)
+                or any(n < 0 for n in row[:5])
                 or any(int(n) != n for n in row[:5])
                 or row[1] > row[0]
                 or row[2] > row[1]
                 or row[3] > row[1]
                 or row[4] > row[3]
-                or not math.isfinite(row[5])
                 for row in rows
             )
         ):
             raise ValueError("Stair checkpoint course state differs or is invalid")
-        for row in rows if self.version == TREAD_COURSE else ():
+        for row in rows if self.version in (TREAD_COURSE, RECENTER_COURSE) else ():
             if (
-                any(not math.isfinite(n) or n < 0 for n in row[6:])
+                any(n < 0 for n in row[6:12])
                 or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
                 or not 0 <= row[4] <= row[7] <= row[6] <= row[3]
                 or any(row[i] > row[1] for i in (9, 10, 11))
             ):
                 raise ValueError("Stair tread transfer counts are inconsistent")
+        if self.version == RECENTER_COURSE:
+            for row in rows:
+                if (
+                    not row[4] <= row[12] <= row[7]
+                    or not 0 <= row[13] <= row[1]
+                    or any(int(row[i]) != row[i] for i in (12, 13))
+                    or any(n < 0 for n in row[16:])
+                ):
+                    raise ValueError("Stair wheel recenter counts are inconsistent")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

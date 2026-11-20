@@ -5,6 +5,44 @@ from __future__ import annotations
 import torch
 
 
+def configure_solver(cfg, solver):
+    """Modify the spawned Stair clone only, preserving the authored limits."""
+    props = cfg.robot_cfg.spawn.articulation_props
+    if props is None:
+        raise ValueError("Stair needs explicit articulation properties")
+    props.solver_position_iteration_count = solver["position_iterations"]
+    props.solver_velocity_iteration_count = solver["velocity_iterations"]
+
+
+def solver_readback(env, solver):
+    from pxr import Usd, UsdPhysics
+
+    stage = env.sim.stage
+    robot = stage.GetPrimAtPath("/World/envs/env_0/Robot")
+    roots = [p for p in Usd.PrimRange(robot) if p.HasAPI(UsdPhysics.ArticulationRootAPI)]
+    if len(roots) != 1:
+        raise ValueError("Cannot verify the Stair articulation solver")
+    link = roots[0]
+    scene = stage.GetPrimAtPath(env.sim.cfg.physics_prim_path)
+    if scene.GetAttribute("physxScene:solverType").Get() != "TGS":
+        raise ValueError("Stair impact solver requires PhysX TGS")
+    actual = {"version": solver["version"], "solver_type": "TGS"}
+    for axis in ("position", "velocity"):
+        key = axis + "_iterations"
+        value = link.GetAttribute(f"physxArticulation:solver{axis.title()}IterationCount").Get()
+        maximum = scene.GetAttribute(f"physxScene:max{axis.title()}IterationCount").Get()
+        minimum = scene.GetAttribute(f"physxScene:min{axis.title()}IterationCount").Get()
+        if (
+            value != solver[key]
+            or minimum is None
+            or maximum is None
+            or not minimum <= value <= maximum
+        ):
+            raise ValueError("Stair PhysX articulation iterations differ: " + axis)
+        actual[key] = value
+    return actual
+
+
 def _box(stage, path, center, size):
     """Exact closed box as triangles; avoid native Cylinder/scaled Cube contacts."""
     from pxr import Gf, UsdGeom, UsdPhysics

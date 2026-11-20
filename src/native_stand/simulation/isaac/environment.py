@@ -55,6 +55,8 @@ def environment(
     maneuver = strategy is not None and strategy.maneuver
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
+    if skill is not None:
+        skill.configure_plant(cfg)
     for key in ("effort_limit", "effort_limit_sim"):
         setattr(cfg.robot_cfg.actuators["leg_motors"], key, 67.0)
     if job.assets.get("motor_limits"):

@@ -25,23 +25,32 @@ from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
 from native_stand.tasks.registry import build_task_from_registry
 from native_stand.tasks.stair.course import MINIMUM_IMPACTS, REVIEW_EVERY, Course
-from native_stand.tasks.stair.observations import PRIVILEGED_FIELDS, actor_input, critic_input
+from native_stand.tasks.stair.observations import (
+    PRIVILEGED_FIELDS,
+    actor_input,
+    center_height,
+    critic_input,
+)
 from native_stand.tasks.stair.progress import Progress
 from native_stand.tasks.stair.spec import (
     ACTOR_DIM,
     APPROACH_SECONDS,
     CRITIC_DIM,
     PHYSICS_DT,
+    RECENTER_COURSE,
+    RECENTER_REWARD,
     STAND_HEIGHT,
     STAND_TICKS,
     TREAD_COURSE,
     TREAD_REWARD,
     TREAD_TICKS,
+    TUCK_ACTION,
 )
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 RECIPE = Path(__file__).resolve().parents[1] / "configs/jobs/stair020_handoff_prepared.json"
 TREAD_RECIPE = RECIPE.with_name("stair020_tread_support_prepared.json")
+RECENTER_RECIPE = RECIPE.with_name("stair020_recenter_prepared.json")
 
 
 def physical(n=2):
@@ -64,10 +73,12 @@ def physical(n=2):
         body_height_rel_tread_m=empty + 0.2,
         angles_rad=torch.zeros(n, 2),
         wheel_motor_fraction=torch.zeros(n, 2),
+        wheel_fore_offset_m=torch.full((n, 2), -0.31),
+        other_up_N=empty + 120,
     )
 
 
-@pytest.mark.parametrize("recipe", [RECIPE, TREAD_RECIPE])
+@pytest.mark.parametrize("recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE])
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
     job = load_job_config(recipe)
     validate_job(job)
@@ -251,6 +262,46 @@ def test_tread_course_confirms_load_before_standing_and_restores_its_own_window(
     assert review["gate"] == "stood" and review["next_level"] == 1
 
 
+def test_recenter_rewards_repositioning_but_requires_real_main_wheel_support_for_success():
+    p = Progress(2, "cpu", reward_version=RECENTER_REWARD)
+    x = physical()
+    active = torch.ones(2, dtype=torch.bool)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=active, stair=~active)
+    assert p.recenter.wall_impulse.tolist() == pytest.approx([0.012, 0.012])
+    x["wheel_riser_N"].zero_()
+    x["wheel_top_N"].fill_(25)
+    x["wheel_rear_rel_edge_m"].fill_(0.05)
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["whole_rear_rel_edge_m"].fill_(0.10)
+    x["angles_rad"][:, 0] = -0.51
+    for _ in range(TREAD_TICKS):
+        p.observe(x, approach=~active, stair=active)
+    assert p.tread.held.all() and p.recenter.recovery.all()
+    assert not p.recenter.underbody_held.any()
+    assert not p.hold.any()
+    p.begin_policy_step()
+    x["wheel_fore_offset_m"].fill_(0.065)
+    x["body_height_rel_tread_m"].fill_(STAND_HEIGHT)
+    x["angles_rad"].zero_()
+    x["planar_speed_mps"].zero_()
+    x["other_up_N"][0] = 1
+    p.observe(x, approach=~active, stair=active)
+    assert p.reward[0] > p.reward[1] > 0.5
+    for _ in range(STAND_TICKS - 1):
+        p.observe(x, approach=~active, stair=active)
+    _, stood = p.finish(~active, controlled=active)
+    assert stood.tolist() == [True, False]
+    c = Course(RECENTER_COURSE)
+    c.record(p.drain_counts())
+    assert c.state_dict()["window"][0][c.fields.index("underbody_held")] == 1
+    assert c.state_dict()["window"][0][c.fields.index("speed_at_200ms_count")] == 1
+    saved = c.state_dict()
+    c.restore(saved)
+    p.reset(torch.tensor([0]), 0)
+    assert not p.recenter.recovery[0] and p.recenter.recovery[1]
+
+
 def decoder():
     return ActionDecoder.from_contract(
         {
@@ -299,6 +350,7 @@ class Core:
         self.identified_dr = NS(episodes=torch.zeros(n, dtype=torch.long))
         self.motion_timing = NS(base=NS(adopted=torch.zeros(n, 6), tick=0))
         self.wheel_sensor_ids = [0, 1]
+        self.sensor = NS(body_names=["left_wheel", "right_wheel", "robot"])
         self.recovery_snapshot = torch.zeros(n, 31)
         self.motion_road_exit = torch.zeros(n, dtype=torch.bool)
         self.last_request = torch.zeros(n, 6)
@@ -391,6 +443,24 @@ def test_policy_handoff_blends_adopted_target_and_keeps_raw_and_transport():
     assert not any(p.requires_grad for p in skill.motion_actor.parameters())
 
 
+@pytest.mark.parametrize("age, added", [(0.25, 0.10), (0.40, 0.05), (0.55, 0.0)])
+def test_revised_plant_request_expands_only_coordinated_tuck(age, added):
+    env = make_fixture(reward_version=RECENTER_REWARD, action_version=TUCK_ACTION)
+    core, skill = env.core, env.skill
+    skill.progress.impact[:] = True
+    skill.progress.stair_ticks[:] = round(age / PHYSICS_DT)
+    raw = torch.tensor([[1.0, 1.0, 0.25, -1.0, 1.0, -0.25], [1.0, -1.0, 0.25, -1.0, -1.0, -0.25]])
+    before = raw.clone()
+    center = skill.student_decoder.decode(raw, center_height(skill.stair_age))["requested_target"]
+    requested, owned = skill.actions(core, raw)
+    actual = requested * skill.bridge_scale
+    assert torch.equal(raw, before) and owned.all()
+    assert torch.allclose(
+        actual[0] - center[0], torch.tensor([added, added, 0.0, -added, added, 0.0])
+    )
+    assert torch.allclose(actual[1], center[1])
+
+
 def test_broken_contact_pairs_raise_instead_of_triggering_or_counting_task_failure():
     env = make_fixture()
     core = env.core
@@ -448,7 +518,7 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     approach_model.write_bytes(b"identified CPU fixture source")
 
     def factory(job, measurement):
-        env = make_fixture(reward_version=job.reward.version)
+        env = make_fixture(reward_version=job.reward.version, action_version=job.action.version)
         env.references["motion_controller"] = {
             "path": str(approach_model),
             "sha256": file_sha256(approach_model),
@@ -687,6 +757,35 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         stair_backend.tread_continuation(
             replace(repair, limits=replace(new.limits, formal_updates=3))
         )
+
+    revision = load_job_config(RECENTER_RECIPE)
+    recenter = replace(
+        repair,
+        model=replace(repair.model, action_version=revision.action.version),
+        action=revision.action,
+        reward=revision.reward,
+        curriculum=revision.curriculum,
+        assets={
+            **repair.assets,
+            "stair_impact_solver": revision.assets["stair_impact_solver"],
+            stair_backend.CONTINUATION_KEY: {
+                **repair_refs,
+                "mode": stair_backend.RECENTER_TRANSITION,
+            },
+        },
+    )
+    recentered = Context(recenter, tmp_path / "recenter")
+    assert _execute_stage(recentered, "formal", None).updates == 1
+    rs = load_source(recentered.saved["checkpoint"]).payload
+    assert (
+        rs["action_version"] == TUCK_ACTION
+        and rs["interface_version"] == latest.payload["interface_version"]
+    )
+    assert rs["output_contract"]["coordinated_tuck"]["max_leg_halfwidth_rad"] == 0.60
+    assert rs["stair_contract_sha256"] != latest.payload["stair_contract_sha256"]
+    assert rs["runtime_state"]["course"]["version"] == RECENTER_COURSE
+    assert "underbody_held" in recentered.metrics[0]["stair_ended_episodes"][0]
+    assert all(k == "log_std" or torch.isfinite(v).all() for k, v in rs["actor"].items())
 
     # A source repair can also follow a clean, bounded diagnostic. In that
     # case the selected full checkpoint must be at the final charged update.

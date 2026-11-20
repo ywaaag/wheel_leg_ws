@@ -9,6 +9,7 @@ from .spec import (
     APPROACH_SECONDS,
     CONTACT_MIN_N,
     PHYSICS_DT,
+    RECENTER_REWARD,
     REWARD,
     REWARD_CONTRACTS,
     STAIR_SECONDS,
@@ -97,6 +98,108 @@ class TreadTransfer:
         )
 
 
+class RecenterManeuver:
+    """Shape a quick release from the riser, then real support beneath the body."""
+
+    def __init__(self, age, signal):
+        self.since_impact = torch.zeros_like(age)
+        self.underbody_ticks = torch.zeros_like(age)
+        self.underbody_held = torch.zeros_like(age, dtype=torch.bool)
+        self.recovery = self.underbody_held.clone()
+        self.saw_200ms = self.underbody_held.clone()
+        self.speed_200ms = signal.clone()
+        self.first_cross_time = signal.clone()
+        self.wall_impulse = signal.clone()
+        self.peak_stand_ticks = torch.zeros_like(age)
+        self.pose_best = signal.new_zeros(len(age), 5)
+        self.pose_weights = signal.new_tensor([1.55, 1.30, 1.45, 0.50, 1.00])
+
+    def reset(self, ids):
+        for name, value in vars(self).items():
+            if name != "pose_weights":
+                value[ids] = 0
+
+    def observe(self, p, sample, *, touch, valid, across, gap, shorten, rear, on_tread):
+        self.since_impact.add_(p.impact & ~touch)
+        vx = sample["speed_forward_mps"]
+        at_200ms = valid & (self.since_impact == 200)
+        self.saw_200ms |= at_200ms
+        self.speed_200ms.copy_(torch.where(at_200ms, vx, self.speed_200ms))
+        first_cross = valid & across.all(-1) & (self.first_cross_time == 0)
+        self.first_cross_time.copy_(
+            torch.where(first_cross, self.since_impact * PHYSICS_DT, self.first_cross_time)
+        )
+        force = sample["wheel_riser_N"].sum(-1)
+        before = valid & ~p.crossed & ~across.all(-1)
+        self.wall_impulse.add_(torch.where(touch | before, force * PHYSICS_DT, 0))
+
+        # A late strong wall collision and waiting with the legs extended are
+        # both costly. Credit forward velocity only along with real leg motion.
+        fold = gain_response(shorten, 0.055, 0.055, 0.020)
+        swing = gain_response(rear, 0.055, 0.065, 0.022)
+        up = gain_response(sample["leg_up_m"] - p.tread.entry_up, 0.070, 0.070, 0.025)
+        near = wide_narrow(gap, 0.14, 0.055)
+        maneuver = (fold * (0.35 + 0.65 * swing * up) * near).mean(-1)
+        start_recovery = valid & on_tread & p.tread.held & ~self.recovery
+        self.recovery |= start_recovery
+        early = before & (self.since_impact > 20) & ~self.recovery
+        retention = (vx / p.impact_speed.clamp_min(0.5)).clamp(0, 1)
+        early_cost = -0.85 * (1 - maneuver) - 1.8 * (force / 250).clamp(0, 1)
+        reward = PHYSICS_DT * torch.where(early, early_cost, 0)
+        speed_score = (at_200ms & early) | (first_cross & (self.since_impact <= 200))
+        reward += torch.where(speed_score, 1.10 * retention * maneuver, 0)
+
+        # Each term supplies feedback on its own, including at the low prone
+        # state where the old product of standing scores was nearly flat.
+        fore = sample["wheel_fore_offset_m"].abs().amax(-1)
+        wheel_load = sample["wheel_top_N"].sum(-1)
+        main_share = wheel_load / (wheel_load + sample["other_up_N"]).clamp_min(1.0)
+        height = sample["body_height_rel_tread_m"]
+        pitch, roll = sample["angles_rad"].abs().unbind(-1)
+        qualities = torch.stack(
+            (
+                wide_narrow(fore, 0.20, 0.055),
+                wide_narrow(height - STAND_HEIGHT, 0.13, 0.04),
+                wide_narrow(pitch, 0.45, 0.11),
+                wide_narrow(roll, 0.25, 0.09),
+                main_share,
+            ),
+            -1,
+        ) * (0.45 + 0.55 * on_tread[:, None])
+        # Baseline at real transfer. A prone policy cannot farm a static
+        # posture, and losing support briefly to reposition is still possible.
+        base = torch.where(start_recovery[:, None], qualities, self.pose_best)
+        best = torch.where((valid & self.recovery)[:, None], torch.maximum(base, qualities), base)
+        reward += ((best - base) * self.pose_weights).sum(-1)
+        self.pose_best.copy_(best)
+        under = self.recovery & on_tread & (fore <= 0.08) & (main_share >= 0.65) & valid
+        good = (
+            under
+            & (height >= 0.28)
+            & (height <= 0.39)
+            & (pitch <= math.radians(12))
+            & (roll <= math.radians(8))
+            & (sample["planar_speed_mps"] <= 0.45)
+        )
+        self.underbody_ticks.copy_(torch.where(good, self.underbody_ticks + 1, 0))
+        reached = self.underbody_ticks >= 100
+        reward += 3.0 * (reached & ~self.underbody_held)
+        self.underbody_held |= reached
+        return reward, good
+
+    def ended_values(self, done, impact_speed):
+        measured = done & self.saw_200ms
+        return (
+            done & self.underbody_held,
+            measured,
+            torch.where(measured, impact_speed, 0),
+            torch.where(measured, self.speed_200ms, 0),
+            torch.where(done, self.first_cross_time, 0),
+            torch.where(done, self.wall_impulse, 0),
+            torch.where(done, self.peak_stand_ticks * PHYSICS_DT, 0),
+        )
+
+
 class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
@@ -123,8 +226,11 @@ class Progress:
         self.weights = f.new_tensor(self.reward_weights[:6])
         self.tread = (
             TreadTransfer(self.stair_ticks, self.anchor_length)
-            if reward_version == TREAD_REWARD
+            if reward_version in (TREAD_REWARD, RECENTER_REWARD)
             else None
+        )
+        self.recenter = (
+            RecenterManeuver(self.stair_ticks, f) if reward_version == RECENTER_REWARD else None
         )
 
     def reset(self, ids, level):
@@ -150,6 +256,8 @@ class Progress:
         self.course_level[ids] = level
         if self.tread is not None:
             self.tread.reset(ids)
+        if self.recenter is not None:
+            self.recenter.reset(ids)
 
     def begin_policy_step(self):
         self.reward.zero_()
@@ -232,7 +340,6 @@ class Progress:
         self.tuck_lift |= (
             (shorten >= 0.025) & (rear >= 0.015) & (lifted >= 0.050) & (gap <= 0.12)
         ) & (valid & safe_pose)[:, None]
-        self.crossed |= across.all(-1) & valid
         bilateral = ((sample["wheel_top_N"] >= 2.0) & (trailing >= -0.005)).all(-1)
         on_tread = bilateral & (sample["whole_rear_rel_edge_m"] >= 0)
         h = sample["body_height_rel_tread_m"] - STAND_HEIGHT
@@ -247,10 +354,29 @@ class Progress:
             & (rolled <= math.radians(5))
             & valid
         )
+        if self.recenter is not None:
+            extra, under = self.recenter.observe(
+                self,
+                sample,
+                touch=touch,
+                valid=valid,
+                across=across,
+                gap=gap,
+                shorten=shorten,
+                rear=rear,
+                on_tread=on_tread & across.all(-1),
+            )
+            self.reward.add_(extra)
+            standing &= under
+        self.crossed |= across.all(-1) & valid
         self.hold.copy_(torch.where(standing, self.hold + 1, 0))
         self.hold_angles2.copy_(
             torch.where(standing[:, None], self.hold_angles2 + sample["angles_rad"].square(), 0)
         )
+        if self.recenter is not None:
+            self.recenter.peak_stand_ticks.copy_(
+                torch.maximum(self.recenter.peak_stand_ticks, self.hold)
+            )
         stand_score = (
             wide_narrow(h, 0.11, 0.035)
             * wide_narrow(speed, 0.45, 0.15)
@@ -300,6 +426,8 @@ class Progress:
         )
         if self.tread is not None:
             values += self.tread.ended_values(done)
+        if self.recenter is not None:
+            values += self.recenter.ended_values(done, self.impact_speed)
         self.ended.index_add_(0, self.course_level, torch.stack(values, -1).to(self.ended))
         return done, stood
 

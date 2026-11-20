@@ -31,6 +31,10 @@ TASKS: dict[str, dict] = {
                 "module": "native_stand.simulation.isaac.stair_backend",
                 "backends": ("isaac",),
             },
+            "stair_contact_handoff_tuck060_80_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
         },
         "observation_keys": {
             "actor": "student_actor",
