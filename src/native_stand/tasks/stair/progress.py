@@ -8,10 +8,11 @@ from .continuous_support import ContinuousSupport
 from .course import COURSES
 from .spec import (
     APPROACH_SECONDS,
-    ATOMIC_FAST_REWARD,
     ATOMIC_REWARDS,
+    ATOMIC_ROLLING_REWARD,
     ATOMIC_STAND_HEIGHT,
     ATOMIC_STAND_TOLERANCE_M,
+    ATOMIC_TIMED_REWARDS,
     CONTACT_MIN_N,
     CONTINUOUS_REWARDS,
     NEW_STAIR_SECONDS,
@@ -19,6 +20,8 @@ from .spec import (
     RECENTER_REWARD,
     REWARD,
     REWARD_CONTRACTS,
+    ROLLING_FORWARD_BOUNDS_MPS,
+    ROLLING_LATERAL_MAX_MPS,
     STAIR_SECONDS,
     STAND_HEIGHT,
     STAND_TICKS,
@@ -210,6 +213,7 @@ class RecenterManeuver:
 class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
         self.atomic = reward_version in ATOMIC_REWARDS
+        self.rolling = reward_version == ATOMIC_ROLLING_REWARD
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
@@ -245,7 +249,8 @@ class Progress:
             ContinuousSupport(
                 self.stair_ticks,
                 atomic=self.atomic,
-                impact_timing=reward_version == ATOMIC_FAST_REWARD,
+                impact_timing=reward_version in ATOMIC_TIMED_REWARDS,
+                rolling_finish=self.rolling,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
@@ -366,10 +371,20 @@ class Progress:
         h = sample["body_height_rel_tread_m"] - self.stand_height
         speed = sample["planar_speed_mps"]
         omega = sample["angular_speed_rad_s"]
+        speed_ok = speed <= 0.25
+        if self.rolling:
+            forward = sample["speed_forward_mps"]
+            lateral = (speed.square() - forward.square()).clamp_min(0).sqrt()
+            low, high = ROLLING_FORWARD_BOUNDS_MPS
+            overshoot = torch.maximum(low - forward, forward - high).clamp_min(0)
+            speed_ok = (forward >= low) & (forward <= high) & (lateral <= ROLLING_LATERAL_MAX_MPS)
+            speed_score = wide_narrow(overshoot, 0.80, 0.25) * wide_narrow(lateral, 0.35, 0.12)
+        else:
+            speed_score = wide_narrow(speed, 0.45, 0.15)
         standing = (
             on_tread
             & (h.abs() <= (ATOMIC_STAND_TOLERANCE_M if self.atomic else 0.035))
-            & (speed <= 0.25)
+            & speed_ok
             & (omega <= 0.35)
             & (pitched <= math.radians(5))
             & (rolled <= math.radians(5))
@@ -413,7 +428,7 @@ class Progress:
             )
         stand_score = (
             wide_narrow(h, 0.11, 0.035)
-            * wide_narrow(speed, 0.45, 0.15)
+            * speed_score
             * wide_narrow(omega, 0.8, 0.25)
             * wide_narrow(pitched, 0.28, 0.075)
             * wide_narrow(rolled, 0.23, 0.075)

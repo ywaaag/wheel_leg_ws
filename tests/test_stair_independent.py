@@ -40,6 +40,8 @@ from native_stand.tasks.stair.spec import (
     ATOMIC_FAST_COURSE,
     ATOMIC_FAST_REWARD,
     ATOMIC_REWARD,
+    ATOMIC_ROLLING_COURSE,
+    ATOMIC_ROLLING_REWARD,
     ATOMIC_STAND_HEIGHT,
     CRITIC_DIM,
     NEW_COURSE,
@@ -418,10 +420,7 @@ def test_atomic_stair_pays_early_real_body_load_and_finishes_at_025():
 
 
 def test_impact_to_stand_clock_includes_handoff_and_full_hold():
-    job = load_job_config("configs/jobs/stair_atomic025_fast_prepared.json")
-    validate_job(job)
-    assert job.reward.version == ATOMIC_FAST_REWARD
-    p = Progress(3, "cpu", reward_version=job.reward.version)
+    p = Progress(3, "cpu", reward_version=ATOMIC_FAST_REWARD)
     x = physical(3)
     owned = torch.ones(3, dtype=torch.bool)
     x["body_weight_N"] = torch.full((3,), 200.0)
@@ -479,6 +478,45 @@ def test_impact_to_stand_clock_includes_handoff_and_full_hold():
     assert row["impact_to_stand_within_1s"] == 1
     assert row["impact_to_stand_sum_s"] == pytest.approx(2.001)
     assert row["impact_to_stance_entry_sum_s"] == pytest.approx(1.003)
+
+
+def test_stair_rolling_course_rewards_forward_support_without_requiring_a_stop():
+    job = load_job_config("configs/jobs/stair_atomic025_fast_prepared.json")
+    validate_job(job)
+    assert job.reward.version == ATOMIC_ROLLING_REWARD
+    p = Progress(5, "cpu", reward_version=job.reward.version)
+    x = physical(5)
+    owned = torch.ones(5, dtype=torch.bool)
+    x["body_weight_N"] = torch.full((5,), 200.0)
+    x["tilt_speed_rad_s"] = torch.zeros(5)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=owned, stair=~owned)
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    x["whole_rear_rel_edge_m"].fill_(0.1)
+    x["wheel_top_N"].fill_(100)
+    x["other_up_N"].zero_()
+    x["wheel_top_N"][4] = 20
+    x["other_up_N"][4] = 160
+    x["wheel_fore_offset_m"].fill_(0.03)
+    x["body_height_rel_tread_m"].fill_(0.25)
+    x["angles_rad"].zero_()
+    x["angular_speed_rad_s"].zero_()
+    x["speed_forward_mps"][:] = torch.tensor([0.80, 0.0, 0.0, -0.65, 0.80])
+    x["planar_speed_mps"][:] = torch.tensor([0.80, 0.0, 0.60, 0.65, 0.80])
+    for _ in range(STAND_TICKS):
+        p.observe(x, approach=~owned, stair=owned)
+    _, stood = p.finish(torch.zeros_like(owned), controlled=owned)
+    assert stood.tolist() == [True, True, False, False, False]
+    assert p.reward[0] > p.reward[1]
+    c = Course(ATOMIC_ROLLING_COURSE)
+    c.record(p.drain_counts())
+    c.restore(c.state_dict())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["impact_to_stand_within_1s"] == 2
+    assert row["stood_moving_forward"] == 1
+    assert row["stance_forward_speed_sum_mps"] == pytest.approx(0.80, abs=1e-5)
 
 
 def test_atomic_budget_adopts_only_the_settled_timed_run_balance(tmp_path):

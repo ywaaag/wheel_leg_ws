@@ -16,11 +16,11 @@
   "action": {"version": "stair_atomic_physical025_v1", "leg_scale_rad": 0.15, "wheel_scale_rad_s": 100.0},
   "control": {"height_command_m": 0.25},
   "reward": {
-    "version": "stair020_fluent_rise025_v2",
+    "version": "stair020_rolling_rise025_v3",
     "weights": [0.5, 2.25, 1.5, 1.75, 1.25, 0.75, -0.85, -1.0, 0.5, 8.0, -5.0, 0.0],
     "fields": {}
   },
-  "curriculum": {"version": "stair020_impact_to_stand025_v2", "stage": 0, "stages": []},
+  "curriculum": {"version": "stair020_impact_to_rolling025_v3", "stage": 0, "stages": []},
   "evaluation": {"protocol_version": "stair_training_only_v1", "seconds": 5.0, "conditions": []},
   "runtime": {"envs": 2048, "steps_per_env": 64, "seed": 2026112088},
   "ppo": {

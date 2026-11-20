@@ -34,6 +34,7 @@ IMPACT_TIMING_FIELDS = (
     "impact_to_stance_entry_sum_s",
     "impact_to_stand_within_1s",
 )
+ROLLING_FINISH_FIELDS = ("stood_moving_forward", "stance_forward_speed_sum_mps")
 WAIT_RATE = 1.25
 STALL_RATE = 0.65
 BODY_LOAD_FRACTION = 0.60
@@ -43,9 +44,12 @@ IMPACT_STAND_TARGET_S = 1.0
 
 
 class ContinuousSupport:
-    def __init__(self, age, *, atomic=False, impact_timing=False):
+    def __init__(self, age, *, atomic=False, impact_timing=False, rolling_finish=False):
+        if rolling_finish and not (atomic and impact_timing):
+            raise ValueError("Stair rolling finish requires atomic body support and impact timing")
         self.atomic = atomic
         self.impact_timing = impact_timing
+        self.rolling_finish = rolling_finish
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -65,6 +69,8 @@ class ContinuousSupport:
             self.impact_ticks = torch.zeros_like(age)
             self.whole_clear = self.edge.clone()
             self.supported_clear = self.edge.clone()
+        if self.rolling_finish:
+            self.stand_forward = torch.zeros_like(age, dtype=torch.float32)
 
     def reset(self, ids):
         for timer in (self.edge, self.load, self.underbody):
@@ -80,6 +86,8 @@ class ContinuousSupport:
             self.impact_ticks[ids] = 0
             self.whole_clear[ids] = -1
             self.supported_clear[ids] = -1
+        if self.rolling_finish:
+            self.stand_forward[ids] = 0
 
     def observe(self, p, sample, *, valid, wheel_over, standing, touch):
         from .progress import wide_narrow
@@ -162,6 +170,10 @@ class ContinuousSupport:
             # Small early signal only for a complete over-edge, supported
             # state. The stronger speed objective pays after the full hold.
             reward += 0.8 * torch.exp(-self.impact_ticks * (PHYSICS_DT / 0.85)) * first_support
+        if self.rolling_finish:
+            self.stand_forward.copy_(
+                torch.where(standing, self.stand_forward + sample["speed_forward_mps"], 0.0)
+            )
 
         first_load = active & p.tread.held & crossed & (force.amin(-1) >= 2) & (self.load < 0)
         self.load.copy_(torch.where(first_load, p.stair_ticks, self.load))
@@ -242,4 +254,12 @@ class ContinuousSupport:
                 torch.where(valid_stand, stance_entry, 0.0),
                 valid_stand & (self.impact_ticks <= round(IMPACT_STAND_TARGET_S / PHYSICS_DT)),
             )
+        if self.rolling_finish:
+            # Choice is evaluated only after the supported dwell. A stable
+            # stop may pass, but retaining useful forward speed wins a small
+            # bonus which saturates instead of pushing a departing robot faster.
+            forward = self.stand_forward / p.hold.clamp_min(1)
+            preferred = (0.80 - forward).clamp_min(0)
+            bonus += 0.65 * wide_narrow(preferred, 0.65, 0.25) * valid_stand
+            result += (valid_stand & (forward >= 0.35), torch.where(valid_stand, forward, 0.0))
         return bonus - tail * failed, result

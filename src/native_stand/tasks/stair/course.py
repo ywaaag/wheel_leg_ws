@@ -1,13 +1,15 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from .continuous_support import BODY_LOAD_FIELDS, IMPACT_TIMING_FIELDS
+from .continuous_support import BODY_LOAD_FIELDS, IMPACT_TIMING_FIELDS, ROLLING_FINISH_FIELDS
 from .continuous_support import FIELDS as CONTINUOUS_FIELDS
 from .spec import (
     ATOMIC_COURSE,
     ATOMIC_FAST_COURSE,
+    ATOMIC_ROLLING_COURSE,
     COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
+    ROLLING_FORWARD_BOUNDS_MPS,
     TREAD_COURSE,
 )
 
@@ -52,16 +54,17 @@ NEW_LEVELS = (
     ("quick_stood", (1.65, 2.45), 0.0, 0.70),
     ("quick_stood", (1.65, 2.85), 0.25, 0.70),
 )
+ATOMIC_COURSES = (ATOMIC_COURSE, ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE)
+IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE)
+ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
     RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
     NEW_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS)),
     ATOMIC_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS)),
-    ATOMIC_FAST_COURSE: (
-        NEW_LEVELS,
-        (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS),
-    ),
+    ATOMIC_FAST_COURSE: (NEW_LEVELS, ATOMIC_TIMED_FIELDS),
+    ATOMIC_ROLLING_COURSE: (NEW_LEVELS, (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)),
 }
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
@@ -166,8 +169,7 @@ class Course:
             raise ValueError("Stair checkpoint course state differs or is invalid")
         for row in (
             rows
-            if self.version
-            in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, ATOMIC_COURSE, ATOMIC_FAST_COURSE)
+            if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)
             else ()
         ):
             if (
@@ -186,7 +188,7 @@ class Course:
                     or any(n < 0 for n in row[16:])
                 ):
                     raise ValueError("Stair wheel recenter counts are inconsistent")
-        if self.version in (NEW_COURSE, ATOMIC_COURSE, ATOMIC_FAST_COURSE):
+        if self.version in (NEW_COURSE, *ATOMIC_COURSES):
             for row in rows:
                 parsed = dict(zip(self.fields, row, strict=True))
                 for k in CONTINUOUS_FIELDS:
@@ -204,13 +206,13 @@ class Course:
                     and parsed["safety_ended"] <= parsed["impact"]
                 ):
                     raise ValueError("New Stair continuity count hierarchy differs")
-                if self.version in (ATOMIC_COURSE, ATOMIC_FAST_COURSE) and not (
+                if self.version in ATOMIC_COURSES and not (
                     0 <= parsed["body_load_held"] <= parsed["edge_transfer"]
                     and int(parsed["body_load_held"]) == parsed["body_load_held"]
                     and parsed["edge_to_body_load_sum_s"] >= 0
                 ):
                     raise ValueError("Atomic Stair actual body-support statistic differs")
-                if self.version == ATOMIC_FAST_COURSE:
+                if self.version in IMPACT_TIMED_COURSES:
                     for key in IMPACT_TIMING_FIELDS:
                         n = parsed[key]
                         if n < 0 or (not key.endswith("_s") and n != int(n)):
@@ -226,6 +228,17 @@ class Course:
                         <= parsed["impact_to_stand_sum_s"]
                     ):
                         raise ValueError("Stair impact timing count hierarchy differs")
+                if self.version == ATOMIC_ROLLING_COURSE:
+                    moving, stands = parsed["stood_moving_forward"], parsed["stood"]
+                    low, high = ROLLING_FORWARD_BOUNDS_MPS
+                    if not (
+                        0 <= moving <= stands
+                        and moving == int(moving)
+                        and (low - 1e-5) * stands
+                        <= parsed["stance_forward_speed_sum_mps"]
+                        <= (high + 1e-5) * stands
+                    ):
+                        raise ValueError("Stair rolling stance statistic differs")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]
