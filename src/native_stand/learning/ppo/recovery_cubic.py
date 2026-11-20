@@ -17,6 +17,17 @@ VERSION = "recovery_cubic_physical_Gaussian_v2"
 LEGS = (0, 1, 3, 4)
 
 
+def cubic_targets(a, center, lower, upper):
+    v = a[..., LEGS]
+    reach = torch.where(v >= 0, upper - center, center - lower)
+    q = center + 0.15 * v + (reach - 0.15) * v.pow(3)
+    # Explicit channels avoid ONNX advanced-index assignment/ScatterND export.
+    return torch.stack(
+        (q[..., 0], q[..., 1], a[..., 2] * 100.0, q[..., 2], q[..., 3], a[..., 5] * 100.0),
+        dim=-1,
+    )
+
+
 class PhysicalActor(StudentNetwork):
     def __init__(self, contract, hidden_dims=(2048, 1024, 512), *, input_dim=31):
         super().__init__(
@@ -44,14 +55,7 @@ class PhysicalActor(StudentNetwork):
         return self.decode_mean(self.mean(x))
 
     def decode_mean(self, a):
-        v = a[..., LEGS]
-        reach = torch.where(v >= 0, self.upper - self.center, self.center - self.lower)
-        q = self.center + 0.15 * v + (reach - 0.15) * v.pow(3)
-        # Explicit channels avoid ONNX advanced-index assignment/ScatterND export.
-        out = torch.stack(
-            (q[..., 0], q[..., 1], a[..., 2] * 100.0, q[..., 2], q[..., 3], a[..., 5] * 100.0),
-            dim=-1,
-        )
+        out = cubic_targets(a, self.center, self.lower, self.upper)
         if not bool(torch.isfinite(out).all()):
             raise ValueError("Nonfinite physical mean")
         return out

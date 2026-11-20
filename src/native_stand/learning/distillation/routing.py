@@ -198,27 +198,29 @@ def label(teachers, observation, conditions, student_codec, *, student_kind=None
     )
     if admitted.shape != (len(observation),):
         raise ValueError("Teacher admission mask shape differs")
-    from native_stand.tasks.stair import bridge_supervision
+    from native_stand.tasks.stair import autonomous_supervision, bridge_supervision
 
     for index, teacher in sorted(enumerate(teachers), key=lambda row: -row[1].priority):
         view = teacher.observation_adapter
+        stair_adapter = next(
+            (a for a in (bridge_supervision, autonomous_supervision) if view in a.TEACHER_VIEWS),
+            None,
+        )
         mask = (
             admitted
             & (owner < 0)
             & teacher.eligible(conditions, len(observation), observation.device, observation)
         )
-        if view in bridge_supervision.TEACHER_VIEWS:
-            mask &= bridge_supervision.teacher_mask(observation, view)
+        if stair_adapter is not None:
+            mask &= stair_adapter.teacher_mask(observation, view)
         elif view is not None:
             from native_stand.learning.distillation.jump_labels import motion_teacher_eligible
 
             mask &= motion_teacher_eligible(observation, view)
         if bool(mask.any()):
             teacher_observation = observation[mask]
-            if view in bridge_supervision.TEACHER_VIEWS:
-                teacher_observation = bridge_supervision.teacher_observation(
-                    teacher_observation, view
-                )
+            if stair_adapter is not None:
+                teacher_observation = stair_adapter.teacher_observation(teacher_observation, view)
             elif view is not None:
                 from native_stand.learning.distillation.jump_labels import (
                     motion_teacher_observation,
@@ -236,7 +238,7 @@ def label(teachers, observation, conditions, student_codec, *, student_kind=None
             converted = student_codec.labels(physical, observation[mask])
             if student_kind == "tanh" and bool((converted.abs() > 1).any()):
                 raise ValueError("Teacher target outside Student Tanh image; no clipping")
-            if student_kind == "stair_recovery_physical" and bool(
+            if student_kind in ("stair_recovery_physical", "stair_autonomous_physical") and bool(
                 (converted.abs() > converted.new_tensor([1.5, 1.5, 100, 1.5, 1.5, 100])).any()
             ):
                 raise ValueError("Teacher target outside complete Stair cubic image; no clipping")

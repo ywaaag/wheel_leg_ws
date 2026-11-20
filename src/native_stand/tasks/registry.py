@@ -28,6 +28,7 @@ TASKS: dict[str, dict] = {
         "explicit_execution_required": True,
         "supervision_contracts": {
             "stair_recovery_cubic_mean_v1": "native_stand.tasks.stair.bridge_supervision",
+            "stair_autonomous_recovery_cubic_v1": "native_stand.tasks.stair.autonomous_supervision",
         },
         "execution_contracts": {
             "stair_contact_handoff_050_80_v1": {

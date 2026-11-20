@@ -300,7 +300,7 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 Stair由任务注册表声明`stair/ppo/isaac`及独立动作版本。`dispatch`选择`simulation.isaac.stair_backend`，通过`Backend.stage_adapter_factory`将任务读回交给公共`GenericPPOAdapter`和`driver`，沿用唯一CLI、owner/worker、预算、完整保存与ModelIndex。共享V4环境接收实例级任务绑定，复用物理、PD、延迟与1ms轮阶接触，独立使用Stair评分。`stair_skill`在同一个物理世界从冻结Motion切到独立Stair，只有接管后的动作进入Stair Actor/Critic优化。各阶段统计只消费正常结束回合；训练模式暂不提供独立评估、播放或部署入口。合同见[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md#独立stair接触后交接与站稳)。
 
-Stair与Recovery的合并补教是独立的离线监督合同。`wheel-leg distill`通过registry声明进入原owner/worker、`supervision_flow`与物理目标BC；`tasks.stair.bridge_supervision`定义26D输入、各Teacher的输入视图与六通道目标合同。路线只读Student的恢复请求位，复用Recovery三次均值解码，不继承其PPO探索或旧Adam。输入数据以完整物理回合划分；该入口不建仿真、不开PPO或发布实机控制器。
+Stair与Recovery的合并补教复用`wheel-leg distill`、原owner/worker、`supervision_flow`和物理目标BC。`tasks.stair.autonomous_supervision`定义49D因果本体观测和两个仅用于训练的Teacher输入视图；`learning.distillation.stair_autonomous`从冻结Stair入阶动作初始化同一个Actor，在Recovery三次解码坐标中学习一条连续修正。已落盘的闭环回合按整回合划分，Student自己的失败轨迹可追加到train，接触证据只用于标签准入和评分。该入口不开PPO或发布实机控制器。历史`bridge_supervision`的26D恢复请求协议只用于解释旧权重。
 
 ### 历史Motion单Actor台阶
 

@@ -128,7 +128,8 @@ class SupervisionConfig:
         if not self.phases or not any(p.operation == "fit" for p in self.phases):
             raise ValueError("Supervision requires a real fit phase")
         if (
-            self.student.get("kind") in ("recovery_physical", "stair_recovery_physical")
+            self.student.get("kind")
+            in ("recovery_physical", "stair_recovery_physical", "stair_autonomous_physical")
             and self.student_labels.get("kind") != "physical"
         ):
             raise ValueError("Recovery deterministic Actor already emits physical labels")
@@ -138,6 +139,8 @@ class SupervisionConfig:
                 "jump37_to_motion31_v1",
                 "stair26_to_stair25_v1",
                 "stair26_to_recovery31_v1",
+                "stair49_to_stair25_v1",
+                "stair49_to_recovery31_v1",
             ):
                 raise ValueError("Unsupported Teacher observation adapter")
             if teacher.action_adapter not in (None, "motion_no_C_spring_to_jump_C_spring_v1"):
@@ -261,7 +264,17 @@ def preflight(job):
         InferenceSpec.from_record(teacher.inference)
         ActionLabels(**teacher.labels)
     ActionLabels(**recipe.student_labels)
-    InferenceSpec.from_record(recipe.student)
+    student = InferenceSpec.from_record(recipe.student)
+    if student.kind == "stair_autonomous_physical":
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.inference import load_model
+        from native_stand.tasks.stair.autonomous_supervision import STAIR_VIEW
+
+        prior = next(t for t in recipe.teachers if t.observation_adapter == STAIR_VIEW)
+        model = load_model(
+            recipe.initial_student["path"], student, sha256=recipe.initial_student["sha256"]
+        )
+        model.actor.verify_prior(load_actor_source(prior.path))
     if recipe.iteration is not None:
         from .iterative_supervision import preflight as iteration_preflight
 

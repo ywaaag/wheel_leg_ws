@@ -23,7 +23,14 @@ class InferenceSpec:
 
     def __post_init__(self):
         if (
-            self.kind not in ("tanh", "direct", "recovery_physical", "stair_recovery_physical")
+            self.kind
+            not in (
+                "tanh",
+                "direct",
+                "recovery_physical",
+                "stair_recovery_physical",
+                "stair_autonomous_physical",
+            )
             or self.activation != "ELU"
         ):
             raise ValueError("Unsupported explicit Actor semantics/activation")
@@ -38,6 +45,10 @@ class InferenceSpec:
             raise ValueError("Recovery physical Actor requires its declared 31/6 contract")
         if self.kind == "stair_recovery_physical":
             from native_stand.tasks.stair.bridge_supervision import validate_inference
+
+            validate_inference(self)
+        if self.kind == "stair_autonomous_physical":
+            from native_stand.tasks.stair.autonomous_supervision import validate_inference
 
             validate_inference(self)
 
@@ -83,6 +94,10 @@ def spec_for_job(job, output_contract):
 
 
 def build_actor(spec):
+    if spec.kind == "stair_autonomous_physical":
+        from native_stand.learning.distillation.stair_autonomous import AutonomousStairActor
+
+        return AutonomousStairActor(spec)
     if spec.kind in ("recovery_physical", "stair_recovery_physical"):
         from native_stand.learning.ppo.recovery_cubic import PhysicalActor
 

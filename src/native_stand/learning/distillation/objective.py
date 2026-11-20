@@ -6,7 +6,11 @@ import torch
 def validate_objective(config, student_kind):
     if config is None:
         return
-    if student_kind not in ("recovery_physical", "stair_recovery_physical"):
+    if student_kind not in (
+        "recovery_physical",
+        "stair_recovery_physical",
+        "stair_autonomous_physical",
+    ):
         raise ValueError("Physical Huber requires the Recovery physical decoder")
     if set(config) != {"kind", "scales", "phase_weights", "updates_per_round"}:
         raise ValueError("Explicit physical objective fields required")

@@ -79,9 +79,14 @@ class StairTask:
 
 def build_task(job):
     if job.algorithm == "distillation":
-        from .bridge_supervision import validate_job
+        from . import autonomous_supervision, bridge_supervision
 
-        validate_job(job)
+        contract = (
+            autonomous_supervision
+            if job.action.version == autonomous_supervision.OUTPUT
+            else bridge_supervision
+        )
+        contract.validate_job(job)
         return StairTask(job)
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True

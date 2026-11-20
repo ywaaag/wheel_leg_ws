@@ -7,11 +7,17 @@ import torch
 from native_stand.artifacts.checkpoint import load_actor_source
 from native_stand.artifacts.io import file_sha256
 from native_stand.experiments.config import load_job_config
-from native_stand.experiments.supervision import PhaseConfig, SupervisionConfig, TeacherConfig
+from native_stand.experiments.supervision import (
+    PhaseConfig,
+    SupervisionConfig,
+    TeacherConfig,
+    preflight,
+)
 from native_stand.experiments.supervision_flow import execute
 from native_stand.learning.inference import InferenceSpec, build_actor, from_source
 from native_stand.simulation.dispatch import DispatchError, require_supported
 from native_stand.tasks.registry import build_task_from_registry
+from native_stand.tasks.stair import autonomous_supervision as auto
 from native_stand.tasks.stair import bridge_supervision as bridge
 from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.spec import ACTION
@@ -19,7 +25,10 @@ from native_stand.tasks.stair.spec import ACTION
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
-def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
+@pytest.mark.parametrize("autonomous", [False, True])
+def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path, autonomous):
+    contract = auto if autonomous else bridge
+    dims = auto.DIM if autonomous else 26
     base = load_job_config("configs/jobs/stair020_recenter_prepared.json")
     center = dict(
         action_version="motion_multiheight020_support_center_050_80_v1",
@@ -56,9 +65,9 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
         (
             stair_spec,
             {"kind": "stair_handoff", "contract": stair_spec.output_contract},
-            bridge.STAIR_VIEW,
+            contract.STAIR_VIEW,
         ),
-        (recovery_spec, {"kind": "physical"}, bridge.RECOVERY_VIEW),
+        (recovery_spec, {"kind": "physical"}, contract.RECOVERY_VIEW),
     ):
         path = tmp_path / f"{view}.pt"
         torch.save(
@@ -70,19 +79,54 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
             )
         )
 
-    sample = np.zeros((18, 26), dtype=np.float32)
+    sample = np.zeros((18, dims), dtype=np.float32)
     sample[:, 23:25] = [0.8, 0.68]
-    sample[:, 25] = np.arange(18) % 2
+    owner = np.arange(18) % 2
+    sample[:, 25 if not autonomous else 22] = owner * (0.65 if autonomous else 1.0)
+    phase = auto.sampling_phase(torch.from_numpy(sample)).numpy() if autonomous else owner
+    valid = np.ones(len(sample), bool)
+    extra = {}
+    init = None
+    if autonomous:
+        valid[1] = (
+            False  # A pre-reset state is kept, but never trains Recovery without tread support.
+        )
+        extra = dict(condition_stair_supported=valid, condition_stair_whole_over=valid)
+        prior = load_actor_source(teachers[0].path)
+        output = auto.student_output(
+            recovery, stair_spec.output_contract, [25, 12, 6], prior.sha256, [8]
+        )
+    else:
+        output = bridge.student_output(recovery, [8])
+    student = InferenceSpec(contract.KIND, dims, (8,), 6, contract.student_input(), output)
+    if autonomous:
+        seeded = build_actor(student)
+        seeded.initialize_prior(prior)
+        init_path = tmp_path / "seed.pt"
+        torch.save(
+            dict(
+                actor=seeded.state_dict(), inference_spec=student.record(), output_contract=output
+            ),
+            init_path,
+        )
+        init = dict(path=str(init_path), sha256=file_sha256(init_path))
+        # Includes post-impact frames: even there, zero residual preserves the physical prior.
+        old = from_source(prior, stair_spec).mean(torch.from_numpy(sample[:, :25]))
+        reference = bridge.stair_teacher_target(
+            old, torch.from_numpy(sample[:, :25]), stair_spec.output_contract
+        )
+        torch.testing.assert_close(
+            seeded({"student_actor": torch.from_numpy(sample)}), reference, rtol=0, atol=0
+        )
     data = tmp_path / "collected.npz"
     np.savez(
         data,
         states=sample,
         episodes=np.arange(18) // 2,
         roles=np.repeat(["train", "development", "holdout"], 6),
-        condition_recovery_phase=sample[:, 25].astype(np.int64),
-    )
-    student = InferenceSpec(
-        bridge.KIND, 26, (8,), 6, bridge.student_input(), bridge.student_output(recovery, [8])
+        condition_recovery_phase=phase,
+        transition_valid=valid,
+        **extra,
     )
     job = replace(
         base,
@@ -90,14 +134,14 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
         backend="cpu",
         model=replace(
             base.model,
-            actor_input=26,
+            actor_input=dims,
             actor_hidden_dims=(8,),
-            interface=bridge.INPUT,
-            action_version=bridge.OUTPUT,
+            interface=contract.INPUT,
+            action_version=contract.OUTPUT,
         ),
-        observation=replace(base.observation, actor_dim=26),
+        observation=replace(base.observation, actor_dim=dims),
         action=replace(
-            base.action, version=bridge.OUTPUT, leg_scale_rad=0.15, wheel_scale_rad_s=100.0
+            base.action, version=contract.OUTPUT, leg_scale_rad=0.15, wheel_scale_rad_s=100.0
         ),
         runtime=replace(base.runtime, device="cpu"),
         supervision=SupervisionConfig(
@@ -106,17 +150,19 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
             student=student.record(),
             student_labels={"kind": "physical"},
             dataset={"path": str(data), "sha256": file_sha256(data)},
+            initial_student=init,
             objective={
                 "kind": "physical_huber",
                 "scales": [0.05, 0.05, 10.0] * 2,
-                "phase_weights": {"0": 1.0, "1": 1.0},
+                "phase_weights": {str(k): 1.0 for k in set(phase)},
                 "updates_per_round": 2,
             },
             batch_size=4,
         ),
     )
     require_supported(job, "distill")
-    assert build_task_from_registry(job).actor_dim == 26
+    assert build_task_from_registry(job).actor_dim == dims
+    preflight(job)
     with pytest.raises(DispatchError):
         require_supported(job, "train")
     charged = []
@@ -130,22 +176,45 @@ def test_stair_bridge_fits_one_new_actor_from_two_physical_teachers(tmp_path):
     assert done and state["rounds"] == 2
     assert sum(r["optimizer_steps"] for r in charged) == 4
     with np.load(tmp_path / "fit/phase_000_label/labels.npz") as label:
-        assert np.array_equal(label["teacher_owner"], sample[:, 25])
+        assert np.array_equal(label["teacher_owner"], np.where(valid, owner, -1))
         assert np.array_equal(label["roles"], np.repeat(["train", "development", "holdout"], 6))
-        for i, view in enumerate(bridge.TEACHER_VIEWS):
-            expected_x = bridge.teacher_observation(
-                torch.from_numpy(sample[sample[:, 25] == i]), view
-            )
+        for i, view in enumerate(contract.TEACHER_VIEWS):
+            mask = valid & (owner == i)
+            expected_x = contract.teacher_observation(torch.from_numpy(sample[mask]), view)
             actor = from_source(load_actor_source(teachers[i].path), (stair_spec, recovery_spec)[i])
             target = actor.mean(expected_x)
             if i == 0:
                 target = bridge.stair_teacher_target(target, expected_x, stair_spec.output_contract)
-            np.testing.assert_allclose(
-                label["teacher_actions"][sample[:, 25] == i], target.numpy(), atol=2e-6
-            )
+            np.testing.assert_allclose(label["teacher_actions"][mask], target.numpy(), atol=2e-6)
     deployed = from_source(load_actor_source(state["selected"]["path"]), student)
     assert deployed.mean(torch.from_numpy(sample)).shape == (18, 6)
     full = load_actor_source(state["latest"]["path"]).payload
     assert full["optimizer"] and full["rng"] and full["split"]["holdout"]
-    with pytest.raises(ValueError, match="visible request"):
-        bridge.phase_columns(sample, 1 - sample[:, 25])
+    if autonomous:
+        deployed.actor.verify_prior(prior)
+        result = deployed.mean(torch.from_numpy(sample))
+        torch.testing.assert_close(result[owner == 0], reference[owner == 0], rtol=0, atol=0)
+        assert not torch.equal(result[owner == 1], reference[owner == 1])
+        with pytest.raises(ValueError, match="unsupported or pre-edge"):
+            auto.require_late_admission(
+                np.ones(18, bool),
+                dict(recovery_phase=phase, stair_supported=valid, stair_whole_over=valid),
+            )
+    else:
+        with pytest.raises(ValueError, match="visible request"):
+            bridge.phase_columns(sample, 1 - sample[:, 25])
+
+
+def test_autonomous_stair_history_reads_only_prior_rows_and_warm_fills_after_handoff():
+    x = torch.zeros(2, 25)
+    h = auto.History(x)
+    for t in range(29):
+        x.fill_(t)
+        y = h.observe(x, torch.tensor([1 <= t < 27, t >= 3], dtype=torch.bool))
+        assert y.shape == (2, 49)
+        if t == 26:
+            torch.testing.assert_close(y[:, 25], torch.tensor([18.0, 18.0]))
+            torch.testing.assert_close(y[:, 37], torch.tensor([2.0, 3.0]))
+    x.fill_(50)
+    y = h.observe(x, torch.tensor([True, True]))
+    torch.testing.assert_close(y[0, 25:], torch.full((24,), 50.0))
