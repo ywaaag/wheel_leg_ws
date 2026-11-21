@@ -27,6 +27,8 @@ from native_stand.tasks.stair.spec import (
     build_task,
 )
 
+from .stair_skill import SERIAL_EXECUTION
+
 BINDINGS = (
     "motion_controller",
     "motion_controller_run",
@@ -46,6 +48,8 @@ CONTINUATION_KEY = "stair_tread_continuation"
 AFTER_FAULT = "stair_same_course_after_fault_v1"
 REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
 RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
+SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
+SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 NEW_BUDGET_KEY = "new_stair_budget_transfer"
 ATOMIC_BUDGET_KEY = "stair_atomic_budget_transfer"
 
@@ -78,10 +82,25 @@ def validate_job(job):
         raise ValueError(
             "Stair preparation must have zero updates; execution needs positive limits"
         )
+    serial = job.assets.get(SERIAL_EXECUTION_KEY)
+    if serial is not None and (
+        serial != SERIAL_EXECUTION or job.reward.version != ATOMIC_ROLLING_REWARD
+    ):
+        raise ValueError("Unknown Stair execution optimization or unsupported recipe")
+    atomic_full = (
+        runnable and job.action.version == ATOMIC_ACTION and job.initialization.mode == "full"
+    )
     if (CONTINUATION_KEY in job.assets) != (
-        runnable and job.reward.version in (TREAD_REWARD, RECENTER_REWARD)
+        atomic_full or (runnable and job.reward.version in (TREAD_REWARD, RECENTER_REWARD))
     ):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
+    if atomic_full and (
+        serial != SERIAL_EXECUTION
+        or job.assets[CONTINUATION_KEY].get("mode") != SERIAL_CONTINUATION
+    ):
+        raise ValueError(
+            "Atomic Stair full initialization requires its explicit execution continuation"
+        )
     if (NEW_BUDGET_KEY in job.assets) != (runnable and job.reward.version == NEW_REWARD):
         raise ValueError("New Stair requires the previous settled allowance and its BC admission")
     if (ATOMIC_BUDGET_KEY in job.assets) != (runnable and job.reward.version in ATOMIC_REWARDS):
@@ -95,7 +114,11 @@ def validate_job(job):
     )
     if job.assets.get("stair_impact_solver") != solver:
         raise ValueError("Stair impact solver must match the recipe's physical contract")
-    if prepared and job.assets.keys() <= {"preparation_only", "stair_impact_solver"}:
+    if prepared and job.assets.keys() <= {
+        "preparation_only",
+        "stair_impact_solver",
+        SERIAL_EXECUTION_KEY,
+    }:
         return
     missing = set(BINDINGS) - job.assets.keys()
     if missing:
@@ -222,6 +245,14 @@ def atomic_dependencies(job):
     """Adopt the settled predecessor's balance for a new 31D Actor-only attempt."""
     if job.action.version != ATOMIC_ACTION:
         return {}
+    if job.initialization.mode == "full":
+        # Keep the original actor admission and its physical dependencies. The
+        # immediate predecessor's settled budget is separately bound below.
+        from native_stand.artifacts.runtime_paths import execution_job
+        from native_stand.experiments.config import job_from_record
+
+        previous, _, _ = tread_continuation(job)
+        return atomic_dependencies(execution_job(job_from_record(previous["config"])))
     table = job.assets[ATOMIC_BUDGET_KEY]
     names = ("run", "state", "budget")
     if set(table) != {*names, "allocation"}:
@@ -332,20 +363,29 @@ def atomic_dependencies(job):
 def tread_continuation(job):
     """Bind the latest full save; fully charge the old run even after a fault."""
     if (
-        job.reward.version not in (TREAD_REWARD, RECENTER_REWARD)
+        job.reward.version not in (TREAD_REWARD, RECENTER_REWARD, ATOMIC_ROLLING_REWARD)
         or job.initialization.mode != "full"
     ):
         return None
     paths = RuntimePaths.from_assets(job.assets)
     refs = paths.view(job.assets[CONTINUATION_KEY])
     mode = refs.pop("mode", None)
-    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE, RECENTER_TRANSITION):
+    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE, RECENTER_TRANSITION, SERIAL_CONTINUATION):
         raise ValueError("Unknown Stair continuation mode")
-    same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE)
+    serial = mode == SERIAL_CONTINUATION
+    same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE) or serial
     recenter = mode == RECENTER_TRANSITION
+    target = refs.pop("target_run", None) if serial else None
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Stair continuation needs run, terminal state and budget references")
     root = Path(refs["source_run"]["path"]).resolve().parent
+    if serial and (
+        not isinstance(target, str)
+        or not Path(target).is_absolute()
+        or Path(target).resolve().name != job.name
+        or Path(target).resolve() == root
+    ):
+        raise ValueError("Stair full continuation requires a distinct, bound target run")
     values = []
     for label, name in (("run", "run.json"), ("state", "state.json"), ("budget", "budget.json")):
         ref = refs[f"source_{label}"]
@@ -368,7 +408,10 @@ def tread_continuation(job):
     if (
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
-        or not ((stopped and mode != AFTER_FAULT) or (failed and (same_course or recenter)))
+        or not (
+            (stopped and mode != AFTER_FAULT)
+            or (failed and not serial and (same_course or recenter))
+        )
         or state["stage"] != "formal"
         or budget["authorized"] is not True
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
@@ -405,6 +448,24 @@ def tread_continuation(job):
             "action": {**current["action"], "version": ACTION},
         }
     mutable_assets = {"source_release", CONTINUATION_KEY}
+    if serial:
+        if (
+            job.action.version != ATOMIC_ACTION
+            or job.reward.version != ATOMIC_ROLLING_REWARD
+            or job.assets.get(SERIAL_EXECUTION_KEY) != SERIAL_EXECUTION
+            or sum(a["updates"] for a in budget["attempts"].values()) != used
+            or budget.get("sample_limit") is not None
+            or job.limits.sample_limit is not None
+            or job.limits.chain_wall_s is not None
+            or job.limits.evaluation_wall_s is not None
+            or current["notifications"] != old["notifications"]
+            or {"background_checkpoints": False, **current["storage"]}
+            != {"background_checkpoints": False, **old["storage"]}
+        ):
+            raise ValueError(
+                "Stair full continuation requires unchanged storage, notice and original budget"
+            )
+        mutable_assets.add(SERIAL_EXECUTION_KEY)
     if recenter:
         if (
             "stair_impact_solver" in old["assets"]
@@ -435,6 +496,7 @@ def validate_tread_source(continuation, payload, dependencies):
     groups = optimizer["param_groups"]
     saved = state["latest_model"]["update"]
     samples_per_update = config["runtime"]["envs"] * config["runtime"]["steps_per_env"]
+    atomic = config["action"]["version"] == ATOMIC_ACTION
     if (
         payload.get("run_identity") != str(Path(refs["source_run"]["path"]).resolve().parent)
         or payload.get("logical_run_id") != run["logical_run_id"]
@@ -445,13 +507,18 @@ def validate_tread_source(continuation, payload, dependencies):
             payload.get("action_version"),
             payload.get("critic_privileged_version"),
         )
-        != (INTERFACE, config["action"]["version"], CRITIC)
+        != (
+            config["model"]["interface"] if atomic else INTERFACE,
+            config["action"]["version"],
+            CRITIC,
+        )
         or payload["counters"].get("updates") != saved
         or payload["counters"].get("samples") != saved * samples_per_update
         or state["samples_used"] != state["updates_used"] * samples_per_update
         or payload.get("update") != saved
         or payload.get("stage") != "formal"
-        or payload.get("warmup_updates_done") != 0
+        or payload.get("warmup_updates_done")
+        != (config["ppo"]["critic_warmup_updates"] if atomic else 0)
         or payload.get("source_identity") != run["source"]
         or payload.get("runtime_state", {}).get("course", {}).get("version")
         != config["curriculum"]["version"]
@@ -463,6 +530,27 @@ def validate_tread_source(continuation, payload, dependencies):
         != {k: v["sha256"] for k, v in dependencies.items()}
     ):
         raise ValueError("Stair continuation source is not the bound complete learner")
+    if atomic:
+        import torch
+
+        from native_stand.learning.inference import InferenceSpec
+        from native_stand.tasks.stair.course import Course
+
+        spec = InferenceSpec.from_record(config["assets"]["stair_atomic_policy"])
+        runtime = payload["runtime_state"]
+        resets = runtime.get("reset_counters")
+        if (
+            payload.get("inference_spec") != spec.record()
+            or payload.get("output_contract") != spec.output_contract
+            or runtime.get("version") != spec.input_contract["version"]
+            or runtime.get("physical_resume") is not False
+            or not torch.is_tensor(resets)
+            or resets.shape != (config["runtime"]["envs"],)
+            or resets.dtype != torch.long
+            or bool((resets < 0).any())
+        ):
+            raise ValueError("Stair full continuation has different inference or reset state")
+        Course(config["curriculum"]["version"]).restore(runtime["course"])
 
 
 def _inputs(job):
@@ -531,7 +619,10 @@ def preflight(job):
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.ppo.stair_atomic import build_actor
 
-        build_actor(job, load_actor_source(references["atomic_stair_seed"]["path"]))
+        if continuation is None:
+            build_actor(job, load_actor_source(references["atomic_stair_seed"]["path"]))
+        else:
+            build_actor(job, initialization_payload(job))
     from .motion_backend import v4_resource_preflight
 
     card = job.runtime.device.rsplit(":", 1)[1]
@@ -664,6 +755,7 @@ def make_measured_env(job, measurement):
             reward_version=job.reward.version,
             action_version=job.action.version,
             solver=job.assets.get("stair_impact_solver"),
+            compact_execution=job.assets.get(SERIAL_EXECUTION_KEY) == SERIAL_EXECUTION,
         )
         core = environment(
             spec,

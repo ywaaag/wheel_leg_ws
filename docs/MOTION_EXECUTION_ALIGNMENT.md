@@ -126,6 +126,10 @@ Stair 固定标签补教可使用 `stair_wheel_logit_huber_v1`：保留六路物
 
 动中接稳的短训结束后，若回到原来通过固定权重验证的 Actor，需要用原 Actor SHA 和前一 run 的终态、账本、完整保存点建立 `stair_atomic_budget_transfer`。新 run 固定同一物理和执行合同，允许减小 Actor 学习率；Critic 与 Adam 重新初始化。只承接前一 run 未用额度，前一 run 作为已结算记录保留。使用前一 run 最新完整点时走原 run 的 `resume`，保留原学习状态。
 
+滚动 Stair 的执行优化使用 `assets.stair_execution_optimization=stair_serial_compact_v1`。在同一物理循环内筛选仍由 Motion 接近及可能直接复位回 Motion 的行，行索引和张量留在设备端，行数与终止检查一起读回。动作下发前合并校验当前观测和目标，rollout 最后一个观测在回报计算前单独检查。1 ms 台阶评分融合执行，原接触、时钟、门槛、奖励及请求目标不变。指标 `motion_controller_rows` 与 `motion_controller_dense_baseline_rows` 统计实际与全批 Motion 推理行数，包含合法接近段。
+
+换冻结源码时用 `initialization.mode=full` 和 `assets.stair_tread_continuation.mode=stair_rolling_full_execution_v1` 绑定唯一目标 run、上一 run 正常终态、账本与最新完整保存点。完整恢复 Actor、Critic、两组 Adam、探索标准差、RNG、原课程档位和完成窗确认，不重复 warmup。新 run 从合法物理 reset 开始，丢弃上一 run 未完成的统计窗；原消耗保留，新额度只用旧余额。接续保持相同采样规模和模型合同，按 `diagnostics.performance_measurement` 显式记录分段计时。
+
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：
 
 `stair_proprio26_recovery_request_v1`在原25D Stair输入后加一个显式恢复请求位。接近仍由冻结Motion控制。Stair接管后，请求为0时用Stair Teacher的实际物理解码标注过棱；请求锁存为1时，用同一帧22列本体感知和0.34m站立指令构造Recovery的原31D输入，并用Recovery自身解码标注起身。每行一个完整Teacher，不混合个别通道。仿真试验由整机过棱与双轮台面承重150ms发出请求；Actor不读取该真值，实机如何产生请求仍需单独验收。

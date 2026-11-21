@@ -23,7 +23,10 @@ from native_stand.tasks.stair.spec import (
 )
 
 from .handover import Handover
+from .observability import section
 from .stair_runtime import StairGeometry
+
+SERIAL_EXECUTION = "stair_serial_compact_v1"
 
 
 class StairStepFault(RuntimeError):
@@ -44,10 +47,16 @@ class StairSkill(StairGeometry):
         reward_version=REWARD,
         action_version=ACTION,
         solver=None,
+        compact_execution=False,
     ):
         self.reward_version = reward_version
         self.action_version = action_version
         self.solver = solver
+        self.compact_execution = compact_execution
+        self.defer_observation_checks = False
+        self.observation_checks = None
+        self.motion_selection = None
+        self.motion_forward_rows = self.motion_dense_rows = self.joined_observation_checks = 0
         self.motion_actor = motion_actor
         self.motion_decoder = motion_decoder
         self.student_decoder = stair_decoder
@@ -65,6 +74,14 @@ class StairSkill(StairGeometry):
     def initialize(self, env, _info):
         self.env = env
         self.progress = Progress(env.num_envs, env.device, reward_version=self.reward_version)
+        self.compiled_progress = None
+        if self.compact_execution and torch.device(env.device).type == "cuda":
+            self.compiled_progress = torch.compile(
+                self.progress.observe,
+                fullgraph=True,
+                dynamic=False,
+                options={"triton.cudagraphs": False},
+            )
         if self.progress.atomic:
             self.body_weight_N = torch.ones_like(self.progress.reward)
             self.gravity_mps2 = -env.cfg.sim.gravity[2]
@@ -152,6 +169,20 @@ class StairSkill(StairGeometry):
         )
         return torch.cat((target * speed_ramp[:, None], height[:, None]), dim=-1)
 
+    def queue_observation_checks(self, checks):
+        if self.observation_checks is not None:
+            checks.flags[:0] = self.observation_checks.flags
+            checks.names[:0] = self.observation_checks.names
+        self.observation_checks = checks
+
+    def verify_observation(self):
+        if self.observation_checks is not None:
+            self.observation_checks.verify()
+            self.observation_checks = None
+
+    def reset_dispatch_measurement(self):
+        self.motion_forward_rows = self.motion_dense_rows = self.joined_observation_checks = 0
+
     def actions(self, env, raw):
         from native_stand.students.step_checks import StepChecks
 
@@ -168,12 +199,11 @@ class StairSkill(StairGeometry):
                 POLICY_DT * 0.65 * delta.square().clamp_max(4).mean(-1) * stair * ~first
             )
             self.previous_adopted.copy_(adopted)
-        checks = StepChecks()
-        with torch.no_grad():
-            motion_raw = self.motion_actor.mean(env.student_obs["student_actor"])
-        motion_targets = self.motion_decoder.decode(
-            motion_raw, env.height_adapter.target, checks=checks
-        )["requested_target"]
+        checks = self.observation_checks
+        if checks is None:
+            checks = StepChecks()
+        else:
+            self.joined_observation_checks += 1
         if self.action_version in PHYSICAL_ACTIONS:
             # PPO stores the original physical sample/log-prob. Only the
             # transport path applies the declared target envelope.
@@ -188,9 +218,52 @@ class StairSkill(StairGeometry):
         fraction = ((age + POLICY_DT) / TARGET_BLEND_SECONDS).clamp(0, 1)
         entry_target = torch.where(first[:, None], adopted, self.entry_target)
         stairs = entry_target.lerp(stair_targets, fraction[:, None])
-        target = torch.where(stair[:, None], stairs, motion_targets)
-        target = torch.where(ordinary[:, None], target, adopted)
+        if self.compact_execution:
+            target = torch.where(stair[:, None], stairs, adopted)
+            if self.motion_selection is None:
+                # Full reset invalidates the previous episode's candidate rows.
+                rows = motion.nonzero(as_tuple=True)[0]
+            else:
+                selected, rows = self.motion_selection
+                checks.require(~motion | selected, "Stair routing missed a Motion owner")
+            self.motion_forward_rows += rows.numel()
+            self.motion_dense_rows += motion.numel()
+            if rows.numel():
+                obs, height = env.student_obs["student_actor"], env.height_adapter.target
+                with (
+                    section(getattr(env, "measurement", None), "stair.motion_controller"),
+                    torch.no_grad(),
+                ):
+                    if rows.numel() == motion.numel():
+                        requested = self.motion_decoder.decode(
+                            self.motion_actor.mean(obs), height, checks=checks
+                        )["requested_target"]
+                        target = torch.where(motion[:, None], requested, target)
+                    else:
+                        requested = self.motion_decoder.decode(
+                            self.motion_actor.mean(obs.index_select(0, rows)),
+                            height.index_select(0, rows),
+                            checks=checks,
+                        )["requested_target"]
+                        target.index_copy_(
+                            0,
+                            rows,
+                            torch.where(
+                                motion.index_select(0, rows)[:, None],
+                                requested,
+                                target.index_select(0, rows),
+                            ),
+                        )
+        else:
+            with torch.no_grad():
+                motion_raw = self.motion_actor.mean(env.student_obs["student_actor"])
+            motion_targets = self.motion_decoder.decode(
+                motion_raw, env.height_adapter.target, checks=checks
+            )["requested_target"]
+            target = torch.where(stair[:, None], stairs, motion_targets)
+            target = torch.where(ordinary[:, None], target, adopted)
         checks.verify(ValueError)
+        self.observation_checks = None
         self.entry_target.copy_(entry_target)
         self.motion_owned.copy_(motion)
         self.stair_owned.copy_(stair)
@@ -280,19 +353,23 @@ class StairSkill(StairGeometry):
             from .stair_contacts import StairContactPairs
 
             self.contact_pairs = StairContactPairs(env, CONTACT_PATCH, wheels_only=True)
-        top, wall, pair = self.contact_pairs.read()
+        measurement = getattr(env, "measurement", None)
+        with section(measurement, "stair.contact_pairs"):
+            top, wall, pair = self.contact_pairs.read()
         self.wheel_top.copy_(top[:, env.wheel_sensor_ids])
         self.wheel_wall.copy_(wall[:, env.wheel_sensor_ids])
-        self.progress.observe(
-            {
-                **self._measure(),
-                "wheel_top_N": self.wheel_top,
-                "wheel_riser_N": self.wheel_wall,
-                "invalid_pairs": (pair < 0).any(-1),
-            },
-            approach=self.motion_owned & ~self.progress.impact,
-            stair=self.stair_owned,
-        )
+        observe = self.compiled_progress or self.progress.observe
+        with section(measurement, "stair.measure_and_score"):
+            observe(
+                {
+                    **self._measure(),
+                    "wheel_top_N": self.wheel_top,
+                    "wheel_riser_N": self.wheel_wall,
+                    "invalid_pairs": (pair < 0).any(-1),
+                },
+                approach=self.motion_owned & ~self.progress.impact,
+                stair=self.stair_owned,
+            )
 
     def actor_input(self, motion_obs):
         age = self.stair_age
@@ -385,6 +462,40 @@ class StairSkill(StairGeometry):
         )
         return summary
 
+    def _raise_fault(self, faults, names, failed):
+        detail = {}
+        try:
+            detail = self.fault_detail(torch.stack(faults).any(0))
+        except Exception as diagnostic_error:
+            detail["capture_error"] = repr(diagnostic_error)
+        raise StairStepFault(
+            "step safety: "
+            + ", ".join(name for name, bad in zip(names, failed, strict=True) if bad),
+            detail,
+        )
+
+    def _terminal_and_next_motion(self, safety_end, guards):
+        names, masks = zip(*guards, strict=True)
+        if not self.compact_execution:
+            failed = torch.stack(masks).any(-1)
+            if bool(failed.any()):
+                self._raise_fault(masks, names, failed.tolist())
+            return self.progress.finish(safety_end, controlled=self.stair_owned)
+
+        decision = self.progress.terminal_decision(safety_end, controlled=self.stair_owned)
+        # Direct reset may give a finished Stair row back to Motion before the
+        # next action. Include those rows now; the fresh owner still gates execution.
+        selected = (self.ordinary(self.env) & ~self.progress.impact) | decision[0]
+        rows = torch.nonzero_static(selected, size=selected.numel(), fill_value=0).flatten()
+        # Reuse the pre-reset guard readback for the dynamic batch count. Row
+        # indices and their observations stay on device, without CUDA nonzero.
+        summary = torch.cat((torch.stack(masks).any(-1).long(), selected.sum().reshape(1)))
+        *failed, active_rows = summary.tolist()
+        if any(failed):
+            self._raise_fault(masks, names, failed)
+        self.motion_selection = (selected, rows[:active_rows])
+        return self.progress.finish(safety_end, controlled=self.stair_owned, decision=decision)
+
     def environment_class(self, base):
         skill = self
 
@@ -398,9 +509,6 @@ class StairSkill(StairGeometry):
                     return terminated, truncated
                 # Legacy standing/scoring is bypassed, physical/reset safety is kept.
                 # A fault in sensor bounds/closure/initialization is not an episode.
-                from native_stand.students.step_checks import StepChecks
-
-                checks = StepChecks()
                 guards = (
                     ("runtime fault", self.recovery_snapshot[:, 4].bool()),
                     ("initialization rejected", self.recovery_snapshot[:, 30].bool()),
@@ -408,22 +516,8 @@ class StairSkill(StairGeometry):
                     ("Stair owner mismatch", self.student_actor_valid != skill.stair_owned),
                     ("nonfinite Stair reward", ~torch.isfinite(skill.progress.reward)),
                 )
-                for name, mask in guards:
-                    checks.require(~mask, name)
-                try:
-                    checks.verify(RuntimeError)
-                except RuntimeError as exc:
-                    detail = {}
-                    try:
-                        detail = skill.fault_detail(
-                            torch.stack([mask for _, mask in guards]).any(0)
-                        )
-                    except Exception as diagnostic_error:
-                        detail["capture_error"] = repr(diagnostic_error)
-                    raise StairStepFault(str(exc), detail) from exc
-                done, _ = skill.progress.finish(
-                    terminated | truncated | self.motion_road_exit,
-                    controlled=skill.stair_owned,
+                done, _ = skill._terminal_and_next_motion(
+                    terminated | truncated | self.motion_road_exit, guards
                 )
                 skill.step_rewards.copy_(skill.progress.reward)
                 return done, torch.zeros_like(done)

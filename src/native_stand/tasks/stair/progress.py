@@ -452,7 +452,7 @@ class Progress:
             )
         )
 
-    def finish(self, safety_end, *, controlled):
+    def terminal_decision(self, safety_end, *, controlled):
         rms_ok = (self.hold_angles2 <= self.hold[:, None] * math.radians(3) ** 2).all(-1)
         stood = controlled & (self.hold >= STAND_TICKS) & rms_ok & self.crossed & ~safety_end
         if self.tread is not None:
@@ -467,7 +467,14 @@ class Progress:
             ),
             self.approach_ticks >= round(APPROACH_SECONDS / PHYSICS_DT),
         )
-        done = safety_end | timed | stood
+        return safety_end | timed | stood, stood
+
+    def finish(self, safety_end, *, controlled, decision=None):
+        done, stood = (
+            self.terminal_decision(safety_end, controlled=controlled)
+            if decision is None
+            else decision
+        )
         self.reward.add_(torch.where(stood, self.reward_weights[9], 0))
         self.reward.add_(torch.where(controlled & done & ~stood, self.reward_weights[10], 0))
         values = (

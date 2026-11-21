@@ -61,7 +61,7 @@ def build_actor(job, source):
     payload = source.payload
     if "optimizer" in payload:
         if (
-            source.sha256 == job.initialization.sha256
+            (source.sha256 == job.initialization.sha256 and job.initialization.mode != "full")
             or identified_digest(payload.get("output_contract"))
             != identified_digest(spec.output_contract)
             or not torch.equal(payload["std"].cpu(), std.log())

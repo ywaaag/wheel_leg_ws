@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import random
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -28,9 +30,11 @@ from native_stand.tasks.stair.spec import (
     POLICY_DT,
 )
 
+from .observability import section
 from .stair_backend import (
     ATOMIC_BUDGET_KEY,
     CONTINUATION_KEY,
+    SERIAL_CONTINUATION,
     tread_continuation,
     validate_tread_source,
 )
@@ -49,6 +53,11 @@ class TrainingEnvironment:
         self.interface = INTERFACE
         self.history = None
         self.atomic_task = None
+        self.steps_to_observation_check = None
+        self.full_execution_continuation = (
+            job is not None
+            and job.assets.get(CONTINUATION_KEY, {}).get("mode") == SERIAL_CONTINUATION
+        )
         if skill.action_version == ATOMIC_ACTION:
             from native_stand.learning.ppo.stair_atomic import inference_spec
 
@@ -75,7 +84,23 @@ class TrainingEnvironment:
 
     def reset(self):
         self.history = None
+        self.skill.motion_selection = None
         self._obs = self._pack(self.core.reset()[0])
+
+    @contextmanager
+    def rollout_checks(self, steps):
+        if not self.skill.compact_execution:
+            yield
+            return
+        # An intermediate observation is checked with its next pre-physics
+        # action; the last one must be checked before it can bootstrap GAE.
+        self.steps_to_observation_check = steps
+        self.skill.defer_observation_checks = True
+        try:
+            yield
+        finally:
+            self.skill.defer_observation_checks = False
+            self.steps_to_observation_check = None
 
     def _pack(self, obs):
         raw = obs[ACTOR_KEY]
@@ -108,8 +133,13 @@ class TrainingEnvironment:
         return self._obs
 
     def step(self, actions):
-        obs, rewards, terminated, truncated, _ = self.core.step(actions)
+        with section(getattr(self.core, "measurement", None), "stair.control_physics_reset"):
+            obs, rewards, terminated, truncated, _ = self.core.step(actions)
         self._obs = self._pack(obs)
+        if self.steps_to_observation_check is not None:
+            self.steps_to_observation_check -= 1
+            if self.steps_to_observation_check == 0:
+                self.skill.verify_observation()
         return dict(
             rewards=rewards,
             dones=terminated | truncated,
@@ -156,6 +186,18 @@ class TrainingEnvironment:
         # physical episodes. Never reuse an old contact, hold or transport buffer.
         self.reset()
 
+    def initialize_from_training_state(self, state):
+        if self.full_execution_continuation:
+            # The completed course decisions and reset stream survive; do not
+            # put any of the old run's incomplete window into a fresh cohort.
+            self.course.restore(state["course"])
+            fresh = {
+                **state["course"],
+                "window": [[0] * len(self.course.fields) for _ in self.course.levels],
+                "window_start": 1,
+            }
+            self.load_runtime_state({**state, "course": fresh})
+
     def close(self):
         try:
             self.core.close()
@@ -179,7 +221,14 @@ class StairAdapter(GenericPPOAdapter):
             fault.add_note(f"Stair fault receipt failed: {err!r}")
 
     def build(self, context, stage, resume_from):
-        if context.job.action.version == ATOMIC_ACTION:
+        full_execution = (
+            context.job.assets.get(CONTINUATION_KEY, {}).get("mode") == SERIAL_CONTINUATION
+        )
+        if full_execution:
+            target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
+            if target != context.run_dir.resolve():
+                raise ValueError("Stair full continuation is assigned to a different run")
+        elif context.job.action.version == ATOMIC_ACTION:
             allocation = read_json(context.job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"])
             if allocation["new_run"] != str(context.run_dir.resolve()):
                 raise ValueError("Atomic Stair budget is assigned to a different run")
@@ -240,8 +289,12 @@ class StairAdapter(GenericPPOAdapter):
             if resume_from is None:
                 source = self._loaded_payload
                 validate_tread_source(continuation, source, refs)
-                old_output = output_contract(
-                    self.env.output_contract["center_definition"], source["action_version"]
+                old_output = (
+                    self.env.output_contract
+                    if full_execution
+                    else output_contract(
+                        self.env.output_contract["center_definition"], source["action_version"]
+                    )
                 )
                 fields = {**self.binding_fields, "output": old_output}
                 if source["action_version"] == ACTION:
@@ -261,7 +314,8 @@ class StairAdapter(GenericPPOAdapter):
                     "charged_without_checkpoint": previous["updates_used"]
                     - previous["latest_model"]["update"],
                     "allocated_updates": context.job.limits.formal_updates,
-                    "source_course_restored": False,
+                    "source_course_restored": full_execution,
+                    **({"source_partial_window_carried": False} if full_execution else {}),
                 }
             }
         motion = refs["motion_controller"]
@@ -309,9 +363,12 @@ class StairAdapter(GenericPPOAdapter):
     def update_once(self, context, index):
         start = time.monotonic()
         try:
+            if self.env.skill.compact_execution:
+                self.env.skill.reset_dispatch_measurement()
             with self.measurement.section("stair_approach_catchup"):
                 prime_steps = self.env.prepare_rollout()
-            metrics = super().update_once(context, index)
+            with self.env.rollout_checks(self._steps_per_env):
+                metrics = super().update_once(context, index)
         except StairStepFault as fault:
             self.write_fault(context, fault)
             raise
@@ -321,6 +378,12 @@ class StairAdapter(GenericPPOAdapter):
             frozen_motion_catchup_steps=prime_steps,
             seconds_per_update=time.monotonic() - start,
         )
+        if self.env.skill.compact_execution:
+            metrics.update(
+                motion_controller_rows=self.env.skill.motion_forward_rows,
+                motion_controller_dense_baseline_rows=self.env.skill.motion_dense_rows,
+                joined_observation_checks=self.env.skill.joined_observation_checks,
+            )
         return metrics
 
     def after_update(self, context, index, metrics):
