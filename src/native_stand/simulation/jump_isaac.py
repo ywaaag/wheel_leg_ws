@@ -31,7 +31,7 @@ from native_stand.simulation.jump_isaac_critic import BatchCritic, RowCritic, Te
 from native_stand.simulation.jump_isaac_scene import ORDERED_TENSOR_IO
 from native_stand.simulation.jump_response import Response
 from native_stand.simulation.jump_unified import UnifiedV4Execution
-from native_stand.tasks.jump import skill_course
+from native_stand.tasks.jump import launch_shape, skill_course
 from native_stand.tasks.jump.adaptive_course import AdaptiveCourse
 from native_stand.tasks.jump.dense_reward import (
     TaskSpec,
@@ -39,10 +39,10 @@ from native_stand.tasks.jump.dense_reward import (
     policy_substep_reward,
 )
 from native_stand.tasks.jump.geometry import CHANNELS
-from native_stand.tasks.jump.isaac_contract import CRITIC, TRAINING
+from native_stand.tasks.jump.isaac_contract import TRAINING
 from native_stand.tasks.jump.unified import BALANCE
 from native_stand.tasks.jump.unified_reward import VERSION as REWARD_VERSION
-from native_stand.tasks.jump.unified_reward import UnifiedPacket, UnifiedReward
+from native_stand.tasks.jump.unified_reward import LaunchShapePacket, UnifiedPacket, UnifiedReward
 
 _PROCESS_APP = None
 
@@ -147,10 +147,12 @@ def validate_job(job):
         0.01,
     ):
         raise ValueError("Jump1/5/10ms")
-    if job.model.critic_privileged_version != (
-        skill_course.CRITIC if skill_course.enabled(job) else CRITIC
-    ):
+    if job.model.critic_privileged_version != skill_course.critic_version(job):
         raise ValueError("Jump Isaac Critic identity")
+    if launch_shape.enabled(job) and job.assets.get("jump_physics_transition") is not None:
+        raise ValueError(
+            "Jump launch shape uses a new Critic; old runs are not full recovery sources"
+        )
     if job.assets.get("jump_restore_mode") != "fresh_reset":
         raise ValueError(
             "PhysX full hidden solver restoration is unavailable; fresh_reset required"
@@ -411,7 +413,7 @@ class IsaacJump:
                 collision_readback=self.scene.collision_readback,
                 initial_geometric_gaps={
                     name: self.scene.measured()[name].detach().cpu().tolist()
-                    for name in ("clearance", "collision_clearance")
+                    for name in ("clearance", "collision_clearance", "guide_clearance")
                     if name in self.scene.measured()
                 },
                 actual_runtime_schema=self.critics[0].schema.contract(),
@@ -591,7 +593,8 @@ class IsaacJump:
 
     def packet(self, i, h, dt, *, fault=False):
         state = self.execution.c.states[i]
-        return UnifiedPacket(
+        cls = LaunchShapePacket if "guide_clearance" in h else UnifiedPacket
+        return cls(
             dt_s=dt,
             phase=int(state.phase),
             owner=int(state.owner),
@@ -615,6 +618,14 @@ class IsaacJump:
             force_valid=True,
             motion_confirmed=bool(state.phase == BALANCE and state.success),
             fault=bool(fault or state.fault or h["restricted"][i] or h["closure"][i].max() > 0.005),
+            **(
+                dict(
+                    guide_clearance_m=float(h["guide_clearance"][i]),
+                    guide_contact=bool(h["guide_contact"][i]),
+                )
+                if cls is LaunchShapePacket
+                else {}
+            ),
         )
 
     def _device_guard_summary(self):
@@ -649,10 +660,10 @@ class IsaacJump:
 
     def _reset_packets(self, ids):
         """Transfer the selected birth packets and all-row safety result together."""
-        from native_stand.tasks.jump.device_reward import PACKET, packet_from_columns
+        from native_stand.tasks.jump.device_reward import packet_from_columns
 
         values = self.device_packet(ids=ids, dt_s=0.0)
-        columns = [values[name].reshape(len(ids), -1).float() for name in PACKET]
+        columns = [value.reshape(len(ids), -1).float() for value in values.values()]
         summary = self._device_guard_summary()
         packed = torch.cat((summary, torch.cat(columns, -1).flatten()))
         with self.measurement.section("jump_reset_packet_transfer", synchronize=False):
@@ -662,7 +673,7 @@ class IsaacJump:
         born = host[len(summary) :].reshape(len(ids), -1)
         decoded = {}
         start = 0
-        for name, col in zip(PACKET, columns, strict=True):
+        for name, col in zip(values, columns, strict=True):
             width = col.shape[-1]
             decoded[name] = born[:, start : start + width].reshape(values[name].shape)
             start += width
@@ -743,6 +754,11 @@ class IsaacJump:
             motion_confirmed=(c[:, 0] == BALANCE) & c[:, 3].bool(),
             fault=c[:, 2].bool() | m["restricted"] | (m["closure"].amax(-1) > 0.005),
             external_takeoff_assist=torch.zeros(n, dtype=torch.bool, device=self.device),
+            **(
+                dict(guide_clearance_m=m["guide_clearance"], guide_contact=m["guide_contact"])
+                if "guide_clearance" in m
+                else {}
+            ),
         )
 
     def physical(self, i, h):
@@ -1205,6 +1221,17 @@ class IsaacJump:
                         vertical_speed_m_s=float(rew.previous.COM_velocity_m_s[2]),
                         wheel_rad_s=[float(rew.previous.actual_dq_rad_s[k]) for k in (2, 5)],
                     ),
+                )
+            if self.reward_config.launch_shape:
+                best = rew.best
+                self.completed[-1].update(
+                    bilateral_launch_effort_fraction=best["push"] if rew.has_taken_off else None,
+                    compressed_before_takeoff=bool(best["compressed"]),
+                    closest_main_guide_gap_m=best["best_guide_gap_m"]
+                    if best["best_guide_gap_m"] < 0.5
+                    else None,
+                    peak_leg_length_difference_m=best["length_asymmetry_peak_m"],
+                    peak_leg_swing_difference_rad=best["swing_asymmetry_peak_rad"],
                 )
             if self.reward_config.landing_recovery_credit:
                 row = self.completed[-1]

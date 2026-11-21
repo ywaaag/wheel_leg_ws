@@ -359,7 +359,9 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 共享C源码与controller revision由`jump_control_source/manifest.json`绑定，CPU/CUDA/部署复用。正式preflight同时核对当前构建器/Response实际源码SHA与作业绑定，外部文件自身SHA正确不能替代实际消费者身份；同内容搬迁仍允许。motor、被动力、NET分路，raw动作、实际采用目标及限矩分别保存。`tasks.jump.outcome`定义持续请求及三种新控制profile，`job_controller_config`给Isaac与MuJoCo播放器同一配置；不能按37D形状猜控制版本。`tasks.jump.skill_course`定义首次离地→落稳→完整跳跃，scalar/device共用奖励；正常技能终态和速度越界保留有效Actor失败样本，C故障沿原无效规则。实际配置和限制见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md)。
 
-完整checkpoint保留双Adam、std、RNG、warmup、课程及候选游标。MuJoCo6370D/235字段、旧Isaac5591D/226字段和技能5593D/228字段独立校验；学习完整恢复与PhysX fresh-reset分开，不能恢复隐藏solver/manifold。跨物理/控制/奖励版本仅用显式SHA绑定的full初始化和新cohort，Actor-only另行处理，模型回退不退款。`JumpAdapter`的`cohort_sufficient_statistics_v1`按plant/DR/level/generation保留精确分母、成功/故障和balance贡献，每组最多3示例；每100更新发布三池候选，checkpoint/ModelIndex引用保护复用公共生命周期。
+Isaac v6 的 `tasks.jump.launch_shape` 定义有效蹬地与空中轮底奖励，复用原 C、V4 和 40／4.8 N·m 电机合同。场景用实际轮姿态算圆柱支撑高度，双腿压缩、蹬地、腾空、对称及落地只由任务奖励消费。正常回合的物理指标由原 JumpAdapter 汇总，录制沿同一冻结源码。
+
+完整checkpoint保留双Adam、std、RNG、warmup、课程及候选游标。MuJoCo6370D/235字段、旧Isaac5591D/226字段、技能5593D/228字段和v6的5602D/237字段独立校验。学习完整恢复与PhysX fresh-reset分开，不能恢复隐藏solver/manifold。相同Critic的跨物理/控制/奖励接续须显式绑定两端和新cohort。v6更换Critic与奖励记忆，旧ABI4只可作为Actor-only初始化；模型回退不退款。`JumpAdapter`的`cohort_sufficient_statistics_v1`按plant/DR/level/generation保留精确分母、成功/故障和balance贡献，每组最多3示例；每100更新发布三池候选，checkpoint/ModelIndex引用保护复用公共生命周期。
 
 Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump_teaching`只声明专用命令、有效域及C补偿条件。TeacherConfig显式adapter把Jump37共享物理列映射到Motion31，并将Motion物理目标匹配Jump实际C执行器；条件、来源和变换进入恢复身份。Student执行仍是独立raw37 direct，不加入运行时Teacher或Motion切换。BC数学设备可由`assets.distillation_device`选择，未声明时沿原runtime.device；不是自动选择CPU。
 

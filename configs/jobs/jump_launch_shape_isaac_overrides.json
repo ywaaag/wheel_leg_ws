@@ -1,0 +1,35 @@
+{
+  "preset": "jump_isaac_v1",
+  "name": "jump_launch_shape_isaac",
+  "model": {
+    "critic_input": 5602,
+    "critic_privileged_version": "jump_isaac_launch_shape_critic_v3"
+  },
+  "observation": {
+    "critic_dim": 5602
+  },
+  "reward": {
+    "version": "jump_stationary_launch_shape_reward_v6"
+  },
+  "assets": {
+    "jump_launch_shape": "jump_isaac_launch_shape_v1",
+    "jump_bindings": {
+      "critic_schema": {
+        "path": "../contracts/jump_isaac_launch_shape_critic_v3.json",
+        "sha256": "d1a47d06dd3689e387beef10c86d7b2c5f72bd4be5046b5eb940b0da6053e65f"
+      }
+    },
+    "value_files": {
+      "jump_critic_schema": {
+        "path": "../contracts/jump_isaac_launch_shape_critic_v3.json",
+        "sha256": "d1a47d06dd3689e387beef10c86d7b2c5f72bd4be5046b5eb940b0da6053e65f"
+      }
+    }
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "sample_limit": null,
+    "chain_wall_s": null
+  }
+}

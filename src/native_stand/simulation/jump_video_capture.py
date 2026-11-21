@@ -42,6 +42,17 @@ def _sample_links(env):
         clearance_m=measured["clearance"][0],
         normal_N=measured["normal"][0],
         C_phase=env.execution.gpu.field("phase")[0],
+        **(
+            dict(
+                guide_clearance_m=measured["guide_clearance"][0],
+                guide_contact=measured["guide_contact"][0],
+                leg_length_m=measured["length"][0],
+                leg_swing_rad=measured["swing"][0],
+                actual_motor_Nm=env.motor[0],
+            )
+            if "guide_clearance" in measured
+            else {}
+        ),
     )
 
 

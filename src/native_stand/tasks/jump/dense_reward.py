@@ -12,6 +12,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from . import launch_shape
 from .phases import Phase
 
 VERSION = "jump_bounded_progress_reward_v1"
@@ -104,6 +105,9 @@ class RewardConfig:
     wheel_speed_reference_rad_s: float = 1.0
     airborne_recovery: bool = False
     landing_recovery_credit: bool = False
+    launch_shape: bool = False
+    w_air_tuck: float = 0.0
+    w_pre_extension: float = 0.0
 
     def __post_init__(self):
         if any(not math.isfinite(x) or x < 0 for x in asdict(self).values()):
@@ -133,7 +137,12 @@ class RewardConfig:
 
 def motion_limit_violation(packet, config, *, has_taken_off=False):
     if config.airborne_recovery and (
-        has_taken_off or (not any(packet.contact) and min(packet.tire_clearance_m) > 0.002)
+        has_taken_off
+        or (
+            not any(packet.contact)
+            and min(packet.tire_clearance_m) > 0.002
+            and (not config.launch_shape or not packet.guide_contact)
+        )
     ):
         return None
     if (
@@ -288,6 +297,20 @@ class DenseReward:
         memory.best["crouch"] = memory.crouch_score(initial)
         memory.best["extension"] = memory.extension_score(initial)
         memory.assisted = initial.external_takeoff_assist
+        if config.launch_shape:
+            if not hasattr(initial, "guide_clearance_m"):
+                raise ValueError("Jump launch shape requires measured guide wheel clearance")
+            left, right = initial.leg_length_m
+            memory.best.update(
+                extension=0.0,
+                entry_left_leg_m=left,
+                entry_right_leg_m=right,
+                compressed=0.0,
+                tuck=0.0,
+                best_guide_gap_m=0.5,
+                length_asymmetry_peak_m=0.0,
+                swing_asymmetry_peak_rad=0.0,
+            )
         memory.had_airborne_start = spec.kind == "landing_only" and (
             not any(initial.contact) and min(initial.tire_clearance_m) > 0.002
         )
@@ -354,6 +377,8 @@ class DenseReward:
         valid_event = not skill or not (fault or self.failure_paid)
         vz = p.COM_velocity_m_s[2]
         air = not any_contact and min(p.tire_clearance_m) > getattr(s, "takeoff_clearance_m", 0.002)
+        if c.launch_shape:
+            air &= not p.guide_contact and p.guide_clearance_m > 0.005
         terms = {
             name: 0.0
             for name in (
@@ -388,11 +413,30 @@ class DenseReward:
         self.had_support |= bool(both)
         target_vz = math.sqrt(2 * 9.81 * s.target_rise_m)
         push_credit = False
+        if c.launch_shape and (
+            active_control
+            and p.phase == Phase.PUSH
+            and valid_event
+            and self.active_eligible
+            and not self.has_taken_off
+        ):
+            extension = np.asarray(p.leg_length_m) - [
+                self.best["entry_left_leg_m"],
+                self.best["entry_right_leg_m"],
+            ]
+            if both and not p.guide_contact and extension.max() <= -0.015:
+                self.best["compressed"] = 1.0
+            if any_contact and not self.best["compressed"]:
+                score = unit((extension.max() - 0.01) / 0.05) ** 2
+                terms["premature_extension"] = -c.w_pre_extension * max(
+                    score - self.best["extension"], 0.0
+                )
+                self.best["extension"] = max(self.best["extension"], score)
         if active_control and p.phase == Phase.CROUCH:
             self.crouch_legal |= min(p.leg_length_m) > 0.126 and max(p.leg_length_m) <= 0.15
             self.progress(terms, "crouch", self.crouch_score(p), c.w_crouch)
         if active_control and p.phase == Phase.PUSH:
-            if not self.push_seen:
+            if not self.push_seen and not c.launch_shape:
                 self.best["extension"] = self.extension_score(previous)
             self.push_seen |= not skill or (any_contact and valid_event)
             push_credit = any_contact and not self.has_taken_off
@@ -411,14 +455,32 @@ class DenseReward:
                         dq = np.asarray(p.actual_dq_rad_s)[list(side)]
                         effort.append(unit(np.mean(abs(tau)) / 40) if np.dot(tau, dq) > 0 else 0.0)
                     terms["push_effort_progress"] = c.w_push_effort * increment * min(effort)
-            if push_credit and vz > 0:
+            if push_credit and vz > 0 and not c.launch_shape:
                 self.progress(terms, "extension", self.extension_score(p), c.w_extension)
 
         if c.landing_recovery_credit and not (self.has_taken_off or air):
             # A new descent clears the offer. Between bilateral support and
             # first confirmed clearance, a stale motor reading loses credit.
-            if not (active_control and p.phase == Phase.PUSH and valid_event and vz > 0):
+            launch_window = p.phase == Phase.PUSH or (
+                c.launch_shape and p.phase == Phase.FLIGHT and not any_contact
+            )
+            loaded_guides = c.launch_shape and p.guide_contact
+            if not (active_control and launch_window and valid_event and vz > 0) or loaded_guides:
                 self.best["push"] = 0.0
+            elif c.launch_shape:
+                previous_offer = self.best["push"] * math.exp(-p.dt_s / LAUNCH_EFFORT_MEMORY_S)
+                if push_credit and self.best["compressed"] and p.dt_s > 0:
+                    effort = launch_shape.effective_effort(
+                        np.asarray(p.actual_motor_Nm)[list(LEGS)].reshape(2, 2),
+                        np.asarray(p.actual_dq_rad_s)[list(LEGS)].reshape(2, 2),
+                        (np.asarray(p.leg_length_m) - previous.leg_length_m) / p.dt_s,
+                        np.asarray(p.wheel_normal_force_N) / (s.mass_kg * 9.81),
+                        lambda x: np.clip(x, 0, 1),
+                        np.min,
+                    )
+                    self.best["push"] = max(previous_offer, float(effort))
+                else:
+                    self.best["push"] = previous_offer
             elif push_credit:
                 effort = []
                 for side in ((0, 1), (3, 4)):
@@ -486,7 +548,35 @@ class DenseReward:
         ):
             self.peak_COM_m = max(self.peak_COM_m, p.COM_height_m)
             self.peak_tire_clearance_m = max(self.peak_tire_clearance_m, min(p.tire_clearance_m))
-            self.progress(terms, "air_rise", self.rise_m / s.target_rise_m, c.w_air_rise)
+            rise_goal = (
+                max(s.target_rise_m, launch_shape.RISE_REWARD_FLOOR_M)
+                if c.launch_shape
+                else s.target_rise_m
+            )
+            self.progress(terms, "air_rise", self.rise_m / rise_goal, c.w_air_rise)
+            if (
+                c.launch_shape
+                and active_control
+                and p.phase == Phase.FLIGHT
+                and not self.apex_paid
+                and vz >= -0.05
+            ):
+                wheel = min(p.tire_clearance_m)
+                guide = p.guide_clearance_m
+                gap = guide - wheel
+                if min(wheel, guide) > 0.005 and tilt < 0.35:
+                    self.best["best_guide_gap_m"] = min(self.best["best_guide_gap_m"], abs(gap))
+                shape = launch_shape.air_quality(
+                    gap,
+                    min(wheel, guide),
+                    max(p.leg_length_m),
+                    s.air_leg_m,
+                    max(p.leg_swing_rad),
+                    p.COM_height_m - self.takeoff_COM_m,
+                    tilt,
+                    unit,
+                )
+                self.progress(terms, "tuck", shape, c.w_air_tuck)
             if not c.landing_recovery_credit:
                 shape = 0.5 * unit(min(p.tire_clearance_m) / s.target_clearance_m)
                 shape += 0.5 * unit(
@@ -600,9 +690,10 @@ class DenseReward:
                 * min(sum(x * x for x in p.omega_rad_s[:2]) + 0.1 * p.omega_rad_s[2] ** 2, 16.0)
                 * dt
             )
-            dl = (p.leg_length_m[0] - p.leg_length_m[1]) / 0.03
-            da = math.remainder(p.leg_swing_rad[0] - p.leg_swing_rad[1], 2 * math.pi) / 0.15
-            terms["symmetry"] = -c.w_symmetry * min(dl * dl + da * da, 4.0) * dt
+            if not c.launch_shape:
+                dl = (p.leg_length_m[0] - p.leg_length_m[1]) / 0.03
+                da = math.remainder(p.leg_swing_rad[0] - p.leg_swing_rad[1], 2 * math.pi) / 0.15
+                terms["symmetry"] = -c.w_symmetry * min(dl * dl + da * da, 4.0) * dt
             relax = (
                 c.push_cost_scale
                 if p.phase == Phase.PUSH
@@ -653,6 +744,14 @@ class DenseReward:
                     * min(np.mean((np.asarray(p.actual_dq_rad_s)[list(LEGS)] / 5) ** 2), 4.0)
                     * dt
                 )
+        if c.launch_shape and p.owner == 2:
+            dl = abs(p.leg_length_m[0] - p.leg_length_m[1])
+            da = abs(math.remainder(p.leg_swing_rad[0] - p.leg_swing_rad[1], 2 * math.pi))
+            self.best["length_asymmetry_peak_m"] = max(self.best["length_asymmetry_peak_m"], dl)
+            self.best["swing_asymmetry_peak_rad"] = max(self.best["swing_asymmetry_peak_rad"], da)
+            terms["symmetry"] = (
+                -c.w_symmetry * min((dl / 0.02) ** 2 + (da / 0.10) ** 2, 4.0) * p.dt_s
+            )
         if fault and not self.failure_paid:
             terms["failure"] = -c.failure_cost
             self.failure_paid = True
@@ -665,6 +764,13 @@ class DenseReward:
             and self.landing_paid
             and self.handover_paid
             and not self.failure_paid
+            and (
+                not c.launch_shape
+                or (
+                    self.best["length_asymmetry_peak_m"] <= launch_shape.LENGTH_SYMMETRY_M
+                    and self.best["swing_asymmetry_peak_rad"] <= launch_shape.SWING_SYMMETRY_RAD
+                )
+            )
         )
         if (c.goal_gate_landing or skill) and not full_success:
             terms["handover"] = 0.0
@@ -684,6 +790,8 @@ class DenseReward:
             if c.landing_recovery_credit:
                 for name in ("air_shape_progress", "cushion_progress", "settle_progress"):
                     terms[name] *= c.complete_partial_reward_scale
+            if c.launch_shape and "tuck_progress" in terms:
+                terms["tuck_progress"] *= c.complete_partial_reward_scale
         course_success = (
             self.active_eligible
             and not self.failure_paid

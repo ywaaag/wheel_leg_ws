@@ -10,9 +10,10 @@ from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_isaac_critic import RowCritic
 from native_stand.simulation.jump_response import Response
 from native_stand.simulation.jump_unified import UnifiedV4Execution
+from native_stand.tasks.jump import launch_shape, skill_course
 from native_stand.tasks.jump.dense_reward import TaskSpec
 from native_stand.tasks.jump.isaac_contract import engine_fields
-from native_stand.tasks.jump.unified_reward import UnifiedPacket, UnifiedReward
+from native_stand.tasks.jump.unified_reward import LaunchShapePacket, UnifiedPacket, UnifiedReward
 
 
 def schema(job, output):
@@ -22,7 +23,9 @@ def schema(job, output):
     binding = build(Path(output) / "ABI4.so")
     execution = UnifiedV4Execution(binding["path"], V4, Response, 1, library_sha=binding["sha256"])
     execution.reset(torch.arange(1), torch.zeros(1, 6), torch.zeros(1, 6))
-    initial = UnifiedPacket(
+    shape_active = launch_shape.enabled(job)
+    packet = LaunchShapePacket if shape_active else UnifiedPacket
+    initial = packet(
         dt_s=0.0,
         phase=9,
         owner=1,
@@ -42,9 +45,8 @@ def schema(job, output):
         actual_dq_rad_s=(0,) * 6,
         adopted_target=(0,) * 6,
         force_valid=True,
+        **(dict(guide_clearance_m=0.17, guide_contact=False) if shape_active else {}),
     )
-    from native_stand.tasks.jump import skill_course
-
     if skill_course.enabled(job):
         spec = skill_course.SkillTaskSpec("ground_active_jump", 6, 21, objective=0)
         reward = UnifiedReward.start(spec, initial, skill_course.reward_config(job))

@@ -475,4 +475,36 @@ def episode_metrics(rows, *, track_complete=False):
                     r["fault"] and r["landing_training"]["actor_transition_valid"] for r in landing
                 ),
             )
+        shape_rows = [r for r in group if "compressed_before_takeoff" in r]
+        if shape_rows:
+            launches = [
+                r["bilateral_launch_effort_fraction"]
+                for r in shape_rows
+                if r["bilateral_launch_effort_fraction"] is not None
+            ]
+            gaps = [
+                r["closest_main_guide_gap_m"]
+                for r in shape_rows
+                if r["closest_main_guide_gap_m"] is not None
+            ]
+            result[kind]["launch_shape_training"] = dict(
+                episodes=len(shape_rows),
+                supported_compressions=sum(r["compressed_before_takeoff"] for r in shape_rows),
+                confirmed_launches=len(launches),
+                maximum_bilateral_launch_effort_fraction=max(launches, default=None),
+                mean_bilateral_launch_effort_fraction=sum(launches) / len(launches)
+                if launches
+                else None,
+                eligible_air_shapes=len(gaps),
+                smallest_main_guide_gap_m=min(gaps, default=None),
+                within_10mm_of_guides=sum(gap <= 0.01 for gap in gaps),
+                mean_episode_peak_leg_length_difference_m=sum(
+                    r["peak_leg_length_difference_m"] for r in shape_rows
+                )
+                / len(shape_rows),
+                mean_episode_peak_leg_swing_difference_rad=sum(
+                    r["peak_leg_swing_difference_rad"] for r in shape_rows
+                )
+                / len(shape_rows),
+            )
     return result

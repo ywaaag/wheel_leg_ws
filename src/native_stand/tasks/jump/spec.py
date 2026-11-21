@@ -20,16 +20,16 @@ class JumpTask:
 
 
 def build_task(job):
-    from .isaac_contract import CRITIC, TRAINING
+    from .isaac_contract import TRAINING
 
     if job.action.version == TRAINING:
         import math
 
-        from . import skill_course
+        from . import launch_shape, skill_course
         from .unified import contract as unified_contract
 
         skill_course.validate(job)
-        critic_version = skill_course.CRITIC if skill_course.enabled(job) else CRITIC
+        critic_version = skill_course.critic_version(job)
 
         contract = job.assets["jump_contract_data"]
         schema = job.assets["jump_critic_schema"]
@@ -49,7 +49,21 @@ def build_task(job):
             raise ValueError("Explicit actual Isaac Critic schema required")
         if list(job.control.effort_limits_nm) != contract["control"]["final_motor_caps"]:
             raise ValueError("Jump Isaac motor caps")
+        if launch_shape.enabled(job) and (
+            job.control.leg_kp,
+            job.control.leg_kd,
+            job.control.wheel_kv,
+        ) != (
+            40.0,
+            2.0,
+            0.2,
+        ):
+            raise ValueError("Jump launch shape retains canonical PD and wheel gain")
         return JumpTask(job, contract)
+    from .launch_shape import enabled as shape_enabled
+
+    if shape_enabled(job):
+        raise ValueError("Jump launch shape is only supported by the Isaac CUDA backend")
     if job.action.version == "jump_unified_raw37_wheel48_v1":
         import math
 

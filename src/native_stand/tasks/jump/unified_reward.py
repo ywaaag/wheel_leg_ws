@@ -1,6 +1,7 @@
 """Reuse dense Jump rewards with explicit BALANCE and own completion semantics."""
 
-from dataclasses import dataclass, replace
+import math
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -14,6 +15,20 @@ VERSION = "jump_unified_dense_reward_wheel48_v2"
 @dataclass(frozen=True)
 class UnifiedPacket(Packet):
     valid_phases = tuple(range(10))
+
+
+@dataclass(frozen=True)
+class LaunchShapePacket(UnifiedPacket):
+    guide_clearance_m: float = field(kw_only=True)
+    guide_contact: bool = field(kw_only=True)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not math.isfinite(self.guide_clearance_m):
+            raise ValueError("Finite world clearance of the lowest guide wheel required")
+        if type(self.guide_contact) not in (bool, np.bool_):
+            raise ValueError("Explicit measured guide contact required")
+        object.__setattr__(self, "guide_contact", bool(self.guide_contact))
 
 
 class UnifiedReward(DenseReward):
@@ -79,7 +94,8 @@ class UnifiedReward(DenseReward):
             raise ValueError("unified reward version mismatch")
         data["spec"] = (SkillTaskSpec if skill else TaskSpec)(**data["spec"])
         data["config"] = RewardConfig(**data["config"])
-        data["previous"] = UnifiedPacket(**data["previous"])
+        cls_packet = LaunchShapePacket if data["config"].launch_shape else UnifiedPacket
+        data["previous"] = cls_packet(**data["previous"])
         return cls(**data)
 
     def critic_fields(self):

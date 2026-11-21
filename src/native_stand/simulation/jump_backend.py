@@ -33,6 +33,12 @@ def validate_job(job):
 
         verify_geometry(job.assets)
         validate_execution_sources(job)
+        from native_stand.tasks.jump import launch_shape
+
+        if launch_shape.enabled(job):
+            schema = read_json(job.assets["jump_bindings"]["critic_schema"]["path"])
+            if schema != job.assets["jump_critic_schema"]:
+                raise ValueError("Jump launch shape Critic differs from the bound schema")
         return
     build_task(job)
     if job.action.version != VERSION or job.backend != "mujoco" or job.runtime.device != "cpu":
