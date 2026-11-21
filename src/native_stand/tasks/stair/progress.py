@@ -9,7 +9,6 @@ from .course import COURSES
 from .spec import (
     APPROACH_SECONDS,
     ATOMIC_REWARDS,
-    ATOMIC_ROLLING_REWARD,
     ATOMIC_STAND_HEIGHT,
     ATOMIC_STAND_TOLERANCE_M,
     ATOMIC_TIMED_REWARDS,
@@ -17,11 +16,13 @@ from .spec import (
     CONTINUOUS_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
+    POST_CLEAR_REWARD,
     RECENTER_REWARD,
     REWARD,
     REWARD_CONTRACTS,
     ROLLING_FORWARD_BOUNDS_MPS,
     ROLLING_LATERAL_MAX_MPS,
+    ROLLING_REWARDS,
     STAIR_SECONDS,
     STAND_HEIGHT,
     STAND_TICKS,
@@ -213,7 +214,7 @@ class RecenterManeuver:
 class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
         self.atomic = reward_version in ATOMIC_REWARDS
-        self.rolling = reward_version == ATOMIC_ROLLING_REWARD
+        self.rolling = reward_version in ROLLING_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
@@ -251,6 +252,7 @@ class Progress:
                 atomic=self.atomic,
                 impact_timing=reward_version in ATOMIC_TIMED_REWARDS,
                 rolling_finish=self.rolling,
+                post_clear_timing=reward_version == POST_CLEAR_REWARD,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None

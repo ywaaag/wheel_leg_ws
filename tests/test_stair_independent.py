@@ -47,8 +47,11 @@ from native_stand.tasks.stair.spec import (
     NEW_COURSE,
     NEW_REWARD,
     PHYSICS_DT,
+    POST_CLEAR_CONTINUATION,
+    POST_CLEAR_REWARD,
     RECENTER_COURSE,
     RECENTER_REWARD,
+    SERIAL_CONTINUATION,
     STAND_HEIGHT,
     STAND_TICKS,
     TREAD_COURSE,
@@ -63,6 +66,7 @@ TREAD_RECIPE = RECIPE.with_name("stair020_tread_support_prepared.json")
 RECENTER_RECIPE = RECIPE.with_name("stair020_recenter_prepared.json")
 NEW_RECIPE = RECIPE.with_name("new_stair_ppo_prepared.json")
 ATOMIC_RECIPE = RECIPE.with_name("stair_atomic025_prepared.json")
+POST_CLEAR_RECIPE = RECIPE.with_name("stair_atomic025_recenter_prepared.json")
 
 
 def physical(n=2):
@@ -92,12 +96,12 @@ def physical(n=2):
 
 
 @pytest.mark.parametrize(
-    "recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE, NEW_RECIPE, ATOMIC_RECIPE]
+    "recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE, NEW_RECIPE, ATOMIC_RECIPE, POST_CLEAR_RECIPE]
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
     job = load_job_config(recipe)
     validate_job(job)
-    expected = {NEW_RECIPE: 49, ATOMIC_RECIPE: 31}.get(recipe, ACTOR_DIM)
+    expected = {NEW_RECIPE: 49, ATOMIC_RECIPE: 31, POST_CLEAR_RECIPE: 31}.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
     worker_job = job_from_record(json.loads(json.dumps(job.as_run_record())))
@@ -519,6 +523,66 @@ def test_stair_rolling_course_rewards_forward_support_without_requiring_a_stop()
     assert row["stance_forward_speed_sum_mps"] == pytest.approx(0.80, abs=1e-5)
 
 
+def test_post_clear_time_credit_requires_real_support_and_rewards_earlier_alignment_once():
+    # Faster correction, delayed correction, delayed load, mostly chassis-
+    # supported, repeated taps, body still behind the edge, late clearance.
+    n = 7
+    old = Progress(n, "cpu", reward_version=ATOMIC_ROLLING_REWARD)
+    new = Progress(n, "cpu", reward_version=POST_CLEAR_REWARD)
+    owned = torch.ones(n, dtype=torch.bool)
+    none = ~owned
+    sample = physical(n)
+    sample["body_weight_N"] = torch.full((n,), 200.0)
+    sample["wheel_riser_N"].fill_(6)
+    for scorer in (old, new):
+        scorer.observe(sample, approach=owned, stair=none)
+    sample["wheel_riser_N"].zero_()
+    sample["wheel_bottom_rel_tread_m"].zero_()
+    sample["wheel_rear_rel_edge_m"].fill_(0.02)
+    sample["wheel_fore_offset_m"].fill_(0.05)
+    clear_at = torch.tensor([450, 450, 450, 450, 450, 9999, 690])
+    load_at = torch.tensor([450, 450, 690, 450, 450, 450, 690])
+    align_at = torch.tensor([530, 850, 770, 530, 530, 530, 770])
+
+    def advance():
+        for scorer in (old, new):
+            scorer.begin_policy_step()
+            scorer.observe(sample, approach=none, stair=owned)
+        return new.reward - old.reward
+
+    credit = torch.zeros(n)
+    for tick in range(1, 851):
+        sample["whole_rear_rel_edge_m"].copy_(torch.where(tick >= clear_at, 0.08, -0.10))
+        loaded = tick >= load_at
+        loaded[4] &= tick % 30 < 15
+        sample["wheel_top_N"].copy_(torch.where(loaded[:, None], 100.0, 20.0))
+        sample["other_up_N"].copy_(torch.where(loaded, 0.0, 160.0))
+        sample["other_up_N"][3] = 250  # actual wheel force, but mostly chassis-supported
+        aligned = tick >= align_at
+        sample["body_height_rel_tread_m"].copy_(torch.where(aligned, 0.25, 0.12))
+        sample["angles_rad"][:, 0].copy_(torch.where(aligned, 0.0, 0.42))
+        sample["tilt_speed_rad_s"].copy_(torch.where(aligned, 0.0, 1.0))
+        delta = advance()
+        if tick < 509:
+            assert not delta.any()
+        elif tick == 509:  # First 60 ms dwell.
+            assert delta[0] > 0 and delta[0] == delta[1]
+        credit += delta
+
+    assert 0 < credit[1] < credit[0] <= 2.4
+    assert 0 < credit[2] < credit[0]
+    assert 0 < credit[6] < credit[0]
+    assert not credit[[3, 4, 5]].any()
+    # Rocks back past the edge and returns to the same successful pose.
+    # The over-edge clock and pose credit do not restart.
+    for gap in (-0.10, 0.08):
+        sample["whole_rear_rel_edge_m"][0] = gap
+        assert advance()[0].item() == 0
+    for scorer in (old, new):
+        scorer.finish(owned, controlled=owned)
+    assert old.drain_counts() == new.drain_counts()
+
+
 @pytest.mark.parametrize("reseed", [False, True])
 def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, reseed):
     from native_stand.simulation.isaac.stair_backend import ATOMIC_BUDGET_KEY, atomic_dependencies
@@ -868,9 +932,10 @@ def test_compact_stair_checks_before_actuation_and_before_final_observation_retu
         env.step(torch.zeros(2, 6))
 
 
-def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics():
-    original = Progress(2, "cpu", reward_version=ATOMIC_ROLLING_REWARD)
-    candidate = Progress(2, "cpu", reward_version=ATOMIC_ROLLING_REWARD)
+@pytest.mark.parametrize("reward_version", [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD])
+def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(reward_version):
+    original = Progress(2, "cpu", reward_version=reward_version)
+    candidate = Progress(2, "cpu", reward_version=reward_version)
     graph = torch.compile(candidate.observe, backend="eager", fullgraph=True, dynamic=False)
     sample = physical()
     sample.update(body_weight_N=torch.full((2,), 175.0), tilt_speed_rad_s=torch.zeros(2))
@@ -899,10 +964,25 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics()
     assert candidate.drain_counts() == original.drain_counts()
 
 
-def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path):
+@pytest.mark.parametrize(
+    ("recipe", "mode"),
+    [
+        ("stair_atomic025_fast_prepared.json", SERIAL_CONTINUATION),
+        (POST_CLEAR_RECIPE.name, POST_CLEAR_CONTINUATION),
+    ],
+)
+def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path, recipe, mode):
     from native_stand.simulation.isaac import stair_backend as backend
 
-    job = load_job_config(ATOMIC_RECIPE.with_name("stair_atomic025_fast_prepared.json"))
+    job = load_job_config(ATOMIC_RECIPE.with_name(recipe))
+    job = replace(
+        job,
+        assets={
+            k: v
+            for k, v in job.assets.items()
+            if k not in (backend.PROPERTY_RESET_KEY, backend.SERIAL_EXECUTION_KEY)
+        },
+    )
     reset = {backend.PROPERTY_RESET_KEY: backend.PROPERTY_RESET}
     with pytest.raises(ValueError, match="model property reset"):
         validate_job(replace(job, assets={**job.assets, **reset}))
@@ -916,7 +996,7 @@ def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_p
         **job.assets,
         "preparation_only": False,
         backend.SERIAL_EXECUTION_KEY: backend.SERIAL_EXECUTION,
-        backend.CONTINUATION_KEY: {"mode": backend.SERIAL_CONTINUATION},
+        backend.CONTINUATION_KEY: {"mode": mode},
     }
     job = replace(
         job,
@@ -1459,3 +1539,52 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     assert torch.equal(continued["std"], result["std"])
     for key, item in continued["optimizer"]["state"].items():
         assert item["step"] == result["optimizer"]["state"][key]["step"] + 1
+
+    # Reward-only successor of a normally settled buffered run. A different
+    # init mode, unbound reward edit or budget would create a different job.
+    normal_state.update(run_id=next_target.name, latest_model=following.saved)
+    write_json(next_target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 3
+    write_json(next_target / "budget.json", normal_budget)
+    reward_target = tmp_path / "atomic_post_clear"
+    timed = replace(
+        buffered,
+        name=reward_target.name,
+        reward=replace(buffered.reward, version=POST_CLEAR_REWARD),
+        initialization=InitializationConfig(
+            "full", Path(following.saved["checkpoint"]), following.saved["sha256"]
+        ),
+        limits=replace(buffered.limits, formal_updates=2),
+        assets={
+            **buffered.assets,
+            stair_backend.CONTINUATION_KEY: {
+                "mode": POST_CLEAR_CONTINUATION,
+                "target_run": str(reward_target),
+                **{
+                    f"source_{name}": {
+                        "path": str(next_target / f"{name}.json"),
+                        "sha256": file_sha256(next_target / f"{name}.json"),
+                    }
+                    for name in ("run", "state", "budget")
+                },
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="only the rolling v3 to v4 reward change"):
+        stair_backend.tread_continuation(replace(timed, reward=replace(timed.reward, dt=0.02)))
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(
+                timed,
+                assets={
+                    k: v for k, v in timed.assets.items() if k != stair_backend.PROPERTY_RESET_KEY
+                },
+            )
+        )
+    revised = Context(timed, reward_target)
+    assert _execute_stage(revised, "formal", None).updates == 1
+    saved_timed = load_source(revised.saved["checkpoint"]).payload
+    assert saved_timed["stair_contract_sha256"] == continued["stair_contract_sha256"]
+    assert torch.equal(saved_timed["std"], continued["std"])
+    for key, item in saved_timed["optimizer"]["state"].items():
+        assert item["step"] == continued["optimizer"]["state"][key]["step"] + 1

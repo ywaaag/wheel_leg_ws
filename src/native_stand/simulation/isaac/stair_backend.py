@@ -21,8 +21,12 @@ from native_stand.tasks.stair.spec import (
     NEW_ACTION,
     NEW_REWARD,
     NEW_STAIR_SECONDS,
+    POST_CLEAR_CONTINUATION,
+    POST_CLEAR_REWARD,
     RECENTER_REWARD,
     REWARD,
+    ROLLING_FULL_CONTINUATIONS,
+    ROLLING_REWARDS,
     SERIAL_CONTINUATION,
     SERIAL_EXECUTION,
     SERIAL_EXECUTION_KEY,
@@ -86,7 +90,7 @@ def validate_job(job):
         )
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
     if serial is not None and (
-        serial != SERIAL_EXECUTION or job.reward.version != ATOMIC_ROLLING_REWARD
+        serial != SERIAL_EXECUTION or job.reward.version not in ROLLING_REWARDS
     ):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
     if PROPERTY_RESET_KEY in job.assets and (
@@ -104,7 +108,7 @@ def validate_job(job):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
     if atomic_full and (
         serial != SERIAL_EXECUTION
-        or job.assets[CONTINUATION_KEY].get("mode") != SERIAL_CONTINUATION
+        or job.assets[CONTINUATION_KEY].get("mode") not in ROLLING_FULL_CONTINUATIONS
     ):
         raise ValueError(
             "Atomic Stair full initialization requires its explicit execution continuation"
@@ -372,16 +376,23 @@ def atomic_dependencies(job):
 def tread_continuation(job):
     """Bind the latest full save; fully charge the old run even after a fault."""
     if (
-        job.reward.version not in (TREAD_REWARD, RECENTER_REWARD, ATOMIC_ROLLING_REWARD)
+        job.reward.version not in (TREAD_REWARD, RECENTER_REWARD, *ROLLING_REWARDS)
         or job.initialization.mode != "full"
     ):
         return None
     paths = RuntimePaths.from_assets(job.assets)
     refs = paths.view(job.assets[CONTINUATION_KEY])
     mode = refs.pop("mode", None)
-    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE, RECENTER_TRANSITION, SERIAL_CONTINUATION):
+    if mode not in (
+        None,
+        AFTER_FAULT,
+        REPAIRED_SOURCE,
+        RECENTER_TRANSITION,
+        *ROLLING_FULL_CONTINUATIONS,
+    ):
         raise ValueError("Unknown Stair continuation mode")
-    serial = mode == SERIAL_CONTINUATION
+    serial = mode in ROLLING_FULL_CONTINUATIONS
+    post_clear = mode == POST_CLEAR_CONTINUATION
     same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE) or serial
     recenter = mode == RECENTER_TRANSITION
     target = refs.pop("target_run", None) if serial else None
@@ -445,7 +456,18 @@ def tread_continuation(job):
     old, current = run["config"], job.as_run_record()
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
     if same_course:
-        unchanged += ("reward", "curriculum")
+        unchanged += ("curriculum",)
+        if not post_clear:
+            unchanged += ("reward",)
+    if post_clear and (
+        job.reward.version != POST_CLEAR_REWARD
+        or current["reward"] != {**old["reward"], "version": POST_CLEAR_REWARD}
+        or old["reward"]["version"] != ATOMIC_ROLLING_REWARD
+        or old["assets"].get(SERIAL_EXECUTION_KEY) != SERIAL_EXECUTION
+    ):
+        raise ValueError(
+            "Stair post-clear continuation allows only the rolling v3 to v4 reward change"
+        )
     if recenter:
         if old["reward"]["version"] != TREAD_REWARD or job.reward.version != RECENTER_REWARD:
             raise ValueError("Stair recenter requires the previous dual tread recipe")
@@ -460,7 +482,7 @@ def tread_continuation(job):
     if serial:
         if (
             job.action.version != ATOMIC_ACTION
-            or job.reward.version != ATOMIC_ROLLING_REWARD
+            or job.reward.version not in ROLLING_REWARDS
             or job.assets.get(SERIAL_EXECUTION_KEY) != SERIAL_EXECUTION
             or sum(a["updates"] for a in budget["attempts"].values()) != used
             or budget.get("sample_limit") is not None
@@ -476,7 +498,8 @@ def tread_continuation(job):
             )
         mutable_assets.add(SERIAL_EXECUTION_KEY)
         if (
-            PROPERTY_RESET_KEY not in old["assets"]
+            mode == SERIAL_CONTINUATION
+            and PROPERTY_RESET_KEY not in old["assets"]
             and job.assets.get(PROPERTY_RESET_KEY) == PROPERTY_RESET
         ):
             mutable_assets.add(PROPERTY_RESET_KEY)

@@ -124,6 +124,10 @@ Stair 固定标签补教可使用 `stair_wheel_logit_huber_v1`：保留六路物
 
 动中接稳保留 0.25 m 高度、俯仰/横滚、角速度、车体和双轮过棱、实际轮载及轮心回位门槛。原平面速度≤0.25 m/s 改为沿台阶前向 −0.10～2.50 m/s、横向≤0.25 m/s；不追踪零速。通过连续支撑门槛后，窗内平均前速接近 0.80 m/s 可获小额饱和奖励；可通过的低速站稳仍计分，另外记录带速接稳数和速度。Stair 的固定 MCU 恢复任务向量与单网络不变，后续阶间巡航由 Motion 接管；当前单级配方不证明真实多级交接。初期仍按标称接稳率晋级，1 秒是提速目标。
 
+预备配方 `stair_atomic025_recenter_prepared.json` 的 `stair020_rolling_recenter025_v4` 在 v3 上增加两段时间奖励。整机过棱后，首次满足双主轮向上承重各≥2 N、合计≥60%车重且占全部向上支撑≥70%连续60 ms，并且轮心已回到机身下方10 cm范围内，才发接重奖励（最多0.8，过棱后时间宽核/窄核为0.35/0.12秒）。保持这种支撑时，本回合高度、俯仰、横滚和横滚/俯仰角速度的联合质量每次刷新纪录才发回正奖励（累计最多1.6，宽核/窄核0.55/0.18秒）。两项都在撞阶0.50秒后随时间衰减，晚过棱不能把绝对时钟重置；接触瞬时尖峰、底盘支撑和反复摇摆不能重复得分。每次增量只在1 ms循环内记一次，不改变Actor输入、动作、0.25 m带速接稳或0.50秒连续支撑判定。比较时看真实接重、成功回合进入支撑窗的时间、过阶站稳率和1秒完成数。
+
+v3切换到v4须用 `assets.stair_tread_continuation.mode=stair_rolling_recenter_full_v1` 从正常停存的最新完整检查点接续，仅允许奖励版本变化。保留达到的课程档位、原学习状态和预算余额；不同奖励的确认及未完成窗口从新run重新累计。预备配置为零额度，可用 `wheel-leg train --config configs/jobs/stair_atomic025_recenter_prepared.json --dry-run` 查看。实际接续仍须绑定任务的冻结依赖、停存终态和结算账本。
+
 动中接稳的短训结束后，若回到原来通过固定权重验证的 Actor，需要用原 Actor SHA 和前一 run 的终态、账本、完整保存点建立 `stair_atomic_budget_transfer`。新 run 固定同一物理和执行合同，允许减小 Actor 学习率；Critic 与 Adam 重新初始化。只承接前一 run 未用额度，前一 run 作为已结算记录保留。使用前一 run 最新完整点时走原 run 的 `resume`，保留原学习状态。
 
 滚动 Stair 的执行优化使用 `assets.stair_execution_optimization=stair_serial_compact_v1`。在同一物理循环内筛选仍由 Motion 接近及可能直接复位回 Motion 的行，行索引和张量留在设备端，行数与终止检查一起读回。动作下发前合并校验当前观测和目标，rollout 最后一个观测在回报计算前单独检查。1 ms 台阶评分融合执行，原接触、时钟、门槛、奖励及请求目标不变。指标 `motion_controller_rows` 与 `motion_controller_dense_baseline_rows` 统计实际与全批 Motion 推理行数，包含合法接近段。

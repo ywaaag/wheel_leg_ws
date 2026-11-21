@@ -2,7 +2,7 @@
 
 import torch
 
-from .spec import ATOMIC_STAND_HEIGHT, NEW_STAIR_SECONDS, PHYSICS_DT, STAND_HEIGHT
+from .spec import ATOMIC_STAND_HEIGHT, NEW_STAIR_SECONDS, PHYSICS_DT, STAND_HEIGHT, STAND_TICKS
 
 FIELDS = (
     "edge_transfer",
@@ -44,12 +44,23 @@ IMPACT_STAND_TARGET_S = 1.0
 
 
 class ContinuousSupport:
-    def __init__(self, age, *, atomic=False, impact_timing=False, rolling_finish=False):
+    def __init__(
+        self,
+        age,
+        *,
+        atomic=False,
+        impact_timing=False,
+        rolling_finish=False,
+        post_clear_timing=False,
+    ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
+        if post_clear_timing and not rolling_finish:
+            raise ValueError("Stair post-clear timing requires a rolling finish")
         self.atomic = atomic
         self.impact_timing = impact_timing
         self.rolling_finish = rolling_finish
+        self.post_clear_timing = post_clear_timing
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -71,6 +82,8 @@ class ContinuousSupport:
             self.supported_clear = self.edge.clone()
         if self.rolling_finish:
             self.stand_forward = torch.zeros_like(age, dtype=torch.float32)
+        if self.post_clear_timing:
+            self.best_supported_pose = torch.zeros_like(age, dtype=torch.float32)
 
     def reset(self, ids):
         for timer in (self.edge, self.load, self.underbody):
@@ -88,6 +101,8 @@ class ContinuousSupport:
             self.supported_clear[ids] = -1
         if self.rolling_finish:
             self.stand_forward[ids] = 0
+        if self.post_clear_timing:
+            self.best_supported_pose[ids] = 0
 
     def observe(self, p, sample, *, valid, wheel_over, standing, touch):
         from .progress import wide_narrow
@@ -170,6 +185,23 @@ class ContinuousSupport:
             # Small early signal only for a complete over-edge, supported
             # state. The stronger speed objective pays after the full hold.
             reward += 0.8 * torch.exp(-self.impact_ticks * (PHYSICS_DT / 0.85)) * first_support
+            if self.post_clear_timing:
+                # The whole-clear clock cannot restart. The impact clock also
+                # discounts a late clearance, even if reloading is then fast.
+                age = (self.impact_ticks - self.whole_clear) * PHYSICS_DT
+                entry_target = IMPACT_STAND_TARGET_S - STAND_TICKS * PHYSICS_DT
+                late = (self.impact_ticks * PHYSICS_DT - entry_target).clamp_min(0)
+                urgency = wide_narrow(late, 0.90, 0.35)
+                reward += 0.8 * urgency * wide_narrow(age, 0.35, 0.12) * first_support
+                # Only a new supported pose pays. Standing motion and load
+                # transfer can overlap, but a wheel tap or another rock cycle
+                # cannot buy an earlier credit or reset the best pose.
+                alignment = lifted * level * wide_narrow(sample["tilt_speed_rad_s"], 0.85, 0.25)
+                best = torch.maximum(self.best_supported_pose, alignment * supported)
+                reward += (
+                    1.6 * urgency * wide_narrow(age, 0.55, 0.18) * (best - self.best_supported_pose)
+                )
+                self.best_supported_pose.copy_(best)
         if self.rolling_finish:
             self.stand_forward.copy_(
                 torch.where(standing, self.stand_forward + sample["speed_forward_mps"], 0.0)

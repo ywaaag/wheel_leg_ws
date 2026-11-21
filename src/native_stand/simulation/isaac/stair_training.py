@@ -28,13 +28,14 @@ from native_stand.tasks.stair.spec import (
     INTERFACE,
     NEW_ACTION,
     POLICY_DT,
+    POST_CLEAR_CONTINUATION,
+    ROLLING_FULL_CONTINUATIONS,
 )
 
 from .observability import section
 from .stair_backend import (
     ATOMIC_BUDGET_KEY,
     CONTINUATION_KEY,
-    SERIAL_CONTINUATION,
     tread_continuation,
     validate_tread_source,
 )
@@ -54,10 +55,9 @@ class TrainingEnvironment:
         self.history = None
         self.atomic_task = None
         self.steps_to_observation_check = None
-        self.full_execution_continuation = (
-            job is not None
-            and job.assets.get(CONTINUATION_KEY, {}).get("mode") == SERIAL_CONTINUATION
-        )
+        mode = None if job is None else job.assets.get(CONTINUATION_KEY, {}).get("mode")
+        self.full_execution_continuation = mode in ROLLING_FULL_CONTINUATIONS
+        self.post_clear_continuation = mode == POST_CLEAR_CONTINUATION
         if skill.action_version == ATOMIC_ACTION:
             from native_stand.learning.ppo.stair_atomic import inference_spec
 
@@ -196,6 +196,10 @@ class TrainingEnvironment:
                 "window": [[0] * len(self.course.fields) for _ in self.course.levels],
                 "window_start": 1,
             }
+            if self.post_clear_continuation:
+                # Keep attained difficulty; a different reward must earn its
+                # own consecutive windows and target confirmation.
+                fresh.update(streak=0, confirmed=False)
             self.load_runtime_state({**state, "course": fresh})
 
     def close(self):
@@ -221,9 +225,8 @@ class StairAdapter(GenericPPOAdapter):
             fault.add_note(f"Stair fault receipt failed: {err!r}")
 
     def build(self, context, stage, resume_from):
-        full_execution = (
-            context.job.assets.get(CONTINUATION_KEY, {}).get("mode") == SERIAL_CONTINUATION
-        )
+        mode = context.job.assets.get(CONTINUATION_KEY, {}).get("mode")
+        full_execution = mode in ROLLING_FULL_CONTINUATIONS
         if full_execution:
             target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
             if target != context.run_dir.resolve():
@@ -308,7 +311,7 @@ class StairAdapter(GenericPPOAdapter):
             ancestry = {
                 "reward_continuation": {
                     **evidence,
-                    "mode": context.job.assets[CONTINUATION_KEY].get("mode", "reward_transition"),
+                    "mode": mode or "reward_transition",
                     "previous_checkpoint": previous["latest_model"],
                     "previous_updates_charged": previous["updates_used"],
                     "charged_without_checkpoint": previous["updates_used"]
@@ -316,6 +319,11 @@ class StairAdapter(GenericPPOAdapter):
                     "allocated_updates": context.job.limits.formal_updates,
                     "source_course_restored": full_execution,
                     **({"source_partial_window_carried": False} if full_execution else {}),
+                    **(
+                        {"source_course_confirmation_carried": False}
+                        if mode == POST_CLEAR_CONTINUATION
+                        else {}
+                    ),
                 }
             }
         motion = refs["motion_controller"]

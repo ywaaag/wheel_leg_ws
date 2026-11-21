@@ -25,12 +25,16 @@ ATOMIC_COURSE = "stair020_edge_to_stand025_v1"
 ATOMIC_FAST_REWARD = "stair020_fluent_rise025_v2"
 ATOMIC_FAST_COURSE = "stair020_impact_to_stand025_v2"
 ATOMIC_ROLLING_REWARD = "stair020_rolling_rise025_v3"
+POST_CLEAR_REWARD = "stair020_rolling_recenter025_v4"
 ATOMIC_ROLLING_COURSE = "stair020_impact_to_rolling025_v3"
 CONTINUATION_KEY = "stair_tread_continuation"
 SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
+POST_CLEAR_CONTINUATION = "stair_rolling_recenter_full_v1"
+ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION)
 SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 SERIAL_EXECUTION = "stair_serial_compact_v1"
-ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, ATOMIC_ROLLING_REWARD)
+ROLLING_REWARDS = (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD)
+ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, *ROLLING_REWARDS)
 ATOMIC_REWARDS = (ATOMIC_REWARD, *ATOMIC_TIMED_REWARDS)
 CONTINUOUS_REWARDS = (NEW_REWARD, *ATOMIC_REWARDS)
 STAIR_IMPACT_SOLVER = {
@@ -78,6 +82,7 @@ REWARD_CONTRACTS = {
     ATOMIC_REWARD: (ATOMIC_COURSE, ATOMIC_WEIGHTS),
     ATOMIC_FAST_REWARD: (ATOMIC_FAST_COURSE, ATOMIC_WEIGHTS),
     ATOMIC_ROLLING_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
+    POST_CLEAR_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -138,10 +143,12 @@ def build_task(job):
             interface, actor_dim, action = atomic_contract.INPUT, atomic_contract.DIM, ATOMIC_ACTION
     elif job.reward.version == RECENTER_REWARD:
         action = TUCK_ACTION
-    rolling_full = (
-        job.reward.version == ATOMIC_ROLLING_REWARD
-        and job.assets.get(CONTINUATION_KEY, {}).get("mode") == SERIAL_CONTINUATION
-        and job.assets.get(SERIAL_EXECUTION_KEY) == SERIAL_EXECUTION
+    continuation_mode = job.assets.get(CONTINUATION_KEY, {}).get("mode")
+    rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) == SERIAL_EXECUTION and (
+        (continuation_mode == SERIAL_CONTINUATION and job.reward.version in ROLLING_REWARDS)
+        or (
+            continuation_mode == POST_CLEAR_CONTINUATION and job.reward.version == POST_CLEAR_REWARD
+        )
     )
     init_mode = "scratch"
     if not prepared:
@@ -196,6 +203,7 @@ def build_task(job):
         )
         or job.reward.weights != weights
         or job.reward.fields
+        or (job.reward.version == POST_CLEAR_REWARD and not (prepared or rolling_full))
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
         or job.curriculum.stages
         or job.initialization.mode != init_mode
