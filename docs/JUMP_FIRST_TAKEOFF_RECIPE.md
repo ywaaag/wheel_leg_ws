@@ -8,6 +8,8 @@ Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回�
 
 | 配方 | 用途与版本 |
 |---|---|
+| `configs/jobs/jump_launch_shape_isaac_overrides.json` | 已绑定 v5 Isaac 配方的 v6 双腿蹬地与空中轮底目标；零额度，旧模型仅作 Actor 初始化 |
+| `configs/jobs/jump_complete_practice_isaac_overrides.json` | 应用于已绑定的 v5 配方：落稳档混入完整跳跃；零额度 |
 | `configs/jobs/jump_effective_push_isaac_prepared.json` | 有效蹬地设计：4096×64，显式stationary控制、有效腿电机奖励v3；零额度，正式接续须绑定终态完整学习来源与原授权剩额 |
 | `configs/jobs/jump_stationary_local4096.json` | 原地跳v2冻结配方：4096×64，显式stationary控制、有界候选统计；绑定原学习来源和额度 |
 | `configs/jobs/jump_supported_attempt_local4096.json` | 前版supported-attempt门禁，保留其控制与恢复来源 |
@@ -25,6 +27,8 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 配方含本机数据根中的SHA绑定来源。材料缺失时应明确失败，不临时换Actor或物理。preflight也核对实际本地C manifest及Response源码；引用另一个工作区的有效旧SHA不能替代当前执行者。已有run通过公共`inspect`读取state/budget，再按原授权`resume`；不要重复train。当前训练与消耗以run账本为准，本文不维护PID、剩余额度或逐轮吞吐。
 
+固定 Isaac 模型可用 [`wheel-leg record`](../README.md#录制视频与位姿回放) 录制一个回合。它使用真实 PhysX、原控制和明确课程档位；保存位姿后由 CPU 生成 MP4。已有轨迹可重复渲染，录像不等于训练或独立能力验收。
+
 ## Actor、Critic与执行合同
 
 Actor为ABI4、37D、2048/1024/512 ELU、raw Normal线性direct输出。腿增益0.5rad、轮增益10rad/s，无tanh、轨迹残差或新增滤波；六通道顺序为模型left hip/active/wheel、right hip/active/wheel。raw输出、实际采用目标和力矩分别保存，previous记录实际采用目标，影子推理不写执行缓存。
@@ -34,6 +38,7 @@ Actor为ABI4、37D、2048/1024/512 ELU、raw Normal线性direct输出。腿增�
 | MuJoCo CPU | `jump_direct_full_causal_MuJoCo_critic_v1` | 6370／235 |
 | 原Isaac | `jump_isaac_full_execution_critic_v1` | 5591／226 |
 | 首次离地Isaac | `jump_isaac_skill_execution_critic_v2` | 5593／228 |
+| 蹬地与轮底Isaac | `jump_isaac_launch_shape_critic_v3` | 5602／237 |
 
 技能Critic增加`objective`和`takeoff_clearance_m`。各版本按实际schema校验，不能按维度接近混用。Critic网络为512/512/256，完整执行历史不是Actor的额外部署输入。
 
@@ -72,6 +77,8 @@ Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX �
 
 机械止挡v4在原生Plane和原Cylinder下使用新的派生USD。用 `scripts/build_jump_mechanical_stops.py --asset USD --description FK_JSON --springs SPRING_JSON --output DIR` 离线生成，绑定原USD、弹簧锚点及约155–215mm标称实测行程。弹簧与膝共用上下两段刚体，因此可以用被动膝关节的双侧角限位约束行程，不新增闭链约束或改驱动。以C/FSM开放区间126–373mm为硬保护，派生限位留2mm求解余量；这是仿真工程余量，不是重新测得的硬件极限。派生USD、FK和`jump_mechanical_stops`合同用SHA绑定，Isaac启动逐行读回实际关节限位。
 
+机械止挡不产生气弹簧的预紧力。现有 40 N·m Isaac 配方施加电机、V4 等效 NET 和摩擦被动力；C 弹簧补偿进入电机限矩，没有独立的气弹簧轴向力。面向实机的显式弹簧模型应以两端真实锚点施加等大反向力，保留电机 40 N·m 与现有机械止挡。350 N 为铭牌名义力，压缩／释放曲线、滞回和左右差异未识别。V4 的负载和刚度是随原系统拟合的净响应，另一条显式弹簧配方必须核对或重拟合其残余项；不能直接给 V4 再叠加一份完整物理弹簧。
+
 `jump_contact_feedback=isaac_measured_contact_after_entry_v1`显式选择Isaac专用C/FSM。起跳入口仍要求逆模型估计的双轮支撑；接受后，C用实测轮法向力>1N标记接触，无接触且该轮净空>2mm标记离地，其余为未确认。保留原去抖、阶段超时、数据年龄、腿长保护、37D观测和电机限矩。止挡反力不会经逆模型误成接地判定；逆模型读数仍可作为诊断。使用这个合同的checkpoint只在配套Isaac回放/训练中有效，MuJoCo播放器和部署导出明确拒绝。
 
 原生Plane与机械止挡组合可显式选择 `assets.jump_isaac.solver_profile`。`native_plane_tgs128_v2` 使用 TGS 位置迭代 128 次，改善非轮部件触地时的闭链约束收敛。`native_plane_tgs64_v1` 保留 64 次供旧运行复用。两者速度迭代均为 8 次，物理步长 1 ms，闭链 2 mm、轮地 1 mm 的保护不变。启动核对 articulation 迭代值及场景上限；故障收据分别保存实际超限行与最小轮地净空行。64→128 的完整接续可保留课程档位和 RNG，从新物理世界重新累计课程窗口。
@@ -94,7 +101,11 @@ Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX �
 
 v4主动离地档仍在离地时支付首次离地事件，延至首次有效着地才结束并计课程成功。落稳和完整档仍要求各自的后续判据。因USD和终止条件都变化，启用v4后从离地到着地的新课程统计开始；旧课程RNG和累计计数保留，旧晋级窗口不作为新物理证据。
 
-v5使用 `configs/jobs/jump_landing_recovery_isaac_overrides.json` 的覆盖项。起跳档每两个主动跳回合有一个按落稳任务继续到触地后，正常参与PPO，但不进入起跳档晋降窗口。进入落稳档后，所有回合练落稳。回退也不会丢掉落地训练；依旧没有外助或空中放落回合。晋降窗口和连续200ms的最终落稳条件保持。已记录的触地、落稳、落稳进度和摔倒样本可用性独立于总分。
+v5使用 `configs/jobs/jump_landing_recovery_isaac_overrides.json` 的覆盖项。起跳档每两个主动跳回合有一个按落稳任务继续到触地后，正常参与PPO，但不进入起跳档晋降窗口。回退也不会丢掉落地训练；依旧没有外助或空中放落回合。已记录的触地、落稳、落稳进度和摔倒样本可用性独立于总分。
+
+落稳档默认仍按连续200ms结束。新run可在已绑定的v5配方上应用 `configs/jobs/jump_complete_practice_isaac_overrides.json` 的零额度覆盖项：`assets.jump_course.config.landing_complete_every=4` 时，每四个落稳档回合有一个走原完整2cm目标，允许越过200ms里程碑继续训练到C自身回到BALANCE、失败或超时。普通落稳和完整任务各用原本的奖励及终止条件；完整练习进PPO，但不填落稳档的晋降窗。`jump_episode_window.ground_active_jump.complete_trials` 单列本更结束的完整任务回合、来自落稳档的练习数、真实离地、落稳、完整成功、故障及超时。完整候选只使用同队列真实结束的完整任务，普通落稳回合的偶然完整通过仍可在总指标中看到。
+
+旧v5完整状态可用 `course_restart=preserve_stage_add_complete_practice` 明确绑定来源与目标课程、物理和学习身份。现有网络、37D输入、6路raw输出、双Adam、RNG和warmup继承；新物理世界重新reset，保留档位，重新累计不同比例下的课程证据。阈值、控制、机械和奖励系数保持原版。
 
 `course_success`只推进当前技能目标，`success`用于完整Jump候选；balance、landing_only、active_jump分池。每更新保存同plant/DR/level/generation的精确分母、成功/故障及balance贡献，每组最多3示例；示例不是全量失败行普查。每100更新按原判据发布候选，游标、摘要、待发布窗口与引用保护沿公共checkpoint/ModelIndex恢复。
 
@@ -125,6 +136,17 @@ v3显式选择`jump_push_effort=leg_motor_upward_record_v1`。每1ms，仅在无
 姿态、角速度、对称、slip近似、冲击峰、行程边缘、向下落地速度和落稳误差仅扣分。v3在PUSH取消力矩／目标变化惩罚，其他阶段保留；v2的PUSH惩罚系数仍为0.05。空中漂移权重0.05，不强制回原地。纪录奖励假设有效的双腿正功与COM向上速度共同改善起跳；它不能单独认证离地或证明发力时序已学成。
 
 v5把双腿正功和向上速度奖励推迟到20ms真实离地确认；按这次离地的初始上升速度和紧邻离地的双侧motor正功各给最多3分。前一次压伸不发奖励，下降清除候选；单轮阶段的旧正功读数按20ms时间常数衰减。起跳后上升给最多6分，落地相关的任务分别给最多1分接地前姿态和减旋、1.5分接地后的缓冲、1.5分双轮承重及站稳进度。进度取回合记录、不重复支付，反弹速度和剧烈冲击不算缓冲。保留+10落稳、+42完整完成和−80故障／超时，完整档部分奖励仍乘0.25。离地确认前的真实空中高度峰值会记入该次起跳；通过离地确认才能承认已越过最高点。普通摔倒、机械范围或超时的有限终止样本可进入Actor损失，工程硬故障和C故障不因此放行。
+
+## 双腿蹬地与空中轮底（v6）
+
+v6 沿用 v5 的机械止挡、原生 Plane、课程混合、C/FSM 与 V4。四路腿电机各限 40 N·m，轮各限 4.8 N·m。腿 PD 40/2、轮 Kv 0.2、动作和时序沿用原合同。奖励使用实际电机力矩和物理结果，控制器不改动作。
+
+- 按出生腿长，未在两轮承重下各压缩 15 mm 前，提前伸长超过 10 mm 开始扣分，最高扣 4 分；只扣刷新纪录的增量。无下蹲正奖，C 不等待固定姿势。
+- 两轮承重、双腿伸展、实际腿电机做正功且整机上升时，记录电机利用率。先有有效双腿压缩、后确认真实离地才结算，发力项最多 8 分；顶住止挡、单侧做功和轮空转不能凑满。导轮仍接触或未离地不能判为真实腾空。
+- 离地上升仍获分，低档按 8 cm 封顶，高档用课程目标。上升至接近最高点时，增加最多 4 分的轮底姿态纪录：实际较低主轮靠近最低导轮，两轮绝对净空、双腿收短及同步后摆、身体上升和姿态同时参与计分。轮缘按圆柱半径、半宽及实际朝向算。约 18 cm 腿长、−0.9 rad 后摆是可行几何示例；下降后让位给展开、接地和落稳。完整档部分奖励仍乘 0.25；失败、超时为 −120。
+- Jump 持有控制权期间每个物理步扣双腿实际长度与摆角差，包含 BALANCE、PUSH、FLIGHT、LAND、SETTLE。完整成功还要求全程最大长度差不超过 25 mm、摆角差不超过 0.15 rad；超过可继续纠姿、落地。每更正常回合汇总蹬地比例、发力、轮底高差和两类左右峰值。
+
+覆盖项应用于已绑定的 v5 Isaac 配方；复制为新作业，绑定 v6 Critic 和 C 源码 SHA，去掉旧 `jump_physics_transition`，选择经核验的 ABI4 Actor-only，按实际预算指定额度。本次换挡初始化新 Critic、双 Adam、课程窗口和 warmup，不能使用旧 5593D checkpoint 完整恢复。v6 运行的后续接续按原统一 CLI 保留完整同版学习状态。
 
 ## PPO、完整恢复与GPU边界
 

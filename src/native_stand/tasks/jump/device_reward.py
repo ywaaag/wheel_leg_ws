@@ -10,6 +10,7 @@ from dataclasses import fields
 import numpy as np
 import torch
 
+from . import launch_shape
 from .dense_reward import (
     LAUNCH_EFFORT_MEMORY_S,
     DenseReward,
@@ -17,7 +18,7 @@ from .dense_reward import (
     cushion_quality,
     landing_alignment,
 )
-from .unified_reward import UnifiedPacket
+from .unified_reward import LaunchShapePacket, UnifiedPacket
 
 BEST = ("crouch", "push", "extension", "air_rise", "air_shape", "cushion", "settle")
 MEMORY = tuple(
@@ -28,13 +29,16 @@ GOALS = tuple(f.name for f in fields(TaskSpec) if f.name != "kind")
 
 
 def packet_from_columns(columns, row):
-    data = {k: columns[k][row].tolist() for k in PACKET}
+    cls = LaunchShapePacket if "guide_clearance_m" in columns else UnifiedPacket
+    data = {f.name: columns[f.name][row].tolist() for f in fields(cls)}
     for k in ("phase", "owner"):
         data[k] = int(data[k])
     for k in ("force_valid", "motion_confirmed", "fault", "external_takeoff_assist"):
         data[k] = bool(data[k])
+    if cls is LaunchShapePacket:
+        data["guide_contact"] = bool(data["guide_contact"])
     data["contact"] = tuple(bool(x) for x in data["contact"])
-    return UnifiedPacket(**data)
+    return cls(**data)
 
 
 class DeviceReward:
@@ -46,15 +50,17 @@ class DeviceReward:
         self.goal_fields = tuple(k for k in vars(rows[0].spec) if k != "kind")
         if any(tuple(k for k in vars(row.spec) if k != "kind") != self.goal_fields for row in rows):
             raise ValueError("One explicit task goal layout per batch required")
+        self.best_fields = BEST + (launch_shape.BEST if self.c.launch_shape else ())
+        self.packet_fields = tuple(vars(rows[0].previous))
         self.state, self.previous, self.goals, self.best = {}, {}, {}, {}
         for name in MEMORY:
             self.state[name] = torch.empty(self.n, dtype=torch.float64, device=device)
-        for name in BEST:
+        for name in self.best_fields:
             self.best[name] = torch.empty(self.n, dtype=torch.float64, device=device)
         for name in self.goal_fields:
             self.goals[name] = torch.empty(self.n, dtype=torch.float64, device=device)
         self.active = torch.empty(self.n, dtype=torch.bool, device=device)
-        for name in PACKET:
+        for name in self.packet_fields:
             size = np.asarray(getattr(rows[0].previous, name)).shape
             self.previous[name] = torch.empty((self.n, *size), dtype=torch.float64, device=device)
         self.reset(list(range(self.n)), rows)
@@ -73,9 +79,9 @@ class DeviceReward:
         destinations = []
         for names, target, source in (
             (MEMORY, self.state, lambda r, k: getattr(r, k)),
-            (BEST, self.best, lambda r, k: r.best[k]),
+            (self.best_fields, self.best, lambda r, k: r.best[k]),
             (self.goal_fields, self.goals, lambda r, k: getattr(r.spec, k)),
-            (PACKET, self.previous, lambda r, k: getattr(r.previous, k)),
+            (self.packet_fields, self.previous, lambda r, k: getattr(r.previous, k)),
             (
                 ("active",),
                 {"active": self.active},
@@ -189,6 +195,8 @@ class DeviceReward:
             motion_fault |= body_omega > c.maximum_body_omega_rad_s
         if c.airborne_recovery:
             airborne = ~contact & (p["tire_clearance_m"].amin(-1) > 0.002)
+            if c.launch_shape:
+                airborne &= ~p["guide_contact"].bool()
             motion_fault &= ~(airborne | flag("has_taken_off"))
         fault = p["fault"].bool() | (phase == 8) | mechanical | motion_fault
         valid_event = torch.ones_like(contact)
@@ -196,6 +204,8 @@ class DeviceReward:
             valid_event = ~(fault | flag("failure_paid"))
         vz = p["COM_velocity_m_s"][:, 2]
         air = ~contact & (p["tire_clearance_m"].amin(-1) > s.get("takeoff_clearance_m", 0.002))
+        if c.launch_shape:
+            air &= ~p["guide_contact"].bool() & (p["guide_clearance_m"] > 0.005)
         put("had_support", flag("had_support") | both)
         crouch = control & (phase == 1)
         put(
@@ -216,9 +226,28 @@ class DeviceReward:
             return clip((x.mean(-1) - c.crouch_leg_m) / (c.extension_leg_m - c.crouch_leg_m))
 
         push = control & (phase == 2)
-        b["extension"] = torch.where(
-            push & ~flag("push_seen"), extension(old["leg_length_m"]), b["extension"]
-        )
+        if c.launch_shape:
+            loaded_push = (
+                push & valid_event & self.active & ~flag("assisted") & ~flag("has_taken_off")
+            )
+            start = torch.stack((b["entry_left_leg_m"], b["entry_right_leg_m"]), -1)
+            stretch = (p["leg_length_m"] - start).amax(-1)
+            b["compressed"] = (
+                b["compressed"].bool()
+                | (loaded_push & both & ~p["guide_contact"].bool() & (stretch <= -0.015))
+            ).double()
+            extend = loaded_push & contact & ~b["compressed"].bool()
+            score = clip((stretch - 0.01) / 0.05).square()
+            terms["premature_extension"] = torch.where(
+                extend, -c.w_pre_extension * (score - b["extension"]).clamp_min(0), 0.0
+            )
+            b["extension"] = torch.where(
+                extend, torch.maximum(b["extension"], score), b["extension"]
+            )
+        else:
+            b["extension"] = torch.where(
+                push & ~flag("push_seen"), extension(old["leg_length_m"]), b["extension"]
+            )
         put(
             "push_seen",
             flag("push_seen") | (push & contact & valid_event if "objective" in s else push),
@@ -229,30 +258,56 @@ class DeviceReward:
             push_credit &= self.active & ~flag("assisted") & both & valid_event & (vz > 0)
             tau = p["actual_motor_Nm"][:, [0, 1, 3, 4]].reshape(self.n, 2, 2)
             dq = p["actual_dq_rad_s"][:, [0, 1, 3, 4]].reshape(self.n, 2, 2)
-            effort = torch.where((tau * dq).sum(-1) > 0, clip(tau.abs().mean(-1) / 40), 0.0)
-            if c.landing_recovery_credit:
-                offer = torch.where(
-                    push_credit, effort.amin(-1), b["push"] * (-dt / LAUNCH_EFFORT_MEMORY_S).exp()
+            if c.launch_shape:
+                effort = launch_shape.effective_effort(
+                    tau,
+                    dq,
+                    (p["leg_length_m"] - old["leg_length_m"]) / dt.clamp_min(1e-10)[:, None],
+                    p["wheel_normal_force_N"] / (s["mass_kg"] * 9.81)[:, None],
+                    clip,
+                    lambda x: x.amin(-1),
                 )
+            else:
+                effort = torch.where(
+                    (tau * dq).sum(-1) > 0, clip(tau.abs().mean(-1) / 40), 0.0
+                ).amin(-1)
+            if c.landing_recovery_credit:
+                decayed = b["push"] * (-dt / LAUNCH_EFFORT_MEMORY_S).exp()
+                offer_valid = push & valid_event & (vz > 0)
+                if c.launch_shape:
+                    effort = torch.maximum(effort, decayed)
+                    push_credit &= b["compressed"].bool() & (dt > 0)
+                    offer_valid = (
+                        (push | (control & (phase == 3) & ~contact))
+                        & valid_event
+                        & (vz > 0)
+                        & ~p["guide_contact"].bool()
+                    )
+                offer = torch.where(push_credit, effort, decayed)
                 b["push"] = torch.where(
                     ~flag("has_taken_off") & ~air,
-                    torch.where(push & valid_event & (vz > 0), offer, 0.0),
+                    torch.where(offer_valid, offer, 0.0),
                     b["push"],
                 )
             else:
                 increment = (clip(vz.clamp_min(0) / target_vz) - b["push"]).clamp_min(0)
                 terms["push_effort_progress"] = torch.where(
-                    push_credit, c.w_push_effort * increment * effort.amin(-1), 0.0
+                    push_credit, c.w_push_effort * increment * effort, 0.0
                 )
         if not c.landing_recovery_credit:
             progress("push", vz.clamp_min(0) / target_vz, c.w_push, push_credit)
-        progress(
-            "extension",
-            extension(p["leg_length_m"]),
-            c.w_extension,
-            (push_credit if c.landing_recovery_credit else push & contact & ~flag("has_taken_off"))
-            & (vz > 0),
-        )
+        if not c.launch_shape:
+            progress(
+                "extension",
+                extension(p["leg_length_m"]),
+                c.w_extension,
+                (
+                    push_credit
+                    if c.landing_recovery_credit
+                    else push & contact & ~flag("has_taken_off")
+                )
+                & (vz > 0),
+            )
         clearance = p["tire_clearance_m"].amin(-1)
         if c.landing_recovery_credit:
             pending = ~flag("has_taken_off")
@@ -333,7 +388,37 @@ class DeviceReward:
         rise = torch.where(
             flag("has_taken_off"), (m["peak_COM_m"] - m["takeoff_COM_m"]).clamp_min(0), 0.0
         )
-        progress("air_rise", rise / s["target_rise_m"], c.w_air_rise, rising)
+        rise_goal = (
+            s["target_rise_m"].clamp_min(launch_shape.RISE_REWARD_FLOOR_M)
+            if c.launch_shape
+            else s["target_rise_m"]
+        )
+        progress("air_rise", rise / rise_goal, c.w_air_rise, rising)
+        if c.launch_shape:
+            guide = p["guide_clearance_m"]
+            gap = guide - clearance
+            absolute = torch.minimum(clearance, guide)
+            window = rising & control & (phase == 3) & ~flag("apex_paid") & (vz >= -0.05)
+            b["best_guide_gap_m"] = torch.where(
+                window & (absolute > 0.005) & (tilt < 0.35),
+                torch.minimum(b["best_guide_gap_m"], gap.abs()),
+                b["best_guide_gap_m"],
+            )
+            progress(
+                "tuck",
+                launch_shape.air_quality(
+                    gap,
+                    absolute,
+                    p["leg_length_m"].amax(-1),
+                    s["air_leg_m"],
+                    p["leg_swing_rad"].amax(-1),
+                    p["COM_height_m"] - m["takeoff_COM_m"],
+                    tilt,
+                    clip,
+                ),
+                c.w_air_tuck,
+                window,
+            )
         if not c.landing_recovery_credit:
             shape = 0.5 * clip(clearance / s["target_clearance_m"]) + 0.5 * clip(
                 1 - (p["leg_length_m"] - s["air_leg_m"][:, None]).abs().mean(-1) / 0.20
@@ -448,11 +533,17 @@ class DeviceReward:
             * dt,
             0.0,
         )
-        dl = (p["leg_length_m"][:, 0] - p["leg_length_m"][:, 1]) / 0.03
+        dl = p["leg_length_m"][:, 0] - p["leg_length_m"][:, 1]
         da = p["leg_swing_rad"][:, 0] - p["leg_swing_rad"][:, 1]
-        da = (da - 2 * math.pi * torch.round(da / (2 * math.pi))) / 0.15
+        da = da - 2 * math.pi * torch.round(da / (2 * math.pi))
+        if c.launch_shape:
+            for key, value in (("length_asymmetry_peak_m", dl), ("swing_asymmetry_peak_rad", da)):
+                b[key] = torch.where(own, torch.maximum(b[key], value.abs()), b[key])
+            dl, da, symmetry_mask = dl / 0.02, da / 0.10, own
+        else:
+            dl, da, symmetry_mask = dl / 0.03, da / 0.15, control
         terms["symmetry"] = torch.where(
-            control, -c.w_symmetry * (dl.square() + da.square()).clamp_max(4) * dt, 0.0
+            symmetry_mask, -c.w_symmetry * (dl.square() + da.square()).clamp_max(4) * dt, 0.0
         )
         relax = torch.where(
             phase == 2,
@@ -516,6 +607,10 @@ class DeviceReward:
             & flag("handover_paid")
             & ~flag("failure_paid")
         )
+        if c.launch_shape:
+            success &= (b["length_asymmetry_peak_m"] <= launch_shape.LENGTH_SYMMETRY_M) & (
+                b["swing_asymmetry_peak_rad"] <= launch_shape.SWING_SYMMETRY_RAD
+            )
         if c.goal_gate_landing or "objective" in s:
             terms["handover"] = torch.where(success, terms["handover"], 0.0)
         if "objective" in s:
@@ -530,6 +625,8 @@ class DeviceReward:
             if c.landing_recovery_credit:
                 for name in ("air_shape_progress", "cushion_progress", "settle_progress"):
                     terms[name] *= partial_scale
+            if c.launch_shape:
+                terms["tuck_progress"] *= partial_scale
         course_success = success
         if "objective" in s:
             takeoff_goal = flag("has_taken_off")
@@ -628,7 +725,7 @@ class DeviceReward:
             total = total + value
         for k in MEMORY:
             m[k] = torch.where(enabled, m[k], before[k])
-        for k in BEST:
+        for k in self.best_fields:
             b[k] = torch.where(enabled, b[k], before_best[k])
         for k, value in p.items():
             mask = enabled.reshape(self.n, *([1] * (value.ndim - 1)))
@@ -692,7 +789,7 @@ class DeviceReward:
             packets[k] = packed[:, offset : offset + width].reshape(len(ids), *v.shape[1:])
             offset += width
         for j, i in enumerate(ids):
-            for k, value in zip((*MEMORY, *BEST), values[j], strict=True):
+            for k, value in zip((*MEMORY, *self.best_fields), values[j], strict=True):
                 if k in self.best:
                     rows[i].best[k] = float(value)
                 else:

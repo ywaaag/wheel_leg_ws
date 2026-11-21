@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from native_stand.tasks.jump import launch_shape
 from native_stand.tasks.jump.geometry import CHANNELS
 
 from .jump_collision_readback import convex_clearance, guarded_clearance
@@ -170,6 +171,13 @@ def tensor(value):
     if torch.is_tensor(value):
         return value
     return value.torch
+
+
+def cylinder_bottom(center_z, axis_z, radius, half_height):
+    vertical = axis_z.abs()
+    return center_z - (
+        half_height * vertical + radius * torch.sqrt((1 - vertical.square()).clamp_min(0))
+    )
 
 
 def wheel_convex_geometry(radius, half, axis):
@@ -343,6 +351,7 @@ class IsaacScene:
             solver_profile=job.assets.get("jump_isaac", {}).get("solver_profile"),
         )
         self.dt = job.control.physics_dt_s
+        shape_active = launch_shape.enabled(job)
         simulation = SimulationCfg(dt=self.dt, device=self.device, render_interval=10)
         self.sim = SimulationContext(simulation)
         solver = self.physical_contract.get("solver")
@@ -472,6 +481,18 @@ class IsaacScene:
         self.all_ids = [self.robot.joint_names.index(n) for n in mechanics["joint_names"]]
         if set(self.robot.joint_names) != set(mechanics["joint_names"]):
             raise ValueError("Actual PhysX full articulation joint identity")
+        effort_readback = None
+        if shape_active:
+            import warp as wp
+
+            # Read the native engine, not the IsaacLab write-through cache.
+            actual = wp.to_torch(self.robot.root_view.get_dof_max_forces())[:, self.ids]
+            expected = actual.new_tensor(job.control.effort_limits_nm).expand_as(actual)
+            if not torch.equal(actual, expected):
+                raise ValueError(
+                    "PhysX motor effort limits differ from the Jump launch shape profile"
+                )
+            effort_readback = dict(rows=self.num_envs, caps_nm=actual[0].cpu().tolist())
         stop_readback = None
         if stops is not None:
             authored = stops["joint_limits_rad"]
@@ -486,6 +507,30 @@ class IsaacScene:
             stop_readback = dict(rows=self.num_envs, limits_rad=authored)
         self.body_ids = {n: i for i, n in enumerate(self.robot.body_names)}
         self.root = self.body_ids["robot"]
+        self.guide_cylinders = None
+        if shape_active:
+            guides = [
+                g for g in description["collision_shapes"] if g["body"].startswith("guide_wheel_")
+            ]
+            if (
+                len(guides) != 24
+                or len({g["body"] for g in guides}) != 24
+                or any(g["kind"] != "Cylinder" for g in guides)
+            ):
+                raise ValueError("Jump launch shape needs all 24 authored guide-wheel cylinders")
+            frames = np.asarray([g["body_frame"] for g in guides])
+            self.guide_cylinders = (
+                [self.body_ids[g["body"]] for g in guides],
+                torch.as_tensor(frames[:, :3, 3], dtype=torch.float32, device=self.device),
+                torch.as_tensor(
+                    np.stack([f[:3, g["axis"]] for f, g in zip(frames, guides, strict=True)]),
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                torch.tensor([g["radius"] for g in guides], device=self.device),
+                torch.tensor([g["half_height"] for g in guides], device=self.device),
+            )
+            self.guide_sensor_ids = [self.sensor.body_names.index(g["body"]) for g in guides]
         self.wheel_ids = [self.body_ids[side + "_wheel"] for side in ("left", "right")]
         self.wheel_sensor_ids = [
             self.sensor.body_names.index(side + "_wheel") for side in ("left", "right")
@@ -579,6 +624,8 @@ class IsaacScene:
         )
         if stop_readback is not None:
             self.collision_readback["mechanical_stops"] = stop_readback
+        if effort_readback is not None:
+            self.collision_readback["motor_effort_limits"] = effort_readback
         if solver is not None:
             self.collision_readback["closed_chain_solver"] = solver_readback(self.sim, solver)
 
@@ -732,14 +779,9 @@ class IsaacScene:
                 tensor(d.body_quat_w)[:, body],
                 root.new_tensor(frame[:3, shape["axis"]]).expand(self.num_envs, -1),
             )
-            vertical = axis[:, 2].abs()
             radius = shape["radius"]
             clearance.append(
-                center[:, 2]
-                - (
-                    shape["half_height"] * vertical
-                    + radius * torch.sqrt((1 - vertical.square()).clamp_min(0))
-                )
+                cylinder_bottom(center[:, 2], axis[:, 2], radius, shape["half_height"])
             )
             if body in self.wheel_convex_points:
                 local_up = self.inverse(
@@ -778,6 +820,18 @@ class IsaacScene:
             clearance=torch.stack(clearance, -1),
             slip=torch.stack(slip, -1),
         )
+        if self.guide_cylinders is not None:
+            bodies, local_center, local_axis, radii, half_heights = self.guide_cylinders
+            quat = tensor(d.body_link_quat_w)[:, bodies]
+            center_z = (
+                tensor(d.body_link_pos_w)[:, bodies, 2]
+                + self.apply(quat, local_center.expand(self.num_envs, -1, -1))[..., 2]
+            )
+            axis_z = self.apply(quat, local_axis.expand(self.num_envs, -1, -1))[..., 2]
+            result["guide_clearance"] = cylinder_bottom(center_z, axis_z, radii, half_heights).amin(
+                -1
+            )
+            result["guide_contact"] = (ground[:, self.guide_sensor_ids, 2] > 1.0).any(-1)
         if self.cooked_wheel_vertices:
             result["collision_clearance"] = convex_clearance(
                 tensor(d.body_link_pos_w)[:, self.wheel_ids],

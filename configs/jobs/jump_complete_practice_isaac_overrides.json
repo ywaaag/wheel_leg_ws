@@ -1,0 +1,6 @@
+{
+  "preset": "jump_isaac_v1",
+  "name": "jump_complete_practice_isaac",
+  "assets": {"jump_course": {"config": {"landing_complete_every": 4}}},
+  "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null}
+}

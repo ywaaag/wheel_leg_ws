@@ -177,6 +177,23 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
                         job.assets.get("jump_isaac", {}).get("solver_profile"),
                     )
                 )
+            elif transition.get("course_restart") == skill_course.COMPLETE_PRACTICE_RESTART:
+                old = state.get("jump_learning_semantics") or {}
+                old_course = old.get("course")
+                old_physics = execution.get("physical_contract")
+                old_training = execution.get("training_semantics") or {}
+                permitted_source = (
+                    job.reward.version == skill_course.LANDING_RECOVERY_REWARD
+                    and skill_course.complete_practice_source(old_course, semantics["course"])
+                    and old == dict(semantics, course=old_course)
+                    and transition.get("source_learning_semantics") == old
+                    and transition.get("target_learning_semantics") == semantics
+                    and bool(old_physics)
+                    and transition.get("source_physical_contract") == old_physics
+                    and transition.get("target_physical_contract") == old_physics
+                    and old_training.get("reward") == job.reward.version
+                    and transition.get("target_training_semantics") == old_training
+                )
             elif job.reward.version == skill_course.LANDING_RECOVERY_REWARD:
                 old = state.get("jump_learning_semantics") or {}
                 old_course = old.get("course")

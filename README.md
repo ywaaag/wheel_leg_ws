@@ -104,9 +104,11 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 | 播放 | 一个GUI/headless循环，公共推理factory与模型执行合同；暂停不推进tick，Recovery physical输出不重复cubic解码 |
 | sim2sim | recorded或live显式协议→顺序打开后端→统一轨迹→既有诊断；live核对实际条件/子步/终止/覆盖，复用采集factory及播放器。未提供诊断读回的后端拒绝，不自动加入PPO或课程 |
 | export | 原子发布完整部署目录：Actor、可选ONNX、推理架构、合同、执行参数、共享C身份、golden、来源与依赖。可搬迁读回；完整续训checkpoint另行保留 |
-| Jump | ABI4、37D raw Normal；MuJoCo CPU Critic6370D/235字段，Isaac旧5591D/226字段、首次离地5593D/228字段。通过同一owner/worker/driver执行，正常PPO回合推进课程与三类候选；尚无稳定主动跳跃能力认证。合同和配方见[Jump首次离地配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
+| Jump | ABI4、37D raw Normal；MuJoCo CPU Critic6370D/235字段，Isaac旧5591D/226字段、首次离地5593D/228字段、蹬地和轮底配方5602D/237字段。通过同一owner/worker/driver执行，正常PPO回合推进课程与三类候选；尚无稳定主动跳跃能力认证。见[Jump配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md) |
 
 原地Jump使用原Cylinder＋native Plane，实际水平COM速度≤1m/s、机体角速度范数≤1rad/s；4096×64、每100更新保存，训练墙钟null。有效腿电机蹬地与上升纪录配方为零额度 `configs/jobs/jump_effective_push_isaac_prepared.json`，命令检查使用 `wheel-leg train --config configs/jobs/jump_effective_push_isaac_prepared.json --dry-run --json`；正式接续须绑定终态完整checkpoint与原授权剩额。原 `jump_stationary_local4096.json` 保留其v2奖励和冻结来源，不代表可重复分配额度；已有run用 `wheel-leg inspect --run RUN` 查看，续训用原 `resume`。首次离地及学习率零额度设计配置保留，旧物理／奖励版本仅供对应冻结消费者。
+
+Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_shape_isaac_overrides.json`。沿用四路腿各 40 N·m、轮 4.8 N·m 的执行合同，增加有效蹬地、双腿对称及空中轮底奖励。可用旧 ABI4 Actor 均值初始化，使用新 Critic 和优化器；同版本已有运行仍走完整恢复。此配方仅支持 Isaac 训练与冻结回放。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
@@ -179,6 +181,23 @@ live结果绑定开始时实际加载的Actor与源码/协议身份，结束重�
 `wide_actor_admission`与`branch_initialization`引用同一内容绑定记录，明确Actor/输出合同、课程、新授权、旧结算和唯一run分配；不复制生命周期。Actor-only不导入旧Critic、BC Adam、旧RNG或旧课程确认；新建881D Critic、双Adam和课程，先50次Critic-only warmup并计入在线额度。输入不变，探索腿.02rad/轮2rad/s对应raw std .04/.025。来源KL使用同合同冻结Actor和train-only bank，bank不进入PPO rollout/GAE；rough、新DR、事件和新转弯不套旧名义标签。完整PPO保存含双Adam、RNG、warmup、冻结Teacher、bank游标和课程；同run恢复不再执行Actor初始化或重复warmup。
 
 新授权10000次在线更新、训练墙钟不限，旧累计9519次与BC104轮保留、旧7219余额退役。smoke和formal共用该授权分配；真实消耗以run预算为准。GPU由用户开启并通知后核对实际UUID/显存/共享资源，再使用数据根`motion_wide050_ppo_ready_20261115/START.txt`中的唯一正式命令。先`wheel-leg train --config CONFIG --dry-run --json`审阅；必须显式`--run-id`匹配分配，不能因看板未显示重新train。已有run改用公共inspect/resume；不新增watcher或自动GPU探测。
+
+## 录制视频与位姿回放
+
+`wheel-leg record` 输出 H.264 MP4 和同名 `.mp4.json` 收据。离线渲染使用原 USD 的刚体网格和真实位姿，不启动仿真或 GPU；需要 Mesa EGL、带 libx264 的 FFmpeg 和 Python 的 `video` 依赖（`pip install -e '.[video]'`）。已有 Isaac SDK 环境可使用其 `pxr`，无需再安装 USD。
+
+```bash
+# 将已有采集重新编码；默认使用 trace.npz 同目录的 capture.json。
+wheel-leg record --trace CAPTURE/trace.npz --output VIDEO.mp4 --speed 0.5
+
+# 固定 Isaac Jump 模型，新建一个环境录一个回合，最多 600 个策略步。
+wheel-leg record --run RUN --checkpoint checkpoints/model_update_375.pt \
+  --course-level 2 --steps 500 --output JUMP.mp4
+```
+
+checkpoint 入口需要已发布的 Isaac CUDA Jump 运行、对应 SDK 和原 GPU 资源门；默认用 Actor 均值及原最低完整档，`--sample-seed` 可复现原 Normal 分布采样。`--checkpoint-sha256` 可显式锁定模型。实际采集由该 run 的冻结源码和原 Isaac 工厂执行，位姿和终止信息保存在 `JUMP.capture/`。指定 `--dry-run --json` 只核对计划，既不写目录也不开引擎。路径搬迁使用原 RuntimePaths（`--path-mapping`），录像写到训练 run 外的新路径。
+
+Motion／Stair 的录制可复用 `--trace`；由各自的 MuJoCo／Isaac 后端提供实际位姿。NPZ 包含递增的物理 `ticks[N]`、刚体名 `body_names[B]`、世界坐标 `body_position_m[N,B,3]`、`body_quaternion_xyzw[N,B,4]`；`capture.json` 声明 `version="wheel_leg_pose_capture_v1"`、`task`、`trace_sha256`、`pose_quaternion_order="xyzw"`、`physics_dt_s`、`original_usd={path,sha256}`。默认根名 `robot`、地面高度 0；可用 `root_body`、`ground_z_m`，并以同坐标系 `scene_boxes=[{center_m,size_m},...]` 表达实际台阶。支持三角化刚体视觉网格和已有 Jump 轨迹格式。输出 `--fps`、`--speed`、`--camera side|follow` 只改变显示；保留采集的最后一帧。录像不作为模型能力认证。
 
 ## Motion MuJoCo网页交互播放
 

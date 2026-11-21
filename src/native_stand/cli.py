@@ -716,6 +716,14 @@ def cmd_play(args):
     return EXIT_OK
 
 
+def cmd_record(args):
+    from native_stand.simulation.playback_recording import plan, record
+
+    report = plan(args)
+    _emit(args, report if args.dry_run else record(report))
+    return EXIT_OK
+
+
 def cmd_import_checkpoint(args):
     from native_stand.artifacts.handoff import import_checkpoint
     from native_stand.artifacts.io import read_json
@@ -1003,6 +1011,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="显式MuJoCo求解器profile；closure_tight_v1改变闭链柔度，不是PhysX标定",
     )
     play.set_defaults(func=cmd_play)
+
+    record = sub.add_parser(
+        "record", help="录制固定 Jump checkpoint，或将已有位姿轨迹转为 MP4", parents=[json_flag]
+    )
+    inputs = record.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--checkpoint", type=Path, help="录制固定的 Isaac Jump checkpoint")
+    inputs.add_argument("--trace", type=Path, help="已有刚体位姿轨迹 NPZ，不推进物理")
+    record.add_argument("--run", type=Path, help="checkpoint 的来源 run；默认从路径解析")
+    record.add_argument("--checkpoint-sha256", help="显式锁定录制的模型 SHA256")
+    record.add_argument("--capture", type=Path, help="轨迹说明；默认使用同目录 capture.json")
+    record.add_argument("--path-mapping", type=Path, help="使用既有 RuntimePaths 映射外部资产")
+    record.add_argument("--output", type=Path, required=True, help="新增 MP4 文件，不覆盖")
+    record.add_argument("--steps", type=int, help="checkpoint 录制的策略步数上限，默认 600")
+    record.add_argument("--course-level", type=int, help="Jump 课程索引；默认完整 2 cm 档")
+    record.add_argument("--sample-seed", type=int, help="按原 Normal 分布采样；默认 Actor 均值")
+    record.add_argument("--fps", type=int, default=30)
+    record.add_argument("--speed", type=float, default=1.0, help="播放倍速，只改变编码时间轴")
+    record.add_argument("--camera", choices=("side", "follow"), default="side")
+    record.add_argument("--dry-run", action="store_true", help="检查输入，不写文件或启动引擎")
+    record.set_defaults(func=cmd_record)
 
     handoff = sub.add_parser(
         "import-checkpoint", help="按显式manifest导入完整恢复点；不启动训练", parents=[json_flag]

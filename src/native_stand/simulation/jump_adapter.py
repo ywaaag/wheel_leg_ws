@@ -10,6 +10,7 @@ from pathlib import Path
 
 from native_stand.artifacts.io import json_digest, write_json
 from native_stand.simulation.engine import GenericPPOAdapter
+from native_stand.tasks.jump.skill_course import COMPLETE
 from native_stand.tasks.jump.unified import VERSION
 
 BOUNDED_STATISTICS = "cohort_sufficient_statistics_v1"
@@ -27,6 +28,8 @@ class JumpAdapter(GenericPPOAdapter):
             )
         self.pending = None
         self.bounded_statistics = context.job.assets.get("jump_statistics") == BOUNDED_STATISTICS
+        course = context.job.assets.get("jump_course", {}).get("config", {})
+        self.track_complete = bool(course.get("landing_complete_every"))
         self.accumulator = {}
         super().build(context, stage, resume_from)
         from native_stand.artifacts.io import file_sha256
@@ -119,7 +122,9 @@ class JumpAdapter(GenericPPOAdapter):
     def after_update(self, context, index, metrics):
         rows = [r for r in self.env.completed if r["id"] > self.metrics_cursor]
         self.metrics_cursor = self.env.serial
-        metrics["jump_episode_window"] = episode_metrics(rows)
+        metrics["jump_episode_window"] = episode_metrics(
+            rows, track_complete=getattr(self, "track_complete", False)
+        )
         if hasattr(self.env, "device_phase_seconds"):
             metrics["jump_phase_seconds"] = dict(
                 zip(
@@ -168,7 +173,9 @@ class JumpAdapter(GenericPPOAdapter):
     def _after_update(self, context, index, metrics):
         if getattr(self, "bounded_statistics", False):
             rows = [r for r in self.env.completed if r["id"] > self.cursor]
-            accumulate_cohorts(self.accumulator, rows)
+            accumulate_cohorts(
+                self.accumulator, rows, track_complete=getattr(self, "track_complete", False)
+            )
             first = self.cursor + 1
             self.cursor = self.env.serial
             # Only sufficient statistics enter checkpoints and the shared model
@@ -185,7 +192,7 @@ class JumpAdapter(GenericPPOAdapter):
                 end_update=context.updates_used,
                 cohorts=copy.deepcopy(self.accumulator),
                 comparison_sha256=self.domain,
-                selection=asdict(self.env.envs[0].course.config),
+                selection=self.env.envs[0].course.config.record(),
                 statistics=BOUNDED_STATISTICS,
             )
             self.accumulator.clear()
@@ -333,7 +340,7 @@ def consider(index, window, reference):
     return result
 
 
-def accumulate_cohorts(accumulator, rows):
+def accumulate_cohorts(accumulator, rows, *, track_complete=False):
     """Exact counts and balance mean contributions, grouped by the same domain."""
     for row in rows:
         group = [row["request"][key] for key in ("plant_id", "DR_id", "level", "generation")]
@@ -342,7 +349,11 @@ def accumulate_cohorts(accumulator, rows):
         )
         if len(cohort["examples"]) < 3:
             cohort["examples"].append(copy.deepcopy(row))
-        for objective in (row["request"]["kind"], "balance"):
+        kind = row["request"]["kind"]
+        objectives = (kind, "balance")
+        if track_complete and kind == "ground_active_jump" and row["objective"] == COMPLETE:
+            objectives += ("complete_active",)
+        for objective in objectives:
             if objective == "balance":
                 if row["balance_seconds"] < 1 and not row["fault"]:
                     continue
@@ -364,9 +375,10 @@ def accumulate_cohorts(accumulator, rows):
 def consider_cohorts(index, window, reference):
     result = copy.deepcopy(index)
     config = window["selection"]
+    active = "complete_active" if config.get("landing_complete_every") else "ground_active_jump"
     for key, group in window["cohorts"].items():
         for kind, objective in (
-            ("ground_active_jump", "active_jump"),
+            (active, "active_jump"),
             ("landing_only", "landing_only"),
             ("balance", "balance"),
         ):
@@ -400,7 +412,7 @@ def consider_cohorts(index, window, reference):
     return result
 
 
-def episode_metrics(rows):
+def episode_metrics(rows, *, track_complete=False):
     """Normal PPO completed episodes only; early failures stay in denominators."""
     result = {}
     for kind in ("ground_active_jump", "landing_only"):
@@ -423,6 +435,17 @@ def episode_metrics(rows):
             maximum_COM_rise_m=max((r.get("COM_rise_m", 0.0) for r in group), default=0.0),
             mean_control_s=sum(r["jump_control_s"] for r in group) / count if count else None,
         )
+        if track_complete and kind == "ground_active_jump":
+            complete = [r for r in group if r["objective"] == COMPLETE]
+            result[kind]["complete_trials"] = dict(
+                episodes=len(complete),
+                practice=sum(bool(r["request"].get("complete_practice")) for r in complete),
+                actual_takeoffs=sum(r.get("actual_takeoff", False) for r in complete),
+                landing_stable=sum(r.get("landing_stable", False) for r in complete),
+                successes=sum(r["success"] for r in complete),
+                faults=sum(r["fault"] for r in complete),
+                timeouts=sum(r.get("reason") == "task_timeout" for r in complete),
+            )
         if any("terminal_motion" in r for r in group):
             from collections import Counter
 
@@ -451,5 +474,37 @@ def episode_metrics(rows):
                 actor_usable_failures=sum(
                     r["fault"] and r["landing_training"]["actor_transition_valid"] for r in landing
                 ),
+            )
+        shape_rows = [r for r in group if "compressed_before_takeoff" in r]
+        if shape_rows:
+            launches = [
+                r["bilateral_launch_effort_fraction"]
+                for r in shape_rows
+                if r["bilateral_launch_effort_fraction"] is not None
+            ]
+            gaps = [
+                r["closest_main_guide_gap_m"]
+                for r in shape_rows
+                if r["closest_main_guide_gap_m"] is not None
+            ]
+            result[kind]["launch_shape_training"] = dict(
+                episodes=len(shape_rows),
+                supported_compressions=sum(r["compressed_before_takeoff"] for r in shape_rows),
+                confirmed_launches=len(launches),
+                maximum_bilateral_launch_effort_fraction=max(launches, default=None),
+                mean_bilateral_launch_effort_fraction=sum(launches) / len(launches)
+                if launches
+                else None,
+                eligible_air_shapes=len(gaps),
+                smallest_main_guide_gap_m=min(gaps, default=None),
+                within_10mm_of_guides=sum(gap <= 0.01 for gap in gaps),
+                mean_episode_peak_leg_length_difference_m=sum(
+                    r["peak_leg_length_difference_m"] for r in shape_rows
+                )
+                / len(shape_rows),
+                mean_episode_peak_leg_swing_difference_rad=sum(
+                    r["peak_leg_swing_difference_rad"] for r in shape_rows
+                )
+                / len(shape_rows),
             )
     return result

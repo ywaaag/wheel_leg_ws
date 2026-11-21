@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass, replace
 
+from . import launch_shape
 from .adaptive_course import AdaptiveCourse, Level
 from .dense_reward import RewardConfig, TaskSpec
 
@@ -16,6 +17,7 @@ MECHANICAL_STOPS_REWARD = "jump_stationary_mechanical_stops_reward_v4"
 CONFIRMED_LAUNCH = "leg_motor_confirmed_launch_v2"
 LANDING_RECOVERY_REWARD = "jump_stationary_landing_recovery_reward_v5"
 LANDING_RESTART = "preserve_stage_new_landing_scoring"
+COMPLETE_PRACTICE_RESTART = "preserve_stage_add_complete_practice"
 CRITIC = "jump_isaac_skill_execution_critic_v2"
 EXPLORATION = "fixed_physical_Normal_v1"
 TAKEOFF, LANDING, COMPLETE = range(3)
@@ -71,6 +73,8 @@ def push_effort(job):
 
 
 def config_version(config):
+    if config.launch_shape:
+        return launch_shape.REWARD
     if config.landing_recovery_credit:
         return LANDING_RECOVERY_REWARD
     if config.airborne_recovery:
@@ -81,6 +85,20 @@ def config_version(config):
 
 
 def reward_version(job):
+    if launch_shape.enabled(job):
+        from .outcome import isaac_contact
+
+        if (
+            not push_effort(job)
+            or job.assets.get("jump_push_effort") != CONFIRMED_LAUNCH
+            or not isaac_contact(job)
+            or job.assets.get("jump_ground") != "native_plane_v1"
+            or job.assets.get("jump_balance_collection") is not None
+        ):
+            raise ValueError(
+                "Jump launch shape needs native Plane and measured-contact skill practice"
+            )
+        return launch_shape.REWARD
     if job.assets.get("jump_push_effort") == CONFIRMED_LAUNCH:
         from .outcome import isaac_contact
 
@@ -158,7 +176,24 @@ def reward_config(job=None):
             w_cushion=1.5,
             w_settle=1.5,
         )
+    if job is not None and launch_shape.enabled(job):
+        config = replace(
+            config,
+            launch_shape=True,
+            w_push_effort=8.0,
+            w_air_tuck=4.0,
+            w_pre_extension=4.0,
+            w_symmetry=3.0,
+            failure_cost=120.0,
+            timeout_cost=120.0,
+        )
     return config
+
+
+def critic_version(job):
+    from .isaac_contract import CRITIC as BASE
+
+    return launch_shape.CRITIC if launch_shape.enabled(job) else CRITIC if enabled(job) else BASE
 
 
 def landing_scoring_source(source_course, target_course):
@@ -169,8 +204,26 @@ def landing_scoring_source(source_course, target_course):
     return source_course == dict(target_course, config=cfg)
 
 
+def complete_practice_source(source_course, target_course):
+    """Only change sampling frequency; preserve goals, windows and plant/DR."""
+    if not isinstance(source_course, dict) or not isinstance(target_course, dict):
+        return False
+    old, new = dict(source_course.get("config", {})), dict(target_course.get("config", {}))
+    every = new.pop("landing_complete_every", 0)
+    return (
+        old.pop("landing_complete_every", 0) == 0
+        and type(every) is int
+        and every >= 2
+        and dict(source_course, config=old) == dict(target_course, config=new)
+    )
+
+
 def validate(job):
     if not enabled(job):
+        if launch_shape.enabled(job):
+            raise ValueError("Jump launch shape requires the explicit Isaac skill course")
+        if job.assets.get("jump_course", {}).get("config", {}).get("landing_complete_every"):
+            raise ValueError("Complete practice requires the explicit Jump skill course")
         return
     course = job.assets["jump_course"]
     validated_course = AdaptiveCourse(seed=0, **course)
@@ -199,6 +252,14 @@ def validate(job):
         raise ValueError(
             "Landing recovery requires every second takeoff lesson to practice landing"
         )
+    if validated_course.config.landing_complete_every and (
+        job.reward.version not in (LANDING_RECOVERY_REWARD, launch_shape.REWARD)
+        or job.assets.get("jump_statistics") != "cohort_sufficient_statistics_v1"
+        or replace(levels[1], name=levels[2].name, objective=COMPLETE) != levels[2]
+    ):
+        raise ValueError("Complete practice requires landing recovery and matching low goals")
+    if c.launch_shape and any(row.air_leg_m >= 0.28 for row in levels):
+        raise ValueError("Jump launch shape needs a tuck target shorter than the standing legs")
     partial = (
         c.w_push
         + c.w_push_effort
@@ -208,6 +269,7 @@ def validate(job):
         + c.w_air_shape
         + c.w_cushion
         + c.w_settle
+        + c.w_air_tuck
     )
     complete_partial = (partial + c.w_landing) * c.complete_partial_reward_scale
     terminal = min(c.failure_cost, c.timeout_cost) * math.exp(
@@ -224,10 +286,13 @@ def validate(job):
         for v in (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s)
     ):
         raise ValueError("Finite positive physical exploration std required")
-    if job.reward.version != reward_version(job) or job.model.critic_privileged_version != CRITIC:
+    if job.reward.version != reward_version(
+        job
+    ) or job.model.critic_privileged_version != critic_version(job):
         raise ValueError("Jump skill reward and causal Critic must have distinct identities")
+    width = 5593 + (len(launch_shape.BEST) + 2 if c.launch_shape else 0)
     if job.backend != "isaac" or (job.model.critic_input, job.observation.critic_dim) != (
-        5593,
-        5593,
+        width,
+        width,
     ):
-        raise ValueError("Jump skill Critic requires its explicit Isaac5593 layout")
+        raise ValueError("Jump skill Critic requires its explicit Isaac layout")
