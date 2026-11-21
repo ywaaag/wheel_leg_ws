@@ -984,6 +984,7 @@ def test_contact_timeout_is_finite_and_never_credited_to_unowned_motion():
 
 
 def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_path, monkeypatch):
+    from native_stand.artifacts.metrics import MetricsWriter
     from native_stand.simulation.isaac import stair_backend
 
     job = load_job_config(RECIPE)
@@ -1398,3 +1399,12 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         optimized.metrics[0]["motion_controller_rows"]
         < optimized.metrics[0]["motion_controller_dense_baseline_rows"]
     )
+    trace = tmp_path / "published_metrics.jsonl"
+    assert MetricsWriter(trace, every_updates=1, tensorboard=False).write(optimized.metrics[0])
+    published = json.loads(trace.read_text())
+    for key in (
+        "motion_controller_rows",
+        "motion_controller_dense_baseline_rows",
+        "joined_observation_checks",
+    ):
+        assert published[key] == optimized.metrics[0][key]
