@@ -20,6 +20,10 @@ class JumpTask:
 
 
 def build_task(job):
+    from . import relay
+
+    if job.action.version == relay.ACTION:
+        return relay.build_task(job)
     from .isaac_contract import TRAINING
     from .outcome import motor_request_mode
 

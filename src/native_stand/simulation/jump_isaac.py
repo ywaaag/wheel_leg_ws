@@ -47,6 +47,28 @@ from native_stand.tasks.jump.unified_reward import LaunchShapePacket, UnifiedPac
 
 _PROCESS_APP = None
 
+
+def open_process_app(device, at_exit):
+    """Reuse one headless Kit application across sequential Jump scenes."""
+    from isaaclab.app import AppLauncher
+
+    from native_stand.simulation.recovery_isaac.runtime_safety import preserve_worker_signals
+
+    global _PROCESS_APP
+    if _PROCESS_APP is None:
+        with preserve_worker_signals():
+            _PROCESS_APP = AppLauncher(
+                dict(headless=True, device=device, multi_gpu=False, fast_shutdown=True)
+            ).app
+        # Kit fast shutdown must happen after the common worker settles.
+        atexit.register(at_exit)
+    else:
+        import isaaclab.sim as sim_utils
+
+        sim_utils.create_new_stage()
+    return _PROCESS_APP
+
+
 TRAINING_SEMANTICS = dict(
     reward=REWARD_VERSION,
     request="single_request_first_BALANCE_at_or_after_1500ms",
@@ -267,7 +289,6 @@ class IsaacJump:
 
     def _build(self):
         from native_stand.simulation.recovery_isaac.backend import require_idle_gpu
-        from native_stand.simulation.recovery_isaac.runtime_safety import preserve_worker_signals
 
         resources = self.job.assets["jump_isaac"]
         readback = require_idle_gpu(
@@ -276,30 +297,7 @@ class IsaacJump:
             allow_bounded_diagnostic_owner=True,
             shared_training_task=resources["resource_policy"].get("shared_training_task"),
         )
-        # Runtime imports below occur only after the existing AppLauncher.
-        from isaaclab.app import AppLauncher
-
-        global _PROCESS_APP
-        if _PROCESS_APP is None:
-            with preserve_worker_signals():
-                self.app = AppLauncher(
-                    {
-                        "headless": True,
-                        "device": self.device,
-                        "multi_gpu": False,
-                        "fast_shutdown": True,
-                    }
-                ).app
-            _PROCESS_APP = self.app
-            # Kit fast shutdown must happen after the common worker settles.
-            atexit.register(self._exit_app)
-        else:
-            # Sequential public supervision collect phases share the one Kit
-            # process, while scenes/worlds always start fresh after close().
-            self.app = _PROCESS_APP
-            import isaaclab.sim as sim_utils
-
-            sim_utils.create_new_stage()
+        self.app = open_process_app(self.device, self._exit_app)
         if resources.get("tensor_io") == ORDERED_TENSOR_IO:
             import warp as wp
 

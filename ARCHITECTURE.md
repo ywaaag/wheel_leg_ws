@@ -351,6 +351,8 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 ## Jump执行、物理与学习边界
 
+定时接力合同由 registry 分派至 `jump_relay_backend`，再经公共 driver 和 GenericPPOAdapter 装配。其任务奖励、课程与 33D/576D 布局见 `tasks.jump.relay`。复用 Stair 的控制权隔离和实际目标 30 ms 交接原则，以及 Jump 的 PhysX 场景、硬止挡、CUDA 候选 C 和 V4。接力不重置传感、目标或力矩历史，Actor 与定时路由均无接触输入。冻结 Motion 接稳步不进存储；其结果进入末个 Jump 策略步。仅支持新合同的 Isaac 训练；旧原地和部署代码按各自冻结合同运行。
+
 正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
 
 `jump_isaac_scene`拥有场景及物理读回，当前配方选择原Cylinder＋native Plane，不改源USD。net法向力只在无self/cross-env碰撞、无其他props的显式场景中作为地面接触，不做filtered matrix失败后的fallback。原薄盒、authored凸包与新的`wheel_convex30_cooked_v1`各自绑定独立物理身份；后者通过`jump_collision_readback`读取实际顶点/面/变换，不能将authored误差界或GPU dynamics标签当成窄相设备证明。旧凸包合同语义不变，cooked校验不进入native Plane默认。

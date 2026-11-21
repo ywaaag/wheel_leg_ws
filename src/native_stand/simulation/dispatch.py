@@ -192,7 +192,9 @@ def require_supported(job: JobConfig, operation: str) -> None:
         raise DispatchError(f"未知操作: {operation}")
     from native_stand.tasks.registry import get_task_definition
 
-    if operation != "train" and get_task_definition(job.task).get("training_only"):
+    task = get_task_definition(job.task)
+    execution = task.get("execution_contracts", {}).get(job.action.version, {})
+    if operation != "train" and (task.get("training_only") or execution.get("training_only")):
         raise DispatchError(f"{job.task} 当前仅接入训练")
     if operation == "train":
         backend_for(job)

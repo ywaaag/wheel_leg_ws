@@ -67,6 +67,11 @@ TASKS: dict[str, dict] = {
         "supported_algorithms": ("ppo",),
         "supported_backends": ("mujoco", "isaac"),
         "execution_contracts": {
+            "jump_relay_150_80_v1": {
+                "module": "native_stand.simulation.jump_relay_backend",
+                "backends": ("isaac",),
+                "training_only": True,
+            },
             "jump_isaac_ABI4_raw37_wheel48_v1": {
                 "module": "native_stand.simulation.jump_backend",
                 "backends": ("isaac",),

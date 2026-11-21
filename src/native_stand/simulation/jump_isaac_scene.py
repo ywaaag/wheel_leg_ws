@@ -325,7 +325,16 @@ class TickDerivatives:
 
 class IsaacScene:
     def __init__(
-        self, job, description, springs, mechanics, V4, initial, *, physical_parameters_factory=None
+        self,
+        job,
+        description,
+        springs,
+        mechanics,
+        V4,
+        initial,
+        *,
+        physical_parameters_factory=None,
+        measure_guides=False,
     ):
         import isaaclab.sim as sim_utils
         from isaaclab.actuators import IdealPDActuatorCfg
@@ -482,7 +491,7 @@ class IsaacScene:
         if set(self.robot.joint_names) != set(mechanics["joint_names"]):
             raise ValueError("Actual PhysX full articulation joint identity")
         effort_readback = None
-        if shape_active:
+        if shape_active or measure_guides:
             import warp as wp
 
             # Read the native engine, not the IsaacLab write-through cache.
@@ -508,7 +517,7 @@ class IsaacScene:
         self.body_ids = {n: i for i, n in enumerate(self.robot.body_names)}
         self.root = self.body_ids["robot"]
         self.guide_cylinders = None
-        if shape_active:
+        if shape_active or measure_guides:
             guides = [
                 g for g in description["collision_shapes"] if g["body"].startswith("guide_wheel_")
             ]

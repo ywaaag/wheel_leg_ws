@@ -1,0 +1,257 @@
+"""Formal Jump relay dispatch, frozen dependencies and the common PPO adapter."""
+
+from pathlib import Path
+
+from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
+from native_stand.simulation.engine import GenericPPOAdapter
+from native_stand.tasks.jump import relay
+
+REQUIRED = {
+    "asset",
+    "description",
+    "spring_geometry",
+    "mechanics",
+    "V4",
+    "execution_manifest",
+    "execution_jump_response",
+    "motion_actor",
+    "motion_export",
+    "motion_gate",
+}
+
+
+def validate_job(job):
+    relay.build_task(job)
+    refs = job.assets.get("jump_bindings", {})
+    if job.assets.get("preparation_only") is True:
+        if job.limits.formal_updates or job.limits.smoke_updates or refs:
+            raise ValueError("Prepared Jump relay config must have no allocation or bound files")
+        return
+    if not refs.keys() >= REQUIRED:
+        raise ValueError(f"Missing relay bindings: {sorted(REQUIRED-refs.keys())}")
+    for name, ref in refs.items():
+        if file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("Jump relay dependency SHA differs: " + name)
+    from .jump_backend import validate_execution_sources
+    from .jump_isaac_scene import ORDERED_TENSOR_IO
+    from .jump_mechanical_stops import verify_geometry
+
+    validate_execution_sources(job)
+    verify_geometry(job.assets)
+    r = job.assets["jump_isaac"]
+    allocation(job)
+    if (
+        job.assets.get("jump_ground") != "native_plane_v1"
+        or job.assets.get("jump_wheel_collision") is not None
+        or r.get("tensor_io") != ORDERED_TENSOR_IO
+        or r.get("solver_profile") != "native_plane_tgs128_v2"
+        or not job.assets.get("jump_mechanical_stops")
+        or job.evaluation.conditions
+    ):
+        raise ValueError("Jump relay requires gate-verified native Plane and hard-stops TGS scene")
+    gate = read_json(refs["motion_gate"]["path"])
+    export = read_json(refs["motion_export"]["path"])
+    actor = refs["motion_actor"]["sha256"]
+    formal = export["inference_spec"]
+    exe = export["execution"]
+    if (
+        gate["actor_sha256"] != actor
+        or export["files"]["actor.pt"] != actor
+        or gate["export_manifest_sha256"] != refs["motion_export"]["sha256"]
+        or gate["inference_spec"] != formal
+        or gate["paired_V4_sha256"] != refs["V4"]["sha256"]
+        or exe["control"]["effort_limits_nm"] != list(job.control.effort_limits_nm)
+        or (formal["kind"], formal["input_dim"], formal["output_dim"]) != ("tanh", 31, 6)
+        or formal["input_contract"]["version"] != "multiskill_mcu_v2"
+        or formal["output_contract"]["action_version"]
+        != "motion_multiheight020_support_center_050_80_v1"
+        or (
+            formal["output_contract"]["leg_halfwidth_rad"],
+            formal["output_contract"]["wheel_halfwidth_rad_s"],
+        )
+        != (0.5, 80.0)
+        or (
+            formal["output_contract"]["input_leg_q_and_previous_scale_rad"],
+            formal["output_contract"]["input_wheel_previous_scale_rad_s"],
+        )
+        != (1.5, 100.0)
+    ):
+        raise ValueError("Frozen Motion controller differs from the verified export/V4 contract")
+
+
+def allocation(job):
+    ref = job.assets["relay_authorization"]
+    if ref != job.assets["jump_isaac"]["resource_policy"]["authorization"]:
+        raise ValueError("Jump relay GPU and training authorizations must be the same record")
+    if file_sha256(ref["path"]) != ref["sha256"]:
+        raise ValueError("Jump relay authorization SHA differs")
+    record = read_json(ref["path"])
+    if (
+        record["total_PPO_updates"] != job.limits.formal_updates
+        or record["chain_wall_s"] != job.limits.chain_wall_s
+        or job.limits.formal_updates < 1
+        or job.limits.smoke_updates
+        or job.limits.sample_limit is not None
+        or record["legacy_not_a_resume_source"] is not True
+    ):
+        raise ValueError("Jump relay authorized run and budget differ")
+    return record
+
+
+def available(job):
+    return (
+        job.action.version == relay.ACTION and job.backend == "isaac",
+        "Explicit Isaac relay required",
+    )
+
+
+def preflight(job):
+    validate_job(job)
+    if job.assets.get("preparation_only"):
+        raise ValueError("Prepared Jump relay plan cannot launch")
+    from .recovery_isaac.backend import require_idle_gpu
+
+    gpu = job.assets["jump_isaac"]
+    policy = gpu["resource_policy"]
+    return require_idle_gpu(
+        gpu["gpu_uuid"], policy, shared_training_task=policy.get("shared_training_task")
+    )
+
+
+def make_env(job, *, measurement=None):
+    import tempfile
+
+    from native_stand.learning.inference import InferenceSpec, load_model
+    from native_stand.learning.ppo.performance import Measurement
+    from native_stand.tasks.motion.action_contract import ActionDecoder
+
+    resources = preflight(job)
+    refs = job.assets["jump_bindings"]
+    checkpoint = refs["motion_actor"]
+    spec = InferenceSpec.from_record(read_json(refs["motion_export"]["path"])["inference_spec"])
+    motion = load_model(checkpoint["path"], spec, sha256=checkpoint["sha256"])
+    decoder = ActionDecoder.from_contract(motion.spec.output_contract)
+    from .jump_relay_isaac import IsaacRelay
+
+    root = Path(job.assets["jump_isaac"]["execution_root"])
+    root.mkdir(parents=True, exist_ok=True)
+    out = tempfile.mkdtemp(prefix="relay-", dir=root)
+    return IsaacRelay(
+        job,
+        resources,
+        motion.actor,
+        decoder,
+        out,
+        measurement or Measurement(False, job.runtime.device),
+    )
+
+
+def make_measured_env(job, measurement):
+    return make_env(job, measurement=measurement)
+
+
+def make_stage_adapter(backend):
+    return RelayAdapter(backend)
+
+
+class RelayAdapter(GenericPPOAdapter):
+    def build(self, context, stage, resume_from):
+        import random
+
+        import numpy as np
+        import torch
+
+        from native_stand.artifacts.model_refs import ModelReference, register_dependencies
+
+        job = context.job
+        refs = job.assets["jump_bindings"]
+        grant = allocation(job)
+        if context.run_dir.name != grant["run_id"]:
+            raise ValueError("Jump relay allocation belongs to one named run")
+        self.binding = json_digest(
+            dict(
+                task=relay.contract(job),
+                critic=list(relay.FIELDS),
+                reward=relay.WEIGHTS,
+                source={k: v["sha256"] for k, v in refs.items()},
+                course=job.curriculum.version,
+                gamma=job.ppo.gamma,
+                num_envs=job.runtime.envs,
+            )
+        )
+        if resume_from is not None and (
+            resume_from.payload.get("relay_binding") != self.binding
+            or resume_from.payload.get("action_version") != relay.ACTION
+            or resume_from.payload.get("runtime_state", {}).get("version") != relay.EXECUTION
+        ):
+            raise ValueError("Relay cannot restore the stationary Jump learner or another contract")
+        random.seed(job.runtime.seed)
+        np.random.seed(job.runtime.seed)
+        torch.manual_seed(job.runtime.seed)
+        super().build(context, stage, resume_from)
+        self.ppo.critic_control_only = True
+        self.verified = False
+        already_registered = resume_from is not None
+        if not already_registered:
+            register_dependencies(
+                context.refs,
+                consumer=context.run_dir.name,
+                references={
+                    **{k: v for k, v in refs.items() if k != "motion_actor"},
+                    "relay_authorization": job.assets["relay_authorization"],
+                },
+            )
+            src = refs["motion_actor"]
+            context.refs.register_many(
+                [
+                    ModelReference(
+                        src["sha256"],
+                        src["path"],
+                        ("control",),
+                        context.run_dir.name,
+                        reason="Frozen Motion050; training never optimizes it",
+                    )
+                ]
+            )
+        write_json(
+            context.output / "jump_relay_semantics.json",
+            dict(
+                binding=self.binding,
+                output=relay.contract(job),
+                critic_layout=list(relay.FIELDS),
+                motion_actor=refs["motion_actor"],
+                motion_hardware_verified=False,
+                physics=read_json(self.env.output / "construction.json"),
+                physical_resume=False,
+                only_jump_optimizer_samples=True,
+                all_physics_ticks_counted=True,
+                source_release=job.assets.get("source_release"),
+            ),
+        )
+
+    def update_once(self, context, index):
+        self.env.prepare_rollout()
+        metrics = super().update_once(context, index)
+        metrics["jump_relay"] = self.env.last
+        metrics["jump_relay_course"] = self.env.course.state_dict()
+        metrics["valid_actor_samples"] = self.ppo.mask_summary["valid_actor_samples"]
+        return metrics
+
+    def after_update(self, context, index, metrics):
+        if not self.verified:
+            if metrics["actor_optimizer_steps"] <= 0 or metrics["critic_optimizer_steps"] <= 0:
+                raise RuntimeError("Jump relay did not perform an Actor and a Critic update")
+            context.verify_first_update()
+            self.verified = True
+
+    def capture(self, context, counters):
+        state = super().capture(context, counters)
+        state.update(
+            relay_binding=self.binding,
+            action_version=relay.ACTION,
+            interface_version=relay.INTERFACE,
+            critic_privileged_version=relay.CRITIC,
+            output_contract=relay.contract(self.job),
+            required_dependencies=self.job.assets["jump_bindings"],
+        )
+        return state

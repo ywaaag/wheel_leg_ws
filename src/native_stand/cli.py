@@ -99,11 +99,18 @@ def cmd_train(args) -> int:
     if service["service"] == "production_motion" or service["module"] in (
         "native_stand.simulation.recovery_isaac.backend",
         "native_stand.simulation.jump_backend",
+        "native_stand.simulation.jump_relay_backend",
         "native_stand.simulation.isaac.stair_backend",
     ):
         try:
             module = __import__(service["module"], fromlist=["validate_job"])
             module.validate_job(job)
+            if (
+                service["module"] == "native_stand.simulation.jump_relay_backend"
+                and not args.dry_run
+                and args.run_id != module.allocation(job)["run_id"]
+            ):
+                raise ValueError("Jump relay requires its one authorized --run-id")
         except ValueError as exc:
             raise CommandError(str(exc), EXIT_INVALID) from exc
     if args.dry_run:

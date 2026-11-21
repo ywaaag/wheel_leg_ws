@@ -162,11 +162,16 @@ class Execution:
         # This submits a request. No adoption, queue clear, PD or motor update.
         return self.requested
 
-    def step(self, q, dq):
+    def step(self, q, dq, *, fault_mask=None):
         t = self.tick
         if self.leg.tick != t:
             raise RuntimeError("Native/target physical clocks differ")
-        if q.shape != (self.n, 6) or not bool(torch.isfinite(torch.cat((q, dq), -1)).all()):
+        if q.shape != (self.n, 6) or dq.shape != q.shape:
+            raise ValueError("Finite physical q/dq")
+        finite = torch.isfinite(torch.cat((q, dq), -1)).all(-1)
+        if fault_mask is not None:
+            fault_mask.logical_or_(~finite)
+        elif not bool(finite.all()):
             raise ValueError("Finite physical q/dq")
         self.targets[t % 128] = self.requested
         self.origins[t % 128] = self.request_tick
@@ -202,7 +207,10 @@ class Execution:
         self.hp_power += (dq[:, LEGS] - self.hp_low).square()
         self.hp_count += 1
         self.tick += 1
-        if bool((abs(self.NET[:, LEGS]) > 200).any()):
+        overload = (abs(self.NET[:, LEGS]) > 200).any(-1)
+        if fault_mask is not None:
+            fault_mask.logical_or_(overload)
+        elif bool(overload.any()):
             raise RuntimeError("Original V4 hypothesis force envelope")
         return self.motor, self.NET
 

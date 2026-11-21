@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "name": "jump_relay_isaac_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "jump",
+  "model": {
+    "interface": "jump_motion31_time33_v1",
+    "action_version": "jump_relay_150_80_v1",
+    "actor_input": 33,
+    "critic_input": 576,
+    "actor_hidden_dims": [512, 512, 256],
+    "critic_hidden_dims": [512, 512, 256],
+    "critic_privileged_version": "jump_relay_v4_causal576_v1"
+  },
+  "observation": {"actor_dim": 33, "critic_dim": 576},
+  "action": {"version": "jump_relay_150_80_v1", "leg_scale_rad": 1.5, "wheel_scale_rad_s": 80.0},
+  "reward": {
+    "version": "jump_relay_air_progress_motion_catch_v1",
+    "weights": [1.4, 2.5, 20.0, 16.0, 7.0, -1.2, -0.75, -0.8, 14.0, -4.0, -0.8],
+    "fields": {}
+  },
+  "curriculum": {"version": "jump_relay_flat_dr_v1", "stage": 0, "stages": []},
+  "evaluation": {"protocol_version": "jump_relay_training_only_v1", "seconds": 2.6, "conditions": []},
+  "runtime": {"envs": 2048, "steps_per_env": 70, "seed": 2026112203},
+  "ppo": {
+    "learning_rate": 0.00006,
+    "critic_learning_rate": 0.00012,
+    "gamma": 0.997,
+    "lam": 0.97,
+    "epochs": 4,
+    "minibatches": 4,
+    "critic_warmup_updates": 0,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.12,
+    "exploration_wheel_rad_s": 5.0
+  },
+  "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null, "evaluation_wall_s": null},
+  "storage": {
+    "tensorboard": false,
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 3,
+    "metrics_every_updates": 1,
+    "background_checkpoints": true,
+    "max_output_bytes": 1073741824,
+    "terminal_reserve_bytes": 134217728
+  },
+  "assets": {
+    "preparation_only": true,
+    "jump_relay": {"version": "jump_relay_timed_candidate_c_equivalent_v1", "jump_ms": 700, "catch_ms": 1900}
+  }
+}

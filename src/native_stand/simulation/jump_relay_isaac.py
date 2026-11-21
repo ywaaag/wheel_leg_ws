@@ -1,0 +1,553 @@
+"""One Isaac world and a single V4 drive across both policy switches."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from tensordict import TensorDict
+
+from native_stand.artifacts.io import read_json
+from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
+from native_stand.simulation.jump_isaac import _on_tensor_stream, open_process_app
+from native_stand.simulation.jump_isaac_scene import tensor
+from native_stand.tasks.jump import relay
+from native_stand.tasks.jump.geometry import ClosedChain
+from native_stand.tasks.motion.encoding import encode_frame, encode_task
+from native_stand.tasks.recovery.cubic_randomization import draw
+
+from .jump_relay_execution import RelayDrive
+
+
+class IsaacRelay:
+    infinite_horizon = False
+
+    def __init__(self, job, resources, motion, decoder, output, measurement):
+        self.job, self.measurement = job, measurement
+        self.num_envs, self.device = job.runtime.envs, job.runtime.device
+        self.motion, self.decoder = motion, decoder
+        self.output = Path(output)
+        self.output.mkdir(parents=True, exist_ok=True)
+        rule = job.assets["jump_relay"]
+        self.jump_ms, self.catch_ms = rule["jump_ms"], rule["catch_ms"]
+        self.course = relay.CourseWindow()
+        self.rng = np.random.default_rng(job.runtime.seed)
+        self.app = self.scene = None
+        self._app_exit_code = 1
+        self._tensor_stream = None
+        try:
+            self._build(resources)
+        except BaseException:
+            self.close()
+            raise
+
+    def _build(self, resources):
+        self.app = open_process_app(self.device, self._exit_kit)
+        import warp as wp
+
+        wp.init()
+        self._torch_stream = torch.cuda.current_stream(self.device)
+        if self._torch_stream != torch.cuda.default_stream(self.device):
+            raise RuntimeError("Jump relay requires the ordered Torch default stream")
+        self._tensor_stream = wp.stream_from_torch(self._torch_stream)
+        self._build_scene(resources)
+
+    def _exit_kit(self):
+        # The existing Jump worker must finish the receipt/notification before
+        # Kit's fast shutdown exits the process (same lifecycle as IsaacJump).
+        if self.app is not None:
+            self.app.close(exit_code=self._app_exit_code)
+            self.app = None
+
+    @_on_tensor_stream
+    def _build_scene(self, resources):
+        from native_stand.artifacts.io import write_json
+
+        from .jump_build import build
+        from .jump_isaac_scene import IsaacScene
+
+        refs = self.job.assets["jump_bindings"]
+        description, spring, mechanics, fit = (
+            read_json(refs[k]["path"])
+            for k in ("description", "spring_geometry", "mechanics", "V4")
+        )
+        springs = spring["springs"]
+        self.pose = ClosedChain(description, springs).solve(0.28)
+        self.scene = IsaacScene(
+            self.job,
+            description,
+            springs,
+            mechanics["mechanics"],
+            fit,
+            self.pose,
+            measure_guides=True,
+        )
+        self.scene.reset_measurement = self.measurement
+        self.board = build(self.output / "jump_abi4.so", measurement=self.measurement)
+        self.drive = RelayDrive(
+            fit,
+            self.board,
+            self.output / "cuda_firmware",
+            self.num_envs,
+            self.device,
+            self.job.control.effort_limits_nm,
+        )
+        v = self.drive
+        self.motion = self.motion.to(self.device).eval().requires_grad_(False)
+        self.height = v.last_q.new_full((self.num_envs,), relay.HEIGHT)
+        self.anchor = v.adopted.clone()
+        self.command = v.last_q.new_zeros((self.num_envs, 3))
+        self.command[:, 2] = self.height
+        self.command_v = self.height.new_zeros(self.num_envs)
+        self.reference_q = v.last_q.new_zeros(v.last_q.shape)
+        self.control_fault = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        self.gravity = v.last_q.new_tensor([0.0, 0.0, -1.0]).expand(self.num_envs, -1)
+        # Stage-A physical perturbations are written and read back once per
+        # synchronized cohort, never on a handover or the 1ms path.
+        self.scene_requests = tuple({"drop_m": 0.0} for _ in range(self.num_envs))
+        self.last = {}
+        self.substeps = 0
+        self._begin(nominal=True)
+        self._app_exit_code = 0
+        write_json(
+            self.output / "construction.json",
+            dict(
+                resource=resources,
+                physical=self.scene.physical_contract,
+                readback=self.scene.collision_readback,
+                construction_engine_ticks=self.scene.actual_ticks,
+                captures_valid_motor_effort=True,
+                no_contact_or_inverse_in_policy_routing=True,
+                nominal_pose_m=self.pose.root_support_height_m,
+                actor_width=relay.ACTOR_DIM,
+                critic_width=relay.CRITIC_DIM,
+                state_restore="fresh physical cohort",
+            ),
+        )
+
+    def _binding_packet(self):
+        r = self.scene.robot.data
+        q = tensor(r.joint_pos)[:, self.scene.ids]
+        dq = tensor(r.joint_vel)[:, self.scene.ids]
+        return q, dq
+
+    def _sample_dr(self, nominal):
+        n = self.num_envs
+        r = self.rng
+        stage = self.course.level
+        self.sample_level = stage
+        s0, s1 = ((0.85, 1.15), (0.7, 1.3))[stage]
+        scale = np.ones(n) if nominal else r.uniform(s0, s1, n)
+        if nominal:
+            speed = np.zeros(n)
+            matrices = np.zeros((n, 13))
+            matrices[:, [0, 1, 2, 3, 4, 5, 6, 7, 8]] = [
+                1.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                5.0,
+                7.0,
+                11.0,
+                20.0,
+            ]
+        else:
+            speed = r.uniform(0.0, 2.0, n)
+            # Explicit zero-speed anchors form part of each speed window.
+            speed[::8] = 0
+            rows = [
+                draw(1.0, r)
+                if stage
+                else dict(
+                    root_mass_scale=r.uniform(0.97, 1.03),
+                    root_inertia_scale=1.0,
+                    root_COM_m=r.uniform(-0.002, 0.002, 3),
+                    friction=r.uniform(0.5, 0.65),
+                    encoder_bias_rad=np.zeros(4),
+                    target_delay_ms=r.integers(4, 8),
+                    Actor_age_ms=r.choice([10, 20], p=[0.2, 0.8]),
+                    wheel_delay_ms=np.array([7, 11]) + r.integers(-1, 2, 2),
+                )
+                for _ in range(n)
+            ]
+            self.scene.physics.reset(self.drive.ids, rows, host_ids=range(n))
+            matrices = np.asarray(
+                [
+                    [
+                        d["root_mass_scale"],
+                        d["friction"],
+                        *d["root_COM_m"],
+                        d["target_delay_ms"],
+                        *d["wheel_delay_ms"],
+                        d["Actor_age_ms"],
+                        *d["encoder_bias_rad"],
+                    ]
+                    for d in rows
+                ]
+            )
+        m = self.drive.last_q.new_tensor(matrices)
+        v = self.drive
+        v.target_delay.copy_(m[:, 5].long())
+        v.wheel_delay.copy_(m[:, 6:8].long())
+        v.packet_age.copy_(m[:, 8].long())
+        v.bias.copy_(m[:, 9:13])
+        self.dr = m
+        self.command_v.copy_(self.command_v.new_tensor(speed))
+        self.speed_band = (self.command_v * 1.5).long().clamp_max(2)
+        return self.command_v.new_tensor(scale)[:, None]
+
+    def _begin(self, *, nominal=False):
+        v = self.drive
+        scale = self._sample_dr(nominal)
+        self.scene.reset(v.ids, self.scene_requests, self.pose)
+        q, dq = self._binding_packet()
+        v.fresh_episode(q, dq, scale)
+        self.episode_start = v.tick
+        self.phase_ms = 0
+        self.mode = "approach"
+        self.air = relay.AirProgress(self.command_v)
+        self.catch = relay.Catch(self.command_v)
+        self.live = torch.ones_like(self.control_fault)
+        self.eligible = self.live.clone()
+        self.plant_fault = self.control_fault.clone().zero_()
+        self.failed = self.plant_fault.clone()
+        self.control_fault.zero_()
+        self.command[:, 0].zero_()
+        self.anchor.copy_(v.adopted)
+        self.sensor = None
+        self.obs = None
+        self.sample = self.scene.measured()
+
+    def _motion_obs(self):
+        if self.sensor is not None and self.sensor[0] == self.drive.tick:
+            return self.sensor[1:]
+        m = self.sample
+        v = self.drive
+        q, dq = self._binding_packet()
+        true = encode_frame(
+            m["omega"],
+            self.scene.inverse(m["root"][:, 3:7], self.gravity),
+            q,
+            dq,
+            v.adopted[:, [0, 1, 3, 4]],
+            v.adopted[:, [2, 5]],
+            self.reference_q,
+        )[:, :16]
+        sensed = v.report(true, q, dq)[:, :22]
+        obs = torch.cat((sensed, encode_task(self.command)), -1)
+        self.sensor = (v.tick, obs, true)
+        return obs, true
+
+    def _motion_target(self):
+        obs, _ = self._motion_obs()
+        raw = self.motion.mean(obs)
+        return self.decoder.decode(raw, self.height)["requested_target"]
+
+    def _physics(self, elapsed_ms, *, jumping=False, catching=False):
+        scene, v = self.scene, self.drive
+        q, dq = self._binding_packet()
+        a = self.sample
+        if v.tick % 5 == 0:
+            a = {**a, "gravity": scene.inverse(a["root"][:, 3:7], self.gravity)}
+        with self.measurement.section("jump_relay_v4", synchronize=False):
+            motor, net, equivalent = v.step_relay(q, dq, a)
+        with self.measurement.section("jump_relay_PhysX", synchronize=False):
+            # Mechanical/numeric violations mask future commands for those
+            # isolated rows. Scoring contacts never change policy ownership.
+            valid_actuation = ~(self.plant_fault | v.fault | ~v.pd_ok)[:, None]
+            scene.apply_effort(
+                torch.where(valid_actuation, motor, 0.0),
+                torch.where(valid_actuation, net + equivalent, 0.0),
+            )
+            m = self.sample = scene.measured()
+        self.substeps += 1
+        self.measurement.count("jump_actual_engine_ticks", self.num_envs)
+        motion = m["COMv"][:, 1]
+        numeric = (m["closure"].amax(-1) > 0.002) | (m["clearance"].amin(-1) < -0.001)
+        numeric |= ((m["spring"] < 0.15499) | (m["spring"] > 0.21501)).any(-1)
+        numeric |= ~v.pd_ok | v.fault
+        self.control_fault |= ~torch.isfinite(m["root"]).all(-1) | ~torch.isfinite(q).all(-1)
+        self.plant_fault |= numeric
+        contact_failure = m["restricted"]  # only scoring/termination, never a switch signal
+        self.failed |= contact_failure | numeric
+        reward = None
+        if jumping:
+            reward = self.air.tick(m, elapsed_ms, self.live & ~self.failed, motion, self.command_v)
+        elif catching:
+            self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
+            self.catch.tick(m, elapsed_ms, self.catch_ms, motion, self.command_v)
+        return reward
+
+    def _interval(self, target, ms, *, jumping=False, catching=False):
+        self.drive.submit(target)
+        out = self.command_v.new_zeros(self.num_envs) if jumping else None
+        for i in range(relay.POLICY_MS):
+            earned = self._physics(ms + i + 1, jumping=jumping, catching=catching)
+            if out is not None:
+                out.add_(earned)
+        if bool(self.control_fault.any()):
+            raise RuntimeError("Jump relay got a nonfinite plant state")
+        return out
+
+    @_on_tensor_stream
+    def prepare_rollout(self):
+        """Frozen prefix outside learner storage; all rows switch on the same tick."""
+        self._begin()
+        approach_ms = int(self.rng.integers(50, 201)) * 10
+        self.approach_ms = approach_ms
+        self.drive.jump_owned = False
+        self.drive.command = self.command
+        with self.measurement.section("jump_relay_motion_approach"):
+            for ms in range(0, approach_ms, 10):
+                self.command[:, 0].copy_(self.command_v * min(1.0, ms / 250.0))
+                self._interval(self._motion_target(), ms)
+        self.command[:, 0].copy_(self.command_v)
+        self.sensor = None
+        self.eligible &= ~self.failed
+        self.live &= self.eligible
+        if not bool(self.live.any()):
+            raise RuntimeError("No physical Jump cohort after frozen Motion approach")
+        self.air.supported.copy_((self.sample["normal"] > 2.0).all(-1) & self.eligible)
+        self.mode = "jump"
+        self.drive.jump_owned = True
+        self.anchor.copy_(self.drive.adopted)  # no read/write/reset of any queue
+        self.trigger_speed = self.sample["COMv"][:, 1].clone()
+        self.obs = None
+
+    def _complete(self):
+        self.mode = "motion_return"
+        self.drive.jump_owned = False
+        self.anchor.copy_(self.drive.adopted)
+        self.exit_geom = torch.cat(
+            (
+                self.sample["clearance"].amin(-1, keepdim=True),
+                self.sample["tilt"],
+                self.sample["length"],
+                self.sample["COMv"][:, 2:3],
+            ),
+            -1,
+        )
+        with self.measurement.section("jump_relay_motion_catch"):
+            for ms in range(0, self.catch_ms, 10):
+                target = relay.blend_target(self.anchor, self._motion_target(), ms)
+                self._interval(target, ms, catching=True)
+        success = self.catch.success(self.air, self.eligible & ~self.failed)
+        quick = self.air.taken & (self.air.takeoff_ms <= relay.QUICK_MS)
+        virtual = self.air.span >= 0.10
+        rows = torch.stack(
+            (
+                torch.ones_like(self.eligible),
+                self.eligible,
+                self.air.taken & self.eligible,
+                quick & self.eligible,
+                success,
+                virtual & self.eligible,
+                self.plant_fault,
+            ),
+            -1,
+        ).long()
+        bands = torch.zeros((3, rows.shape[1]), device=self.device, dtype=torch.long)
+        bands.index_add_(0, self.speed_band, rows)
+        stat = torch.stack(
+            (
+                self.trigger_speed,
+                self.air.takeoff_ms.float(),
+                self.air.rise,
+                self.air.wheel,
+                self.air.span,
+                self.air.land_peak,
+                self.exit_geom[:, 0],
+                self.exit_geom[:, 1:3].abs().amax(-1),
+                self.exit_geom[:, 3:5].amin(-1),
+                self.exit_geom[:, 3:5].amax(-1),
+                self.exit_geom[:, 5],
+            ),
+            -1,
+        )
+        mass = self.scene.physics.mass.sum(-1)
+        weights = relay.WEIGHTS
+        tail = (
+            weights[8] * success
+            + weights[9] * ~success
+            + weights[10] * ((self.air.land_peak / (9.81 * mass) - 8.0) / 12.0).clamp(0, 3)
+        )
+        finished = torch.cat((bands.flatten().float(), stat.mean(0), stat.amax(0))).cpu().tolist()
+        cols = rows.shape[1]
+        scope = [list(map(int, finished[i * cols : (i + 1) * cols])) for i in range(3)]
+        names = (
+            "actual_entry_forward_m_s",
+            "takeoff_ms",
+            "COM_rise_m",
+            "wheel_clearance_m",
+            "virtual_5cm_span_m",
+            "impact_N",
+            "handoff_wheel_clearance_m",
+            "handoff_tilt_rad",
+            "handoff_shorter_leg_m",
+            "handoff_longer_leg_m",
+            "handoff_vertical_speed_m_s",
+        )
+        self.last = dict(
+            speed_bands=[dict(zip(relay.OUTCOME_FIELDS, row, strict=True)) for row in scope],
+            means=dict(zip(names, finished[3 * cols : 3 * cols + len(names)], strict=True)),
+            maxima=dict(zip(names, finished[3 * cols + len(names) :], strict=True)),
+            approach_ms=self.approach_ms,
+            jump_ms=self.jump_ms,
+            catch_ms=self.catch_ms,
+            normal_outcomes=True,
+            stage_used=self.sample_level,
+        )
+        self.course.record(scope)
+        # Tail is terminal and finite. The last Jump action gets the actual
+        # catch outcome, discounted over the elapsed frozen-policy intervals.
+        return tail * (self.job.ppo.gamma ** (self.catch_ms // 10))
+
+    @_on_tensor_stream
+    def step(self, raw):
+        if self.mode != "jump" or not 0 <= self.phase_ms < self.jump_ms:
+            raise RuntimeError("Jump action outside the timed slot")
+        active = self.live.clone()
+        decoded = relay.jump_target(raw, self.drive.adopted)
+        reward = self._interval(
+            relay.blend_target(self.anchor, decoded, self.phase_ms), self.phase_ms, jumping=True
+        )
+        self.phase_ms += 10
+        ended = active & self.failed
+        self.live &= ~ended
+        reward += relay.WEIGHTS[9] * ended
+        if self.phase_ms == self.jump_ms:
+            credit = self._complete()
+            reward += torch.where(self.live, credit, 0.0)
+            ended |= self.eligible & self.live
+            self.live.zero_()
+            # No bootstrap from a frozen-policy action or new physical reset.
+            # Also close masked-off rows for the public GAE recursion.
+            ended.fill_(True)
+        self.obs = None
+        return dict(
+            rewards=reward, dones=ended, terminated=ended, extras={"transition_valid": active}
+        )
+
+    def _value(self, obs, true):
+        d, m = self.drive, self.sample
+        t = d.tick
+        dt = self.dr
+        n = self.num_envs
+        scales = d.last_q.new_tensor([1.5, 1.5, 100.0, 1.5, 1.5, 100.0])
+        age = d.effective_packet_age[:, None] / 30.0
+        control = torch.stack(
+            (
+                self.eligible,
+                self.live,
+                self.failed,
+                self.plant_fault,
+                d.pd_ok,
+                self.command_v,
+                obs[:, 31],
+                obs[:, 32],
+                m["guide_contact"],
+                m["restricted"],
+                self.air.in_clearance,
+                self.height,
+            ),
+            -1,
+        )
+        geom = torch.cat(
+            (
+                m["clearance"],
+                m["guide_clearance"][:, None],
+                m["length"],
+                m["swing"],
+                m["tilt"],
+                m["COMv"],
+            ),
+            -1,
+        )
+        timing = torch.cat(
+            (
+                dt,
+                age,
+                d.leg.delay.reshape(n, 2) / 40.0,
+                d.leg.qage.reshape(n, 2) / 10.0,
+                d.leg.vage.reshape(n, 2) / 10.0,
+                d.scale,
+            ),
+            -1,
+        )
+
+        def past(buf, ticks, num):
+            ids = (ticks - torch.arange(1, num + 1, device=self.device)) % len(buf)
+            x = buf.index_select(0, ids)
+            return x.reshape(num, n, -1).transpose(0, 1).reshape(n, -1)
+
+        vals = (
+            obs,
+            true,
+            m["root"][:, 7:10],
+            m["root"][:, 2:3],
+            m["normal"] / 100.0,
+            d.adopted / scales,
+            d.requested / scales,
+            past(d.targets, t, 20) / scales.repeat(20),
+            torch.cat((d.leg.heldq / 1.5, d.leg.heldv * 0.05), -1).reshape(n, -1),
+            d.native / d.caps,
+            d.extra / 40.0,
+            d.NET / 40.0,
+            past(d.leg.queue, t, 24) / 40.0,
+            torch.cat((past(d.leg.qhist, t, 10) / 1.5, past(d.leg.vhist, t, 10) * 0.05), -1),
+            past(d.wheel_queue, t, 15) / 4.8,
+            past(d.packet, t // 10 + 1, 3),
+            d.leg.x.reshape(n, -1),
+            d.leg.ref.reshape(n, -1),
+            timing,
+            self.air.memory(),
+            geom,
+            torch.cat((d.motor_actual.reshape(n, 4), d.leg.actual.reshape(n, 4)), -1) / 40.0,
+            self.anchor / scales,
+            m["spring"],
+            control,
+        )
+        if not getattr(self, "_critic_verified", False):
+            for (name, width), v in zip(relay.FIELDS, vals, strict=True):
+                if v.shape != (n, width):
+                    raise ValueError(
+                        f"Jump relay Critic {name} is {tuple(v.shape)}, expected {n}×{width}"
+                    )
+            self._critic_verified = True
+        return torch.cat(vals, -1)
+
+    @_on_tensor_stream
+    def observations(self):
+        if self.obs is None:
+            mo, true = self._motion_obs()
+            ao = relay.actor_input(mo, self.phase_ms, self.jump_ms)
+            valid = (self.live if self.mode == "jump" else self.live & False).clone()
+            self.obs = TensorDict(
+                {ACTOR_KEY: ao, CRITIC_KEY: self._value(ao, true), CONTROL_KEY: valid[:, None]},
+                batch_size=[self.num_envs],
+            )
+        return self.obs
+
+    def runtime_state(self):
+        return dict(
+            version=relay.EXECUTION,
+            course=self.course.state_dict(),
+            nominal_rng=self.rng.bit_generator.state,
+            physical_restore=False,
+        )
+
+    def load_runtime_state(self, state):
+        if state.get("version") != relay.EXECUTION or state.get("physical_restore") is not False:
+            raise ValueError("Jump relay runtime checkpoint differs")
+        self.course.restore(state["course"])
+        self.rng.bit_generator.state = state["nominal_rng"]
+
+    def close(self):
+        if sys.exc_info()[0] is not None:
+            self._app_exit_code = 1
+        if self.scene is not None:
+            scene, self.scene = self.scene, None
+            scene.close()
