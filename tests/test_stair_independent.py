@@ -899,6 +899,29 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics()
     assert candidate.drain_counts() == original.drain_counts()
 
 
+def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path):
+    from native_stand.simulation.isaac import stair_backend as backend
+
+    job = load_job_config(ATOMIC_RECIPE.with_name("stair_atomic025_fast_prepared.json"))
+    assets = {
+        **job.assets,
+        "preparation_only": False,
+        backend.SERIAL_EXECUTION_KEY: backend.SERIAL_EXECUTION,
+        backend.CONTINUATION_KEY: {"mode": backend.SERIAL_CONTINUATION},
+    }
+    job = replace(
+        job,
+        assets=assets,
+        limits=replace(job.limits, formal_updates=2),
+        initialization=InitializationConfig("full", tmp_path / "terminal.pt", "a" * 64),
+    )
+    assert build_task_from_registry(job_from_record(job.as_run_record())).actor_dim == 31
+    with pytest.raises(ValueError, match="初始化合同"):
+        build_task_from_registry(
+            replace(job, assets={**assets, backend.CONTINUATION_KEY: {"mode": "unknown"}})
+        )
+
+
 @pytest.mark.parametrize("age, added", [(0.25, 0.10), (0.40, 0.05), (0.55, 0.0)])
 def test_revised_plant_request_expands_only_coordinated_tuck(age, added):
     env = make_fixture(reward_version=RECENTER_REWARD, action_version=TUCK_ACTION)

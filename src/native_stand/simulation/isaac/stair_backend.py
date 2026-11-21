@@ -13,6 +13,7 @@ from native_stand.tasks.stair.spec import (
     ATOMIC_ACTION,
     ATOMIC_REWARDS,
     ATOMIC_ROLLING_REWARD,
+    CONTINUATION_KEY,
     CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
@@ -22,12 +23,13 @@ from native_stand.tasks.stair.spec import (
     NEW_STAIR_SECONDS,
     RECENTER_REWARD,
     REWARD,
+    SERIAL_CONTINUATION,
+    SERIAL_EXECUTION,
+    SERIAL_EXECUTION_KEY,
     STAIR_IMPACT_SOLVER,
     TREAD_REWARD,
     build_task,
 )
-
-from .stair_skill import SERIAL_EXECUTION
 
 BINDINGS = (
     "motion_controller",
@@ -44,12 +46,9 @@ BINDINGS = (
     "physical_gpu_uuid",
 )
 LEARNER_SECTIONS = ("model", "observation", "action", "control", "ppo")
-CONTINUATION_KEY = "stair_tread_continuation"
 AFTER_FAULT = "stair_same_course_after_fault_v1"
 REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
 RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
-SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
-SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 NEW_BUDGET_KEY = "new_stair_budget_transfer"
 ATOMIC_BUDGET_KEY = "stair_atomic_budget_transfer"
 

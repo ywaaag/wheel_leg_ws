@@ -26,6 +26,10 @@ ATOMIC_FAST_REWARD = "stair020_fluent_rise025_v2"
 ATOMIC_FAST_COURSE = "stair020_impact_to_stand025_v2"
 ATOMIC_ROLLING_REWARD = "stair020_rolling_rise025_v3"
 ATOMIC_ROLLING_COURSE = "stair020_impact_to_rolling025_v3"
+CONTINUATION_KEY = "stair_tread_continuation"
+SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
+SERIAL_EXECUTION_KEY = "stair_execution_optimization"
+SERIAL_EXECUTION = "stair_serial_compact_v1"
 ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, ATOMIC_ROLLING_REWARD)
 ATOMIC_REWARDS = (ATOMIC_REWARD, *ATOMIC_TIMED_REWARDS)
 CONTINUOUS_REWARDS = (NEW_REWARD, *ATOMIC_REWARDS)
@@ -134,13 +138,17 @@ def build_task(job):
             interface, actor_dim, action = atomic_contract.INPUT, atomic_contract.DIM, ATOMIC_ACTION
     elif job.reward.version == RECENTER_REWARD:
         action = TUCK_ACTION
-    init_mode = (
-        "actor_only"
-        if new and not prepared
-        else "full"
-        if job.reward.version in (TREAD_REWARD, RECENTER_REWARD) and not prepared
-        else "scratch"
+    rolling_full = (
+        job.reward.version == ATOMIC_ROLLING_REWARD
+        and job.assets.get(CONTINUATION_KEY, {}).get("mode") == SERIAL_CONTINUATION
+        and job.assets.get(SERIAL_EXECUTION_KEY) == SERIAL_EXECUTION
     )
+    init_mode = "scratch"
+    if not prepared:
+        if rolling_full or job.reward.version in (TREAD_REWARD, RECENTER_REWARD):
+            init_mode = "full"
+        elif new:
+            init_mode = "actor_only"
     if (
         (job.task, job.algorithm, job.backend) != ("stair", "ppo", "isaac")
         or job.model.kind != "mlp"

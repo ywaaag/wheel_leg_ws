@@ -26,8 +26,6 @@ from .handover import Handover
 from .observability import section
 from .stair_runtime import StairGeometry
 
-SERIAL_EXECUTION = "stair_serial_compact_v1"
-
 
 class StairStepFault(RuntimeError):
     """An invalid transition, with bounded evidence from before any reset."""
