@@ -21,10 +21,12 @@ from native_stand.tasks.stair.spec import (
     NEW_ACTION,
     NEW_REWARD,
     NEW_STAIR_SECONDS,
+    PIPELINED_EXECUTION,
     POST_CLEAR_CONTINUATION,
     POST_CLEAR_REWARD,
     RECENTER_REWARD,
     REWARD,
+    ROLLING_EXECUTIONS,
     ROLLING_FULL_CONTINUATIONS,
     ROLLING_REWARDS,
     SERIAL_CONTINUATION,
@@ -90,11 +92,13 @@ def validate_job(job):
         )
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
     if serial is not None and (
-        serial != SERIAL_EXECUTION or job.reward.version not in ROLLING_REWARDS
+        serial not in ROLLING_EXECUTIONS or job.reward.version not in ROLLING_REWARDS
     ):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
+    if job.storage.background_checkpoints != (serial == PIPELINED_EXECUTION):
+        raise ValueError("Stair pipe requires its explicit background checkpoint configuration")
     if PROPERTY_RESET_KEY in job.assets and (
-        job.assets[PROPERTY_RESET_KEY] != PROPERTY_RESET or serial != SERIAL_EXECUTION
+        job.assets[PROPERTY_RESET_KEY] != PROPERTY_RESET or serial not in ROLLING_EXECUTIONS
     ):
         raise ValueError(
             "Stair model property reset requires the rolling serial execution contract"
@@ -107,7 +111,7 @@ def validate_job(job):
     ):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
     if atomic_full and (
-        serial != SERIAL_EXECUTION
+        serial not in ROLLING_EXECUTIONS
         or job.assets[CONTINUATION_KEY].get("mode") not in ROLLING_FULL_CONTINUATIONS
     ):
         raise ValueError(
@@ -454,6 +458,13 @@ def tread_continuation(job):
             "Stair continuation requires the latest full save and exact unspent budget"
         )
     old, current = run["config"], job.as_run_record()
+    old_execution = old["assets"].get(SERIAL_EXECUTION_KEY)
+    execution = job.assets.get(SERIAL_EXECUTION_KEY)
+    pipelined_upgrade = (
+        mode == SERIAL_CONTINUATION
+        and old_execution == SERIAL_EXECUTION
+        and execution == PIPELINED_EXECUTION
+    )
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
     if same_course:
         unchanged += ("curriculum",)
@@ -463,7 +474,7 @@ def tread_continuation(job):
         job.reward.version != POST_CLEAR_REWARD
         or current["reward"] != {**old["reward"], "version": POST_CLEAR_REWARD}
         or old["reward"]["version"] != ATOMIC_ROLLING_REWARD
-        or old["assets"].get(SERIAL_EXECUTION_KEY) != SERIAL_EXECUTION
+        or old_execution not in ROLLING_EXECUTIONS
     ):
         raise ValueError(
             "Stair post-clear continuation allows only the rolling v3 to v4 reward change"
@@ -480,23 +491,26 @@ def tread_continuation(job):
         }
     mutable_assets = {"source_release", CONTINUATION_KEY}
     if serial:
+        old_storage = {"background_checkpoints": False, **old["storage"]}
+        if pipelined_upgrade:
+            old_storage["background_checkpoints"] = True
         if (
             job.action.version != ATOMIC_ACTION
             or job.reward.version not in ROLLING_REWARDS
-            or job.assets.get(SERIAL_EXECUTION_KEY) != SERIAL_EXECUTION
+            or execution not in ROLLING_EXECUTIONS
             or sum(a["updates"] for a in budget["attempts"].values()) != used
             or budget.get("sample_limit") is not None
             or job.limits.sample_limit is not None
             or job.limits.chain_wall_s is not None
             or job.limits.evaluation_wall_s is not None
             or current["notifications"] != old["notifications"]
-            or {"background_checkpoints": False, **current["storage"]}
-            != {"background_checkpoints": False, **old["storage"]}
+            or old_storage != {"background_checkpoints": False, **current["storage"]}
         ):
             raise ValueError(
                 "Stair full continuation requires unchanged storage, notice and original budget"
             )
-        mutable_assets.add(SERIAL_EXECUTION_KEY)
+        if (old_execution is None and execution == SERIAL_EXECUTION) or pipelined_upgrade:
+            mutable_assets.add(SERIAL_EXECUTION_KEY)
         if (
             mode == SERIAL_CONTINUATION
             and PROPERTY_RESET_KEY not in old["assets"]
@@ -792,7 +806,8 @@ def make_measured_env(job, measurement):
             reward_version=job.reward.version,
             action_version=job.action.version,
             solver=job.assets.get("stair_impact_solver"),
-            compact_execution=job.assets.get(SERIAL_EXECUTION_KEY) == SERIAL_EXECUTION,
+            compact_execution=job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS,
+            fused_geometry=job.assets.get(SERIAL_EXECUTION_KEY) == PIPELINED_EXECUTION,
         )
         core = environment(
             spec,

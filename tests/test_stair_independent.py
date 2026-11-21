@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from native_stand.artifacts.checkpoint import load_actor_source, load_source, save_full
-from native_stand.artifacts.io import file_sha256, json_digest, write_json
+from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
 from native_stand.artifacts.model_refs import ModelIndex
 from native_stand.experiments.config import InitializationConfig, job_from_record, load_job_config
 from native_stand.experiments.worker import _execute_stage
@@ -109,7 +109,10 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
     assert dispatch.execution_service(job)["module"].endswith("stair_backend")
     wrong = replace(job, action=replace(job.action, version=WIDE_OUTPUT_VERSION))
     assert dispatch.execution_service(wrong)["service"] == "unsupported"
-    assert dispatch.execution_service(replace(job, backend="mujoco"))["service"] == "unsupported"
+    wrong_backend = replace(
+        job, backend="mujoco", storage=replace(job.storage, background_checkpoints=False)
+    )
+    assert dispatch.execution_service(wrong_backend)["service"] == "unsupported"
     with pytest.raises(dispatch.DispatchError, match="仅接入训练"):
         dispatch.require_supported(job, "evaluate")
     with pytest.raises(ValueError, match="25D"):
@@ -977,6 +980,7 @@ def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_p
     job = load_job_config(ATOMIC_RECIPE.with_name(recipe))
     job = replace(
         job,
+        storage=replace(job.storage, background_checkpoints=False),
         assets={
             k: v
             for k, v in job.assets.items()
@@ -1588,3 +1592,49 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     assert torch.equal(saved_timed["std"], continued["std"])
     for key, item in saved_timed["optimizer"]["state"].items():
         assert item["step"] == continued["optimizer"]["state"][key]["step"] + 1
+
+    # The release switch uses the same v4 reward; only execution and the
+    # checkpoint queue are allowed to change. No device execution is needed
+    # to test admission of the serialized CUDA job.
+    v4_source = read_json(reward_target / "run.json")
+    v4_source["config"]["runtime"]["device"] = "cuda:0"
+    write_json(reward_target / "run.json", v4_source)
+    normal_state.update(run_id=reward_target.name, latest_model=revised.saved)
+    write_json(reward_target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 2
+    write_json(reward_target / "budget.json", normal_budget)
+    pipeline_target = tmp_path / "atomic_pipeline"
+    pipeline = replace(
+        timed,
+        name=pipeline_target.name,
+        initialization=InitializationConfig(
+            "full", Path(revised.saved["checkpoint"]), revised.saved["sha256"]
+        ),
+        runtime=replace(timed.runtime, device="cuda:0"),
+        storage=replace(timed.storage, background_checkpoints=True),
+        limits=replace(timed.limits, formal_updates=1),
+        assets={
+            **timed.assets,
+            stair_backend.SERIAL_EXECUTION_KEY: stair_backend.PIPELINED_EXECUTION,
+            stair_backend.CONTINUATION_KEY: {
+                "mode": SERIAL_CONTINUATION,
+                "target_run": str(pipeline_target),
+                **{
+                    f"source_{name}": {
+                        "path": str(reward_target / f"{name}.json"),
+                        "sha256": file_sha256(reward_target / f"{name}.json"),
+                    }
+                    for name in ("run", "state", "budget")
+                },
+            },
+        },
+    )
+    assert stair_backend.tread_continuation(pipeline)[0] == v4_source
+    with pytest.raises(ValueError, match="unchanged storage"):
+        stair_backend.tread_continuation(
+            replace(pipeline, storage=replace(pipeline.storage, checkpoint_every_updates=2))
+        )
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(pipeline, reward=replace(pipeline.reward, version=ATOMIC_ROLLING_REWARD))
+        )

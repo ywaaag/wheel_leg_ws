@@ -25,6 +25,8 @@ from native_stand.tasks.motion.stair_learning import (
     wide_narrow,
 )
 
+from .observability import section
+
 STAIR_FIELDS = (
     "impact_qualified_fraction",
     "unloading_progress",
@@ -132,7 +134,8 @@ class StairGeometry:
             helper = e.DR_geometry_support = GeometryGaps(
                 e.geometry, e.body_ids, e.device, e.robot.data.body_pos_w.torch.dtype
             )
-        low, high = primitive_bounds(
+        bounds = getattr(self, "bounds_kernel", primitive_bounds)
+        low, high = bounds(
             helper,
             e.robot.data.body_pos_w.torch,
             e.robot.data.body_quat_w.torch,
@@ -630,8 +633,12 @@ def environment_class(base):
             return super().close()
 
         def _apply_action(self):
-            if getattr(self, "stair_runtime", None) is not None:
-                self.stair_runtime.sample()
+            runtime = getattr(self, "stair_runtime", None)
+            if runtime is not None:
+                runtime.sample()
+                if getattr(runtime, "fused_geometry", False):
+                    with section(getattr(self, "measurement", None), "stair.v4_control_dispatch"):
+                        return super()._apply_action()
             return super()._apply_action()
 
         def _reset_idx(self, ids):
@@ -680,7 +687,17 @@ def environment_class(base):
             top = torch.stack(
                 (origin[:, 0] + 2.5, edge + 5, origin[:, 2] + self.motion_stair_rise), -1
             )
-            box = primitive_box_gaps(
+            runtime = self.stair_runtime
+            if getattr(runtime, "fused_geometry", False):
+                helper = self.DR_geometry_support
+                if not hasattr(helper, "stair_box_indices"):
+                    # Authoring order is static; initialize once outside the graph.
+                    helper.stair_box_indices = (helper.kind == 0).nonzero(as_tuple=True)[0]
+                box_gaps = runtime.box_gaps_kernel
+                geometry = {"bounds": (low, high)}
+            else:
+                box_gaps, geometry = primitive_box_gaps, {}
+            box = box_gaps(
                 self.DR_geometry_support,
                 self.robot.data.body_pos_w.torch,
                 self.robot.data.body_quat_w.torch,
@@ -688,6 +705,7 @@ def environment_class(base):
                 top,
                 quat_apply_inverse,
                 quat_apply,
+                **geometry,
             )
             floor = low[..., 2] - origin[:, None, 2]
             actual = torch.minimum(floor, box)

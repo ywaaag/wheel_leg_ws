@@ -36,11 +36,11 @@
     "exploration_wheel_rad_s": 1.5
   },
   "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null, "evaluation_wall_s": null},
-  "storage": {"checkpoint_every_updates": 100, "keep_recent_checkpoints": 2, "tensorboard": false, "metrics_every_updates": 1},
+  "storage": {"checkpoint_every_updates": 100, "keep_recent_checkpoints": 2, "tensorboard": false, "metrics_every_updates": 1, "background_checkpoints": true},
   "assets": {
     "preparation_only": true,
     "stair_impact_solver": {"version": "stair_impact_tgs64_v1", "position_iterations": 64, "velocity_iterations": 6},
-    "stair_execution_optimization": "stair_serial_compact_v1",
+    "stair_execution_optimization": "stair_pipelined_geometry_v2",
     "motion_model_property_reset": "motion_physx_property_reset_v1"
   }
 }

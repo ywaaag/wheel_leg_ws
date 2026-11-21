@@ -126,7 +126,9 @@ def _oriented_box_projections(edges, center, size, lower, upper):
     )
 
 
-def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_inverse, quat_apply):
+def primitive_box_gaps(
+    helper, positions, quaternions, lower, upper, quat_inverse, quat_apply, *, bounds=None
+):
     """Primitive separation, with full box SAT and Capsule/box closest features.
 
     A Capsule's center-to-box axis can falsely overlap a step even while its
@@ -134,7 +136,11 @@ def primitive_box_gaps(helper, positions, quaternions, lower, upper, quat_invers
     axis as well. Positive gaps certify separation on the authored primitives;
     remaining negative proxies are not solver contact penetration measurements.
     """
-    low, high = primitive_bounds(helper, positions, quaternions, quat_inverse, quat_apply)
+    low, high = (
+        primitive_bounds(helper, positions, quaternions, quat_inverse, quat_apply)
+        if bounds is None
+        else bounds
+    )
     center = (low + high) / 2
     box_low, box_high = lower[:, None], upper[:, None]
     axes = torch.maximum(box_low - high, low - box_high).amax(-1)

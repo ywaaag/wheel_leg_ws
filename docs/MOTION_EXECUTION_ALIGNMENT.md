@@ -134,6 +134,8 @@ v3切换到v4须用 `assets.stair_tread_continuation.mode=stair_rolling_recenter
 
 Stair 可在该执行合同下启用 `assets.motion_model_property_reset=motion_physx_property_reset_v1`。现有 V4 复位按本批合并传输环境 ID、质量、质心、惯量和两轮的摩擦及反弹参数，复用 PhysX setter 的主机缓冲，各属性共用本批行索引。已验证且请求值未变的质量、质心与惯量可省去重复写入；每批仍从 PhysX 实际读回并验证这些属性及两轮普通材质。Stair 不启用柔顺轮材质。性能计数区分原生 getter 返回的整池行数、本批验证行数和显式传输字节。
 
+滚动 Stair 的 `stair_pipelined_geometry_v2` 保留精简控制行路由，在 CUDA 上融合现有碰撞体包围盒及台阶净空计算；台阶安全检查复用同物理时刻、同复位代的包围盒，保留 Capsule 最近点与 Box 分离轴。它与 `storage.background_checkpoints=true` 配合，沿用 Jump 的单后台写入线程：周期快照绑定到已完成的 PPO 更新，写盘、模型登记和清理与后续采样重叠，首轮及正常停训仍等完整保存。保存间隔和保留规则不变；入队见 `performance.jsonl` 的 `checkpoint_enqueued`，实际写入、登记和清理耗时见 `checkpoint_io.jsonl`。1 ms 物理步及实际接触对仍有时序依赖，`stair.v4_control_dispatch` 是 CPU 墙钟而非 GPU 内核耗时。
+
 换冻结源码时用 `initialization.mode=full` 和 `assets.stair_tread_continuation.mode=stair_rolling_full_execution_v1` 绑定唯一目标 run、上一 run 正常终态、账本与最新完整保存点。完整恢复 Actor、Critic、两组 Adam、探索标准差、RNG、原课程档位和完成窗确认，不重复 warmup。新 run 从合法物理 reset 开始，丢弃上一 run 未完成的统计窗；原消耗保留，新额度只用旧余额。接续保持相同采样规模和模型合同，按 `diagnostics.performance_measurement` 显式记录分段计时。
 
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：

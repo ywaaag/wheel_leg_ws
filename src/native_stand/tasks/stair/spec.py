@@ -33,6 +33,8 @@ POST_CLEAR_CONTINUATION = "stair_rolling_recenter_full_v1"
 ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION)
 SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 SERIAL_EXECUTION = "stair_serial_compact_v1"
+PIPELINED_EXECUTION = "stair_pipelined_geometry_v2"
+ROLLING_EXECUTIONS = (SERIAL_EXECUTION, PIPELINED_EXECUTION)
 ROLLING_REWARDS = (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD)
 ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, *ROLLING_REWARDS)
 ATOMIC_REWARDS = (ATOMIC_REWARD, *ATOMIC_TIMED_REWARDS)
@@ -144,7 +146,7 @@ def build_task(job):
     elif job.reward.version == RECENTER_REWARD:
         action = TUCK_ACTION
     continuation_mode = job.assets.get(CONTINUATION_KEY, {}).get("mode")
-    rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) == SERIAL_EXECUTION and (
+    rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS and (
         (continuation_mode == SERIAL_CONTINUATION and job.reward.version in ROLLING_REWARDS)
         or (
             continuation_mode == POST_CLEAR_CONTINUATION and job.reward.version == POST_CLEAR_REWARD

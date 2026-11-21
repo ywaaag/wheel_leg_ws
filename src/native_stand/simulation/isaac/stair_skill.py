@@ -46,11 +46,13 @@ class StairSkill(StairGeometry):
         action_version=ACTION,
         solver=None,
         compact_execution=False,
+        fused_geometry=False,
     ):
         self.reward_version = reward_version
         self.action_version = action_version
         self.solver = solver
         self.compact_execution = compact_execution
+        self.fused_geometry = fused_geometry
         self.defer_observation_checks = False
         self.observation_checks = None
         self.motion_selection = None
@@ -73,13 +75,27 @@ class StairSkill(StairGeometry):
         self.env = env
         self.progress = Progress(env.num_envs, env.device, reward_version=self.reward_version)
         self.compiled_progress = None
-        if self.compact_execution and torch.device(env.device).type == "cuda":
+        cuda = torch.device(env.device).type == "cuda"
+        if self.compact_execution and cuda:
             self.compiled_progress = torch.compile(
                 self.progress.observe,
                 fullgraph=True,
                 dynamic=False,
                 options={"triton.cudagraphs": False},
             )
+        if self.fused_geometry:
+            from ..terrain_geometry import primitive_bounds, primitive_box_gaps
+
+            self.bounds_kernel = primitive_bounds
+            self.box_gaps_kernel = primitive_box_gaps
+            if cuda:
+                options = {"triton.cudagraphs": False, "emulate_precision_casts": True}
+                self.bounds_kernel = torch.compile(
+                    primitive_bounds, fullgraph=True, dynamic=False, options=options
+                )
+                self.box_gaps_kernel = torch.compile(
+                    primitive_box_gaps, fullgraph=True, dynamic=False, options=options
+                )
         if self.progress.atomic:
             self.body_weight_N = torch.ones_like(self.progress.reward)
             self.gravity_mps2 = -env.cfg.sim.gravity[2]
@@ -109,6 +125,12 @@ class StairSkill(StairGeometry):
             from .stair_scene import solver_readback
 
             env.motion_stair_readback["solver"] = solver_readback(env, self.solver)
+        if self.fused_geometry:
+            env.motion_stair_readback["geometry_execution"] = {
+                "compiled_cuda": torch.device(env.device).type == "cuda",
+                "reuses_bounds_same_physics_tick_and_reset_epoch": True,
+                "full_capsule_and_box_separation": True,
+            }
         if self.progress.recenter is not None or self.progress.continuous is not None:
             self.non_main_contact = torch.tensor(
                 [i for i in range(len(env.sensor.body_names)) if i not in env.wheel_sensor_ids],

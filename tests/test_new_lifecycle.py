@@ -158,9 +158,12 @@ def test_save_failure_fails_run_and_blocks_next_stage(tmp_path, monkeypatch):
     assert not (run_dir / "formal").exists(), "保存失败后不得启动下一阶段"
 
 
-@pytest.mark.parametrize("failure_at", [None, "write", "retention"])
+@pytest.mark.parametrize(
+    ("task", "failure_at"),
+    [("jump", None), ("jump", "write"), ("jump", "retention"), ("stair", None)],
+)
 def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
-    tmp_path, monkeypatch, failure_at
+    tmp_path, monkeypatch, task, failure_at
 ):
     from dataclasses import asdict
     from threading import Event, get_ident
@@ -170,24 +173,26 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     from native_stand.artifacts.io import json_digest
     from native_stand.artifacts.model_refs import ModelIndex
     from native_stand.artifacts.retention import read_inventory
+    from native_stand.simulation.isaac.stair_training import StairAdapter
     from native_stand.simulation.jump_adapter import JumpAdapter
     from native_stand.tasks.jump.adaptive_course import CourseConfig
 
+    jump = task == "jump"
     config = _config(
         tmp_path,
-        task="jump",
+        task=task,
         backend="isaac",
         limits={"smoke_updates": 0, "formal_updates": 4},
         runtime={"device": "cuda:0"},
         storage={
             "background_checkpoints": True,
-            "keep_recent_checkpoints": 1,
+            "keep_recent_checkpoints": 1 if jump else 2,
             "tensorboard": False,
             "milestones": [],
         },
     )
     job = load_job_config(config)
-    run = create_run(job, runs_root=tmp_path, run_id="async_jump")
+    run = create_run(job, runs_root=tmp_path, run_id="async_" + task)
     Budget.create(run / "budget.json", smoke_updates=0, formal_updates=4)
     store = RunStateStore(run)
     store.create(run_id=run.name, owner={"pid": 0}, stage="formal")
@@ -215,7 +220,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                 raise OSError("simulated retention failure")
         return report
 
-    class Adapter(JumpAdapter):
+    class Adapter(JumpAdapter if jump else StairAdapter):
         def build(self, context, *args):
             self.weight = torch.tensor([0.0])
             self.pending = None
@@ -223,7 +228,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                 comparison_sha256="fixture",
                 candidates_by_objective=dict(balance={}, landing_only={}, active_jump={}),
             )
-            if failure_at is None:
+            if jump and failure_at is None:
                 prior = context.save(
                     self.capture(context, {"updates": 0}), update=0, stage="formal"
                 )
@@ -247,7 +252,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                         assert cleaning.wait(10)
                         assert store.read()["latest_model"]["update"] == 1
                         assert (run / "checkpoints/model_update_1.pt").is_file()
-                        if failure_at is None:
+                        if jump and failure_at is None:
                             assert (
                                 store.read()["training_candidates"]["last_review"]["through_update"]
                                 == 0
@@ -264,7 +269,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
             return {"actor_steps": 1, "reward_mean": 1.0}
 
         def after_update(self, context, index, metrics):
-            if index == 2:
+            if jump and index == 2:
                 episode = dict(
                     request=dict(
                         kind="landing_only", plant_id="test", DR_id="nominal", level=0, generation=0
@@ -286,8 +291,11 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                 std=torch.ones(1),
                 rng=torch.get_rng_state(),
                 counters=counters,
-                training_candidates=self.candidates,
-                jump_pending_publication=self.pending,
+                **(
+                    dict(training_candidates=self.candidates, jump_pending_publication=self.pending)
+                    if jump
+                    else {}
+                ),
             )
 
         def close(self):
@@ -329,10 +337,14 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
         assert saved.payload["counters"]["updates"] == 2
         assert saved.payload["actor"]["w"].item() == saved.payload["optimizer"]["w"].item() == 2
         idx = ModelIndex(tmp_path / "models.json")
-        assert str(saved.path) in idx.consumer_paths()
         candidates = idx.candidate_index(run.name)
-        assert state["training_candidates"] == candidates
-        assert candidates["last_review"]["checkpoint"] == rows[0]
+        if jump:
+            assert str(saved.path) in idx.consumer_paths()
+            assert state["training_candidates"] == candidates
+            assert candidates["last_review"]["checkpoint"] == rows[0]
+        else:
+            assert candidates is None and "training_candidates" not in state
+            assert load_source(rows[-1]["checkpoint"]).payload["optimizer"]["w"].item() == 3
         timing = read_jsonl(run / "checkpoint_io.jsonl")[0]
         assert timing["sha256"] == saved.sha256
         assert bool(timing["post_save_error"]) is bool(failure_at)

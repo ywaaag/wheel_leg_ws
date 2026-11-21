@@ -210,6 +210,11 @@ class TrainingEnvironment:
 
 
 class StairAdapter(GenericPPOAdapter):
+    def checkpoint_publication(self, context, state):
+        # Stair reviews ended episodes independently of saving. Reuse the
+        # single checkpoint writer without Jump's candidate publication.
+        return None, ()
+
     @staticmethod
     def write_fault(context, fault):
         try:
