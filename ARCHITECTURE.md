@@ -257,6 +257,7 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 
 `cli play`通过`playback.plan`读取原run及可选只读RuntimePaths视图，核对模型/资产/动作合同；
 `create_player`复用`learning.inference.from_source`，`run_loop`仍是唯一GUI/headless物理循环。
+`cli record`通过`simulation.playback_recording`编排录像。既有轨迹直接走`artifacts.pose_recording`的位姿/资产身份检查、`simulation.usd_pose_video`的CPU绘制及`artifacts.video`的MP4编码，不接播放器或推进引擎。固定Isaac Jump checkpoint 时，`jump_video_capture`在绑定的发布源码内复用原Isaac环境的`step`，用现有`Measurement`注入物理采样，保留reset前真终态；完成采集后由同一离线链编码。Motion／Stair仍从各自原播放/采集链提供位姿，均不经训练owner或PPO。
 `playback_panel`仅适配既有`students.motion_panel`的锁/HTTP handler到Controls，网页拥有命令、GUI键盘不竞争；
 `playback_panel.html`只展示此适配器实际提供的信号。网页会话强制不保存，普通批量播放可显式`--no-save`。
 `playback_terrain`属于场景/后端适配，加载SHA绑定的实际USD碰撞网格与匹配高度数组，构造单一有限MuJoCo高度场，

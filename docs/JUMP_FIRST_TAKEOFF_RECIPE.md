@@ -26,6 +26,8 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 配方含本机数据根中的SHA绑定来源。材料缺失时应明确失败，不临时换Actor或物理。preflight也核对实际本地C manifest及Response源码；引用另一个工作区的有效旧SHA不能替代当前执行者。已有run通过公共`inspect`读取state/budget，再按原授权`resume`；不要重复train。当前训练与消耗以run账本为准，本文不维护PID、剩余额度或逐轮吞吐。
 
+固定 Isaac 模型可用 [`wheel-leg record`](../README.md#录制视频与位姿回放) 录制一个回合。它使用真实 PhysX、原控制和明确课程档位；保存位姿后由 CPU 生成 MP4。已有轨迹可重复渲染，录像不等于训练或独立能力验收。
+
 ## Actor、Critic与执行合同
 
 Actor为ABI4、37D、2048/1024/512 ELU、raw Normal线性direct输出。腿增益0.5rad、轮增益10rad/s，无tanh、轨迹残差或新增滤波；六通道顺序为模型left hip/active/wheel、right hip/active/wheel。raw输出、实际采用目标和力矩分别保存，previous记录实际采用目标，影子推理不写执行缓存。

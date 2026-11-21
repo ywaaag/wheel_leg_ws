@@ -180,6 +180,23 @@ live结果绑定开始时实际加载的Actor与源码/协议身份，结束重�
 
 新授权10000次在线更新、训练墙钟不限，旧累计9519次与BC104轮保留、旧7219余额退役。smoke和formal共用该授权分配；真实消耗以run预算为准。GPU由用户开启并通知后核对实际UUID/显存/共享资源，再使用数据根`motion_wide050_ppo_ready_20261115/START.txt`中的唯一正式命令。先`wheel-leg train --config CONFIG --dry-run --json`审阅；必须显式`--run-id`匹配分配，不能因看板未显示重新train。已有run改用公共inspect/resume；不新增watcher或自动GPU探测。
 
+## 录制视频与位姿回放
+
+`wheel-leg record` 输出 H.264 MP4 和同名 `.mp4.json` 收据。离线渲染使用原 USD 的刚体网格和真实位姿，不启动仿真或 GPU；需要 Mesa EGL、带 libx264 的 FFmpeg 和 Python 的 `video` 依赖（`pip install -e '.[video]'`）。已有 Isaac SDK 环境可使用其 `pxr`，无需再安装 USD。
+
+```bash
+# 将已有采集重新编码；默认使用 trace.npz 同目录的 capture.json。
+wheel-leg record --trace CAPTURE/trace.npz --output VIDEO.mp4 --speed 0.5
+
+# 固定 Isaac Jump 模型，新建一个环境录一个回合，最多 600 个策略步。
+wheel-leg record --run RUN --checkpoint checkpoints/model_update_375.pt \
+  --course-level 2 --steps 500 --output JUMP.mp4
+```
+
+checkpoint 入口需要已发布的 Isaac CUDA Jump 运行、对应 SDK 和原 GPU 资源门；默认用 Actor 均值及原最低完整档，`--sample-seed` 可复现原 Normal 分布采样。`--checkpoint-sha256` 可显式锁定模型。实际采集由该 run 的冻结源码和原 Isaac 工厂执行，位姿和终止信息保存在 `JUMP.capture/`。指定 `--dry-run --json` 只核对计划，既不写目录也不开引擎。路径搬迁使用原 RuntimePaths（`--path-mapping`），录像写到训练 run 外的新路径。
+
+Motion／Stair 的录制可复用 `--trace`；由各自的 MuJoCo／Isaac 后端提供实际位姿。NPZ 包含递增的物理 `ticks[N]`、刚体名 `body_names[B]`、世界坐标 `body_position_m[N,B,3]`、`body_quaternion_xyzw[N,B,4]`；`capture.json` 声明 `version="wheel_leg_pose_capture_v1"`、`task`、`trace_sha256`、`pose_quaternion_order="xyzw"`、`physics_dt_s`、`original_usd={path,sha256}`。默认根名 `robot`、地面高度 0；可用 `root_body`、`ground_z_m`，并以同坐标系 `scene_boxes=[{center_m,size_m},...]` 表达实际台阶。支持三角化刚体视觉网格和已有 Jump 轨迹格式。输出 `--fps`、`--speed`、`--camera side|follow` 只改变显示；保留采集的最后一帧。录像不作为模型能力认证。
+
 ## Motion MuJoCo网页交互播放
 
 固定Actor承重与腿包络对照使用`wheel-leg diagnose --config PROTOCOL.json --dry-run --json`检查，再去掉`--dry-run`执行有界headless诊断。协议版本为`motion_support_probe_v1`，必须显式声明`run`、`checkpoint`、`checkpoint_sha256`、`path_mapping`、`solver_profile`、新建`output`、`wall_s`（最多1800秒）、`max_output_bytes`（最多512MiB）及`cases`。每个case给出唯一`name`、`height_m`（0.20～0.40）、`vx_mps`、`yaw_rad_s`、`leg_scale_rad`（0.15/0.30/0.50）、`duration_s`（15～40）及`mapping=rescale_source_raw`；可选`center_delta_rad`是四腿偏移。复用原播放器物理循环及高度优先命令，输出原始目标、实际目标和承重统计。放大旧Actor raw是诊断干预，不可当作兼容迁移或已通过的新模型；MuJoCo结果不等同PhysX能力。

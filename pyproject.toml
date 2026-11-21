@@ -12,6 +12,7 @@ dependencies = ["numpy"]
 
 [project.optional-dependencies]
 train = ["torch", "rsl-rl-lib"]
+video = ["Pillow>=10.1", "PyOpenGL", "scipy", "usd-core==25.11"]
 
 [project.scripts]
 wheel-leg = "native_stand.cli:main"
