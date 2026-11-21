@@ -1,0 +1,6 @@
+{
+  "preset": "jump_isaac_v1",
+  "name": "jump_v4_pd_only_isaac",
+  "assets": {"jump_motor_request": "v4_pd_only_v1"},
+  "limits": {"smoke_updates": 0, "formal_updates": 0, "sample_limit": null, "chain_wall_s": null}
+}

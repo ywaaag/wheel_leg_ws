@@ -6,11 +6,20 @@ from native_stand.simulation.jump_cuda_control import CudaControl
 from native_stand.simulation.jump_device_c import abi_field
 from native_stand.simulation.jump_shared_c import Frame
 from native_stand.simulation.jump_unified import UnifiedV4Execution
+from native_stand.tasks.jump.outcome import V4_PD_ONLY
 
 
 class CudaExecution(UnifiedV4Execution):
-    def __init__(self, *args, cuda_output, **kwargs):
+    def __init__(self, *args, cuda_output, motor_request=None, **kwargs):
+        if motor_request not in (None, V4_PD_ONLY):
+            raise ValueError("Unknown Jump CUDA motor request profile")
         super().__init__(*args, **kwargs)
+        self.motor_request_field = "final_model_nm"
+        if motor_request == V4_PD_ONLY:
+            # Same firmware FSM, target adoption and limited PD. Only the
+            # simulated V4 input omits the firmware's spring compensation.
+            self.motor_request_field = "limited_nm"
+            self.timing_version = "jump_unified_ABI4_wheel48_target5_fullV4_pd_only_v1"
         self.gpu = CudaControl(self.c, cuda_output, self.v4.device)
 
     def reset(self, ids, q, dq):
@@ -103,12 +112,12 @@ class CudaExecution(UnifiedV4Execution):
         dq[:, [0, 1, 3, 4]] = v.unpair(heldv)[:, [0, 1, 3, 4]].double()
         g.set_input("dq", dq)
         g.launch(4, self.tick)
-        final = abi_field(g.frames, Frame, "final_model_nm").float()
+        motor_request = abi_field(g.frames, Frame, self.motor_request_field).float()
         v.adopted.copy_(abi_field(g.frames, Frame, "adopted"))
         v.wheel_raw.copy_(abi_field(g.frames, Frame, "pd_nm")[:, [2, 5]])
-        v.wheel_PD.copy_(final[:, [2, 5]])
+        v.wheel_PD.copy_(motor_request[:, [2, 5]])
         self.C_PD_calls += 1
-        return v.pair(final)
+        return v.pair(motor_request)
 
     def step(self, q, dq):
         # Reuse original V4 integration; only its external PD is device C.

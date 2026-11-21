@@ -21,7 +21,9 @@ class JumpTask:
 
 def build_task(job):
     from .isaac_contract import TRAINING
+    from .outcome import motor_request_mode
 
+    pd_only = motor_request_mode(job) is not None
     if job.action.version == TRAINING:
         import math
 
@@ -49,7 +51,7 @@ def build_task(job):
             raise ValueError("Explicit actual Isaac Critic schema required")
         if list(job.control.effort_limits_nm) != contract["control"]["final_motor_caps"]:
             raise ValueError("Jump Isaac motor caps")
-        if launch_shape.enabled(job) and (
+        if (launch_shape.enabled(job) or pd_only) and (
             job.control.leg_kp,
             job.control.leg_kd,
             job.control.wheel_kv,
@@ -58,8 +60,10 @@ def build_task(job):
             2.0,
             0.2,
         ):
-            raise ValueError("Jump launch shape retains canonical PD and wheel gain")
+            raise ValueError("Jump requires canonical PD and wheel gain for this profile")
         return JumpTask(job, contract)
+    if pd_only:
+        raise ValueError("Jump V4 PD-only requires the Isaac ABI4 action contract")
     from .launch_shape import enabled as shape_enabled
 
     if shape_enabled(job):

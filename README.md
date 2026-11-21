@@ -110,6 +110,8 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 
 Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_shape_isaac_overrides.json`。沿用四路腿各 40 N·m、轮 4.8 N·m 的执行合同，增加有效蹬地、双腿对称及空中轮底奖励。可用旧 ABI4 Actor 均值初始化，使用新 Critic 和优化器；同版本已有运行仍走完整恢复。此配方仅支持 Isaac 训练与冻结回放。
 
+与 Motion／Recovery 对齐的 V4 等效执行可应用 `configs/jobs/jump_v4_pd_only_isaac_overrides.json`：沿实测接触 Isaac 配方使用原 C/FSM、V4 和限矩，送入 V4 的电机请求取补偿前的 PD。此覆盖项不分配更新，旧补偿执行版本的完整 checkpoint 不跨用。
+
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
 最新完整恢复点、各目标候选、selected/pin及真实来源依赖取并集保护。项目级ModelIndex为唯一权威，多消费者分别登记；本轮不清理真实文件。BC latest与selected用途不同。数据域变化时重新计算incumbent开发损失基线，旧best作为历史保留。
