@@ -128,6 +128,8 @@ Stair 固定标签补教可使用 `stair_wheel_logit_huber_v1`：保留六路物
 
 滚动 Stair 的执行优化使用 `assets.stair_execution_optimization=stair_serial_compact_v1`。在同一物理循环内筛选仍由 Motion 接近及可能直接复位回 Motion 的行，行索引和张量留在设备端，行数与终止检查一起读回。动作下发前合并校验当前观测和目标，rollout 最后一个观测在回报计算前单独检查。1 ms 台阶评分融合执行，原接触、时钟、门槛、奖励及请求目标不变。指标 `motion_controller_rows` 与 `motion_controller_dense_baseline_rows` 统计实际与全批 Motion 推理行数，包含合法接近段。
 
+Stair 可在该执行合同下启用 `assets.motion_model_property_reset=motion_physx_property_reset_v1`。现有 V4 复位按本批合并传输环境 ID、质量、质心、惯量和两轮的摩擦及反弹参数，复用 PhysX setter 的主机缓冲，各属性共用本批行索引。已验证且请求值未变的质量、质心与惯量可省去重复写入；每批仍从 PhysX 实际读回并验证这些属性及两轮普通材质。Stair 不启用柔顺轮材质。性能计数区分原生 getter 返回的整池行数、本批验证行数和显式传输字节。
+
 换冻结源码时用 `initialization.mode=full` 和 `assets.stair_tread_continuation.mode=stair_rolling_full_execution_v1` 绑定唯一目标 run、上一 run 正常终态、账本与最新完整保存点。完整恢复 Actor、Critic、两组 Adam、探索标准差、RNG、原课程档位和完成窗确认，不重复 warmup。新 run 从合法物理 reset 开始，丢弃上一 run 未完成的统计窗；原消耗保留，新额度只用旧余额。接续保持相同采样规模和模型合同，按 `diagnostics.performance_measurement` 显式记录分段计时。
 
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：

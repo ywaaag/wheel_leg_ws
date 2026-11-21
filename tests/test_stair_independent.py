@@ -903,6 +903,15 @@ def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_p
     from native_stand.simulation.isaac import stair_backend as backend
 
     job = load_job_config(ATOMIC_RECIPE.with_name("stair_atomic025_fast_prepared.json"))
+    reset = {backend.PROPERTY_RESET_KEY: backend.PROPERTY_RESET}
+    with pytest.raises(ValueError, match="model property reset"):
+        validate_job(replace(job, assets={**job.assets, **reset}))
+    validate_job(
+        replace(
+            job,
+            assets={**job.assets, backend.SERIAL_EXECUTION_KEY: backend.SERIAL_EXECUTION, **reset},
+        )
+    )
     assets = {
         **job.assets,
         "preparation_only": False,
@@ -1408,3 +1417,45 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         "joined_observation_checks",
     ):
         assert published[key] == optimized.metrics[0][key]
+
+    # The predecessor is itself a full continuation. Keep its learner and
+    # exact balance; the declared reset exchange is the only added asset.
+    normal_state.update(run_id=target.name, latest_model=optimized.saved)
+    write_json(target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 4
+    write_json(target / "budget.json", normal_budget)
+    next_target = tmp_path / "atomic_buffered_reset"
+    buffered = replace(
+        serial,
+        name=next_target.name,
+        initialization=InitializationConfig(
+            "full", Path(optimized.saved["checkpoint"]), optimized.saved["sha256"]
+        ),
+        limits=replace(serial.limits, formal_updates=3),
+        assets={
+            **serial.assets,
+            stair_backend.PROPERTY_RESET_KEY: stair_backend.PROPERTY_RESET,
+            stair_backend.CONTINUATION_KEY: {
+                **serial_refs,
+                "target_run": str(next_target),
+                **{
+                    f"source_{name}": {
+                        "path": str(target / f"{name}.json"),
+                        "sha256": file_sha256(target / f"{name}.json"),
+                    }
+                    for name in ("run", "state", "budget")
+                },
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(buffered, assets={**buffered.assets, stair_backend.PROPERTY_RESET_KEY: "other"})
+        )
+    following = Context(buffered, next_target)
+    assert _execute_stage(following, "formal", None).updates == 1
+    continued = load_source(following.saved["checkpoint"]).payload
+    assert continued["stair_contract_sha256"] == result["stair_contract_sha256"]
+    assert torch.equal(continued["std"], result["std"])
+    for key, item in continued["optimizer"]["state"].items():
+        assert item["step"] == result["optimizer"]["state"][key]["step"] + 1

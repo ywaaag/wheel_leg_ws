@@ -31,6 +31,9 @@ from native_stand.tasks.stair.spec import (
     build_task,
 )
 
+from .model_property_reset import ASSET_KEY as PROPERTY_RESET_KEY
+from .model_property_reset import VERSION as PROPERTY_RESET
+
 BINDINGS = (
     "motion_controller",
     "motion_controller_run",
@@ -86,6 +89,12 @@ def validate_job(job):
         serial != SERIAL_EXECUTION or job.reward.version != ATOMIC_ROLLING_REWARD
     ):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
+    if PROPERTY_RESET_KEY in job.assets and (
+        job.assets[PROPERTY_RESET_KEY] != PROPERTY_RESET or serial != SERIAL_EXECUTION
+    ):
+        raise ValueError(
+            "Stair model property reset requires the rolling serial execution contract"
+        )
     atomic_full = (
         runnable and job.action.version == ATOMIC_ACTION and job.initialization.mode == "full"
     )
@@ -117,6 +126,7 @@ def validate_job(job):
         "preparation_only",
         "stair_impact_solver",
         SERIAL_EXECUTION_KEY,
+        PROPERTY_RESET_KEY,
     }:
         return
     missing = set(BINDINGS) - job.assets.keys()
@@ -465,6 +475,11 @@ def tread_continuation(job):
                 "Stair full continuation requires unchanged storage, notice and original budget"
             )
         mutable_assets.add(SERIAL_EXECUTION_KEY)
+        if (
+            PROPERTY_RESET_KEY not in old["assets"]
+            and job.assets.get(PROPERTY_RESET_KEY) == PROPERTY_RESET
+        ):
+            mutable_assets.add(PROPERTY_RESET_KEY)
     if recenter:
         if (
             "stair_impact_solver" in old["assets"]

@@ -48,6 +48,7 @@ def environment(
 
     from .delayed_execution import dr_factory
     from .fullchain import subclass
+    from .model_property_reset import ASSET_KEY as PROPERTY_RESET_KEY
     from .motion_quality import QualityMotionStudentEnv
     from .transient_events import event_class
 
@@ -117,8 +118,12 @@ def environment(
             timing,
             job.assets["wheel_contact_dr"],
             runtime_support.noise,
-            optimize_reset=job.assets.get("motion_model_property_reset") is not None,
+            optimize_reset=job.assets.get(PROPERTY_RESET_KEY) is not None,
         )
+    elif job.assets.get(PROPERTY_RESET_KEY) is not None:
+        from .model_property_reset import dr_factory as property_dr
+
+        timing = property_dr(timing)
     events = (
         transient_events.Events
         if strategy is None or strategy.legacy

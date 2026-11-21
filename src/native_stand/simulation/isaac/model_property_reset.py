@@ -1,18 +1,19 @@
-"""Motion reset DR on the PhysX host property interface."""
+"""V4 reset DR on the PhysX host property interface."""
 
 from __future__ import annotations
 
-import torch
-
 from .observability import count, section
 
+ASSET_KEY = "motion_model_property_reset"
 VERSION = "motion_physx_property_reset_v1"
 
 
 class ModelPropertyReset:
     """Reuse native setter buffers; move only the selected GPU rows to the host."""
 
-    def __init__(self, dr, tensor, native):
+    def __init__(self, dr, tensor, native, *, compliant=False):
+        import torch
+
         self.view = dr.env.robot.root_view
         self.tensor, self.native = tensor, native
         if dr.n > 2**24:
@@ -37,11 +38,17 @@ class ModelPropertyReset:
             (dr.n, self.dynamics_width), float("nan"), device="cpu", dtype=torch.float32
         )
         self.host = torch.empty(
-            dr.n, 1 + self.dynamics_width + 8, device="cpu", dtype=torch.float32
+            dr.n,
+            1 + self.dynamics_width + 4 + (4 if compliant else 0),
+            device="cpu",
+            dtype=torch.float32,
         )
 
     def _set(self, name, index, measurement):
         count(measurement, "motion.model_property_setters", reason=name)
+        count(
+            measurement, "motion.model_property_set_pool_rows", len(self.buffers[name]), reason=name
+        )
         count(measurement, "motion.model_property_set_rows", len(index), reason=name)
         argument = self.arguments[name]
         getattr(self.view, "set_" + name)(argument, self.native(argument, index)[0])
@@ -53,7 +60,9 @@ class ModelPropertyReset:
         count(measurement, "motion.model_property_get_rows", len(ids), reason=name)
         return value[ids]
 
-    def reset(self, dr, ids, expected_contact, *, measurement):
+    def reset(self, dr, ids, expected_contact=None, *, measurement):
+        import torch
+
         # Same draw and operation order as the frozen DR; the V4 per-body
         # ratios are in addition to the shared per-environment root factor.
         n = self.bodies
@@ -66,7 +75,8 @@ class ModelPropertyReset:
             mass[:, bodies] *= ratio[:, None]
             inertia[:, bodies] *= ratio[:, None, None]
 
-        with section(measurement, "motion.model_property_transfer"):
+        parent = "motion.execution_reset"
+        with section(measurement, "motion.model_property_transfer", parent=parent):
             # Small integer IDs are exactly representable in the float32 transfer.
             packed = torch.cat(
                 (
@@ -76,12 +86,13 @@ class ModelPropertyReset:
                     inertia.flatten(1),
                     2 * dr.mu[ids] - 0.5,
                     2 * dr.restitution[ids],
-                    expected_contact,
+                    *((expected_contact,) if expected_contact is not None else ()),
                 ),
                 dim=1,
             )
             host = self.host[: len(ids)]
             host.copy_(packed)
+            count(measurement, "motion.model_property_transfer_rows", len(ids))
             if packed.is_cuda:
                 count(
                     measurement,
@@ -99,11 +110,12 @@ class ModelPropertyReset:
         write = selected[changed]
         mass_host, com_host, inertia_host = desired.split((n, 7, n * 9), dim=1)
         inertia_host = inertia_host.reshape(len(ids), n, 9)
-        friction, bounce, contact = host[:, 1 + self.dynamics_width :].split((2, 2, 4), dim=1)
+        wheel = host[:, 1 + self.dynamics_width :]
+        friction, bounce = wheel[:, :2], wheel[:, 2:4]
         material = self.buffers["material_properties"]
         col = self.columns
 
-        with section(measurement, "motion.model_property_write"):
+        with section(measurement, "motion.model_property_write", parent=parent):
             # These are zero-copy views of the public IsaacLab data buffers.
             self.cache[0][ids] = mass
             self.cache[1][ids, 0] = com
@@ -121,7 +133,7 @@ class ModelPropertyReset:
             material[selected[:, None], col, 2] = bounce
             self._set("material_properties", index, measurement)
 
-        with section(measurement, "motion.model_property_readback"):
+        with section(measurement, "motion.model_property_readback", parent=parent):
             actual_mass = self._get("masses", selected, measurement)
             actual_inertia = self._get("inertias", selected, measurement)
             actual_com = self._get("coms", selected, measurement)
@@ -139,6 +151,7 @@ class ModelPropertyReset:
             # Retain non-root mass frames as actually chosen by the solver.
             self.buffers["coms"][selected] = actual_com
             self.previous[selected] = desired
+            count(measurement, "motion.model_property_verified_rows", len(ids))
 
         dr.last_readback = dict(
             rows=len(ids),
@@ -151,4 +164,21 @@ class ModelPropertyReset:
             model_property_reset=VERSION,
             model_property_written_rows=len(write),
         )
-        return selected, contact
+        if expected_contact is not None:
+            return selected, wheel[:, 4:]
+
+
+def dr_factory(base_class):
+    """Replace just the native dynamics/material exchange for ordinary V4 resets."""
+    from .contact_materials import native_arguments, physics_tensor
+
+    class BufferedDR(base_class):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.model_property_reset = ModelPropertyReset(self, physics_tensor, native_arguments)
+            self._property_measurement = getattr(self.env, "measurement", None)
+
+        def _physics(self, ids):
+            self.model_property_reset.reset(self, ids, measurement=self._property_measurement)
+
+    return BufferedDR
