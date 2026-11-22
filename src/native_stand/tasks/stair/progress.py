@@ -14,6 +14,7 @@ from .spec import (
     ATOMIC_TIMED_REWARDS,
     CONTACT_MIN_N,
     CONTINUOUS_REWARDS,
+    EDGE_CATCH_REWARD,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
     POST_CLEAR_REWARD,
@@ -215,6 +216,7 @@ class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
         self.atomic = reward_version in ATOMIC_REWARDS
         self.rolling = reward_version in ROLLING_REWARDS
+        self.edge_catch = reward_version == EDGE_CATCH_REWARD
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
@@ -253,6 +255,7 @@ class Progress:
                 impact_timing=reward_version in ATOMIC_TIMED_REWARDS,
                 rolling_finish=self.rolling,
                 post_clear_timing=reward_version == POST_CLEAR_REWARD,
+                edge_catch=self.edge_catch,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
@@ -293,7 +296,10 @@ class Progress:
         # This is the only entry trigger in Isaac. The lower approach slab is
         # outside the filtered contact pair, and a top/guide hit is not a wheel riser hit.
         # The reset boundary can invalidate a stale pair, but cannot make an impact.
-        self.contact_fault |= sample["invalid_pairs"] & (approach | stair)
+        observed = approach | stair
+        if self.edge_catch:
+            observed |= self.impact  # Measure auxiliary load even before transport hands over.
+        self.contact_fault |= sample["invalid_pairs"] & observed
         touch = (
             approach
             & ~self.impact

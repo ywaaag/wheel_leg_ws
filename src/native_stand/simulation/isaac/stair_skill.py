@@ -138,6 +138,28 @@ class StairSkill(StairGeometry):
                 dtype=torch.long,
                 device=env.device,
             )
+        if self.progress.edge_catch:
+            names = list(env.sensor.body_names)
+            guides = [name for name in env.robot.body_names if name.startswith("guide_wheel_")]
+            if not guides or not {"robot", *guides}.issubset(names):
+                raise RuntimeError(
+                    "Stair edge catch requires the chassis and guide contact sensors"
+                )
+            guide_ids = [names.index(name) for name in guides]
+            self.chassis_sensor_id = names.index("robot")
+            other_ids = sorted(
+                set(range(len(names))) - {*env.wheel_sensor_ids, *guide_ids, self.chassis_sensor_id}
+            )
+            self.guide_sensor_ids = torch.tensor(guide_ids, device=env.device, dtype=torch.long)
+            self.other_tread_sensor_ids = torch.tensor(
+                other_ids, device=env.device, dtype=torch.long
+            )
+            env.motion_stair_readback["tread_contact_body_groups"] = {
+                "main_wheels_model_order": [names[i] for i in env.wheel_sensor_ids],
+                "guides": guides,
+                "chassis": "robot",
+                "other": [names[i] for i in other_ids],
+            }
         self.set_level(self.level)
 
     def set_level(self, level):
@@ -373,23 +395,32 @@ class StairSkill(StairGeometry):
         if self.contact_pairs is None:
             from .stair_contacts import StairContactPairs
 
-            self.contact_pairs = StairContactPairs(env, CONTACT_PATCH, wheels_only=True)
+            self.contact_pairs = StairContactPairs(
+                env, CONTACT_PATCH, wheels_only=not self.progress.edge_catch
+            )
         measurement = getattr(env, "measurement", None)
         with section(measurement, "stair.contact_pairs"):
             top, wall, pair = self.contact_pairs.read()
         self.wheel_top.copy_(top[:, env.wheel_sensor_ids])
         self.wheel_wall.copy_(wall[:, env.wheel_sensor_ids])
+        invalid = (pair < 0).any(-1)
+        sample = {
+            **self._measure(),
+            "wheel_top_N": self.wheel_top,
+            "wheel_riser_N": self.wheel_wall,
+        }
+        if self.progress.edge_catch:
+            invalid |= (~torch.isfinite(pair) | ~torch.isfinite(top)).any(-1)
+            sample.update(
+                guide_top_N=top.index_select(1, self.guide_sensor_ids).sum(-1),
+                chassis_top_N=top[:, self.chassis_sensor_id],
+                other_tread_top_N=top.index_select(1, self.other_tread_sensor_ids).sum(-1),
+            )
+        sample["invalid_pairs"] = invalid
         observe = self.compiled_progress or self.progress.observe
         with section(measurement, "stair.measure_and_score"):
             observe(
-                {
-                    **self._measure(),
-                    "wheel_top_N": self.wheel_top,
-                    "wheel_riser_N": self.wheel_wall,
-                    "invalid_pairs": (pair < 0).any(-1),
-                },
-                approach=self.motion_owned & ~self.progress.impact,
-                stair=self.stair_owned,
+                sample, approach=self.motion_owned & ~self.progress.impact, stair=self.stair_owned
             )
 
     def actor_input(self, motion_obs):

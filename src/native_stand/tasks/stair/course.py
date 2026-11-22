@@ -1,12 +1,18 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from .continuous_support import BODY_LOAD_FIELDS, IMPACT_TIMING_FIELDS, ROLLING_FINISH_FIELDS
+from .continuous_support import (
+    BODY_LOAD_FIELDS,
+    EDGE_CATCH_FIELDS,
+    IMPACT_TIMING_FIELDS,
+    ROLLING_FINISH_FIELDS,
+)
 from .continuous_support import FIELDS as CONTINUOUS_FIELDS
 from .spec import (
     ATOMIC_COURSE,
     ATOMIC_FAST_COURSE,
     ATOMIC_ROLLING_COURSE,
     COURSE,
+    EDGE_CATCH_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
     ROLLING_FORWARD_BOUNDS_MPS,
@@ -54,9 +60,11 @@ NEW_LEVELS = (
     ("quick_stood", (1.65, 2.45), 0.0, 0.70),
     ("quick_stood", (1.65, 2.85), 0.25, 0.70),
 )
-ATOMIC_COURSES = (ATOMIC_COURSE, ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE)
-IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE)
+ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
+IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, *ROLLING_COURSES)
+ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
 ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
+ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
@@ -64,7 +72,8 @@ COURSES = {
     NEW_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS)),
     ATOMIC_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS)),
     ATOMIC_FAST_COURSE: (NEW_LEVELS, ATOMIC_TIMED_FIELDS),
-    ATOMIC_ROLLING_COURSE: (NEW_LEVELS, (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)),
+    ATOMIC_ROLLING_COURSE: (NEW_LEVELS, ROLLING_FIELDS),
+    EDGE_CATCH_COURSE: (NEW_LEVELS, (*ROLLING_FIELDS, *EDGE_CATCH_FIELDS)),
 }
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
@@ -228,7 +237,7 @@ class Course:
                         <= parsed["impact_to_stand_sum_s"]
                     ):
                         raise ValueError("Stair impact timing count hierarchy differs")
-                if self.version == ATOMIC_ROLLING_COURSE:
+                if self.version in ROLLING_COURSES:
                     moving, stands = parsed["stood_moving_forward"], parsed["stood"]
                     low, high = ROLLING_FORWARD_BOUNDS_MPS
                     if not (
@@ -239,6 +248,25 @@ class Course:
                         <= (high + 1e-5) * stands
                     ):
                         raise ValueError("Stair rolling stance statistic differs")
+                if self.version == EDGE_CATCH_COURSE:
+                    for key in EDGE_CATCH_FIELDS:
+                        n = parsed[key]
+                        if n < 0 or (not key.endswith(("_s", "_Ns")) and n != int(n)):
+                            raise ValueError("Invalid Stair tread load statistic: " + key)
+                    main, aux = parsed["main_tread_load_held"], parsed["aux_tread_load_held"]
+                    first_m, first_a = (
+                        parsed["main_tread_load_first"],
+                        parsed["aux_tread_load_first"],
+                    )
+                    ties = parsed["simultaneous_tread_load"]
+                    if not (
+                        main <= parsed["impact_to_wheel_clear_count"] <= parsed["impact"]
+                        and aux <= parsed["impact"]
+                        and first_m + ties <= main
+                        and first_a + ties <= aux
+                        and max(main, aux) <= first_m + first_a + ties <= parsed["impact"]
+                    ):
+                        raise ValueError("Stair tread load count hierarchy differs")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

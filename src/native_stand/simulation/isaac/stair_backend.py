@@ -25,11 +25,12 @@ from native_stand.tasks.stair.spec import (
     NEW_STAIR_SECONDS,
     PIPELINED_EXECUTION,
     POST_CLEAR_CONTINUATION,
-    POST_CLEAR_REWARD,
     RECENTER_REWARD,
     REWARD,
+    REWARD_CONTRACTS,
     ROLLING_EXECUTIONS,
     ROLLING_FULL_CONTINUATIONS,
+    ROLLING_REWARD_TRANSITIONS,
     ROLLING_REWARDS,
     SERIAL_CONTINUATION,
     SERIAL_EXECUTION,
@@ -426,7 +427,7 @@ def tread_continuation(job):
     ):
         raise ValueError("Unknown Stair continuation mode")
     serial = mode in ROLLING_FULL_CONTINUATIONS
-    post_clear = mode == POST_CLEAR_CONTINUATION
+    reward_transition = ROLLING_REWARD_TRANSITIONS.get(mode)
     renewed = mode == GRANT_CONTINUATION
     repair_rolling = mode == FAULT_CONTINUATION
     same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE) or serial
@@ -501,19 +502,24 @@ def tread_continuation(job):
         and execution == PIPELINED_EXECUTION
     )
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
-    if same_course:
-        unchanged += ("curriculum",)
-        if not post_clear:
-            unchanged += ("reward",)
-    if post_clear and (
-        job.reward.version != POST_CLEAR_REWARD
-        or current["reward"] != {**old["reward"], "version": POST_CLEAR_REWARD}
-        or old["reward"]["version"] != ATOMIC_ROLLING_REWARD
-        or old_execution not in ROLLING_EXECUTIONS
-    ):
-        raise ValueError(
-            "Stair post-clear continuation allows only the rolling v3 to v4 reward change"
-        )
+    if same_course and reward_transition is None:
+        unchanged += ("curriculum", "reward")
+    if reward_transition is not None:
+        before, after = reward_transition
+        source_course, target_course = REWARD_CONTRACTS[before][0], REWARD_CONTRACTS[after][0]
+        if (
+            old["reward"]["version"] != before
+            or current["reward"] != {**old["reward"], "version": after}
+            or old["curriculum"]["version"] != source_course
+            or current["curriculum"] != {**old["curriculum"], "version": target_course}
+            or old_execution not in ROLLING_EXECUTIONS
+        ):
+            change = (
+                "rolling v3 to v4 reward"
+                if mode == POST_CLEAR_CONTINUATION
+                else "rolling v4 to v5 reward and statistics"
+            )
+            raise ValueError(f"Stair continuation allows only the {change} change")
     if recenter:
         if old["reward"]["version"] != TREAD_REWARD or job.reward.version != RECENTER_REWARD:
             raise ValueError("Stair recenter requires the previous dual tread recipe")

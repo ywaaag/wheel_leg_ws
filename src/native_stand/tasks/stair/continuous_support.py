@@ -2,7 +2,14 @@
 
 import torch
 
-from .spec import ATOMIC_STAND_HEIGHT, NEW_STAIR_SECONDS, PHYSICS_DT, STAND_HEIGHT, STAND_TICKS
+from .spec import (
+    ATOMIC_STAND_HEIGHT,
+    CONTACT_MIN_N,
+    NEW_STAIR_SECONDS,
+    PHYSICS_DT,
+    STAND_HEIGHT,
+    STAND_TICKS,
+)
 
 FIELDS = (
     "edge_transfer",
@@ -35,12 +42,160 @@ IMPACT_TIMING_FIELDS = (
     "impact_to_stand_within_1s",
 )
 ROLLING_FINISH_FIELDS = ("stood_moving_forward", "stance_forward_speed_sum_mps")
+EDGE_CATCH_FIELDS = (
+    "impact_to_wheel_clear_count",
+    "impact_to_wheel_clear_sum_s",
+    "main_tread_load_held",
+    "impact_to_main_tread_load_sum_s",
+    "aux_tread_load_held",
+    "impact_to_aux_tread_load_sum_s",
+    "main_tread_load_first",
+    "aux_tread_load_first",
+    "simultaneous_tread_load",
+    "aux_tread_load_after_grace_sum_s",
+    "left_main_tread_impulse_sum_Ns",
+    "right_main_tread_impulse_sum_Ns",
+    "guide_tread_impulse_sum_Ns",
+    "chassis_tread_impulse_sum_Ns",
+    "other_tread_impulse_sum_Ns",
+)
 WAIT_RATE = 1.25
 STALL_RATE = 0.65
 BODY_LOAD_FRACTION = 0.60
 MAIN_SUPPORT_SHARE = 0.70
 BODY_LOAD_TICKS = 60
 IMPACT_STAND_TARGET_S = 1.0
+AUX_LOAD_FRACTION = 0.20
+AUX_LOAD_TICKS = 40
+CATCH_WINDOW_TICKS = 750
+
+
+class EdgeCatch:
+    """Measure who supports the robot and move alignment credit up to the edge."""
+
+    def __init__(self, age):
+        self.wheel_clear = torch.full_like(age, -1)
+        self.near_clear = self.wheel_clear.clone()
+        self.main_onset = self.wheel_clear.clone()
+        self.aux_onset = self.wheel_clear.clone()
+        self.main_dwell = torch.zeros_like(age)
+        self.aux_dwell = self.main_dwell.clone()
+        self.aux_after_grace = self.main_dwell.clone()
+        self.best_pose = torch.zeros_like(age, dtype=torch.float32)
+        self.impulse = self.best_pose.new_zeros(len(age), 5)
+
+    def reset(self, ids):
+        for value in (self.wheel_clear, self.near_clear, self.main_onset, self.aux_onset):
+            value[ids] = -1
+        for value in (
+            self.main_dwell,
+            self.aux_dwell,
+            self.aux_after_grace,
+            self.best_pose,
+            self.impulse,
+        ):
+            value[ids] = 0
+
+    def observe(self, sample, *, tick, measured, valid, wheel_over, pose, share):
+        from .progress import wide_narrow
+
+        force = sample["wheel_top_N"]
+        main = force.sum(-1)
+        guide, chassis, other = (
+            sample["guide_top_N"],
+            sample["chassis_top_N"],
+            sample["other_tread_top_N"],
+        )
+        aux = guide + chassis
+        weight = sample["body_weight_N"]
+        self.impulse.add_(
+            PHYSICS_DT
+            * torch.where(
+                measured[:, None],
+                torch.cat((force, torch.stack((guide, chassis, other), -1)), -1),
+                0,
+            )
+        )
+        crossed = measured & wheel_over
+        self.wheel_clear.copy_(
+            torch.where(crossed & (self.wheel_clear < 0), tick, self.wheel_clear)
+        )
+        carries = (
+            crossed
+            & (force.amin(-1) >= 2)
+            & (main >= BODY_LOAD_FRACTION * weight)
+            & (share >= MAIN_SUPPORT_SHARE)
+        )
+        aux_fraction = aux / weight
+        self.main_dwell.copy_(torch.where(carries, self.main_dwell + 1, 0))
+        self.aux_dwell.copy_(
+            torch.where(measured & (aux_fraction >= AUX_LOAD_FRACTION), self.aux_dwell + 1, 0)
+        )
+        aux_held = self.aux_dwell >= AUX_LOAD_TICKS
+        self.aux_after_grace.add_(aux_held)
+        main_held = self.main_dwell >= BODY_LOAD_TICKS
+        first_main = main_held & (self.main_onset < 0)
+        first_aux = aux_held & (self.aux_onset < 0)
+        # Compare the start of each proven stretch, rather than detections
+        # with different dwell lengths (60 ms vs 40 ms).
+        self.main_onset.copy_(torch.where(first_main, tick - self.main_dwell + 1, self.main_onset))
+        self.aux_onset.copy_(torch.where(first_aux, tick - self.aux_dwell + 1, self.aux_onset))
+
+        # Near the edge, both wheels must be high enough to clear it and no
+        # longer pushing on the riser. Geometry can permit aligning the body;
+        # it cannot stand in for actual load. Farther along the top the same
+        # score is available only for a short window from the first opportunity.
+        rear = ((sample["wheel_rear_rel_edge_m"] + 0.030) / 0.025).clamp(0, 1)
+        bottom = ((sample["wheel_bottom_rel_tread_m"] + 0.010) / 0.010).clamp(0, 1)
+        unblocked = sample["wheel_riser_N"].amax(-1) < CONTACT_MIN_N
+        ready = (rear * bottom).amin(-1) * (valid & unblocked)
+        new_ready = (ready > 0) & (self.near_clear < 0)
+        self.near_clear.copy_(torch.where(new_ready, tick, self.near_clear))
+        since_ready = (tick - self.near_clear).clamp_min(0)
+        time_to_entry = IMPACT_STAND_TARGET_S - STAND_TICKS * PHYSICS_DT
+        late = (tick * PHYSICS_DT - time_to_entry).clamp_min(0)
+        urgency = wide_narrow(late, 0.65, 0.23)
+        support = (self.main_dwell / BODY_LOAD_TICKS).clamp_max(1) * share
+        quality = pose * ready * (0.30 + 0.70 * support) * (since_ready <= CATCH_WINDOW_TICKS)
+        best = torch.maximum(self.best_pose, quality)
+        reward = (
+            1.6
+            * (best - self.best_pose)
+            * urgency
+            * wide_narrow(since_ready * PHYSICS_DT, 0.50, 0.18)
+        )
+        self.best_pose.copy_(best)
+        since_clear = (tick - self.wheel_clear).clamp_min(0) * PHYSICS_DT
+        aux_first = (self.aux_onset >= 0) & (self.aux_onset <= self.main_onset)
+        reward += (
+            1.6
+            * first_main
+            * valid
+            * urgency
+            * wide_narrow(since_clear, 0.35, 0.12)
+            * torch.where(aux_first, 0.5, 1.0)
+        )
+        excess = ((aux_fraction - AUX_LOAD_FRACTION) / (1.0 - AUX_LOAD_FRACTION)).clamp(0, 1)
+        reward -= (2.25 * PHYSICS_DT) * valid * aux_held * excess
+        return reward
+
+    def ended_values(self, done):
+        clear = done & (self.wheel_clear >= 0)
+        main = done & (self.main_onset >= 0)
+        aux = done & (self.aux_onset >= 0)
+        return (
+            clear,
+            torch.where(clear, self.wheel_clear * PHYSICS_DT, 0),
+            main,
+            torch.where(main, self.main_onset * PHYSICS_DT, 0),
+            aux,
+            torch.where(aux, self.aux_onset * PHYSICS_DT, 0),
+            main & (~aux | (self.main_onset < self.aux_onset)),
+            aux & (~main | (self.aux_onset < self.main_onset)),
+            main & aux & (self.main_onset == self.aux_onset),
+            torch.where(done, self.aux_after_grace * PHYSICS_DT, 0),
+            *(torch.where(done, x, 0) for x in self.impulse.unbind(-1)),
+        )
 
 
 class ContinuousSupport:
@@ -52,15 +207,19 @@ class ContinuousSupport:
         impact_timing=False,
         rolling_finish=False,
         post_clear_timing=False,
+        edge_catch=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
         if post_clear_timing and not rolling_finish:
             raise ValueError("Stair post-clear timing requires a rolling finish")
+        if edge_catch and (not rolling_finish or post_clear_timing):
+            raise ValueError("Stair edge catch replaces the rolling post-clear reward")
         self.atomic = atomic
         self.impact_timing = impact_timing
         self.rolling_finish = rolling_finish
         self.post_clear_timing = post_clear_timing
+        self.edge_catch = EdgeCatch(age) if edge_catch else None
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -103,6 +262,8 @@ class ContinuousSupport:
             self.stand_forward[ids] = 0
         if self.post_clear_timing:
             self.best_supported_pose[ids] = 0
+        if self.edge_catch is not None:
+            self.edge_catch.reset(ids)
 
     def observe(self, p, sample, *, valid, wheel_over, standing, touch):
         from .progress import wide_narrow
@@ -116,7 +277,13 @@ class ContinuousSupport:
         force = sample["wheel_top_N"]
         support = (force.amin(-1) / 25).clamp(0, 1) * crossed
         main_load = force.sum(-1)
-        share = (main_load / (main_load + sample["other_up_N"]).clamp_min(1)).clamp(0, 1)
+        non_main = sample["other_up_N"]
+        if self.edge_catch is not None:
+            # Keep support still on the approach in the share denominator. A
+            # net vector must not hide upward tread force offset by other contacts.
+            tread = sample["guide_top_N"] + sample["chassis_top_N"] + sample["other_tread_top_N"]
+            non_main = torch.maximum(non_main, tread)
+        share = (main_load / (main_load + non_main).clamp_min(1)).clamp(0, 1)
         foreground = sample["wheel_fore_offset_m"].abs().amax(-1)
         height = sample["body_height_rel_tread_m"]
         pitch, roll = sample["angles_rad"].abs().unbind(-1)
@@ -168,7 +335,8 @@ class ContinuousSupport:
         self.best.copy_(best)
         if self.atomic:
             reward *= 1 + 0.8 * torch.exp(-elapsed / 0.55)
-            reward += new_load * (0.75 + 1.10 * torch.exp(-elapsed / 0.65))
+            if self.edge_catch is None:
+                reward += new_load * (0.75 + 1.10 * torch.exp(-elapsed / 0.65))
         if self.impact_timing:
             # Start at the first collision tick, including the transport up
             # to the next policy tick when Stair actually owns the actuator.
@@ -202,6 +370,20 @@ class ContinuousSupport:
                     1.6 * urgency * wide_narrow(age, 0.55, 0.18) * (best - self.best_supported_pose)
                 )
                 self.best_supported_pose.copy_(best)
+            if self.edge_catch is not None:
+                smooth = wide_narrow(sample["tilt_speed_rad_s"], 0.85, 0.25)
+                pose = (0.45 * lifted + 0.30 * level * smooth + 0.25 * central) * (
+                    (pitch < 0.85) & (roll < 0.55)
+                )
+                reward += self.edge_catch.observe(
+                    sample,
+                    tick=self.impact_ticks,
+                    measured=p.impact & ~p.contact_fault,
+                    valid=valid,
+                    wheel_over=wheel_over,
+                    pose=pose,
+                    share=share,
+                )
         if self.rolling_finish:
             self.stand_forward.copy_(
                 torch.where(standing, self.stand_forward + sample["speed_forward_mps"], 0.0)
@@ -294,4 +476,6 @@ class ContinuousSupport:
             preferred = (0.80 - forward).clamp_min(0)
             bonus += 0.65 * wide_narrow(preferred, 0.65, 0.25) * valid_stand
             result += (valid_stand & (forward >= 0.35), torch.where(valid_stand, forward, 0.0))
+        if self.edge_catch is not None:
+            result += self.edge_catch.ended_values(done)
         return bonus - tail * failed, result

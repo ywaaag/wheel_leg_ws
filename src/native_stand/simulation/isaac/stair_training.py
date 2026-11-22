@@ -28,8 +28,9 @@ from native_stand.tasks.stair.spec import (
     INTERFACE,
     NEW_ACTION,
     POLICY_DT,
-    POST_CLEAR_CONTINUATION,
+    REWARD_CONTRACTS,
     ROLLING_FULL_CONTINUATIONS,
+    ROLLING_REWARD_TRANSITIONS,
 )
 
 from .observability import section
@@ -57,7 +58,11 @@ class TrainingEnvironment:
         self.steps_to_observation_check = None
         mode = None if job is None else job.assets.get(CONTINUATION_KEY, {}).get("mode")
         self.full_execution_continuation = mode in ROLLING_FULL_CONTINUATIONS
-        self.post_clear_continuation = mode == POST_CLEAR_CONTINUATION
+        transition = ROLLING_REWARD_TRANSITIONS.get(mode)
+        self.reward_change_continuation = transition is not None
+        self.source_course_version = (
+            REWARD_CONTRACTS[transition[0]][0] if transition else self.course.version
+        )
         if skill.action_version == ATOMIC_ACTION:
             from native_stand.learning.ppo.stair_atomic import inference_spec
 
@@ -190,13 +195,20 @@ class TrainingEnvironment:
         if self.full_execution_continuation:
             # The completed course decisions and reset stream survive; do not
             # put any of the old run's incomplete window into a fresh cohort.
-            self.course.restore(state["course"])
+            source = state["course"]
+            previous = (
+                self.course
+                if self.source_course_version == self.course.version
+                else Course(self.source_course_version)
+            )
+            previous.restore(source)
             fresh = {
-                **state["course"],
+                **source,
+                "version": self.course.version,
                 "window": [[0] * len(self.course.fields) for _ in self.course.levels],
                 "window_start": 1,
             }
-            if self.post_clear_continuation:
+            if self.reward_change_continuation:
                 # Keep attained difficulty; a different reward must earn its
                 # own consecutive windows and target confirmation.
                 fresh.update(streak=0, confirmed=False)
@@ -326,7 +338,7 @@ class StairAdapter(GenericPPOAdapter):
                     **({"source_partial_window_carried": False} if full_execution else {}),
                     **(
                         {"source_course_confirmation_carried": False}
-                        if mode == POST_CLEAR_CONTINUATION
+                        if mode in ROLLING_REWARD_TRANSITIONS
                         else {}
                     ),
                 }
@@ -404,6 +416,8 @@ class StairAdapter(GenericPPOAdapter):
         rows = env.skill.progress.drain_counts()
         env.course.record(rows)
         if not self.first_optimization_verified:
+            if env.skill.progress.edge_catch:
+                metrics["stair_contact_pairs"] = env.core.motion_stair_readback.get("contact_pairs")
             context.verify_first_update()
             self.first_optimization_verified = True
         metrics["stair_ended_episodes"] = [
