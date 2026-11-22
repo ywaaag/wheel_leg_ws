@@ -112,6 +112,8 @@ Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_sh
 
 带速 Jump 接力是独立合同：冻结 Motion050 同世界逼近 → 33D Jump 定时接管 → Motion050 接稳并继续巡航。Jump 输出带站立中心和巡航前馈的绝对目标，跳高与净空在接稳后按全程对称和水平质量计分。580D Critic 包含已观测的姿态峰值；腿电机 40 N·m、轮 4.8 N·m 与硬止挡保留，等效弹簧偏差贯穿两段控制。零额度计划见 `configs/jobs/jump_relay_isaac_prepared.json` 与 [接力配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#定时-motion050--jump-接力)。当前支持 Isaac 训练和同合同完整恢复，旧接力需使用原发布源码。
 
+33D 接力另支持 `wheel-leg distill --config CONFIG --dry-run` 检查有界 CPU 补教配方。实跑须绑定 Motion050 和新版物理轨迹中的预计算标签，输出独立的 BC Actor；起跳、接稳和速度仍以同世界闭环实测为准。
+
 与 Motion／Recovery 对齐的 V4 等效执行可应用 `configs/jobs/jump_v4_pd_only_isaac_overrides.json`：沿实测接触 Isaac 配方使用原 C/FSM、V4 和限矩，送入 V4 的电机请求取补偿前的 PD。此覆盖项不分配更新，旧补偿执行版本的完整 checkpoint 不跨用。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。

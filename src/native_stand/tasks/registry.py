@@ -96,6 +96,9 @@ TASKS: dict[str, dict] = {
         "evaluator_symbol": "evaluate_checkpoint",
         "supported_algorithms": ("ppo",),
         "supported_backends": ("mujoco", "isaac"),
+        "supervision_contracts": {
+            "jump_relay_centered_150_80_v2": "native_stand.tasks.jump.relay_supervision",
+        },
         "execution_contracts": {
             "jump_relay_centered_150_80_v2": {
                 "module": "native_stand.simulation.jump_relay_backend",

@@ -8,7 +8,7 @@ from native_stand.learning.distillation.loop import load_dataset, run_distillati
 from native_stand.learning.distillation.routing import ActionLabels, Teacher, label
 from native_stand.learning.inference import InferenceSpec, load_model
 
-from .supervision import semantic_identity
+from .supervision import precomputed_validator, semantic_identity
 
 
 def execute(
@@ -80,7 +80,11 @@ def execute(
     for teacher in teachers:
         teacher.model.actor.to(job.runtime.device)
     dependencies = [dict(path=t.path, sha256=t.sha256) for t in recipe.teachers]
-    dependencies += [dict(recipe.dataset), *recipe.rehearsal]
+    dependencies += [
+        dict(recipe.dataset),
+        *recipe.rehearsal,
+        *recipe.dataset.get("label_sources", ()),
+    ]
     if recipe.initial_student:
         dependencies.append(recipe.initial_student)
     if recipe.dataset.get("kind") == "episode_dataset_view_v1":
@@ -414,10 +418,9 @@ def execute(
                 data = load_dataset(ref["path"])
                 with np.load(ref["path"], allow_pickle=False) as raw:
                     valid, roles = raw["valid"], raw["roles"]
-                if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
-                    from native_stand.tasks.stair.atomic import validate_label_batch
-
-                    validate_label_batch(job, data, valid, roles)
+                validate_labels = precomputed_validator(job)
+                if validate_labels is not None:
+                    validate_labels(job, data, valid, roles)
                 for key in (
                     "states",
                     "teacher_actions",

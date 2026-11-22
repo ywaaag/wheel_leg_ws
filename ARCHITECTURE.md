@@ -375,6 +375,8 @@ Isaac v6 的 `tasks.jump.launch_shape` 定义有效蹬地与空中轮底奖励�
 
 Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump_teaching`只声明专用命令、有效域及C补偿条件。TeacherConfig显式adapter把Jump37共享物理列映射到Motion31，并将Motion物理目标匹配Jump实际C执行器；条件、来源和变换进入恢复身份。Student执行仍是独立raw37 direct，不加入运行时Teacher或Motion切换。BC数学设备可由`assets.distillation_device`选择，未声明时沿原runtime.device；不是自动选择CPU。
 
+Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1` 资料合同。`tasks.jump.relay_supervision` 校验 Actor、计时路由、目标包络、轨迹划分和示范来源；`experiments.supervision` 从任务注册表解析校验器，提交和实际拟合分别验证。仍用公共 `distill`、owner/worker、BC 预算、模型引用与保存，不在 Isaac 环境内训练 BC，也不把落地或接触状态编码进 Actor。
+
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
 
 `scripts/build_jump_mechanical_stops.py`仅离线生成绑定原USD与实测弹簧锚点的派生USD及同一关节范围的FK描述；不改源资产，不启动引擎。有限步长的止挡响应须另经`jump_isaac_scene`实际位姿、接触及硬限位读回验收。

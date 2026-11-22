@@ -2,6 +2,11 @@
 
 from dataclasses import asdict, dataclass
 
+PRECOMPUTED_LABELS = {
+    "precomputed_physical_labels_v1": "stair_atomic_physical",
+    "precomputed_jump_relay_labels_v1": "tanh",
+}
+
 
 @dataclass(frozen=True)
 class TeacherConfig:
@@ -156,16 +161,24 @@ class SupervisionConfig:
             ):
                 raise ValueError("Recovery Teacher output must not be cubic-decoded twice")
         final_seen = False
-        labelled = self.dataset.get("kind") == "precomputed_physical_labels_v1"
+        expected = PRECOMPUTED_LABELS.get(self.dataset.get("kind"))
+        labelled = expected is not None
+        if (
+            type(self.fit_epochs_per_round) is not int
+            or not 1 <= self.fit_epochs_per_round <= 64
+            or self.fit_epochs_per_round != 1
+            and self.dataset.get("kind") != "precomputed_jump_relay_labels_v1"
+        ):
+            raise ValueError("Batched fit epochs require bounded Jump relay supervision")
         if labelled and (
-            self.student.get("kind") != "stair_atomic_physical"
+            self.student.get("kind") != expected
             or tuple(p.operation for p in self.phases) != ("fit",)
             or self.repetitions != 1
             or self.rehearsal
             or self.iteration is not None
         ):
             raise ValueError(
-                "Precomputed Stair labels require one bounded fit and explicit source identities"
+                "Precomputed labels require one bounded fit and explicit source identities"
             )
         fitted = False
         for phase in self.phases:
@@ -221,6 +234,10 @@ class SupervisionConfig:
         return result
 
     @property
+    def fit_epochs_per_round(self):
+        return self.dataset.get("fit_epochs_per_round", 1)
+
+    @property
     def rounds(self):
         count = self.repetitions * sum(p.rounds for p in self.phases)
         if self.iteration is not None:
@@ -246,7 +263,24 @@ class SupervisionConfig:
 
             result["iteration"] = plan(self)
             result["collection_policy_steps"] = None
+        if self.fit_epochs_per_round != 1:
+            result["fit_epochs_per_round"] = self.fit_epochs_per_round
         return result
+
+
+def precomputed_validator(job):
+    """Resolve the registered task's label contract at both fit boundaries."""
+    if job.supervision.dataset.get("kind") not in PRECOMPUTED_LABELS:
+        return None
+    from importlib import import_module
+
+    from native_stand.tasks.registry import get_task_definition
+
+    path = get_task_definition(job.task).get("supervision_contracts", {}).get(job.action.version)
+    module = import_module(path) if path else None
+    if getattr(module, "LABELS", None) != job.supervision.dataset["kind"]:
+        raise ValueError("Precomputed labels do not belong to the registered task contract")
+    return module.validate_label_batch
 
 
 def preflight(job):
@@ -262,6 +296,7 @@ def preflight(job):
     recipe = job.supervision
     refs = [dict(path=t.path, sha256=t.sha256) for t in recipe.teachers]
     refs.append(recipe.dataset)
+    refs.extend(recipe.dataset.get("label_sources", ()))
     if recipe.initial_student:
         refs.append(recipe.initial_student)
     for ref in refs:
@@ -280,16 +315,16 @@ def preflight(job):
         ActionLabels(**teacher.labels)
     ActionLabels(**recipe.student_labels)
     student = InferenceSpec.from_record(recipe.student)
-    if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
+    validate_labels = precomputed_validator(job)
+    if validate_labels is not None:
         import numpy as np
 
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.distillation.loop import load_dataset
         from native_stand.learning.inference import from_source
-        from native_stand.tasks.stair.atomic import validate_label_batch
 
         with np.load(recipe.dataset["path"], allow_pickle=False) as labels:
-            validate_label_batch(
+            validate_labels(
                 job, load_dataset(recipe.dataset["path"]), labels["valid"], labels["roles"]
             )
         if recipe.initial_student:
@@ -300,7 +335,7 @@ def preflight(job):
                 or "optimizer" in previous.payload
             ):
                 raise ValueError(
-                    "A new Stair supervision domain starts from an identified Actor-only state"
+                    "A new supervision domain starts from an identified Actor-only state"
                 )
             from_source(previous, student)
     if student.kind == "stair_autonomous_physical":
