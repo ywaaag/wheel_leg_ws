@@ -17,6 +17,7 @@ from native_stand.tasks.stair.spec import (
     CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
+    GRANT_CONTINUATION,
     INTERFACE,
     NEW_ACTION,
     NEW_REWARD,
@@ -60,6 +61,7 @@ REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
 RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
 NEW_BUDGET_KEY = "new_stair_budget_transfer"
 ATOMIC_BUDGET_KEY = "stair_atomic_budget_transfer"
+NEW_GRANT = "stair_training_grant_v1"
 
 
 def available(job):
@@ -377,8 +379,35 @@ def atomic_dependencies(job):
     }
 
 
+def _validate_new_grant(job, paths, grant_ref, refs, target, used, remaining):
+    if (
+        not isinstance(grant_ref, dict)
+        or set(grant_ref) != {"path", "sha256"}
+        or file_sha256(grant_ref["path"]) != grant_ref["sha256"]
+    ):
+        raise ValueError("Stair new authorization requires its own SHA-bound record")
+    grant = paths.read(grant_ref["path"])
+    if (
+        type(grant.get("formal_updates")) is not int
+        or job.limits.formal_updates <= 0
+        or grant
+        != {
+            "version": NEW_GRANT,
+            "status": "APPROVED",
+            "target_run": str(Path(target).resolve()),
+            **refs,
+            "source_checkpoint_sha256": job.initialization.sha256,
+            "source_updates_charged": used,
+            "retired_remaining_updates": remaining,
+            "formal_updates": job.limits.formal_updates,
+            "wall_clock_s": job.limits.chain_wall_s,
+        }
+    ):
+        raise ValueError("Stair new authorization differs from the settled source or allocation")
+
+
 def tread_continuation(job):
-    """Bind the latest full save; fully charge the old run even after a fault."""
+    """Bind the latest full save and an exact remaining or newly authorized allowance."""
     if (
         job.reward.version not in (TREAD_REWARD, RECENTER_REWARD, *ROLLING_REWARDS)
         or job.initialization.mode != "full"
@@ -397,9 +426,11 @@ def tread_continuation(job):
         raise ValueError("Unknown Stair continuation mode")
     serial = mode in ROLLING_FULL_CONTINUATIONS
     post_clear = mode == POST_CLEAR_CONTINUATION
+    renewed = mode == GRANT_CONTINUATION
     same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE) or serial
     recenter = mode == RECENTER_TRANSITION
     target = refs.pop("target_run", None) if serial else None
+    new_grant = refs.pop("new_authorization", None) if renewed else None
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Stair continuation needs run, terminal state and budget references")
     root = Path(refs["source_run"]["path"]).resolve().parent
@@ -424,6 +455,7 @@ def tread_continuation(job):
     model_update = latest.get("update")
     init = job.initialization
     stopped = state["status"] == "STOPPED_BOUNDED" and state["failure"] is None
+    completed = renewed and state["status"] == "COMPLETED" and state["failure"] is None
     failed = (
         state["status"] == "FAILED"
         and bool(state["failure"])
@@ -433,7 +465,7 @@ def tread_continuation(job):
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
         or not (
-            (stopped and mode != AFTER_FAULT)
+            ((stopped or completed) and mode != AFTER_FAULT)
             or (failed and not serial and (same_course or recenter))
         )
         or state["stage"] != "formal"
@@ -442,20 +474,21 @@ def tread_continuation(job):
         or budget["used"]["smoke"] != 0
         or budget["limits"]["smoke"] != 0
         or limit != run["limits"]["formal_updates"]
-        or not 0 < used < limit
+        or not 0 < used <= limit
+        or (used == limit and not renewed)
         or state["updates_used"] != used
         or latest.get("stage") != "formal"
         or type(model_update) is not int
         or not 0 < model_update <= used
-        or (stopped and model_update != used)
+        or ((stopped or completed) and model_update != used)
         or latest.get("sha256") != init.sha256
         or Path(paths.resolve(latest.get("checkpoint", ""))).resolve() != init.checkpoint.resolve()
         or init.checkpoint.resolve().parent != root / "checkpoints"
         or latest.get("bytes") != init.checkpoint.stat().st_size
-        or job.limits.formal_updates != limit - used
+        or (not renewed and job.limits.formal_updates != limit - used)
     ):
         raise ValueError(
-            "Stair continuation requires the latest full save and exact unspent budget"
+            "Stair continuation requires the latest full save and exact unspent budget or new grant"
         )
     old, current = run["config"], job.as_run_record()
     old_execution = old["assets"].get(SERIAL_EXECUTION_KEY)
@@ -507,7 +540,7 @@ def tread_continuation(job):
             or old_storage != {"background_checkpoints": False, **current["storage"]}
         ):
             raise ValueError(
-                "Stair full continuation requires unchanged storage, notice and original budget"
+                "Stair full continuation requires unchanged storage, notice and settled budget"
             )
         if (old_execution is None and execution == SERIAL_EXECUTION) or pipelined_upgrade:
             mutable_assets.add(SERIAL_EXECUTION_KEY)
@@ -537,6 +570,9 @@ def tread_continuation(job):
         raise ValueError(
             "Stair continuation differs from the declared reward/course transition or changes the learner or plant"
         )
+    if renewed:
+        _validate_new_grant(job, paths, new_grant, refs, target, used, limit - used)
+        refs["new_authorization"] = new_grant
     return run, state, refs
 
 

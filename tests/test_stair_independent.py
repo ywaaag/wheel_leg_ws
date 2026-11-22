@@ -44,6 +44,7 @@ from native_stand.tasks.stair.spec import (
     ATOMIC_ROLLING_REWARD,
     ATOMIC_STAND_HEIGHT,
     CRITIC_DIM,
+    GRANT_CONTINUATION,
     NEW_COURSE,
     NEW_REWARD,
     PHYSICS_DT,
@@ -972,6 +973,7 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
     [
         ("stair_atomic025_fast_prepared.json", SERIAL_CONTINUATION),
         (POST_CLEAR_RECIPE.name, POST_CLEAR_CONTINUATION),
+        (POST_CLEAR_RECIPE.name, GRANT_CONTINUATION),
     ],
 )
 def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path, recipe, mode):
@@ -1592,6 +1594,69 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     assert torch.equal(saved_timed["std"], continued["std"])
     for key, item in saved_timed["optimizer"]["state"].items():
         assert item["step"] == continued["optimizer"]["state"][key]["step"] + 1
+
+    # A new grant preserves learning and settlement, with an independent ceiling.
+    normal_state.update(run_id=reward_target.name, latest_model=revised.saved)
+    write_json(reward_target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 2
+    write_json(reward_target / "budget.json", normal_budget)
+    grant_target = tmp_path / "atomic_new_grant"
+    settled_refs = {
+        f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+        for path in (reward_target / name for name in ("run.json", "state.json", "budget.json"))
+    }
+    grant = write_json(
+        tmp_path / "new_grant.json",
+        {
+            "version": stair_backend.NEW_GRANT,
+            "status": "APPROVED",
+            "target_run": str(grant_target),
+            **settled_refs,
+            "source_checkpoint_sha256": revised.saved["sha256"],
+            "source_updates_charged": 1,
+            "retired_remaining_updates": 1,
+            "formal_updates": 10_000,
+            "wall_clock_s": None,
+        },
+    )
+    grant_lineage = {
+        **settled_refs,
+        "mode": GRANT_CONTINUATION,
+        "target_run": str(grant_target),
+    }
+    refresh = replace(
+        timed,
+        name=grant_target.name,
+        initialization=InitializationConfig(
+            "full", Path(revised.saved["checkpoint"]), revised.saved["sha256"]
+        ),
+        limits=replace(timed.limits, formal_updates=10_000),
+        assets={**timed.assets, stair_backend.CONTINUATION_KEY: grant_lineage},
+    )
+    with pytest.raises(ValueError, match="SHA-bound record"):
+        stair_backend.tread_continuation(refresh)
+    grant_lineage["new_authorization"] = {"path": str(grant), "sha256": file_sha256(grant)}
+    with pytest.raises(ValueError, match="differs from the settled source or allocation"):
+        stair_backend.tread_continuation(
+            replace(refresh, limits=replace(refresh.limits, formal_updates=10_001))
+        )
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(refresh, reward=replace(refresh.reward, version=ATOMIC_ROLLING_REWARD))
+        )
+    newborn = Context(refresh, grant_target)
+    assert _execute_stage(newborn, "formal", None).updates == 1
+    renewed = load_source(newborn.saved["checkpoint"]).payload
+    assert renewed["stair_contract_sha256"] == saved_timed["stair_contract_sha256"]
+    assert torch.equal(renewed["std"], saved_timed["std"])
+    assert renewed["warmup_updates_done"] == saved_timed["warmup_updates_done"]
+    for parameter, item in saved_timed["optimizer"]["state"].items():
+        assert renewed["optimizer"]["state"][parameter]["step"] == item["step"] + 1
+    for ref in settled_refs.values():
+        assert file_sha256(ref["path"]) == ref["sha256"]
+    receipt = read_json(grant_target / "source/stair_semantics.json")["reward_continuation"]
+    assert receipt["source_course_restored"] and receipt["allocated_updates"] == 10_000
+    assert receipt["new_authorization"] == grant_lineage["new_authorization"]
 
     # The release switch uses the same v4 reward; only execution and the
     # checkpoint queue are allowed to change. No device execution is needed

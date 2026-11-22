@@ -30,7 +30,8 @@ ATOMIC_ROLLING_COURSE = "stair020_impact_to_rolling025_v3"
 CONTINUATION_KEY = "stair_tread_continuation"
 SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
 POST_CLEAR_CONTINUATION = "stair_rolling_recenter_full_v1"
-ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION)
+GRANT_CONTINUATION = "stair_rolling_full_new_grant_v1"
+ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION, GRANT_CONTINUATION)
 SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 SERIAL_EXECUTION = "stair_serial_compact_v1"
 PIPELINED_EXECUTION = "stair_pipelined_geometry_v2"
@@ -147,7 +148,10 @@ def build_task(job):
         action = TUCK_ACTION
     continuation_mode = job.assets.get(CONTINUATION_KEY, {}).get("mode")
     rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS and (
-        (continuation_mode == SERIAL_CONTINUATION and job.reward.version in ROLLING_REWARDS)
+        (
+            continuation_mode in (SERIAL_CONTINUATION, GRANT_CONTINUATION)
+            and job.reward.version in ROLLING_REWARDS
+        )
         or (
             continuation_mode == POST_CLEAR_CONTINUATION and job.reward.version == POST_CLEAR_REWARD
         )

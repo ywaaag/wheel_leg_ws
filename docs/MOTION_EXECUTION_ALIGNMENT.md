@@ -138,6 +138,8 @@ Stair 可在该执行合同下启用 `assets.motion_model_property_reset=motion_
 
 换冻结源码时用 `initialization.mode=full` 和 `assets.stair_tread_continuation.mode=stair_rolling_full_execution_v1` 绑定唯一目标 run、上一 run 正常终态、账本与最新完整保存点。完整恢复 Actor、Critic、两组 Adam、探索标准差、RNG、原课程档位和完成窗确认，不重复 warmup。新 run 从合法物理 reset 开始，丢弃上一 run 未完成的统计窗；原消耗保留，新额度只用旧余额。接续保持相同采样规模和模型合同，按 `diagnostics.performance_measurement` 显式记录分段计时。
 
+用户明确刷新 Stair 额度时，使用 `stair_rolling_full_new_grant_v1` 在唯一新 run 完整接续。`new_authorization` 绑定授权记录的路径和 SHA256；记录须与已结算的来源 run、终态、账本、最新完整检查点及目标 run 一致，分别列出旧消耗、退役余额和此次正式上限。新额度不叠加旧余额；旧账本原样保留。奖励、课程、物理、采样规模和学习状态沿用原合同。此后暂停和恢复使用新 run 的原账本。
+
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：
 
 `stair_proprio26_recovery_request_v1`在原25D Stair输入后加一个显式恢复请求位。接近仍由冻结Motion控制。Stair接管后，请求为0时用Stair Teacher的实际物理解码标注过棱；请求锁存为1时，用同一帧22列本体感知和0.34m站立指令构造Recovery的原31D输入，并用Recovery自身解码标注起身。每行一个完整Teacher，不混合个别通道。仿真试验由整机过棱与双轮台面承重150ms发出请求；Actor不读取该真值，实机如何产生请求仍需单独验收。
