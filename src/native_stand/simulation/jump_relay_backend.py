@@ -1,6 +1,8 @@
 """Formal Jump relay dispatch, frozen dependencies and the common PPO adapter."""
 
+import math
 from pathlib import Path
+from time import monotonic
 
 from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
 from native_stand.simulation.engine import GenericPPOAdapter
@@ -54,6 +56,12 @@ def validate_job(job):
     actor = refs["motion_actor"]["sha256"]
     formal = export["inference_spec"]
     exe = export["execution"]
+    geometry = read_json(refs["description"]["path"])
+    wheel_shapes = {
+        s["body"]: s["radius"]
+        for s in geometry["collision_shapes"]
+        if s["kind"] == "Cylinder" and s["body"] in ("left_wheel", "right_wheel")
+    }
     if (
         gate["actor_sha256"] != actor
         or export["files"]["actor.pt"] != actor
@@ -75,6 +83,12 @@ def validate_job(job):
             formal["output_contract"]["input_wheel_previous_scale_rad_s"],
         )
         != (1.5, 100.0)
+        or formal["output_contract"]["center_formula"]["wheel_radius_m"] != relay.WHEEL_RADIUS_M
+        or wheel_shapes.keys() != {"left_wheel", "right_wheel"}
+        or any(
+            not math.isclose(x, relay.WHEEL_RADIUS_M, rel_tol=0, abs_tol=1e-12)
+            for x in wheel_shapes.values()
+        )
     ):
         raise ValueError("Frozen Motion controller differs from the verified export/V4 contract")
 
@@ -95,7 +109,28 @@ def allocation(job):
         or record["legacy_not_a_resume_source"] is not True
     ):
         raise ValueError("Jump relay authorized run and budget differ")
+    if "prior_allocation" in record:
+        prior = record["prior_allocation"]
+        state, budget = (_read_binding(prior[key]) for key in ("state", "budget"))
+        if (
+            state["run_id"] != prior["run_id"]
+            or state["status"] not in ("STOPPED_BOUNDED", "FAILED", "COMPLETED")
+            or state["updates_used"] != budget["used"]["formal"]
+            or budget["used"]["formal"] != prior["used_PPO_updates"]
+            or budget["limits"]["formal"] != prior["total_PPO_updates"]
+            or budget["limits"]["smoke"] != 0
+            or budget["used"]["smoke"] != 0
+            or record["total_PPO_updates"] != prior["total_PPO_updates"] - prior["used_PPO_updates"]
+        ):
+            raise ValueError("Jump relay predecessor and remaining allocation differ")
     return record
+
+
+def _read_binding(ref):
+    path = ref["path"]
+    if file_sha256(path) != ref["sha256"]:
+        raise ValueError("Jump relay predecessor receipt changed: " + path)
+    return read_json(path)
 
 
 def available(job):
@@ -230,8 +265,10 @@ class RelayAdapter(GenericPPOAdapter):
         )
 
     def update_once(self, context, index):
+        started = monotonic()
         self.env.prepare_rollout()
         metrics = super().update_once(context, index)
+        metrics["seconds_per_update"] = monotonic() - started
         metrics["jump_relay"] = self.env.last
         metrics["jump_relay_course"] = self.env.course.state_dict()
         metrics["valid_actor_samples"] = self.ppo.mask_summary["valid_actor_samples"]

@@ -5,30 +5,30 @@
   "task": "jump",
   "model": {
     "interface": "jump_motion31_time33_v1",
-    "action_version": "jump_relay_150_80_v1",
+    "action_version": "jump_relay_centered_150_80_v2",
     "actor_input": 33,
     "critic_input": 576,
     "actor_hidden_dims": [512, 512, 256],
     "critic_hidden_dims": [512, 512, 256],
-    "critic_privileged_version": "jump_relay_v4_causal576_v1"
+    "critic_privileged_version": "jump_relay_v4_causal576_v2"
   },
   "observation": {"actor_dim": 33, "critic_dim": 576},
-  "action": {"version": "jump_relay_150_80_v1", "leg_scale_rad": 1.5, "wheel_scale_rad_s": 80.0},
+  "action": {"version": "jump_relay_centered_150_80_v2", "leg_scale_rad": 1.5, "wheel_scale_rad_s": 80.0},
   "reward": {
-    "version": "jump_relay_air_progress_motion_catch_v1",
-    "weights": [1.4, 2.5, 20.0, 16.0, 7.0, -1.2, -0.75, -0.8, 14.0, -4.0, -0.8],
+    "version": "jump_relay_catch_gated_v2",
+    "weights": [0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -0.75, -0.8, 20.0, -20.0, -0.8, 20.0, 16.0, -1.5],
     "fields": {}
   },
-  "curriculum": {"version": "jump_relay_flat_dr_v1", "stage": 0, "stages": []},
-  "evaluation": {"protocol_version": "jump_relay_training_only_v1", "seconds": 2.6, "conditions": []},
+  "curriculum": {"version": "jump_relay_flat_dr_v2", "stage": 0, "stages": []},
+  "evaluation": {"protocol_version": "jump_relay_training_only_v2", "seconds": 2.6, "conditions": []},
   "runtime": {"envs": 2048, "steps_per_env": 70, "seed": 2026112203},
   "ppo": {
-    "learning_rate": 0.00006,
+    "learning_rate": 0.0001,
     "critic_learning_rate": 0.00012,
     "gamma": 0.997,
     "lam": 0.97,
     "epochs": 4,
-    "minibatches": 4,
+    "minibatches": 16,
     "critic_warmup_updates": 0,
     "dq_gain_coefficient": 0,
     "boundary_coefficient": 0,
@@ -37,7 +37,7 @@
   },
   "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null, "evaluation_wall_s": null},
   "storage": {
-    "tensorboard": false,
+    "tensorboard": true,
     "checkpoint_every_updates": 100,
     "keep_recent_checkpoints": 3,
     "metrics_every_updates": 1,
@@ -47,6 +47,12 @@
   },
   "assets": {
     "preparation_only": true,
-    "jump_relay": {"version": "jump_relay_timed_candidate_c_equivalent_v1", "jump_ms": 700, "catch_ms": 1900}
+    "jump_relay": {
+      "version": "jump_relay_timed_candidate_c_equivalent_v2",
+      "approach_min_ms": 800,
+      "approach_max_ms": 1200,
+      "jump_ms": 700,
+      "catch_ms": 1200
+    }
   }
 }

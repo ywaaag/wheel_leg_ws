@@ -20,6 +20,8 @@ from native_stand.tasks.recovery.cubic_randomization import draw
 
 from .jump_relay_execution import RelayDrive
 
+CATCH_CHECK_MS = 50
+
 
 class IsaacRelay:
     infinite_horizon = False
@@ -32,6 +34,7 @@ class IsaacRelay:
         self.output.mkdir(parents=True, exist_ok=True)
         rule = job.assets["jump_relay"]
         self.jump_ms, self.catch_ms = rule["jump_ms"], rule["catch_ms"]
+        self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
         self.course = relay.CourseWindow()
         self.rng = np.random.default_rng(job.runtime.seed)
         self.app = self.scene = None
@@ -97,6 +100,8 @@ class IsaacRelay:
         v = self.drive
         self.motion = self.motion.to(self.device).eval().requires_grad_(False)
         self.height = v.last_q.new_full((self.num_envs,), relay.HEIGHT)
+        self.leg_center = self.decoder.center.centers(self.height)
+        self.action_scale, self.action_cap = relay.jump_action_bounds(self.height)
         self.anchor = v.adopted.clone()
         self.command = v.last_q.new_zeros((self.num_envs, 3))
         self.command[:, 2] = self.height
@@ -121,6 +126,7 @@ class IsaacRelay:
                 captures_valid_motor_effort=True,
                 no_contact_or_inverse_in_policy_routing=True,
                 nominal_pose_m=self.pose.root_support_height_m,
+                jump_leg_center_rad=self.leg_center[0].cpu().tolist(),
                 actor_width=relay.ACTOR_DIM,
                 critic_width=relay.CRITIC_DIM,
                 state_restore="fresh physical cohort",
@@ -210,6 +216,7 @@ class IsaacRelay:
         self.mode = "approach"
         self.air = relay.AirProgress(self.command_v)
         self.catch = relay.Catch(self.command_v)
+        self.episode_return = torch.zeros_like(self.command_v)
         self.live = torch.ones_like(self.control_fault)
         self.eligible = self.live.clone()
         self.plant_fault = self.control_fault.clone().zero_()
@@ -275,7 +282,9 @@ class IsaacRelay:
         self.failed |= contact_failure | numeric
         reward = None
         if jumping:
-            reward = self.air.tick(m, elapsed_ms, self.live & ~self.failed, motion, self.command_v)
+            reward = self.air.tick(
+                m, elapsed_ms, self.jump_ms, self.live & ~self.failed, motion, self.command_v
+            )
         elif catching:
             self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
             self.catch.tick(m, elapsed_ms, self.catch_ms, motion, self.command_v)
@@ -296,7 +305,8 @@ class IsaacRelay:
     def prepare_rollout(self):
         """Frozen prefix outside learner storage; all rows switch on the same tick."""
         self._begin()
-        approach_ms = int(self.rng.integers(50, 201)) * 10
+        lo, hi = self.approach_range
+        approach_ms = int(self.rng.integers(lo // 10, hi // 10 + 1)) * 10
         self.approach_ms = approach_ms
         self.drive.jump_owned = False
         self.drive.command = self.command
@@ -314,118 +324,113 @@ class IsaacRelay:
         self.mode = "jump"
         self.drive.jump_owned = True
         self.anchor.copy_(self.drive.adopted)  # no read/write/reset of any queue
+        self.jump_reference = relay.jump_reference(self.leg_center, self.command_v)
         self.trigger_speed = self.sample["COMv"][:, 1].clone()
         self.obs = None
 
-    def _complete(self):
+    def _motion_return(self):
         self.mode = "motion_return"
         self.drive.jump_owned = False
         self.anchor.copy_(self.drive.adopted)
-        self.exit_geom = torch.cat(
-            (
-                self.sample["clearance"].amin(-1, keepdim=True),
-                self.sample["tilt"],
-                self.sample["length"],
-                self.sample["COMv"][:, 2:3],
-            ),
-            -1,
-        )
+        at_switch = self.sample
+        self.catch_executed_ms = 0
         with self.measurement.section("jump_relay_motion_catch"):
             for ms in range(0, self.catch_ms, 10):
+                if ms % CATCH_CHECK_MS == 0 and not bool(
+                    (self.eligible & ~self.failed & self.air.taken).any()
+                ):
+                    # Only skip a tail whose terminal outcome is already
+                    # determined. Never skip a live candidate's score window.
+                    break
                 target = relay.blend_target(self.anchor, self._motion_target(), ms)
                 self._interval(target, ms, catching=True)
-        success = self.catch.success(self.air, self.eligible & ~self.failed)
-        quick = self.air.taken & (self.air.takeoff_ms <= relay.QUICK_MS)
-        virtual = self.air.span >= 0.10
-        rows = torch.stack(
-            (
-                torch.ones_like(self.eligible),
-                self.eligible,
-                self.air.taken & self.eligible,
-                quick & self.eligible,
-                success,
-                virtual & self.eligible,
-                self.plant_fault,
-            ),
-            -1,
-        ).long()
-        bands = torch.zeros((3, rows.shape[1]), device=self.device, dtype=torch.long)
-        bands.index_add_(0, self.speed_band, rows)
-        stat = torch.stack(
-            (
-                self.trigger_speed,
-                self.air.takeoff_ms.float(),
-                self.air.rise,
-                self.air.wheel,
-                self.air.span,
-                self.air.land_peak,
-                self.exit_geom[:, 0],
-                self.exit_geom[:, 1:3].abs().amax(-1),
-                self.exit_geom[:, 3:5].amin(-1),
-                self.exit_geom[:, 3:5].amax(-1),
-                self.exit_geom[:, 5],
-            ),
-            -1,
+                self.catch_executed_ms = ms + 10
+        valid = self.eligible & ~self.failed & (self.catch_executed_ms == self.catch_ms)
+        return at_switch, self.catch.success(self.air, valid)
+
+    def _record_outcomes(self, handoff, success):
+        air = self.air
+        entered = self.eligible
+        took_off, landed = air.taken & entered, air.landed & entered
+        failed_outcome = entered & ~success
+        failed_return = self.episode_return
+        entry_error = (self.trigger_speed - self.command_v).abs()
+        high_speed = entered & (self.command_v >= 1.8)
+        marks = dict(
+            attempted=torch.ones_like(entered),
+            eligible=entered,
+            took_off=took_off,
+            fast=took_off & (air.takeoff_ms <= relay.QUICK_MS),
+            caught=success,
+            virtual_clear=took_off & (air.span >= 0.10),
+            plant_fault=self.plant_fault,
+            landed=landed,
+            fell_or_faulted=self.failed,
+            entry_near_command=entered & (entry_error <= 0.30),
+            failed_positive_return=failed_outcome & (failed_return > 0.0),
         )
-        mass = self.scene.physics.mass.sum(-1)
-        weights = relay.WEIGHTS
-        tail = (
-            weights[8] * success
-            + weights[9] * ~success
-            + weights[10] * ((self.air.land_peak / (9.81 * mass) - 8.0) / 12.0).clamp(0, 3)
+        stats = dict(
+            actual_entry_forward_m_s=(self.trigger_speed, entered),
+            entry_speed_abs_error_m_s=(entry_error, entered),
+            high_speed_command_m_s=(self.command_v, high_speed),
+            high_speed_actual_entry_m_s=(self.trigger_speed, high_speed),
+            actual_takeoff_forward_m_s=(air.takeoff_speed, took_off),
+            takeoff_ms=(air.takeoff_ms.float(), took_off),
+            COM_rise_m=(air.rise, took_off),
+            wheel_clearance_m=(air.wheel, took_off),
+            caught_COM_rise_m=(air.rise, success),
+            caught_wheel_clearance_m=(air.wheel, success),
+            virtual_5cm_span_m=(air.span, took_off),
+            impact_N=(air.land_peak, landed),
+            handoff_wheel_clearance_m=(handoff["clearance"].amax(-1), took_off),
+            handoff_tilt_rad=(handoff["tilt"].abs().amax(-1), took_off),
+            handoff_shorter_leg_m=(handoff["length"].amin(-1), took_off),
+            handoff_longer_leg_m=(handoff["length"].amax(-1), took_off),
+            handoff_vertical_speed_m_s=(handoff["COMv"][:, 2], took_off),
+            handoff_pose_error=(relay.landing_pose_error(handoff), took_off),
+            failed_return=(failed_return, failed_outcome),
+            caught_return=(self.episode_return, success),
         )
-        finished = torch.cat((bands.flatten().float(), stat.mean(0), stat.amax(0))).cpu().tolist()
-        cols = rows.shape[1]
-        scope = [list(map(int, finished[i * cols : (i + 1) * cols])) for i in range(3)]
-        names = (
-            "actual_entry_forward_m_s",
-            "takeoff_ms",
-            "COM_rise_m",
-            "wheel_clearance_m",
-            "virtual_5cm_span_m",
-            "impact_N",
-            "handoff_wheel_clearance_m",
-            "handoff_tilt_rad",
-            "handoff_shorter_leg_m",
-            "handoff_longer_leg_m",
-            "handoff_vertical_speed_m_s",
-        )
+        scope, summary = relay.summarise_outcomes(self.speed_band, marks, stats)
         self.last = dict(
-            speed_bands=[dict(zip(relay.OUTCOME_FIELDS, row, strict=True)) for row in scope],
-            means=dict(zip(names, finished[3 * cols : 3 * cols + len(names)], strict=True)),
-            maxima=dict(zip(names, finished[3 * cols + len(names) :], strict=True)),
+            **summary,
             approach_ms=self.approach_ms,
             jump_ms=self.jump_ms,
             catch_ms=self.catch_ms,
+            catch_executed_ms=self.catch_executed_ms,
+            catch_early_stop=self.catch_executed_ms < self.catch_ms,
             normal_outcomes=True,
             stage_used=self.sample_level,
         )
         self.course.record(scope)
-        # Tail is terminal and finite. The last Jump action gets the actual
-        # catch outcome, discounted over the elapsed frozen-policy intervals.
-        return tail * (self.job.ppo.gamma ** (self.catch_ms // 10))
 
     @_on_tensor_stream
     def step(self, raw):
         if self.mode != "jump" or not 0 <= self.phase_ms < self.jump_ms:
             raise RuntimeError("Jump action outside the timed slot")
         active = self.live.clone()
-        decoded = relay.jump_target(raw, self.drive.adopted)
+        decoded = relay.jump_target(raw, self.jump_reference, self.action_scale, self.action_cap)
         reward = self._interval(
             relay.blend_target(self.anchor, decoded, self.phase_ms), self.phase_ms, jumping=True
         )
         self.phase_ms += 10
         ended = active & self.failed
         self.live &= ~ended
-        reward += relay.WEIGHTS[9] * ended
+        reward += relay.FAILURE * ended
         if self.phase_ms == self.jump_ms:
-            credit = self._complete()
+            handoff, success = self._motion_return()
+            credit = self.air.terminal_reward(success, self.scene.physics.mass.sum(-1))
+            # Frozen rollout is part of this terminal outcome, not additional
+            # Jump decision steps. Apply gamma only on the actual PPO sequence.
             reward += torch.where(self.live, credit, 0.0)
-            ended |= self.eligible & self.live
+            self.episode_return.add_(reward)
+            self._record_outcomes(handoff, success)
             self.live.zero_()
             # No bootstrap from a frozen-policy action or new physical reset.
             # Also close masked-off rows for the public GAE recursion.
             ended.fill_(True)
+        else:
+            self.episode_return.add_(reward)
         self.obs = None
         return dict(
             rewards=reward, dones=ended, terminated=ended, extras={"transition_valid": active}

@@ -1,14 +1,18 @@
 """Portable causal, actuation and outcome checks for the formal relay recipe."""
 
 import ctypes
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from tensordict import TensorDict
 
+from native_stand.artifacts.io import file_sha256, read_jsonl, write_json
+from native_stand.artifacts.metrics import MetricsWriter
 from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.learning.policies.factory import build_policy
 from native_stand.simulation.dispatch import (
@@ -17,8 +21,13 @@ from native_stand.simulation.dispatch import (
     require_supported,
 )
 from native_stand.simulation.jump_build import build
-from native_stand.simulation.jump_relay_backend import preflight
-from native_stand.simulation.jump_relay_execution import compensation_model, spread_geometric
+from native_stand.simulation.jump_relay_backend import allocation, preflight
+from native_stand.simulation.jump_relay_execution import (
+    compensation_model,
+    equivalent_request,
+    spread_geometric,
+)
+from native_stand.simulation.jump_relay_isaac import IsaacRelay
 from native_stand.simulation.jump_shared_c import declared_input
 from native_stand.simulation.jump_unified import UnifiedJump
 from native_stand.tasks.jump import relay
@@ -44,6 +53,8 @@ def test_formal_relay_uses_generic_policy_and_rejects_a_stale_contract():
         relay.build_task(replace(job, runtime=replace(job.runtime, steps_per_env=64)))
     with pytest.raises(ValueError, match="fixed-time"):
         relay.build_task(replace(job, assets={**job.assets, "jump_contact_feedback": "unsafe"}))
+    with pytest.raises(ValueError, match="fixed-time"):
+        relay.build_task(replace(job, ppo=replace(job.ppo, gamma=0.9)))
     # Distinct from legacy Jump's 37D direct policy and 5,591+ privileged columns.
     td = TensorDict(
         dict(
@@ -57,7 +68,11 @@ def test_formal_relay_uses_generic_policy_and_rejects_a_stale_contract():
     h = build_policy(job, td)
     assert h["ppo"].actor(td).shape == (2, 6)
     assert h["ppo"].critic(td).shape == (2, 1)
-    assert [g["lr"] for g in h["ppo"].optimizer.param_groups] == [6e-5, 1.2e-4]
+    assert [g["lr"] for g in h["ppo"].optimizer.param_groups] == [1e-4, 1.2e-4]
+    assert job.ppo.minibatches == 16 and job.ppo.epochs == 4
+    old = replace(job, action=replace(job.action, version="jump_relay_150_80_v1"))
+    with pytest.raises(DispatchError):
+        require_supported(old, "train")
 
 
 def test_worker_run_record_preserves_empty_course_and_evaluation_contract():
@@ -120,8 +135,48 @@ def test_actual_c_mapping_and_unsaturated_v4_input(tmp_path):
                 motor[legs], np.clip(pd[legs] + comp[legs], -40, 40), atol=5e-6
             )
             np.testing.assert_allclose(motor[[2, 5]], [4.8, -4.8], atol=5e-7)
+            limited = torch.tensor(list(f.limited_nm))
+            motor = torch.tensor(motor, dtype=torch.float32)
+            comp = torch.tensor(comp)
+            nominal_jump = equivalent_request(motor, comp, 1.0, jump_owned=True)
+            nominal_motion = equivalent_request(limited, comp, 1.0, jump_owned=False)
             if force == 13.3:
-                np.testing.assert_allclose((motor - comp)[legs], pd[legs], atol=5e-6)
+                torch.testing.assert_close(
+                    nominal_jump[legs], torch.tensor(pd, dtype=torch.float)[legs]
+                )
+                torch.testing.assert_close(nominal_jump, nominal_motion)
+            # DR cannot change the difference caused by switching motor law,
+            # including when one motor law saturates first.
+            for scale in (0.7, 1.3):
+                jump = equivalent_request(motor, comp, scale, jump_owned=True)
+                motion = equivalent_request(limited, comp, scale, jump_owned=False)
+                torch.testing.assert_close(jump - motion, nominal_jump - nominal_motion)
+                torch.testing.assert_close(motion - nominal_motion, (1 - scale) * comp)
+
+
+def test_absolute_action_envelope_and_forward_sign_match_firmware(tmp_path):
+    ctrl = build(tmp_path / "control.so")
+    lib = ctypes.CDLL(ctrl["path"])
+    leg_center = torch.tensor([[-0.15, -0.13, 0.15, -0.13]])
+    center = relay.jump_reference(leg_center, torch.tensor([2.0]))
+    scale, cap = relay.jump_action_bounds(center)
+    zero = relay.jump_target(torch.zeros_like(center), center, scale, cap)
+    torch.testing.assert_close(zero[:, [0, 1, 3, 4]], leg_center)
+    torch.testing.assert_close(zero[:, [2, 5]], torch.full((1, 2), -2.0 / 0.06))
+    high = relay.jump_target(torch.tensor([[2, 2, -2, 2, 2, -2]]), center, scale, cap)
+    torch.testing.assert_close(high[:, [0, 1, 3, 4]], leg_center + 1.5)
+    torch.testing.assert_close(high[:, [2, 5]], torch.full((1, 2), -80.0))
+    low = relay.jump_target(-torch.ones_like(center), center, scale, cap)
+    torch.testing.assert_close(low[:, [0, 1, 3, 4]], leg_center - 1.5)
+    # The physical left motor is backward-positive, the right is
+    # forward-positive. Both model channels have the same negative sign.
+    target, joints, wheels = (
+        (ctypes.c_float * 6)(*zero[0]),
+        (ctypes.c_float * 4)(),
+        (ctypes.c_float * 2)(),
+    )
+    assert lib.RLMotion31MapPolicyTargets(target, joints, wheels) == 0
+    assert list(wheels) == pytest.approx([-2.0 / 0.06, 2.0 / 0.06])
 
 
 def packet(*, contact, guide=False, h=0.0, vz=0.0, forward=1.0):
@@ -146,26 +201,198 @@ def test_first_flight_requires_real_clearance_and_progress_cannot_be_replayed():
     v = torch.tensor([1.0])
     valid = torch.tensor([True])
     a = relay.AirProgress(v)
-    assert a.tick(packet(contact=True), 1, valid, v, v).item() == 0
+    jump_ms = 700
+    assert a.tick(packet(contact=True), 1, jump_ms, valid, v, v).item() == 0
     for t in range(2, 40):
-        a.tick(packet(contact=False, guide=True, h=0.10, vz=0.5), t, valid, v, v)
+        a.tick(packet(contact=False, guide=True, h=0.10, vz=0.5), t, jump_ms, valid, v, v)
     assert not a.taken.any() and a.rise.item() == 0
     for t in range(40, 59):
-        a.tick(packet(contact=False, h=0.01, vz=0.5), t, valid, v, v)
+        a.tick(packet(contact=False, h=0.01, vz=0.5), t, jump_ms, valid, v, v)
     assert not a.taken.any()
-    assert a.tick(packet(contact=False, h=0.02, vz=0.6), 59, valid, v, v).item() > 0
+    assert a.tick(packet(contact=False, h=0.02, vz=0.6), 59, jump_ms, valid, v, v).item() > 0
     assert a.takeoff_ms.item() == 40
-    assert a.tick(packet(contact=False, h=0.25, vz=0.0), 60, valid, v, v).item() > 0
+    assert a.tick(packet(contact=False, h=0.25, vz=0.0), 60, jump_ms, valid, v, v).item() > 0
     assert a.rise.item() > 0.20  # No 2 cm reward ceiling.
-    assert a.tick(packet(contact=False, h=0.20), 61, valid, v, v).item() == 0
-    a.tick(packet(contact=True, h=0.0), 62, valid, v, v)
+    assert a.tick(packet(contact=False, h=0.20), 61, jump_ms, valid, v, v).item() == 0
+    a.tick(packet(contact=True, h=0.0), 62, jump_ms, valid, v, v)
     assert a.landed.item()
-    assert a.tick(packet(contact=False, h=0.5, vz=0.8), 63, valid, v, v).item() == 0
+    assert a.tick(packet(contact=False, h=0.5, vz=0.8), 63, jump_ms, valid, v, v).item() == 0
     catch = relay.Catch(v)
-    for t in range(1, 1901):
-        catch.tick(packet(contact=True), t, 1900, v, v)
+    for t in range(1, 1201):
+        catch.tick(packet(contact=True), t, 1200, v, v)
     assert catch.success(a, valid).item()
     assert not catch.success(relay.AirProgress(v), valid).item()
+
+
+def test_height_cannot_pay_for_a_crash_and_tuck_turns_off_before_landing():
+    v = torch.tensor([1.0])
+    valid = torch.tensor([True])
+    a = relay.AirProgress(v)
+    rewards = []
+    for ms in range(1, 41):
+        rewards.append(a.tick(packet(contact=True, vz=2.5), ms, 700, valid, v, v).item())
+    for ms in range(41, 62):
+        rewards.append(a.tick(packet(contact=False, h=0.02, vz=1), ms, 700, valid, v, v).item())
+    rewards.append(a.tick(packet(contact=False, h=0.25, vz=1), 100, 700, valid, v, v).item())
+    tuck = a.tuck.clone()
+    rewards.append(a.tick(packet(contact=False, h=0.65, vz=-0.1), 120, 700, valid, v, v).item())
+    assert torch.equal(a.tuck, tuck)
+    rewards.append(a.tick(packet(contact=False, h=1.0, vz=0.1), 551, 700, valid, v, v).item())
+    assert torch.equal(a.tuck, tuck)
+    assert a.wheel.item() == pytest.approx(1.0)
+    mass = torch.tensor([12.0])
+    failed = a.terminal_reward(~valid, mass).item()
+    caught = a.terminal_reward(valid, mass).item()
+    assert failed == -20
+    assert sum(rewards) < 4
+    assert sum(rewards) + 0.997**69 * failed < 0
+    assert caught == pytest.approx(20 + 20 * a.rise.item() + 16 * a.wheel.item())
+    assert relay.landing_pose_error(packet(contact=True)).item() == 0
+    assert relay.landing_pose_error(packet(contact=False, h=0.15)).item() > 0
+
+
+@pytest.mark.parametrize(
+    ("takeoff", "fall_at", "expected_ms"),
+    [
+        ([False, False], None, 0),
+        ([True, False], 10, 50),
+        ([True, True], 10, 1200),
+    ],
+)
+def test_return_skips_only_an_impossible_catch(takeoff, fall_at, expected_ms):
+    env = IsaacRelay.__new__(IsaacRelay)
+    env.drive = SimpleNamespace(jump_owned=True, adopted=torch.full((2, 6), 0.25))
+    env.anchor = torch.zeros_like(env.drive.adopted)
+    env.eligible = torch.tensor([True, True])
+    env.failed = torch.tensor([False, False])
+    v = torch.ones(2)
+    env.air = relay.AirProgress(v)
+    env.air.taken.copy_(torch.tensor(takeoff))
+    env.air.landed.copy_(env.air.taken)
+    env.catch = relay.Catch(v)
+    env.sample = {
+        k: value.repeat((2,) + (1,) * (value.ndim - 1)) for k, value in packet(contact=True).items()
+    }
+    env.catch_ms = 1200
+    env.measurement = SimpleNamespace(section=lambda _: nullcontext())
+    env._motion_target = lambda: torch.full_like(env.anchor, 0.85)
+    seen = []
+
+    def interval(target, ms, *, catching=False):
+        assert catching and not env.drive.jump_owned
+        seen.append(target)
+        for t in range(ms + 1, ms + 11):
+            env.catch.tick(env.sample, t, env.catch_ms, v, v)
+        if ms == fall_at:
+            env.failed[0] = True
+
+    env._interval = interval
+    _, success = env._motion_return()
+    assert env.catch_executed_ms == expected_ms
+    assert env.mode == "motion_return" and not env.drive.jump_owned
+    assert success.tolist() == [False, expected_ms == 1200]
+    if seen:
+        torch.testing.assert_close(seen[0], torch.full_like(env.anchor, 0.45))
+
+
+def test_last_jump_step_credits_full_catch_and_charges_each_failure_once():
+    env = IsaacRelay.__new__(IsaacRelay)
+    env.mode, env.phase_ms, env.jump_ms = "jump", 690, 700
+    env.live, env.failed = torch.tensor([True, False, True]), torch.tensor([False, True, False])
+    env.air = relay.AirProgress(torch.zeros(3))
+    env.air.rise[0], env.air.wheel[0] = 0.2, 0.25
+    env.episode_return = torch.tensor([1.0, -19.0, 0.8])
+    env.scene = SimpleNamespace(physics=SimpleNamespace(mass=torch.ones(3, 4)))
+    env.jump_reference = env.anchor = torch.zeros(3, 6)
+    env.action_scale, env.action_cap = relay.jump_action_bounds(env.anchor)
+    env._motion_return = lambda: ({}, torch.tensor([True, False, False]))
+
+    def interval(_, ms, *, jumping=False):
+        assert jumping and ms == 690
+        env.failed[2] = True
+        return torch.zeros_like(env.episode_return)
+
+    finished = []
+    env._interval = interval
+    env._record_outcomes = lambda *_: finished.append(env.episode_return.clone())
+    transition = env.step(torch.zeros_like(env.anchor))
+    assert transition["terminated"].all()
+    assert transition["extras"]["transition_valid"].tolist() == [True, False, True]
+    torch.testing.assert_close(transition["rewards"], torch.tensor([28.0, 0.0, -20.0]))
+    torch.testing.assert_close(finished[0], torch.tensor([29.0, -19.0, -19.2]))
+
+
+def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_path):
+    takeoff = torch.tensor([True, False, True])
+    caught = torch.tensor([False, False, True])
+    zero = torch.zeros_like(takeoff)
+    ones = ~zero
+    marks = dict.fromkeys(relay.OUTCOME_FIELDS, zero)
+    marks.update(attempted=ones, eligible=ones, took_off=takeoff, caught=caught)
+    _, summary = relay.summarise_outcomes(
+        torch.tensor([0, 2, 2]),
+        marks,
+        dict(
+            COM_rise_m=(torch.tensor([0.25, 999.0, 0.15]), takeoff),
+            impact_N=(torch.tensor([0.0, 1.0, 999.0]), zero),
+        ),
+    )
+    assert summary["means"]["COM_rise_m"] == pytest.approx(0.20)
+    assert summary["maxima"]["COM_rise_m"] == pytest.approx(0.25)
+    assert summary["means"]["impact_N"] is None
+    target = tmp_path / "metrics.jsonl"
+    writer = MetricsWriter(target, every_updates=1, tensorboard=False)
+    logged = {}
+    writer._board = SimpleNamespace(add_scalar=lambda k, v, update: logged.update({k: (v, update)}))
+    writer.write(
+        dict(update=7, jump_relay=summary, jump_relay_course={"level": 0}, valid_actor_samples=123)
+    )
+    row = read_jsonl(target)[0]
+    assert row["jump_relay"] == summary and row["jump_relay_course"]["level"] == 0
+    assert row["valid_actor_samples"] == 123
+    assert logged["jump_relay/rates/takeoff_rate"] == (2 / 3, 7)
+    assert logged["jump_relay/rates/catch_rate"] == (1 / 3, 7)
+    assert logged["jump_relay/course_level"] == (0.0, 7)
+    assert logged["jump_relay/counts/failed_positive_return"] == (0.0, 7)
+    assert logged["valid_actor_samples"] == (123.0, 7)
+
+
+def test_successor_allocation_conserves_the_paused_run_budget(tmp_path):
+    def bound(name, value):
+        path = write_json(tmp_path / name, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    state = bound("state.json", dict(run_id="old", status="STOPPED_BOUNDED", updates_used=1))
+    budget = bound(
+        "budget.json", dict(limits=dict(formal=10000, smoke=0), used=dict(formal=1, smoke=0))
+    )
+    prior = dict(
+        state=state, budget=budget, run_id="old", total_PPO_updates=10000, used_PPO_updates=1
+    )
+    job = prepared()
+    for updates, valid in ((9999, True), (10000, False)):
+        ref = bound(
+            "allocation.json",
+            dict(
+                run_id="new",
+                total_PPO_updates=updates,
+                chain_wall_s=None,
+                legacy_not_a_resume_source=True,
+                prior_allocation=prior,
+            ),
+        )
+        j = replace(
+            job,
+            limits=replace(job.limits, formal_updates=updates),
+            assets=dict(
+                relay_authorization=ref, jump_isaac=dict(resource_policy=dict(authorization=ref))
+            ),
+        )
+        if valid:
+            assert allocation(j)["run_id"] == "new"
+        else:
+            with pytest.raises(ValueError, match="remaining allocation"):
+                allocation(j)
 
 
 def test_observation_and_timer_blend_keep_motion_columns_and_previous():
@@ -183,11 +410,11 @@ def test_observation_and_timer_blend_keep_motion_columns_and_previous():
 
 def test_dr_unlock_counts_failed_approaches_and_requires_moving_clearance():
     c = relay.CourseWindow()
-    too_few = [(500, 8, 8, 8, 8, 8, 0)] * 3
+    too_few = [(500, 8, 8, 8, 8, 8, 0, 8, 0, 8, 0)] * 3
     for _ in range(20):
         c.record(too_few)
     assert c.level == 0
-    success = [(100, 100, 90, 80, 70, 40, 0)] * 3
+    success = [(100, 100, 90, 80, 70, 40, 0, 85, 10, 95, 0)] * 3
     for _ in range(19):
         c.record(success)
     saved = c.state_dict()

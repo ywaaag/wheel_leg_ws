@@ -25,6 +25,14 @@ def spread_geometric(q):
     return torch.stack((origin - q[:, 3] + q[:, 4], origin + q[:, 0] + q[:, 1]), -1)
 
 
+def equivalent_request(motor, compensation, scale, *, jump_owned):
+    # Motion's nominal PD-only input already represents the s=1 fitted plant.
+    # Both owners see the same perturbation relative to their nominal input.
+    if jump_owned:
+        return motor - scale * compensation
+    return motor + (1.0 - scale) * compensation
+
+
 class RelayDrive(Execution):
     def __init__(self, response, binding, out, count, device, caps):
         super().__init__(response, Response, count, device=device, effort_caps=caps)
@@ -70,14 +78,10 @@ class RelayDrive(Execution):
         ops.set_input("command", self.command)
         ops.launch(5, self.tick)
         self.pd_ok &= ops.rc == 0
-        if self.jump_owned:
-            self.c_motor.copy_(abi_field(ops.frames, Frame, "final_model_nm"))
-            equivalent = self.c_motor - self.scale * compensation_model(
-                abi_field(ops.frames, Frame, "compensation_motor_nm").float()
-            )
-        else:
-            self.c_motor.copy_(abi_field(ops.frames, Frame, "limited_nm"))
-            equivalent = self.c_motor
+        motor_field = "final_model_nm" if self.jump_owned else "limited_nm"
+        self.c_motor.copy_(abi_field(ops.frames, Frame, motor_field))
+        comp = compensation_model(abi_field(ops.frames, Frame, "compensation_motor_nm").float())
+        equivalent = equivalent_request(self.c_motor, comp, self.scale, jump_owned=self.jump_owned)
         return self.pair(equivalent)
 
     def step_relay(self, q, dq, sample):
@@ -99,6 +103,6 @@ class RelayDrive(Execution):
         # so a modal overshoot of the electrical channel cannot enter NET.
         self.extra.copy_(equivalent - filtered_motor)
         self.extra[:, WHEELS] = 0.0
-        # When never in Jump, Motion nominal is the existing capped V4 PD-only.
-        # After handover, let previously transported contributions decay.
+        # Motion nominal remains PD-only; spring DR stays active across both
+        # owner changes and previously transported contributions decay normally.
         return self.native, net, self.extra

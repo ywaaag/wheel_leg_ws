@@ -1,24 +1,36 @@
 """Timed Jump relay contract and contact-only-in-training objective."""
 
+import math
 from dataclasses import dataclass
 
 import torch
 
 from native_stand.tasks.jump.geometry import CHANNELS
+from native_stand.tasks.motion.encoding import LEGS, WHEELS
 from native_stand.tasks.motion.execution_limits import MotorLimits
 
-ACTION = "jump_relay_150_80_v1"
+ACTION = "jump_relay_centered_150_80_v2"
 INTERFACE = "jump_motion31_time33_v1"
-CRITIC = "jump_relay_v4_causal576_v1"
-COURSE = "jump_relay_flat_dr_v1"
-REWARD = "jump_relay_air_progress_motion_catch_v1"
-PROTOCOL = "jump_relay_training_only_v1"
-EXECUTION = "jump_relay_timed_candidate_c_equivalent_v1"
+CRITIC = "jump_relay_v4_causal576_v2"
+COURSE = "jump_relay_flat_dr_v2"
+REWARD = "jump_relay_catch_gated_v2"
+PROTOCOL = "jump_relay_training_only_v2"
+EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
 BLEND_MS = 30
 POLICY_MS = 10
 QUICK_MS = 350
+PREPARE_LANDING_MS = 150
+STABLE_MS = 800
 HEIGHT = 0.34
+WHEEL_RADIUS_M = 0.06
+# The two model wheel axes both have negative spin for forward rolling.
+WHEEL_FORWARD_SIGN = -1.0
+LEG_SCALE = 1.5
+WHEEL_SCALE = 80.0
+HANDOFF_CLEARANCE_M = 0.05
+HANDOFF_TILT_RAD = math.radians(5)
+HANDOFF_LEG_M = (0.28, 0.32)
 
 # Explicit checkpoint layout. All histories contain past ticks, never future inputs.
 FIELDS = (
@@ -50,9 +62,24 @@ FIELDS = (
 )
 CRITIC_DIM = sum(n for _, n in FIELDS)
 
-# Grounded launch velocity, true takeoff, air rise, wheel clearance, tucked clearance,
-# keep moving, symmetric, alignment, clean Motion catch, failure, impact.
-WEIGHTS = (1.4, 2.5, 20.0, 16.0, 7.0, -1.2, -0.75, -0.8, 14.0, -4.0, -0.8)
+(
+    PUSH,
+    LIFT,
+    AIR_RISE,
+    AIR_WHEEL,
+    AIR_TUCK,
+    FORWARD,
+    SYMMETRY,
+    ALIGN,
+    CATCH,
+    FAILURE,
+    IMPACT,
+    CAUGHT_RISE,
+    CAUGHT_WHEEL,
+    LANDING_POSE,
+) = WEIGHTS = (0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -0.75, -0.8, 20.0, -20.0, -0.8, 20.0, 16.0, -1.5)
+PUSH_SPEED_CAP = 2.4
+POSITIVE_SHAPING_BOUND = PUSH_SPEED_CAP * PUSH + LIFT + AIR_RISE + AIR_WHEEL + AIR_TUCK
 OUTCOME_FIELDS = (
     "attempted",
     "eligible",
@@ -61,6 +88,10 @@ OUTCOME_FIELDS = (
     "caught",
     "virtual_clear",
     "plant_fault",
+    "landed",
+    "fell_or_faulted",
+    "entry_near_command",
+    "failed_positive_return",
 )
 
 
@@ -72,22 +103,29 @@ def contract(job):
         mean_activation="Tanh",
         actor_columns=["Motion31 unchanged", "jump_time_seconds", "jump_time_fraction"],
         output_order_model=list(CHANNELS),
-        leg_halfwidth_rad=1.5,
-        wheel_halfwidth_rad_s=80.0,
+        leg_halfwidth_rad=LEG_SCALE,
+        wheel_halfwidth_rad_s=WHEEL_SCALE,
         input_leg_q_and_previous_scale_rad=1.5,
         input_wheel_previous_scale_rad_s=100.0,
-        leg_target="current adopted legs + 1.5*clipped raw; hard absolute envelope [-1.5,1.5]",
-        wheel_target="current adopted wheel speed + 80*clipped raw; absolute cap ±80 rad/s",
+        leg_target="frozen Motion050 0.34 m support center + 1.5*clipped raw",
+        wheel_target="signed forward speed / wheel radius + 80*clipped raw; absolute cap ±80 rad/s",
+        wheel_radius_m=WHEEL_RADIUS_M,
+        model_forward_wheel_sign=WHEEL_FORWARD_SIGN,
         previous_source="actual locally adopted V4 target",
         schedule=dict(
             trigger="rising user key (training: simulated clock)",
             turnback="unconditional fixed clock on the 10ms boundary",
+            training_approach_ms=[rule["approach_min_ms"], rule["approach_max_ms"]],
             jump_ms=rule["jump_ms"],
-            catch_ms=rule["catch_ms"],
+            training_catch_ms=rule["catch_ms"],
+            training_catch_stable_ms=STABLE_MS,
             blend_ms=BLEND_MS,
         ),
         motion_actor_sha256=job.assets.get("jump_bindings", {})
         .get("motion_actor", {})
+        .get("sha256"),
+        motion_export_sha256=job.assets.get("jump_bindings", {})
+        .get("motion_export", {})
         .get("sha256"),
         training_contact="rewards, safety, telemetry and Critic only",
         physical_effort_caps_Nm=list(job.control.effort_limits_nm),
@@ -108,6 +146,7 @@ class RelayTask:
 def build_task(job):
     rule = job.assets.get("jump_relay", {})
     jump, catch = rule.get("jump_ms"), rule.get("catch_ms")
+    approach_min, approach_max = rule.get("approach_min_ms"), rule.get("approach_max_ms")
     if (
         (job.task, job.algorithm, job.backend) != ("jump", "ppo", "isaac")
         or vars(job.observation)
@@ -132,7 +171,7 @@ def build_task(job):
             job.action.leg_scale_rad,
             job.action.wheel_scale_rad_s,
         )
-        != (ACTION, CHANNELS, 1.5, 80.0)
+        != (ACTION, CHANNELS, LEG_SCALE, WHEEL_SCALE)
         or (
             job.control.physics_dt_s,
             job.control.pd_dt_s,
@@ -156,15 +195,21 @@ def build_task(job):
         or job.ppo.boundary_coefficient
         or job.runtime.device != "cuda:0"
         or not job.runtime.headless
-        or set(rule) != {"version", "jump_ms", "catch_ms"}
+        or set(rule) != {"version", "jump_ms", "catch_ms", "approach_min_ms", "approach_max_ms"}
         or rule.get("version") != EXECUTION
         or type(jump) is not int
         or not 550 <= jump <= 750
         or jump % POLICY_MS
         or type(catch) is not int
-        or not 1750 <= catch <= 2000
+        or not 1000 <= catch <= 1200
         or catch % POLICY_MS
+        or type(approach_min) is not int
+        or type(approach_max) is not int
+        or not 800 <= approach_min <= approach_max <= 1200
+        or approach_min % POLICY_MS
+        or approach_max % POLICY_MS
         or job.runtime.steps_per_env * POLICY_MS != jump
+        or -FAILURE * job.ppo.gamma ** (job.runtime.steps_per_env - 1) <= POSITIVE_SHAPING_BOUND
         or any(
             x in job.assets
             for x in (
@@ -191,11 +236,32 @@ def blend_target(anchor, target, elapsed_ms):
     return anchor.lerp(target, min(1.0, (elapsed_ms + POLICY_MS) / BLEND_MS))
 
 
-def jump_target(raw, adopted):
-    """An explicit increment in model channels; both physical caps still apply."""
-    scales = raw.new_tensor([1.5, 1.5, 80.0, 1.5, 1.5, 80.0])
-    target = adopted + raw.clamp(-1, 1) * scales
-    return target.clamp(-scales, scales)
+def jump_reference(leg_center, command_forward):
+    target = leg_center.new_empty((len(command_forward), 6))
+    target[:, LEGS] = leg_center
+    target[:, WHEELS] = command_forward[:, None] * (WHEEL_FORWARD_SIGN / WHEEL_RADIUS_M)
+    return target
+
+
+def jump_action_bounds(reference):
+    scale = reference.new_tensor([LEG_SCALE, LEG_SCALE, WHEEL_SCALE] * 2)
+    cap = reference.new_tensor([math.inf, math.inf, WHEEL_SCALE] * 2)
+    return scale, cap
+
+
+def jump_target(raw, reference, scale, cap):
+    """Absolute physical targets; previous/adopted targets are not a reference."""
+    return (reference + raw.clamp(-1.0, 1.0) * scale).clamp(-cap, cap)
+
+
+def landing_pose_error(sample):
+    """Soft Gate 2 guidance; never used to route either policy."""
+    wheel = (sample["clearance"].amax(-1) / HANDOFF_CLEARANCE_M - 1).clamp(0, 3)
+    tilt = (sample["tilt"].abs().amax(-1) / HANDOFF_TILT_RAD - 1).clamp(0, 3)
+    length = sample["length"]
+    low, high = HANDOFF_LEG_M
+    stroke = torch.maximum(low - length, length - high).amax(-1).div(0.04).clamp(0, 3)
+    return (wheel + tilt + stroke) / 3.0
 
 
 class AirProgress:
@@ -241,8 +307,7 @@ class AirProgress:
             )
         )
 
-    def tick(self, sample, elapsed_ms, valid, forward, command):
-        w = WEIGHTS
+    def tick(self, sample, elapsed_ms, jump_ms, valid, forward, command):
         z = sample["COM"][:, 2]
         vz = sample["COMv"][:, 2]
         present = sample["normal"] > 2.0
@@ -263,10 +328,14 @@ class AirProgress:
         self.track_landing(sample, elapsed_ms, valid)
         first_flight = air & self.taken & ~self.landed
 
-        def credit(record, value, mask):
+        def credit(record, value, mask, *, bounded=False):
             delta = torch.where(mask, (value - record).clamp_min(0), 0.0)
+            if bounded:
+                # Increase of x/(x+0.10m); every positive contribution has a
+                # finite total budget without capping the physical record.
+                shaped = 0.10 * delta / ((record + 0.10) * (record + delta + 0.10))
             record.add_(delta)
-            return delta
+            return shaped if bounded else delta
 
         forward_error = (forward - command).abs()
         self.forward_loss.copy_(
@@ -295,17 +364,34 @@ class AirProgress:
         short = ((0.31 - sample["length"].amax(-1)) / 0.12).clamp(0, 1)
         rear = ((-sample["swing"].amax(-1) + 0.12) / 0.60).clamp(0, 1)
         tucked = wheel.clamp_min(0) * close_guide * (0.25 + 0.40 * short + 0.35 * rear)
+        near_handoff = elapsed_ms > jump_ms - PREPARE_LANDING_MS
+        tuck_open = first_flight & (vz >= 0) & (not near_handoff)
+        preparing = self.taken & valid & ((~self.landed & (vz < 0)) | near_handoff)
         return (
-            w[0]
-            * credit(self.push, vz.clamp(0, 2.4), ground & ~self.taken & (elapsed_ms <= QUICK_MS))
-            + w[1] * lift * (0.25 + 0.75 * (1.0 - self.takeoff_ms / 500.0).clamp(0, 1))
-            + w[2] * credit(self.rise, (z - self.start_z).clamp_min(0), first_flight)
-            + w[3] * credit(self.wheel, wheel, first_flight)
-            + w[4] * credit(self.tuck, tucked, first_flight)
+            PUSH
+            * credit(
+                self.push,
+                vz.clamp(0, PUSH_SPEED_CAP),
+                ground & ~self.taken & (elapsed_ms <= QUICK_MS),
+            )
+            + LIFT * lift * (0.25 + 0.75 * (1.0 - self.takeoff_ms / 500.0).clamp(0, 1))
+            + AIR_RISE
+            * credit(self.rise, (z - self.start_z).clamp_min(0), first_flight, bounded=True)
+            + AIR_WHEEL * credit(self.wheel, wheel, first_flight, bounded=True)
+            + AIR_TUCK * credit(self.tuck, tucked, tuck_open, bounded=True)
             + 0.001
-            * valid
-            * (w[5] * forward_error.clamp_max(2.0) + w[6] * symmetric + w[7] * aligned)
+            * (
+                valid
+                * (FORWARD * forward_error.clamp_max(2.0) + SYMMETRY * symmetric + ALIGN * aligned)
+                + LANDING_POSE * preparing * landing_pose_error(sample)
+            )
         )
+
+    def terminal_reward(self, success, mass):
+        """Score the last Jump transition, after Motion proves the outcome."""
+        achievement = CATCH + CAUGHT_RISE * self.rise + CAUGHT_WHEEL * self.wheel
+        impact = ((self.land_peak / (9.81 * mass) - 8.0) / 12.0).clamp(0, 3)
+        return torch.where(success, achievement, FAILURE) + IMPACT * impact
 
     def memory(self):
         return torch.stack(
@@ -339,24 +425,76 @@ class Catch:
     def __init__(self, ref):
         self.good = torch.zeros_like(ref, dtype=torch.long)
         self.dual = torch.zeros_like(self.good)
+        self.last_good = torch.zeros_like(ref, dtype=torch.bool)
 
     def tick(self, sample, elapsed_ms, catch_ms, forward, command):
-        if elapsed_ms > catch_ms - 1500:
-            self.dual.add_((sample["normal"] > 2.0).all(-1).long())
-        if elapsed_ms > catch_ms - 500:
-            self.good.add_(
-                (
-                    (sample["tilt"].abs().amax(-1) <= 0.13962634)
-                    & (sample["omega"].norm(dim=-1) <= 0.55)
-                    & (sample["COMv"][:, 2].abs() <= 0.18)
-                    & ((sample["root"][:, 2] - HEIGHT).abs() <= 0.05)
-                    & ((forward - command).abs() <= 0.35)
-                    & (sample["COMv"][:, 0].abs() <= 0.25)
-                ).long()
+        if elapsed_ms > catch_ms - STABLE_MS:
+            self.dual.add_((sample["normal"] > 2.0).all(-1))
+            self.last_good.copy_(
+                (sample["tilt"].abs().amax(-1) <= 0.13962634)
+                & (sample["omega"].norm(dim=-1) <= 0.55)
+                & (sample["COMv"][:, 2].abs() <= 0.18)
+                & ((sample["root"][:, 2] - HEIGHT).abs() <= 0.05)
+                & ((forward - command).abs() <= 0.35)
+                & (sample["COMv"][:, 0].abs() <= 0.25)
             )
+            self.good.add_(self.last_good)
 
     def success(self, air, valid):
-        return valid & air.taken & air.landed & (self.dual > 900) & (self.good >= 475)
+        return (
+            valid
+            & air.taken
+            & air.landed
+            & (self.dual > 3 * STABLE_MS // 5)
+            & (self.good >= 95 * STABLE_MS // 100)
+            & self.last_good
+        )
+
+
+def summarise_outcomes(speed_band, marks, statistics):
+    """Reduce on the device, read one small receipt, keep empty populations null."""
+    counts = torch.stack(tuple(marks[key] for key in OUTCOME_FIELDS), -1).long()
+    bands = counts.new_zeros((3, counts.shape[1]))
+    bands.index_add_(0, speed_band, counts)
+    values = torch.stack(tuple(value for value, _ in statistics.values()), -1)
+    masks = torch.stack(tuple(mask for _, mask in statistics.values()), -1)
+    samples = masks.sum(0)
+    totals = torch.where(masks, values, 0.0).sum(0)
+    maxima = values.masked_fill(~masks, -torch.inf).amax(0)
+    packed = torch.cat((bands.flatten().float(), samples, totals, maxima)).cpu().tolist()
+    width = len(OUTCOME_FIELDS)
+    band_counts = [list(map(int, packed[i * width : (i + 1) * width])) for i in range(3)]
+    total_counts = dict(zip(OUTCOME_FIELDS, map(sum, zip(*band_counts, strict=True)), strict=True))
+    n = len(statistics)
+    samples, totals, maxima = (
+        packed[3 * width + i * n : 3 * width + (i + 1) * n] for i in range(3)
+    )
+
+    def ratio(a, b):
+        return total_counts[a] / total_counts[b] if total_counts[b] else None
+
+    summary = dict(
+        speed_bands=[dict(zip(OUTCOME_FIELDS, row, strict=True)) for row in band_counts],
+        counts=total_counts,
+        rates=dict(
+            takeoff_rate=ratio("took_off", "attempted"),
+            catch_rate=ratio("caught", "attempted"),
+            catch_given_takeoff_rate=ratio("caught", "took_off"),
+            plant_fault_rate=ratio("plant_fault", "attempted"),
+            entry_near_command_rate=ratio("entry_near_command", "eligible"),
+            fell_or_faulted_rate=ratio("fell_or_faulted", "attempted"),
+        ),
+        statistic_samples=dict(zip(statistics, map(int, samples), strict=True)),
+        means={
+            key: total / size if size else None
+            for key, total, size in zip(statistics, totals, samples, strict=True)
+        },
+        maxima={
+            key: peak if size else None
+            for key, peak, size in zip(statistics, maxima, samples, strict=True)
+        },
+    )
+    return band_counts, summary
 
 
 class CourseWindow:
@@ -382,7 +520,7 @@ class CourseWindow:
                 and success >= 0.45 * seen
                 and (i == 0 or virtual >= 0.30 * seen)
                 and faults <= 0.01 * seen
-                for i, (seen, _, _, fast, success, virtual, faults) in enumerate(self.counts)
+                for i, (seen, _, _, fast, success, virtual, faults, *_) in enumerate(self.counts)
             )
         ):
             self.level = 1
