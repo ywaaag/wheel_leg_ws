@@ -9,7 +9,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from native_stand.experiments.config import load_job_config
+from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.learning.policies.factory import build_policy
 from native_stand.simulation.dispatch import (
     DispatchError,
@@ -58,6 +58,16 @@ def test_formal_relay_uses_generic_policy_and_rejects_a_stale_contract():
     assert h["ppo"].actor(td).shape == (2, 6)
     assert h["ppo"].critic(td).shape == (2, 1)
     assert [g["lr"] for g in h["ppo"].optimizer.param_groups] == [6e-5, 1.2e-4]
+
+
+def test_worker_run_record_preserves_empty_course_and_evaluation_contract():
+    job = prepared()
+    restored = job_from_record(job.as_run_record())
+    require_supported(restored, "train")
+    assert relay.build_task(restored).contract == relay.build_task(job).contract
+    bad = replace(restored, evaluation=replace(restored.evaluation, conditions=[{"bad": 1}]))
+    with pytest.raises(ValueError, match="fixed-time"):
+        require_supported(bad, "train")
 
 
 def test_actual_c_mapping_and_unsaturated_v4_input(tmp_path):

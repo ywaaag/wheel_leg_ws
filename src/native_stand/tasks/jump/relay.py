@@ -146,8 +146,10 @@ def build_task(job):
         != (0.001, 0.005, 0.01, 40.0, 2.0, 0.2, HEIGHT, MotorLimits().caps)
         or (job.reward.version, job.reward.weights, job.reward.dt) != (REWARD, WEIGHTS, 0.01)
         or job.reward.fields
-        or (job.curriculum.version, job.curriculum.stage, job.curriculum.stages) != (COURSE, 0, ())
-        or (job.evaluation.protocol_version, job.evaluation.conditions) != (PROTOCOL, ())
+        or (job.curriculum.version, job.curriculum.stage) != (COURSE, 0)
+        or job.curriculum.stages
+        or job.evaluation.protocol_version != PROTOCOL
+        or job.evaluation.conditions
         or job.initialization.mode != "scratch"
         or job.ppo.critic_warmup_updates
         or job.ppo.dq_gain_coefficient
