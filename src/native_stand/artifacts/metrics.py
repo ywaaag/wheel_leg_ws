@@ -43,6 +43,9 @@ SCALAR_KEYS = (
     "non_stair_samples",
     "frozen_motion_catchup_steps",
     "valid_actor_samples",
+    "motion_controller_rows",
+    "motion_controller_dense_baseline_rows",
+    "joined_observation_checks",
 )
 
 

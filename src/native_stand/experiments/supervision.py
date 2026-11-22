@@ -128,12 +128,25 @@ class SupervisionConfig:
         if not self.phases or not any(p.operation == "fit" for p in self.phases):
             raise ValueError("Supervision requires a real fit phase")
         if (
-            self.student.get("kind") == "recovery_physical"
+            self.student.get("kind")
+            in (
+                "recovery_physical",
+                "stair_recovery_physical",
+                "stair_autonomous_physical",
+                "stair_atomic_physical",
+            )
             and self.student_labels.get("kind") != "physical"
         ):
             raise ValueError("Recovery deterministic Actor already emits physical labels")
         for teacher in self.teachers:
-            if teacher.observation_adapter not in (None, "jump37_to_motion31_v1"):
+            if teacher.observation_adapter not in (
+                None,
+                "jump37_to_motion31_v1",
+                "stair26_to_stair25_v1",
+                "stair26_to_recovery31_v1",
+                "stair49_to_stair25_v1",
+                "stair49_to_recovery31_v1",
+            ):
                 raise ValueError("Unsupported Teacher observation adapter")
             if teacher.action_adapter not in (None, "motion_no_C_spring_to_jump_C_spring_v1"):
                 raise ValueError("Unsupported Teacher executor adapter")
@@ -143,7 +156,17 @@ class SupervisionConfig:
             ):
                 raise ValueError("Recovery Teacher output must not be cubic-decoded twice")
         final_seen = False
-        labelled = False
+        labelled = self.dataset.get("kind") == "precomputed_physical_labels_v1"
+        if labelled and (
+            self.student.get("kind") != "stair_atomic_physical"
+            or tuple(p.operation for p in self.phases) != ("fit",)
+            or self.repetitions != 1
+            or self.rehearsal
+            or self.iteration is not None
+        ):
+            raise ValueError(
+                "Precomputed Stair labels require one bounded fit and explicit source identities"
+            )
         fitted = False
         for phase in self.phases:
             if final_seen and phase.operation != "export":
@@ -256,7 +279,43 @@ def preflight(job):
         InferenceSpec.from_record(teacher.inference)
         ActionLabels(**teacher.labels)
     ActionLabels(**recipe.student_labels)
-    InferenceSpec.from_record(recipe.student)
+    student = InferenceSpec.from_record(recipe.student)
+    if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
+        import numpy as np
+
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.distillation.loop import load_dataset
+        from native_stand.learning.inference import from_source
+        from native_stand.tasks.stair.atomic import validate_label_batch
+
+        with np.load(recipe.dataset["path"], allow_pickle=False) as labels:
+            validate_label_batch(
+                job, load_dataset(recipe.dataset["path"]), labels["valid"], labels["roles"]
+            )
+        if recipe.initial_student:
+            previous = load_actor_source(recipe.initial_student["path"])
+            if (
+                previous.sha256 != recipe.initial_student["sha256"]
+                or previous.payload.get("inference_spec") is None
+                or "optimizer" in previous.payload
+            ):
+                raise ValueError(
+                    "A new Stair supervision domain starts from an identified Actor-only state"
+                )
+            from_source(previous, student)
+    if student.kind == "stair_autonomous_physical":
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.inference import load_model
+        from native_stand.tasks.stair.autonomous_supervision import RECOVERY_VIEW, STAIR_VIEW
+
+        prior = next(t for t in recipe.teachers if t.observation_adapter == STAIR_VIEW)
+        model = load_model(
+            recipe.initial_student["path"], student, sha256=recipe.initial_student["sha256"]
+        )
+        model.actor.verify_prior(load_actor_source(prior.path))
+        if model.actor.tail_prior is not None:
+            recovery = next(t for t in recipe.teachers if t.observation_adapter == RECOVERY_VIEW)
+            model.actor.verify_recovery(load_actor_source(recovery.path))
     if recipe.iteration is not None:
         from .iterative_supervision import preflight as iteration_preflight
 

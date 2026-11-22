@@ -11,6 +11,7 @@ import torch
 from native_stand.learning.ppo.performance import Measurement
 from native_stand.simulation.isaac.contact_materials import dr_factory, write_native
 from native_stand.simulation.isaac.critic_cache import CriticCache
+from native_stand.simulation.isaac.model_property_reset import dr_factory as property_dr
 from native_stand.simulation.isaac.motion_backend import MotionProductionAdapter, _build_environment
 from native_stand.simulation.isaac.observability import rebuild_attribution, rebuild_inputs
 from native_stand.students.resume import restore_rng, rng_state
@@ -59,7 +60,8 @@ def test_contact_counts_actual_full_pool_vs_selected_rows_without_extra_sync(mon
     assert all(clock == "cpu_wall" for clock in summary["clocks"].values())
 
 
-def test_contact_factory_reuses_host_properties_and_verifies_each_partial_reset(monkeypatch):
+@pytest.mark.parametrize("compliant", [False, True])
+def test_buffered_dr_reuses_host_properties_and_verifies_each_partial_reset(monkeypatch, compliant):
     from test_motion_contact_terrain import contact_fixture
 
     from native_stand.simulation.isaac import contact_materials
@@ -85,10 +87,20 @@ def test_contact_factory_reuses_host_properties_and_verifies_each_partial_reset(
     dr.env.robot.data = NS(
         **{
             name: NS(torch=buffer)
-            for name, buffer in zip(("body_mass", "body_com_pose_b", "body_inertia"), caches)
+            for name, buffer in zip(
+                ("body_mass", "body_com_pose_b", "body_inertia"), caches, strict=True
+            )
         }
     )
     monkeypatch.setattr(contact_materials, "check_scene_materials", lambda env: None)
+    material_writes = []
+    ordinary_setter = view.set_material_properties
+
+    def set_ordinary(buffer, ids):
+        material_writes.append((ids.tolist(), buffer.data_ptr()))
+        ordinary_setter(buffer, ids)
+
+    view.set_material_properties = set_ordinary
 
     class FrozenDR:
         def __init__(self):
@@ -107,7 +119,13 @@ def test_contact_factory_reuses_host_properties_and_verifies_each_partial_reset(
     def soft(counter, ids, width, stream):
         return torch.full((len(ids), width), -0.5)
 
-    optimized = dr_factory(FrozenDR, contact.config, soft, optimize_reset=True)()
+    if compliant:
+        optimized = dr_factory(FrozenDR, contact.config, soft, optimize_reset=True)()
+    else:
+        view.get_compliant_material_properties = None
+        view.set_compliant_material_properties = None
+        optimized = property_dr(FrozenDR)()
+    untouched = view.mat[[2, 3]].clone()
     optimized._physics(torch.tensor([0, 1]))
     assert [(s, ids) for s, ids, _ in writes] == [
         ("masses", [0, 1]),
@@ -117,24 +135,51 @@ def test_contact_factory_reuses_host_properties_and_verifies_each_partial_reset(
     torch.testing.assert_close(mass[1], torch.tensor([1.1, 1.1, 0.99]))
     torch.testing.assert_close(inertia[1, 2], optimized.inertia0[1, 2] * 0.99)
     assert com[1, 0, 1] == 0.02 and torch.equal(com, caches[1])
-    assert (optimized.contact.actual[1] > 0).all() and not optimized.contact.actual[0].any()
-    assert not optimized.restitution[1].any()
+    if compliant:
+        assert (optimized.contact.actual[1] > 0).all() and not optimized.contact.actual[0].any()
+        assert not optimized.restitution[1].any()
+    else:
+        torch.testing.assert_close(view.mat[1, dr.columns, 2], 2 * optimized.restitution[1])
+        assert len(material_writes) == 1
     assert (mass[2:] == 1).all() and not view.sd[2:].any()
 
     optimized.profiles[1] = -1
     view.mat[1, 2, 0] = 0.61  # a nonwheel value owned by the scene
     optimized._physics(torch.tensor([1]))
-    assert len(writes) == 3 and not optimized.contact.actual[1].any()
+    assert len(writes) == 3
+    if compliant:
+        assert not optimized.contact.actual[1].any()
     assert view.mat[1, 2, 0] == pytest.approx(0.61)
     optimized.root_mass[1] = 1.2
     optimized._physics(torch.tensor([1]))
     assert writes[3:] == [(name, [1], pointer) for name, _, pointer in writes[:3]]
     assert t.counters["motion.model_property_unchanged_rows"] == 1
     assert t.counters["motion.model_property_getters:inertias"] == 3
+    assert t.counters["motion.model_property_get_pool_rows:inertias"] == 12
+    assert t.counters["motion.model_property_get_rows:inertias"] == 4
+    assert t.counters["motion.model_property_transfer_rows"] == 4
+    assert t.counters["motion.model_property_verified_rows"] == 4
+    assert torch.equal(view.mat[[2, 3]], untouched)
+    if not compliant:
+        assert material_writes[1:] == [([1], material_writes[0][1])] * 2
+        assert "wheel_contact" not in optimized.last_readback
+        assert "motion.contact_reset_rows" not in t.counters
 
+    previous_mass = mass[1, 0].item()
     mass[1, 0] = 1  # native readback must still detect drift on skipped writes
     with pytest.raises(RuntimeError, match="mass/inertia readback differs"):
         optimized._physics(torch.tensor([1]))
+    mass[1, 0] = previous_mass
+    if not compliant:
+
+        def bad_material(buffer, ids):
+            ordinary_setter(buffer, ids)
+            view.mat[1, dr.columns[0], 1] += 0.1
+
+        view.set_material_properties = bad_material
+        with pytest.raises(RuntimeError, match="wheel material readback differs"):
+            optimized._physics(torch.tensor([1]))
+        assert t.counters["motion.model_property_verified_rows"] == 4
 
 
 def test_native_setter_failure_is_counted_without_hiding_the_original():

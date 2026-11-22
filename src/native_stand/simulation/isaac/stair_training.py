@@ -5,76 +5,125 @@ from __future__ import annotations
 import math
 import random
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import torch
 from tensordict import TensorDict
 
-from native_stand.artifacts.io import json_digest, write_json
+from native_stand.artifacts.io import json_digest, read_json, write_json
 from native_stand.artifacts.model_refs import ModelReference, register_dependencies
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
+from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
 from native_stand.tasks.stair.spec import (
     ACTION,
-    ACTOR_DIM,
-    APPROACH_HEIGHT,
     APPROACH_SECONDS,
-    CENTER_HOLD_SECONDS,
-    CENTER_RAMP_SECONDS,
-    CHANNELS,
+    ATOMIC_ACTION,
     CRITIC,
     CRITIC_DIM,
     INTERFACE,
+    NEW_ACTION,
     POLICY_DT,
-    STAND_HEIGHT,
-    TARGET_BLEND_SECONDS,
+    POST_CLEAR_CONTINUATION,
+    ROLLING_FULL_CONTINUATIONS,
 )
 
-from .stair_backend import CONTINUATION_KEY, tread_continuation, validate_tread_source
+from .observability import section
+from .stair_backend import (
+    ATOMIC_BUDGET_KEY,
+    CONTINUATION_KEY,
+    tread_continuation,
+    validate_tread_source,
+)
 from .stair_skill import StairStepFault
 
 
 class TrainingEnvironment:
     infinite_horizon = False
 
-    def __init__(self, core, app, skill, framework, references, motion_source):
+    def __init__(self, core, app, skill, framework, references, motion_source, *, job=None):
         self.core, self.app, self.skill = core, app, skill
         self.framework, self.references = framework, references
         self.num_envs = core.num_envs
         self.course = Course(skill.progress.course_version)
-        self.output_contract = {
-            "action_version": ACTION,
-            "input_version": INTERFACE,
-            "output_order_model": list(CHANNELS),
-            "leg_halfwidth_rad": 0.50,
-            "wheel_halfwidth_rad_s": 80.0,
-            "center_definition": motion_source["output_contract"],
-            "center_schedule": {
-                "entry_m": APPROACH_HEIGHT,
-                "standing_m": STAND_HEIGHT,
-                "hold_s": CENTER_HOLD_SECONDS,
-                "ramp_s": CENTER_RAMP_SECONDS,
-                "height_reference": "root_relative_to_support_surface",
-            },
-            "handoff_blend_seconds": TARGET_BLEND_SECONDS,
-            "previous_source": "actual_locally_adopted_target",
-        }
+        self.inference_spec = None
+        self.interface = INTERFACE
+        self.history = None
+        self.atomic_task = None
+        self.steps_to_observation_check = None
+        mode = None if job is None else job.assets.get(CONTINUATION_KEY, {}).get("mode")
+        self.full_execution_continuation = mode in ROLLING_FULL_CONTINUATIONS
+        self.post_clear_continuation = mode == POST_CLEAR_CONTINUATION
+        if skill.action_version == ATOMIC_ACTION:
+            from native_stand.learning.ppo.stair_atomic import inference_spec
+
+            self.inference_spec = inference_spec(job)
+            self.output_contract = self.inference_spec.output_contract
+            self.interface = job.model.interface
+        elif skill.action_version == NEW_ACTION:
+            from native_stand.learning.inference import InferenceSpec
+            from native_stand.learning.ppo.stair_continuous import inference_spec
+
+            self.inference_spec = inference_spec(
+                InferenceSpec.from_record(job.assets["new_stair_policy"])
+            )
+            self.output_contract = self.inference_spec.output_contract
+            self.interface = job.model.interface
+        else:
+            self.output_contract = output_contract(
+                motion_source["output_contract"], skill.action_version
+            )
         core.student_fault_diagnostics_enabled = False
         core.curriculum_training = True
         core.select_initial_family("motion_native_normal", "train")
         self.reset()
 
     def reset(self):
+        self.history = None
+        self.skill.motion_selection = None
         self._obs = self._pack(self.core.reset()[0])
 
+    @contextmanager
+    def rollout_checks(self, steps):
+        if not self.skill.compact_execution:
+            yield
+            return
+        # An intermediate observation is checked with its next pre-physics
+        # action; the last one must be checked before it can bootstrap GAE.
+        self.steps_to_observation_check = steps
+        self.skill.defer_observation_checks = True
+        try:
+            yield
+        finally:
+            self.skill.defer_observation_checks = False
+            self.steps_to_observation_check = None
+
     def _pack(self, obs):
+        raw = obs[ACTOR_KEY]
+        owned = self.core.actor_valid_pre()
+        if self.skill.action_version == ATOMIC_ACTION:
+            from native_stand.tasks.stair import atomic
+
+            if self.atomic_task is None:
+                self.atomic_task = atomic.task_vector(raw)
+            actor = atomic.actor_input(raw, self.atomic_task)
+        else:
+            actor = self.skill.actor_input(raw)
+        if self.skill.action_version == NEW_ACTION:
+            if self.history is None:
+                from native_stand.tasks.stair.autonomous_supervision import History
+
+                self.history = History(actor)
+            actor = self.history.observe(actor, owned)
         value = TensorDict(
             {
-                ACTOR_KEY: self.skill.actor_input(obs[ACTOR_KEY]),
+                ACTOR_KEY: actor,
                 CRITIC_KEY: obs[CRITIC_KEY],
-                CONTROL_KEY: self.core.actor_valid_pre()[:, None],
+                CONTROL_KEY: owned[:, None],
             },
             batch_size=[self.num_envs],
         )
@@ -84,8 +133,13 @@ class TrainingEnvironment:
         return self._obs
 
     def step(self, actions):
-        obs, rewards, terminated, truncated, _ = self.core.step(actions)
+        with section(getattr(self.core, "measurement", None), "stair.control_physics_reset"):
+            obs, rewards, terminated, truncated, _ = self.core.step(actions)
         self._obs = self._pack(obs)
+        if self.steps_to_observation_check is not None:
+            self.steps_to_observation_check -= 1
+            if self.steps_to_observation_check == 0:
+                self.skill.verify_observation()
         return dict(
             rewards=rewards,
             dones=terminated | truncated,
@@ -108,7 +162,7 @@ class TrainingEnvironment:
 
     def runtime_state(self):
         return {
-            "version": INTERFACE,
+            "version": self.interface,
             "course": self.course.state_dict(),
             "reset_counters": self.core.identified_dr.episodes.detach().cpu().clone(),
             "physical_resume": False,
@@ -117,7 +171,7 @@ class TrainingEnvironment:
     def load_runtime_state(self, state):
         counter = state["reset_counters"]
         if (
-            state["version"] != INTERFACE
+            state["version"] != self.interface
             or state["physical_resume"] is not False
             or not torch.is_tensor(counter)
             or counter.shape != (self.num_envs,)
@@ -132,6 +186,22 @@ class TrainingEnvironment:
         # physical episodes. Never reuse an old contact, hold or transport buffer.
         self.reset()
 
+    def initialize_from_training_state(self, state):
+        if self.full_execution_continuation:
+            # The completed course decisions and reset stream survive; do not
+            # put any of the old run's incomplete window into a fresh cohort.
+            self.course.restore(state["course"])
+            fresh = {
+                **state["course"],
+                "window": [[0] * len(self.course.fields) for _ in self.course.levels],
+                "window_start": 1,
+            }
+            if self.post_clear_continuation:
+                # Keep attained difficulty; a different reward must earn its
+                # own consecutive windows and target confirmation.
+                fresh.update(streak=0, confirmed=False)
+            self.load_runtime_state({**state, "course": fresh})
+
     def close(self):
         try:
             self.core.close()
@@ -140,6 +210,11 @@ class TrainingEnvironment:
 
 
 class StairAdapter(GenericPPOAdapter):
+    def checkpoint_publication(self, context, state):
+        # Stair reviews ended episodes independently of saving. Reuse the
+        # single checkpoint writer without Jump's candidate publication.
+        return None, ()
+
     @staticmethod
     def write_fault(context, fault):
         try:
@@ -155,6 +230,16 @@ class StairAdapter(GenericPPOAdapter):
             fault.add_note(f"Stair fault receipt failed: {err!r}")
 
     def build(self, context, stage, resume_from):
+        mode = context.job.assets.get(CONTINUATION_KEY, {}).get("mode")
+        full_execution = mode in ROLLING_FULL_CONTINUATIONS
+        if full_execution:
+            target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
+            if target != context.run_dir.resolve():
+                raise ValueError("Stair full continuation is assigned to a different run")
+        elif context.job.action.version == ATOMIC_ACTION:
+            allocation = read_json(context.job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"])
+            if allocation["new_run"] != str(context.run_dir.resolve()):
+                raise ValueError("Atomic Stair budget is assigned to a different run")
         seed = context.job.runtime.seed
         random.seed(seed)
         np.random.seed(seed)
@@ -164,8 +249,8 @@ class StairAdapter(GenericPPOAdapter):
         continuation = tread_continuation(context.job)
         if resume_from is not None and (
             not payload
-            or payload.get("interface_version") != INTERFACE
-            or payload.get("action_version") != ACTION
+            or payload.get("interface_version") != context.job.model.interface
+            or payload.get("action_version") != context.job.action.version
             or "runtime_state" not in payload
         ):
             raise ValueError("Only a complete same-run Stair learner can resume")
@@ -175,36 +260,75 @@ class StairAdapter(GenericPPOAdapter):
             self.write_fault(context, fault)
             raise
         self.ppo.critic_control_only = True
-        self.binding = json_digest(
-            {
-                "output": self.env.output_contract,
-                "dependencies": {name: ref["sha256"] for name, ref in self.env.references.items()},
-                "actor_fields": ACTOR_FIELDS,
-                "crit": CRITIC,
-                "privileged_fields": PRIVILEGED_FIELDS,
-            }
-        )
+        self.binding_fields = {
+            "dependencies": {name: ref["sha256"] for name, ref in self.env.references.items()},
+            "actor_fields": (
+                ACTOR_FIELDS
+                if self.env.inference_spec is None
+                else self.env.inference_spec.input_contract
+            ),
+            "crit": CRITIC,
+            "privileged_fields": PRIVILEGED_FIELDS,
+        }
+        solver = context.job.assets.get("stair_impact_solver")
+        if solver is not None:
+            self.binding_fields["impact_solver"] = solver
+        self.binding = json_digest({**self.binding_fields, "output": self.env.output_contract})
         if resume_from is not None and payload.get("stair_contract_sha256") != self.binding:
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
         refs = self.env.references
         ancestry = {}
+        if self.env.skill.action_version == ATOMIC_ACTION:
+            ancestry = {
+                "actor_initialization": refs["atomic_stair_seed"],
+                "old_budget_transfer": context.job.assets[ATOMIC_BUDGET_KEY],
+                "stand_height_command_m": context.job.control.height_command_m,
+                "actor_phase_or_clock_input": False,
+            }
+        elif self.env.inference_spec is not None:
+            from .stair_backend import NEW_BUDGET_KEY
+
+            ancestry = {
+                "ppo_seed": refs["new_stair_seed"],
+                "old_budget_transfer": context.job.assets[NEW_BUDGET_KEY],
+            }
         if continuation is not None:
             _, previous, evidence = continuation
             if resume_from is None:
                 source = self._loaded_payload
                 validate_tread_source(continuation, source, refs)
-                if source.get("stair_contract_sha256") != self.binding:
+                old_output = (
+                    self.env.output_contract
+                    if full_execution
+                    else output_contract(
+                        self.env.output_contract["center_definition"], source["action_version"]
+                    )
+                )
+                fields = {**self.binding_fields, "output": old_output}
+                if source["action_version"] == ACTION:
+                    fields.pop("impact_solver", None)
+                source_binding = json_digest(fields)
+                if (
+                    source.get("stair_contract_sha256") != source_binding
+                    or source.get("output_contract") != old_output
+                ):
                     raise ValueError("Stair continuation output or observation contract differs")
             ancestry = {
                 "reward_continuation": {
                     **evidence,
-                    "mode": context.job.assets[CONTINUATION_KEY].get("mode", "reward_transition"),
+                    "mode": mode or "reward_transition",
                     "previous_checkpoint": previous["latest_model"],
                     "previous_updates_charged": previous["updates_used"],
                     "charged_without_checkpoint": previous["updates_used"]
                     - previous["latest_model"]["update"],
                     "allocated_updates": context.job.limits.formal_updates,
-                    "source_course_restored": False,
+                    "source_course_restored": full_execution,
+                    **({"source_partial_window_carried": False} if full_execution else {}),
+                    **(
+                        {"source_course_confirmation_carried": False}
+                        if mode == POST_CLEAR_CONTINUATION
+                        else {}
+                    ),
                 }
             }
         motion = refs["motion_controller"]
@@ -236,8 +360,8 @@ class StairAdapter(GenericPPOAdapter):
             {
                 "contract_sha256": self.binding,
                 "output": self.env.output_contract,
-                "actor_input": ACTOR_DIM,
-                "actor_fields": ACTOR_FIELDS,
+                "actor_input": context.job.model.actor_input,
+                "actor_fields": self.binding_fields["actor_fields"],
                 "critic_input": CRITIC_DIM,
                 "critic_privileged_fields": PRIVILEGED_FIELDS,
                 "motion_controller": motion,
@@ -252,9 +376,12 @@ class StairAdapter(GenericPPOAdapter):
     def update_once(self, context, index):
         start = time.monotonic()
         try:
+            if self.env.skill.compact_execution:
+                self.env.skill.reset_dispatch_measurement()
             with self.measurement.section("stair_approach_catchup"):
                 prime_steps = self.env.prepare_rollout()
-            metrics = super().update_once(context, index)
+            with self.env.rollout_checks(self._steps_per_env):
+                metrics = super().update_once(context, index)
         except StairStepFault as fault:
             self.write_fault(context, fault)
             raise
@@ -264,6 +391,12 @@ class StairAdapter(GenericPPOAdapter):
             frozen_motion_catchup_steps=prime_steps,
             seconds_per_update=time.monotonic() - start,
         )
+        if self.env.skill.compact_execution:
+            metrics.update(
+                motion_controller_rows=self.env.skill.motion_forward_rows,
+                motion_controller_dense_baseline_rows=self.env.skill.motion_dense_rows,
+                joined_observation_checks=self.env.skill.joined_observation_checks,
+            )
         return metrics
 
     def after_update(self, context, index, metrics):
@@ -286,10 +419,12 @@ class StairAdapter(GenericPPOAdapter):
         state = super().capture(context, counters)
         state.update(
             stair_contract_sha256=self.binding,
-            action_version=ACTION,
-            interface_version=INTERFACE,
+            action_version=self.env.skill.action_version,
+            interface_version=self.env.interface,
             critic_privileged_version=CRITIC,
             output_contract=self.env.output_contract,
             required_dependencies=self.env.references,
         )
+        if self.env.inference_spec is not None:
+            state["inference_spec"] = self.env.inference_spec.record()
         return state

@@ -7,11 +7,44 @@ from native_stand.tasks.motion.execution_limits import MotorLimits
 
 INTERFACE = "stair_proprio25_v1"
 ACTION = "stair_contact_handoff_050_80_v1"
+TUCK_ACTION = "stair_contact_handoff_tuck060_80_v1"
+NEW_ACTION = "stair_new_continuous_physical_v1"
+ATOMIC_ACTION = "stair_atomic_physical025_v1"
+PHYSICAL_ACTIONS = (NEW_ACTION, ATOMIC_ACTION)
 CRITIC = "stair_v4_causal562_v1"
 REWARD = "stair_contact_tuck_tread_stand_v1"
 COURSE = "stair020_contact_stand_course_v1"
 TREAD_REWARD = "stair_retract_dual_tread_hold_v2"
 TREAD_COURSE = "stair020_dual_tread_then_stand_v2"
+RECENTER_REWARD = "stair_coordinated_tuck_recenter_v3"
+RECENTER_COURSE = "stair020_recenter_then_stand_v3"
+NEW_REWARD = "stair020_continuous_support_v1"
+NEW_COURSE = "stair020_edge_to_stand_v1"
+ATOMIC_REWARD = "stair020_supported_rise025_v1"
+ATOMIC_COURSE = "stair020_edge_to_stand025_v1"
+ATOMIC_FAST_REWARD = "stair020_fluent_rise025_v2"
+ATOMIC_FAST_COURSE = "stair020_impact_to_stand025_v2"
+ATOMIC_ROLLING_REWARD = "stair020_rolling_rise025_v3"
+POST_CLEAR_REWARD = "stair020_rolling_recenter025_v4"
+ATOMIC_ROLLING_COURSE = "stair020_impact_to_rolling025_v3"
+CONTINUATION_KEY = "stair_tread_continuation"
+SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
+POST_CLEAR_CONTINUATION = "stair_rolling_recenter_full_v1"
+GRANT_CONTINUATION = "stair_rolling_full_new_grant_v1"
+ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION, GRANT_CONTINUATION)
+SERIAL_EXECUTION_KEY = "stair_execution_optimization"
+SERIAL_EXECUTION = "stair_serial_compact_v1"
+PIPELINED_EXECUTION = "stair_pipelined_geometry_v2"
+ROLLING_EXECUTIONS = (SERIAL_EXECUTION, PIPELINED_EXECUTION)
+ROLLING_REWARDS = (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD)
+ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, *ROLLING_REWARDS)
+ATOMIC_REWARDS = (ATOMIC_REWARD, *ATOMIC_TIMED_REWARDS)
+CONTINUOUS_REWARDS = (NEW_REWARD, *ATOMIC_REWARDS)
+STAIR_IMPACT_SOLVER = {
+    "version": "stair_impact_tgs64_v1",
+    "position_iterations": 64,
+    "velocity_iterations": 6,
+}
 TREAD_TICKS = 150
 FRAME_DIM = 22
 ACTOR_DIM = 25
@@ -19,10 +52,15 @@ CRITIC_DIM = 562
 PHYSICS_DT = 0.001
 POLICY_DT = 0.01
 STAND_HEIGHT = 0.34
+ATOMIC_STAND_HEIGHT = 0.25
+ATOMIC_STAND_TOLERANCE_M = 0.025
+ROLLING_FORWARD_BOUNDS_MPS = (-0.10, 2.50)
+ROLLING_LATERAL_MAX_MPS = 0.25
 APPROACH_HEIGHT = 0.40
 APPROACH_SPEED = 2.0
 APPROACH_SECONDS = 6.0
 STAIR_SECONDS = 3.0
+NEW_STAIR_SECONDS = 5.0
 STAND_TICKS = 500
 HEIGHT_RAMP = 0.50
 SPEED_RAMP = 0.50
@@ -37,9 +75,17 @@ WEIGHTS = (0.35, 1.20, 0.75, 2.10, 2.50, 1.0, -0.6, -0.6, 2.0, 5.0, -3.0)
 # Six best-progress terms, then posture / wall motor costs, standing density
 # and terminal outcomes. V2 also has a one-time true load transfer award.
 TREAD_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 0.50, 3.0, -0.6, -1.0, 2.0, 5.0, -3.0, 3.0)
+NEW_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 1.25, 3.0, -0.6, -1.0, 0.40, 8.0, -5.0, 2.0)
+ATOMIC_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 1.25, 0.75, -0.85, -1.0, 0.50, 8.0, -5.0, 0.0)
 REWARD_CONTRACTS = {
     REWARD: (COURSE, WEIGHTS),
     TREAD_REWARD: (TREAD_COURSE, TREAD_WEIGHTS),
+    RECENTER_REWARD: (RECENTER_COURSE, TREAD_WEIGHTS),
+    NEW_REWARD: (NEW_COURSE, NEW_WEIGHTS),
+    ATOMIC_REWARD: (ATOMIC_COURSE, ATOMIC_WEIGHTS),
+    ATOMIC_FAST_REWARD: (ATOMIC_FAST_COURSE, ATOMIC_WEIGHTS),
+    ATOMIC_ROLLING_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
+    POST_CLEAR_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -57,11 +103,11 @@ class StairTask:
 
     @property
     def actor_dim(self):
-        return ACTOR_DIM
+        return self.job.model.actor_input
 
     @property
     def critic_dim(self):
-        return CRITIC_DIM
+        return self.job.model.critic_input
 
     @property
     def action_dim(self):
@@ -69,9 +115,53 @@ class StairTask:
 
 
 def build_task(job):
+    if job.algorithm == "distillation":
+        if job.action.version == ATOMIC_ACTION:
+            from .atomic import validate_job
+
+            validate_job(job)
+            return StairTask(job)
+        from . import autonomous_supervision, bridge_supervision
+
+        contract = (
+            autonomous_supervision
+            if job.action.version
+            in (autonomous_supervision.OUTPUT, autonomous_supervision.COMPOSED_OUTPUT)
+            else bridge_supervision
+        )
+        contract.validate_job(job)
+        return StairTask(job)
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
-    init_mode = "full" if job.reward.version == TREAD_REWARD and not prepared else "scratch"
+    new = job.reward.version in CONTINUOUS_REWARDS
+    atomic = job.reward.version in ATOMIC_REWARDS
+    interface, actor_dim, action, leg, wheel = INTERFACE, ACTOR_DIM, ACTION, 0.50, 80.0
+    if new:
+        from .autonomous_supervision import DIM, INPUT
+
+        interface, actor_dim, action, leg, wheel = INPUT, DIM, NEW_ACTION, 0.15, 100.0
+        if atomic:
+            from . import atomic as atomic_contract
+
+            interface, actor_dim, action = atomic_contract.INPUT, atomic_contract.DIM, ATOMIC_ACTION
+    elif job.reward.version == RECENTER_REWARD:
+        action = TUCK_ACTION
+    continuation_mode = job.assets.get(CONTINUATION_KEY, {}).get("mode")
+    rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS and (
+        (
+            continuation_mode in (SERIAL_CONTINUATION, GRANT_CONTINUATION)
+            and job.reward.version in ROLLING_REWARDS
+        )
+        or (
+            continuation_mode == POST_CLEAR_CONTINUATION and job.reward.version == POST_CLEAR_REWARD
+        )
+    )
+    init_mode = "scratch"
+    if not prepared:
+        if rolling_full or job.reward.version in (TREAD_REWARD, RECENTER_REWARD):
+            init_mode = "full"
+        elif new:
+            init_mode = "actor_only"
     if (
         (job.task, job.algorithm, job.backend) != ("stair", "ppo", "isaac")
         or job.model.kind != "mlp"
@@ -82,7 +172,7 @@ def build_task(job):
             job.model.critic_privileged_version,
             job.model.action_version,
         )
-        != (INTERFACE, ACTOR_DIM, CRITIC_DIM, CRITIC, ACTION)
+        != (interface, actor_dim, CRITIC_DIM, CRITIC, action)
         or (
             job.observation.frame_dim,
             job.observation.actor_dim,
@@ -90,14 +180,14 @@ def build_task(job):
             job.observation.leg_input_scale_rad,
             job.observation.wheel_input_scale_rad_s,
         )
-        != (FRAME_DIM, ACTOR_DIM, CRITIC_DIM, 1.5, 100.0)
+        != (FRAME_DIM, actor_dim, CRITIC_DIM, 1.5, 100.0)
         or (
             job.action.version,
             job.action.order,
             job.action.leg_scale_rad,
             job.action.wheel_scale_rad_s,
         )
-        != (ACTION, CHANNELS, 0.50, 80.0)
+        != (action, CHANNELS, leg, wheel)
         or job.control.effort_limits_nm != MotorLimits().caps
         or (
             job.control.physics_dt_s,
@@ -108,17 +198,28 @@ def build_task(job):
             job.control.wheel_kv,
             job.control.height_command_m,
         )
-        != (PHYSICS_DT, 0.005, POLICY_DT, 40.0, 2.0, 0.2, STAND_HEIGHT)
+        != (
+            PHYSICS_DT,
+            0.005,
+            POLICY_DT,
+            40.0,
+            2.0,
+            0.2,
+            ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT,
+        )
         or job.reward.weights != weights
         or job.reward.fields
+        or (job.reward.version == POST_CLEAR_REWARD and not (prepared or rolling_full))
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
         or job.curriculum.stages
         or job.initialization.mode != init_mode
-        or job.ppo.critic_warmup_updates != 0
+        or job.ppo.critic_warmup_updates != (2 if new else 0)
         or job.ppo.dq_gain_coefficient != 0
         or job.ppo.boundary_coefficient != 0
         or job.evaluation.protocol_version != "stair_training_only_v1"
         or job.evaluation.conditions
     ):
-        raise ValueError("独立 Stair 需要显式 25D／562D、050/80 及匹配的奖励、课程与初始化合同")
+        raise ValueError(
+            "独立 Stair 需要与配方匹配的观测、动作、奖励、课程与初始化合同（25D / 49D / 31D）"
+        )
     return StairTask(job)

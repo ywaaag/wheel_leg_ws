@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "name": "stair_atomic025_recenter_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "stair",
+  "model": {
+    "interface": "stair_mcu31_goal025_v1",
+    "actor_input": 31,
+    "critic_input": 562,
+    "actor_hidden_dims": [256, 256, 128],
+    "critic_hidden_dims": [512, 512, 256],
+    "critic_privileged_version": "stair_v4_causal562_v1",
+    "action_version": "stair_atomic_physical025_v1"
+  },
+  "observation": {"actor_dim": 31, "critic_dim": 562},
+  "action": {"version": "stair_atomic_physical025_v1", "leg_scale_rad": 0.15, "wheel_scale_rad_s": 100.0},
+  "control": {"height_command_m": 0.25},
+  "reward": {
+    "version": "stair020_rolling_recenter025_v4",
+    "weights": [0.5, 2.25, 1.5, 1.75, 1.25, 0.75, -0.85, -1.0, 0.5, 8.0, -5.0, 0.0],
+    "fields": {}
+  },
+  "curriculum": {"version": "stair020_impact_to_rolling025_v3", "stage": 0, "stages": []},
+  "evaluation": {"protocol_version": "stair_training_only_v1", "seconds": 5.0, "conditions": []},
+  "runtime": {"envs": 2048, "steps_per_env": 64, "seed": 2026112088},
+  "ppo": {
+    "learning_rate": 0.0000075,
+    "critic_learning_rate": 0.00009,
+    "gamma": 0.995,
+    "lam": 0.97,
+    "clip": 0.12,
+    "critic_warmup_updates": 2,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.012,
+    "exploration_wheel_rad_s": 1.5
+  },
+  "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null, "evaluation_wall_s": null},
+  "storage": {"checkpoint_every_updates": 100, "keep_recent_checkpoints": 2, "tensorboard": false, "metrics_every_updates": 1, "background_checkpoints": true},
+  "assets": {
+    "preparation_only": true,
+    "stair_impact_solver": {"version": "stair_impact_tgs64_v1", "position_iterations": 64, "velocity_iterations": 6},
+    "stair_execution_optimization": "stair_pipelined_geometry_v2",
+    "motion_model_property_reset": "motion_physx_property_reset_v1"
+  }
+}

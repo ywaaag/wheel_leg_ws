@@ -26,8 +26,38 @@ TASKS: dict[str, dict] = {
         "supported_backends": ("isaac",),
         "training_only": True,
         "explicit_execution_required": True,
+        "supervision_contracts": {
+            "stair_recovery_cubic_mean_v1": "native_stand.tasks.stair.bridge_supervision",
+            "stair_autonomous_recovery_cubic_v1": "native_stand.tasks.stair.autonomous_supervision",
+            "stair_autonomous_dual_prior_cubic_v2": "native_stand.tasks.stair.autonomous_supervision",
+            "stair_atomic_physical025_v1": "native_stand.tasks.stair.atomic",
+        },
+        "policy_contracts": {
+            "stair_new_continuous_physical_v1": {
+                "module": "native_stand.learning.ppo.stair_continuous",
+                "symbol": "build_policy",
+                "interface": "stair_causal49_v1",
+            },
+            "stair_atomic_physical025_v1": {
+                "module": "native_stand.learning.ppo.stair_atomic",
+                "symbol": "build_policy",
+                "interface": "stair_mcu31_goal025_v1",
+            },
+        },
         "execution_contracts": {
+            "stair_new_continuous_physical_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
+            "stair_atomic_physical025_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
             "stair_contact_handoff_050_80_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
+            "stair_contact_handoff_tuck060_80_v1": {
                 "module": "native_stand.simulation.isaac.stair_backend",
                 "backends": ("isaac",),
             },

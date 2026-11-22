@@ -1,6 +1,17 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from .spec import COURSE, TREAD_COURSE
+from .continuous_support import BODY_LOAD_FIELDS, IMPACT_TIMING_FIELDS, ROLLING_FINISH_FIELDS
+from .continuous_support import FIELDS as CONTINUOUS_FIELDS
+from .spec import (
+    ATOMIC_COURSE,
+    ATOMIC_FAST_COURSE,
+    ATOMIC_ROLLING_COURSE,
+    COURSE,
+    NEW_COURSE,
+    RECENTER_COURSE,
+    ROLLING_FORWARD_BOUNDS_MPS,
+    TREAD_COURSE,
+)
 
 # Distance is a reset distribution, never an Actor column or a scheduled brake.
 LEVELS = (
@@ -23,7 +34,38 @@ TREAD_LEVELS = (
     ("stood", (1.65, 2.45), 0.0, 0.55),
     ("stood", (2.25, 4.60), 0.25, 0.70),
 )
-COURSES = {COURSE: (LEVELS, FIELDS), TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS)}
+RECENTER_FIELDS = (
+    *TREAD_FIELDS,
+    "underbody_held",
+    "speed_at_200ms_count",
+    "speed_at_200ms_entry_sum_mps",
+    "speed_at_200ms_sum_mps",
+    "first_cross_time_sum_s",
+    "riser_impulse_sum_Ns",
+    "stand_peak_sum_s",
+)
+RECENTER_LEVELS = (
+    ("underbody_held", (1.65, 2.45), 0.0, 0.55),
+    ("stood", (1.65, 2.45), 0.0, 0.55),
+    ("stood", (2.25, 4.60), 0.25, 0.70),
+)
+NEW_LEVELS = (
+    ("stood", (1.65, 2.45), 0.0, 0.75),
+    ("quick_stood", (1.65, 2.45), 0.0, 0.70),
+    ("quick_stood", (1.65, 2.85), 0.25, 0.70),
+)
+ATOMIC_COURSES = (ATOMIC_COURSE, ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE)
+IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE)
+ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
+COURSES = {
+    COURSE: (LEVELS, FIELDS),
+    TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
+    RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
+    NEW_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS)),
+    ATOMIC_COURSE: (NEW_LEVELS, (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS)),
+    ATOMIC_FAST_COURSE: (NEW_LEVELS, ATOMIC_TIMED_FIELDS),
+    ATOMIC_ROLLING_COURSE: (NEW_LEVELS, (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)),
+}
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
 CONFIRMATIONS = 2
@@ -114,25 +156,89 @@ class Course:
             or len(rows) != len(self.levels)
             or any(
                 len(row) != len(self.fields)
-                or any(not math.isfinite(n) or n < 0 for n in row[:5])
+                or any(not math.isfinite(n) for n in row)
+                or any(n < 0 for n in row[:5])
                 or any(int(n) != n for n in row[:5])
                 or row[1] > row[0]
                 or row[2] > row[1]
                 or row[3] > row[1]
                 or row[4] > row[3]
-                or not math.isfinite(row[5])
                 for row in rows
             )
         ):
             raise ValueError("Stair checkpoint course state differs or is invalid")
-        for row in rows if self.version == TREAD_COURSE else ():
+        for row in (
+            rows
+            if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)
+            else ()
+        ):
             if (
-                any(not math.isfinite(n) or n < 0 for n in row[6:])
+                any(n < 0 for n in row[6:12])
                 or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
                 or not 0 <= row[4] <= row[7] <= row[6] <= row[3]
                 or any(row[i] > row[1] for i in (9, 10, 11))
             ):
                 raise ValueError("Stair tread transfer counts are inconsistent")
+        if self.version == RECENTER_COURSE:
+            for row in rows:
+                if (
+                    not row[4] <= row[12] <= row[7]
+                    or not 0 <= row[13] <= row[1]
+                    or any(int(row[i]) != row[i] for i in (12, 13))
+                    or any(n < 0 for n in row[16:])
+                ):
+                    raise ValueError("Stair wheel recenter counts are inconsistent")
+        if self.version in (NEW_COURSE, *ATOMIC_COURSES):
+            for row in rows:
+                parsed = dict(zip(self.fields, row, strict=True))
+                for k in CONTINUOUS_FIELDS:
+                    if parsed[k] < 0 or (
+                        not k.endswith(("_s", "_rad")) and int(parsed[k]) != parsed[k]
+                    ):
+                        raise ValueError("Invalid Stair continuity statistic: " + k)
+                if not (
+                    0 <= parsed["quick_stood"] <= parsed["edge_to_stand_count"] <= parsed["stood"]
+                    and 0
+                    <= parsed["edge_to_load_count"]
+                    <= parsed["edge_transfer"]
+                    <= parsed["crossed"]
+                    and parsed["underbody_support"] <= parsed["edge_transfer"]
+                    and parsed["safety_ended"] <= parsed["impact"]
+                ):
+                    raise ValueError("New Stair continuity count hierarchy differs")
+                if self.version in ATOMIC_COURSES and not (
+                    0 <= parsed["body_load_held"] <= parsed["edge_transfer"]
+                    and int(parsed["body_load_held"]) == parsed["body_load_held"]
+                    and parsed["edge_to_body_load_sum_s"] >= 0
+                ):
+                    raise ValueError("Atomic Stair actual body-support statistic differs")
+                if self.version in IMPACT_TIMED_COURSES:
+                    for key in IMPACT_TIMING_FIELDS:
+                        n = parsed[key]
+                        if n < 0 or (not key.endswith("_s") and n != int(n)):
+                            raise ValueError("Invalid Stair impact timing statistic: " + key)
+                    if not (
+                        parsed["impact_to_stand_within_1s"]
+                        <= parsed["impact_to_stand_count"]
+                        == parsed["stood"]
+                        <= parsed["whole_clear_count"]
+                        <= parsed["crossed"]
+                        and parsed["supported_clear_count"] <= parsed["whole_clear_count"]
+                        and parsed["impact_to_stance_entry_sum_s"]
+                        <= parsed["impact_to_stand_sum_s"]
+                    ):
+                        raise ValueError("Stair impact timing count hierarchy differs")
+                if self.version == ATOMIC_ROLLING_COURSE:
+                    moving, stands = parsed["stood_moving_forward"], parsed["stood"]
+                    low, high = ROLLING_FORWARD_BOUNDS_MPS
+                    if not (
+                        0 <= moving <= stands
+                        and moving == int(moving)
+                        and (low - 1e-5) * stands
+                        <= parsed["stance_forward_speed_sum_mps"]
+                        <= (high + 1e-5) * stands
+                    ):
+                        raise ValueError("Stair rolling stance statistic differs")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

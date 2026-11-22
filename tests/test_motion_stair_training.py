@@ -901,7 +901,8 @@ def test_sphere_step_corner_tangency_is_not_false_penetration():
     assert gaps.abs().max() < 1e-10
 
 
-def test_stair_pre_reset_geometry_reaches_runtime_fault_report(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fused", [False, True])
+def test_stair_pre_reset_geometry_reaches_runtime_fault_report(monkeypatch, tmp_path, fused):
     import sys
 
     from test_terrain_geometry import inverse, rotate
@@ -956,6 +957,16 @@ def test_stair_pre_reset_geometry_reaches_runtime_fault_report(monkeypatch, tmp_
     e.recovery_snapshot = torch.zeros(3, 32)
     e.student_fault_diagnostics_enabled = True
     e.stair_runtime = StairRuntime(e, configuration())
+    if fused:
+        from native_stand.simulation.terrain_geometry import primitive_bounds, primitive_box_gaps
+
+        e.stair_runtime.fused_geometry = True
+        e.stair_runtime.bounds_kernel = torch.compile(
+            primitive_bounds, backend="eager", fullgraph=True
+        )
+        e.stair_runtime.box_gaps_kernel = torch.compile(
+            primitive_box_gaps, backend="eager", fullgraph=True
+        )
     terminated, _ = e._get_dones()
     assert terminated.tolist() == [False, True, False]
     assert e.recovery_snapshot[0, 14].item() == pytest.approx(0.2 / 5**0.5 - 0.02, abs=1e-6)
@@ -963,6 +974,7 @@ def test_stair_pre_reset_geometry_reaches_runtime_fault_report(monkeypatch, tmp_
     # query geometry again. Neither may overwrite the captured fault-time pose.
     positions.add_(100)
     e.sensor.data.net_forces_w.torch.zero_()
+    e._motion_reset_epoch = 1
     e._geometry_gaps()
     e.cfg = NS(closure_fault_m=0.005)
     e.recovery_config = {"initialization": {"severe_penetration_m": 0.005}}

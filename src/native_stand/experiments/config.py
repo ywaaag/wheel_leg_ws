@@ -312,12 +312,15 @@ class JobConfig:
     supervision: Any = None
 
     def __post_init__(self) -> None:
-        if self.storage.background_checkpoints and (
-            (self.task, self.backend, self.algorithm) != ("jump", "isaac", "ppo")
-            or not self.runtime.device.startswith("cuda:")
-            or 100 % self.storage.checkpoint_every_updates != 0
-        ):
-            raise ConfigError("后台保存当前支持 CUDA Jump Isaac PPO，保存间隔须整除 100 更候选周期")
+        if self.storage.background_checkpoints:
+            if (
+                (self.backend, self.algorithm) != ("isaac", "ppo")
+                or self.task not in ("jump", "stair")
+                or not self.runtime.device.startswith("cuda:")
+            ):
+                raise ConfigError("后台保存当前仅支持 CUDA Isaac 的 Jump 和 Stair PPO")
+            if self.task == "jump" and 100 % self.storage.checkpoint_every_updates != 0:
+                raise ConfigError("Jump 后台保存间隔须整除 100 更候选周期")
 
     def as_run_record(self) -> dict[str, Any]:
         """写入run.json的解析后配置；路径保留绝对形式。"""
@@ -978,6 +981,21 @@ def _validate_cross_section(job: JobConfig) -> None:
         recovery_cubic
         or motion_c0
         or (
+            (job.task, job.backend, job.algorithm) == ("stair", "isaac", "ppo")
+            and (
+                (
+                    job.action.version == "stair_new_continuous_physical_v1"
+                    and job.assets.get("new_stair_policy")
+                    and job.assets.get("new_stair_budget_transfer")
+                )
+                or (
+                    job.action.version == "stair_atomic_physical025_v1"
+                    and job.assets.get("stair_atomic_policy")
+                    and job.assets.get("stair_atomic_budget_transfer")
+                )
+            )
+        )
+        or (
             job.task == "jump"
             and job.action.version
             in ("jump_unified_raw37_wheel48_v1", "jump_isaac_ABI4_raw37_wheel48_v1")
@@ -985,7 +1003,7 @@ def _validate_cross_section(job: JobConfig) -> None:
     ):
         raise ConfigError(
             "actor_only只接入：Recovery物理Gaussian（isaac_recovery/mujoco，含训练合同）"
-            "、显式准入的Isaac Motion 015/80或050/80，或显式ABI4 Jump作业"
+            "、显式准入的Isaac Motion 015/80或050/80、ABI4 Jump或新Stair作业"
         )
     if job.storage.save_traces and job.storage.trace_max_bytes == 0:
         raise ConfigError("storage.save_traces=true 需要正的trace_max_bytes")

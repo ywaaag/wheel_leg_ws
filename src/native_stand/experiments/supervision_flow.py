@@ -197,6 +197,11 @@ def execute(
                 names = set().union(*(teacher.required_conditions() for teacher in teachers))
                 if recipe.objective:
                     names.add("recovery_phase")
+                autonomous_stair = recipe.student["kind"] == "stair_autonomous_physical"
+                if autonomous_stair:
+                    from native_stand.tasks.stair import autonomous_supervision
+
+                    names.update(autonomous_supervision.ADMISSION_CONDITIONS)
                 if any(not names <= chunk["conditions"].keys() for chunk in chunks):
                     raise ValueError("Rehearsal routing conditions are incomplete")
                 from native_stand.artifacts.dataset import physical_keys, sample_keys
@@ -232,6 +237,14 @@ def execute(
                 conditions = {
                     key: np.concatenate([c["conditions"][key] for c in chunks]) for key in names
                 }
+                if recipe.student["kind"] == "stair_recovery_physical":
+                    from native_stand.tasks.stair.bridge_supervision import phase_columns
+
+                    phase_columns(data["states"], conditions["recovery_phase"])
+                elif autonomous_stair:
+                    autonomous_supervision.phase_columns(
+                        data["states"], conditions["recovery_phase"]
+                    )
                 behavior_valid = np.concatenate(
                     [
                         c["behavior_valid"]
@@ -240,6 +253,8 @@ def execute(
                         for c in chunks
                     ]
                 )
+                if autonomous_stair:
+                    autonomous_supervision.require_late_admission(behavior_valid, conditions)
                 labels, owner, valid = label(
                     teachers,
                     torch.as_tensor(data["states"], device=job.runtime.device),
@@ -399,6 +414,10 @@ def execute(
                 data = load_dataset(ref["path"])
                 with np.load(ref["path"], allow_pickle=False) as raw:
                     valid, roles = raw["valid"], raw["roles"]
+                if recipe.dataset.get("kind") == "precomputed_physical_labels_v1":
+                    from native_stand.tasks.stair.atomic import validate_label_batch
+
+                    validate_label_batch(job, data, valid, roles)
                 for key in (
                     "states",
                     "teacher_actions",

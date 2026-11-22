@@ -148,6 +148,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
             if "condition_recovery_phase" in payload
             else None
         )
+        label_owner = payload["teacher_owner"].copy() if "teacher_owner" in payload else None
         provenance = None
         local_response = {
             k: np.asarray(payload[k], dtype="float32")
@@ -168,6 +169,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
         "label_provenance": provenance,
         **local_response,
         "phases": phases,
+        "teacher_owner": label_owner,
     }
 
 
@@ -345,7 +347,7 @@ def run_distillation(
         ):
             raise DistillationError("Local-response label shape, values or provenance differ")
 
-    from .objective import per_row_loss, sampling_weights
+    from .objective import actor_loss, sampling_weights
 
     objective = job.supervision.objective if job.supervision else None
     if resume_state is not None and resume_state.get("objective") != objective:
@@ -370,9 +372,11 @@ def run_distillation(
         weights = mass[train_index.cpu()]
         weights = weights / weights.sum()
 
-    def loss_for(prediction, target, indices=None):
+    def loss_for(indices):
+        observations, target = states[indices], labels[indices]
         if objective is not None:
-            return per_row_loss(prediction, target, objective).mean()
+            return actor_loss(student, observations, target, objective)
+        prediction = student({"student_actor": observations}, stochastic_output=False)
         value = supervised_loss(
             prediction,
             target,
@@ -386,7 +390,7 @@ def run_distillation(
 
             value = value + loss(
                 student,
-                states[indices],
+                observations,
                 directions[indices],
                 response_target[indices],
                 sensitivity,
@@ -440,13 +444,7 @@ def run_distillation(
         )
     if prepared is not None and prepared.get("new_comparison_domain"):
         with torch.no_grad():
-            incumbent_loss = float(
-                loss_for(
-                    student({"student_actor": states[validation_index]}, stochastic_output=False),
-                    labels[validation_index],
-                    validation_index,
-                )
-            )
+            incumbent_loss = float(loss_for(validation_index))
         comparison_history.append(
             dict(
                 previous=prepared["previous_domain"],
@@ -520,21 +518,14 @@ def run_distillation(
         batches = 0
         for start in range(0, len(order), batch_size):
             index = train_index[order[start : start + batch_size]]
-            prediction = student({"student_actor": states[index]}, stochastic_output=False)
-            loss = loss_for(prediction, labels[index], index)
+            loss = loss_for(index)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
             total += float(loss.detach())
             batches += 1
         with torch.no_grad():
-            validation = float(
-                loss_for(
-                    student({"student_actor": states[validation_index]}, stochastic_output=False),
-                    labels[validation_index],
-                    validation_index,
-                )
-            )
+            validation = float(loss_for(validation_index))
         history.append(
             {
                 "round": round_index,

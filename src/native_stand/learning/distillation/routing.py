@@ -73,6 +73,10 @@ class ActionLabels:
             return result
         if self.kind == "physical":
             return raw
+        if self.kind == "stair_handoff":
+            from native_stand.tasks.stair.bridge_supervision import stair_teacher_target
+
+            return stair_teacher_target(raw, observation, self.contract)
         if self.kind == "affine":
             return raw * raw.new_tensor(self.gains) + raw.new_tensor(self.center)
         if self.kind == "recovery_cubic":
@@ -194,26 +198,35 @@ def label(teachers, observation, conditions, student_codec, *, student_kind=None
     )
     if admitted.shape != (len(observation),):
         raise ValueError("Teacher admission mask shape differs")
+    from native_stand.tasks.stair import autonomous_supervision, bridge_supervision
+
     for index, teacher in sorted(enumerate(teachers), key=lambda row: -row[1].priority):
+        view = teacher.observation_adapter
+        stair_adapter = next(
+            (a for a in (bridge_supervision, autonomous_supervision) if view in a.TEACHER_VIEWS),
+            None,
+        )
         mask = (
             admitted
             & (owner < 0)
             & teacher.eligible(conditions, len(observation), observation.device, observation)
         )
-        if teacher.observation_adapter is not None:
+        if stair_adapter is not None:
+            mask &= stair_adapter.teacher_mask(observation, view)
+        elif view is not None:
             from native_stand.learning.distillation.jump_labels import motion_teacher_eligible
 
-            mask &= motion_teacher_eligible(observation, teacher.observation_adapter)
+            mask &= motion_teacher_eligible(observation, view)
         if bool(mask.any()):
             teacher_observation = observation[mask]
-            if teacher.observation_adapter is not None:
+            if stair_adapter is not None:
+                teacher_observation = stair_adapter.teacher_observation(teacher_observation, view)
+            elif view is not None:
                 from native_stand.learning.distillation.jump_labels import (
                     motion_teacher_observation,
                 )
 
-                teacher_observation = motion_teacher_observation(
-                    teacher_observation, teacher.observation_adapter
-                )
+                teacher_observation = motion_teacher_observation(teacher_observation, view)
             values = torch.cat(
                 [teacher.model.mean(chunk) for chunk in teacher_observation.split(4096)]
             )
@@ -225,6 +238,10 @@ def label(teachers, observation, conditions, student_codec, *, student_kind=None
             converted = student_codec.labels(physical, observation[mask])
             if student_kind == "tanh" and bool((converted.abs() > 1).any()):
                 raise ValueError("Teacher target outside Student Tanh image; no clipping")
+            if student_kind in ("stair_recovery_physical", "stair_autonomous_physical") and bool(
+                (converted.abs() > converted.new_tensor([1.5, 1.5, 100, 1.5, 1.5, 100])).any()
+            ):
+                raise ValueError("Teacher target outside complete Stair cubic image; no clipping")
             if not bool(torch.isfinite(converted).all()):
                 raise ValueError("Nonfinite Teacher label")
             labels[mask] = converted

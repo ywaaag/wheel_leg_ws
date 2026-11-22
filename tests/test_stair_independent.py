@@ -10,8 +10,8 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from native_stand.artifacts.checkpoint import load_source, save_full
-from native_stand.artifacts.io import file_sha256, json_digest, write_json
+from native_stand.artifacts.checkpoint import load_actor_source, load_source, save_full
+from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
 from native_stand.artifacts.model_refs import ModelIndex
 from native_stand.experiments.config import InitializationConfig, job_from_record, load_job_config
 from native_stand.experiments.worker import _execute_stage
@@ -25,23 +25,49 @@ from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
 from native_stand.tasks.registry import build_task_from_registry
 from native_stand.tasks.stair.course import MINIMUM_IMPACTS, REVIEW_EVERY, Course
-from native_stand.tasks.stair.observations import PRIVILEGED_FIELDS, actor_input, critic_input
+from native_stand.tasks.stair.observations import (
+    PRIVILEGED_FIELDS,
+    actor_input,
+    center_height,
+    critic_input,
+)
 from native_stand.tasks.stair.progress import Progress
 from native_stand.tasks.stair.spec import (
     ACTOR_DIM,
     APPROACH_SECONDS,
+    ATOMIC_ACTION,
+    ATOMIC_COURSE,
+    ATOMIC_FAST_COURSE,
+    ATOMIC_FAST_REWARD,
+    ATOMIC_REWARD,
+    ATOMIC_ROLLING_COURSE,
+    ATOMIC_ROLLING_REWARD,
+    ATOMIC_STAND_HEIGHT,
     CRITIC_DIM,
+    GRANT_CONTINUATION,
+    NEW_COURSE,
+    NEW_REWARD,
     PHYSICS_DT,
+    POST_CLEAR_CONTINUATION,
+    POST_CLEAR_REWARD,
+    RECENTER_COURSE,
+    RECENTER_REWARD,
+    SERIAL_CONTINUATION,
     STAND_HEIGHT,
     STAND_TICKS,
     TREAD_COURSE,
     TREAD_REWARD,
     TREAD_TICKS,
+    TUCK_ACTION,
 )
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 RECIPE = Path(__file__).resolve().parents[1] / "configs/jobs/stair020_handoff_prepared.json"
 TREAD_RECIPE = RECIPE.with_name("stair020_tread_support_prepared.json")
+RECENTER_RECIPE = RECIPE.with_name("stair020_recenter_prepared.json")
+NEW_RECIPE = RECIPE.with_name("new_stair_ppo_prepared.json")
+ATOMIC_RECIPE = RECIPE.with_name("stair_atomic025_prepared.json")
+POST_CLEAR_RECIPE = RECIPE.with_name("stair_atomic025_recenter_prepared.json")
 
 
 def physical(n=2):
@@ -54,6 +80,7 @@ def physical(n=2):
         speed_forward_mps=empty + 0.65,
         planar_speed_mps=empty + 0.65,
         angular_speed_rad_s=empty.clone(),
+        tilt_speed_rad_s=empty.clone(),
         leg_length_m=torch.full((n, 2), 0.36),
         leg_rear_m=torch.zeros(n, 2),
         leg_up_m=torch.full((n, 2), -0.36),
@@ -64,21 +91,29 @@ def physical(n=2):
         body_height_rel_tread_m=empty + 0.2,
         angles_rad=torch.zeros(n, 2),
         wheel_motor_fraction=torch.zeros(n, 2),
+        wheel_fore_offset_m=torch.full((n, 2), -0.31),
+        other_up_N=empty + 120,
     )
 
 
-@pytest.mark.parametrize("recipe", [RECIPE, TREAD_RECIPE])
+@pytest.mark.parametrize(
+    "recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE, NEW_RECIPE, ATOMIC_RECIPE, POST_CLEAR_RECIPE]
+)
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
     job = load_job_config(recipe)
     validate_job(job)
-    assert build_task_from_registry(job).actor_dim == ACTOR_DIM
+    expected = {NEW_RECIPE: 49, ATOMIC_RECIPE: 31, POST_CLEAR_RECIPE: 31}.get(recipe, ACTOR_DIM)
+    assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
     worker_job = job_from_record(json.loads(json.dumps(job.as_run_record())))
-    assert build_task_from_registry(worker_job).actor_dim == ACTOR_DIM
+    assert build_task_from_registry(worker_job).actor_dim == expected
     assert dispatch.execution_service(job)["module"].endswith("stair_backend")
     wrong = replace(job, action=replace(job.action, version=WIDE_OUTPUT_VERSION))
     assert dispatch.execution_service(wrong)["service"] == "unsupported"
-    assert dispatch.execution_service(replace(job, backend="mujoco"))["service"] == "unsupported"
+    wrong_backend = replace(
+        job, backend="mujoco", storage=replace(job.storage, background_checkpoints=False)
+    )
+    assert dispatch.execution_service(wrong_backend)["service"] == "unsupported"
     with pytest.raises(dispatch.DispatchError, match="仅接入训练"):
         dispatch.require_supported(job, "evaluate")
     with pytest.raises(ValueError, match="25D"):
@@ -251,6 +286,46 @@ def test_tread_course_confirms_load_before_standing_and_restores_its_own_window(
     assert review["gate"] == "stood" and review["next_level"] == 1
 
 
+def test_recenter_rewards_repositioning_but_requires_real_main_wheel_support_for_success():
+    p = Progress(2, "cpu", reward_version=RECENTER_REWARD)
+    x = physical()
+    active = torch.ones(2, dtype=torch.bool)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=active, stair=~active)
+    assert p.recenter.wall_impulse.tolist() == pytest.approx([0.012, 0.012])
+    x["wheel_riser_N"].zero_()
+    x["wheel_top_N"].fill_(25)
+    x["wheel_rear_rel_edge_m"].fill_(0.05)
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["whole_rear_rel_edge_m"].fill_(0.10)
+    x["angles_rad"][:, 0] = -0.51
+    for _ in range(TREAD_TICKS):
+        p.observe(x, approach=~active, stair=active)
+    assert p.tread.held.all() and p.recenter.recovery.all()
+    assert not p.recenter.underbody_held.any()
+    assert not p.hold.any()
+    p.begin_policy_step()
+    x["wheel_fore_offset_m"].fill_(0.065)
+    x["body_height_rel_tread_m"].fill_(STAND_HEIGHT)
+    x["angles_rad"].zero_()
+    x["planar_speed_mps"].zero_()
+    x["other_up_N"][0] = 1
+    p.observe(x, approach=~active, stair=active)
+    assert p.reward[0] > p.reward[1] > 0.5
+    for _ in range(STAND_TICKS - 1):
+        p.observe(x, approach=~active, stair=active)
+    _, stood = p.finish(~active, controlled=active)
+    assert stood.tolist() == [True, False]
+    c = Course(RECENTER_COURSE)
+    c.record(p.drain_counts())
+    assert c.state_dict()["window"][0][c.fields.index("underbody_held")] == 1
+    assert c.state_dict()["window"][0][c.fields.index("speed_at_200ms_count")] == 1
+    saved = c.state_dict()
+    c.restore(saved)
+    p.reset(torch.tensor([0]), 0)
+    assert not p.recenter.recovery[0] and p.recenter.recovery[1]
+
+
 def decoder():
     return ActionDecoder.from_contract(
         {
@@ -270,6 +345,341 @@ def decoder():
             "support_offset_table": {"height_m": [0.2, 0.4], "offset_rad": [[0.0, 0.0]] * 2},
         }
     )
+
+
+def test_new_stair_rewards_a_faster_supported_rise_and_charges_abort():
+    p = Progress(2, "cpu", reward_version=NEW_REWARD)
+    x = physical()
+    active = torch.ones(2, dtype=torch.bool)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=active, stair=~active)
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    p.observe(x, approach=~active, stair=active)
+    assert (p.continuous.edge == 1).all() and (p.continuous.load == -1).all()
+    assert not p.tread.held.any() and not p.hold.any()
+    p.begin_policy_step()
+    x["wheel_fore_offset_m"][0] = 0.05
+    x["wheel_top_N"][0] = 90
+    x["body_height_rel_tread_m"][0] = STAND_HEIGHT
+    x["whole_rear_rel_edge_m"][0] = 0.1
+    x["planar_speed_mps"][0] = 0
+    x["angles_rad"][1] = torch.tensor([0.55, 0.12])
+    for _ in range(STAND_TICKS):
+        p.observe(x, approach=~active, stair=active)
+    assert p.reward[0] > 0 > p.reward[1]
+    _, stood = p.finish(torch.tensor([False, True]), controlled=active)
+    assert stood.tolist() == [True, False]
+    assert p.reward[1] < -10
+    c = Course(NEW_COURSE)
+    c.record(p.drain_counts())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["edge_transfer"] == 2 and row["edge_to_load_count"] == row["quick_stood"] == 1
+    assert row["edge_to_stand_sum_s"] == pytest.approx(0.50)
+    assert row["impact_pitch_rms_sum_rad"] > 0.50
+    c.restore(c.state_dict())
+    p.reset(torch.tensor([0]), 0)
+    assert p.continuous.load[0] == -1 and p.continuous.edge[1] >= 0
+
+
+def test_atomic_stair_pays_early_real_body_load_and_finishes_at_025():
+    p = Progress(4, "cpu", reward_version=ATOMIC_REWARD)
+    x = physical(4)
+    owned = torch.ones(4, dtype=torch.bool)
+    x["body_weight_N"] = torch.full((4,), 200.0)
+    x["tilt_speed_rad_s"] = torch.zeros(4)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=owned, stair=~owned)
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    x["whole_rear_rel_edge_m"].fill_(0.10)
+    x["angles_rad"][:, 0] = -0.50
+    x["wheel_top_N"].fill_(18)
+    x["other_up_N"].fill_(164)
+    p.observe(x, approach=~owned, stair=owned)
+    x["wheel_fore_offset_m"].fill_(0.03)
+    x["planar_speed_mps"].zero_()
+    x["body_height_rel_tread_m"][:] = torch.tensor([0.25, 0.25, 0.34, 0.25])
+    x["angles_rad"].zero_()
+    x["other_up_N"][[0, 2]] = 0
+    x["wheel_top_N"][[0, 2]] = 100
+    # Same pose, same genuine load, but row 3 waits before taking it.
+    for _ in range(80):
+        p.observe(x, approach=~owned, stair=owned)
+    assert p.continuous.body_load.tolist() == [61, -1, 61, -1]
+    x["other_up_N"][3] = 0
+    x["wheel_top_N"][3] = 100
+    for _ in range(STAND_TICKS):
+        p.observe(x, approach=~owned, stair=owned)
+    assert p.tread.held.all()
+    assert p.reward[0] > p.reward[3]
+    done, stood = p.finish(torch.zeros_like(owned), controlled=owned)
+    assert done.tolist() == stood.tolist() == [True, False, False, True]
+    c = Course(ATOMIC_COURSE)
+    c.record(p.drain_counts())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["body_load_held"] == row["stood"] == 2
+    assert row["edge_to_body_load_sum_s"] == pytest.approx(0.20)
+    c.restore(c.state_dict())
+    p.reset(torch.tensor([0, 3]), 0)
+    assert (p.continuous.body_load[[0, 3]] == -1).all()
+
+
+def test_impact_to_stand_clock_includes_handoff_and_full_hold():
+    p = Progress(3, "cpu", reward_version=ATOMIC_FAST_REWARD)
+    x = physical(3)
+    owned = torch.ones(3, dtype=torch.bool)
+    x["body_weight_N"] = torch.full((3,), 200.0)
+    x["tilt_speed_rad_s"] = torch.zeros(3)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=owned, stair=~owned)
+    assert p.continuous.impact_ticks.eq(0).all()
+
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    x["whole_rear_rel_edge_m"].fill_(-0.10)
+    x["wheel_top_N"].fill_(20)  # Wheels only, rest of the weight on the hull.
+    x["other_up_N"].fill_(160)
+    for _ in range(5):
+        p.observe(x, approach=~owned, stair=~owned)
+    p.observe(x, approach=~owned, stair=owned)
+    assert p.continuous.impact_ticks.eq(6).all() and p.stair_ticks.eq(1).all()
+    assert p.continuous.whole_clear.eq(-1).all()
+
+    # Row 0 finishes exactly at the 1,000th tick; row 1 one tick late;
+    # row 2 clears the whole vehicle but ends without bearing body weight.
+    x["planar_speed_mps"].zero_()
+    x["angular_speed_rad_s"].zero_()
+    x["body_height_rel_tread_m"].fill_(0.25)
+    x["angles_rad"].zero_()
+    x["wheel_fore_offset_m"].fill_(0.05)
+    for tick in range(7, 1002):
+        if tick == 501:
+            x["whole_rear_rel_edge_m"][[0, 2]] = 0.1
+            x["wheel_top_N"][0] = 100
+            x["other_up_N"][0] = 0
+        if tick == 502:
+            x["whole_rear_rel_edge_m"][1] = 0.1
+            x["wheel_top_N"][1] = 100
+            x["other_up_N"][1] = 0
+        if tick == 1001:
+            owned[0] = False  # Stop advancing the already-ended row.
+        p.observe(x, approach=torch.zeros_like(owned), stair=owned)
+        if tick == 1000:
+            done, stood = p.finish(torch.zeros_like(owned), controlled=owned)
+            assert done.tolist() == stood.tolist() == [True, False, False]
+            p.reset(torch.tensor([0]), 0)
+    assert p.continuous.whole_clear.tolist() == [-1, 502, 501]
+    assert p.continuous.supported_clear.tolist() == [-1, 561, -1]
+    done, stood = p.finish(torch.tensor([False, False, True]), controlled=owned)
+    assert done.tolist() == [False, True, True]
+    assert stood.tolist() == [False, True, False]
+    c = Course(ATOMIC_FAST_COURSE)
+    c.record(p.drain_counts())
+    c.restore(c.state_dict())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["whole_clear_count"] == 3
+    assert row["supported_clear_count"] == row["impact_to_stand_count"] == 2
+    assert row["impact_to_stand_within_1s"] == 1
+    assert row["impact_to_stand_sum_s"] == pytest.approx(2.001)
+    assert row["impact_to_stance_entry_sum_s"] == pytest.approx(1.003)
+
+
+def test_stair_rolling_course_rewards_forward_support_without_requiring_a_stop():
+    job = load_job_config("configs/jobs/stair_atomic025_fast_prepared.json")
+    validate_job(job)
+    assert job.reward.version == ATOMIC_ROLLING_REWARD
+    p = Progress(5, "cpu", reward_version=job.reward.version)
+    x = physical(5)
+    owned = torch.ones(5, dtype=torch.bool)
+    x["body_weight_N"] = torch.full((5,), 200.0)
+    x["tilt_speed_rad_s"] = torch.zeros(5)
+    x["wheel_riser_N"].fill_(6)
+    p.observe(x, approach=owned, stair=~owned)
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.02)
+    x["whole_rear_rel_edge_m"].fill_(0.1)
+    x["wheel_top_N"].fill_(100)
+    x["other_up_N"].zero_()
+    x["wheel_top_N"][4] = 20
+    x["other_up_N"][4] = 160
+    x["wheel_fore_offset_m"].fill_(0.03)
+    x["body_height_rel_tread_m"].fill_(0.25)
+    x["angles_rad"].zero_()
+    x["angular_speed_rad_s"].zero_()
+    x["speed_forward_mps"][:] = torch.tensor([0.80, 0.0, 0.0, -0.65, 0.80])
+    x["planar_speed_mps"][:] = torch.tensor([0.80, 0.0, 0.60, 0.65, 0.80])
+    for _ in range(STAND_TICKS):
+        p.observe(x, approach=~owned, stair=owned)
+    _, stood = p.finish(torch.zeros_like(owned), controlled=owned)
+    assert stood.tolist() == [True, True, False, False, False]
+    assert p.reward[0] > p.reward[1]
+    c = Course(ATOMIC_ROLLING_COURSE)
+    c.record(p.drain_counts())
+    c.restore(c.state_dict())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["impact_to_stand_within_1s"] == 2
+    assert row["stood_moving_forward"] == 1
+    assert row["stance_forward_speed_sum_mps"] == pytest.approx(0.80, abs=1e-5)
+
+
+def test_post_clear_time_credit_requires_real_support_and_rewards_earlier_alignment_once():
+    # Faster correction, delayed correction, delayed load, mostly chassis-
+    # supported, repeated taps, body still behind the edge, late clearance.
+    n = 7
+    old = Progress(n, "cpu", reward_version=ATOMIC_ROLLING_REWARD)
+    new = Progress(n, "cpu", reward_version=POST_CLEAR_REWARD)
+    owned = torch.ones(n, dtype=torch.bool)
+    none = ~owned
+    sample = physical(n)
+    sample["body_weight_N"] = torch.full((n,), 200.0)
+    sample["wheel_riser_N"].fill_(6)
+    for scorer in (old, new):
+        scorer.observe(sample, approach=owned, stair=none)
+    sample["wheel_riser_N"].zero_()
+    sample["wheel_bottom_rel_tread_m"].zero_()
+    sample["wheel_rear_rel_edge_m"].fill_(0.02)
+    sample["wheel_fore_offset_m"].fill_(0.05)
+    clear_at = torch.tensor([450, 450, 450, 450, 450, 9999, 690])
+    load_at = torch.tensor([450, 450, 690, 450, 450, 450, 690])
+    align_at = torch.tensor([530, 850, 770, 530, 530, 530, 770])
+
+    def advance():
+        for scorer in (old, new):
+            scorer.begin_policy_step()
+            scorer.observe(sample, approach=none, stair=owned)
+        return new.reward - old.reward
+
+    credit = torch.zeros(n)
+    for tick in range(1, 851):
+        sample["whole_rear_rel_edge_m"].copy_(torch.where(tick >= clear_at, 0.08, -0.10))
+        loaded = tick >= load_at
+        loaded[4] &= tick % 30 < 15
+        sample["wheel_top_N"].copy_(torch.where(loaded[:, None], 100.0, 20.0))
+        sample["other_up_N"].copy_(torch.where(loaded, 0.0, 160.0))
+        sample["other_up_N"][3] = 250  # actual wheel force, but mostly chassis-supported
+        aligned = tick >= align_at
+        sample["body_height_rel_tread_m"].copy_(torch.where(aligned, 0.25, 0.12))
+        sample["angles_rad"][:, 0].copy_(torch.where(aligned, 0.0, 0.42))
+        sample["tilt_speed_rad_s"].copy_(torch.where(aligned, 0.0, 1.0))
+        delta = advance()
+        if tick < 509:
+            assert not delta.any()
+        elif tick == 509:  # First 60 ms dwell.
+            assert delta[0] > 0 and delta[0] == delta[1]
+        credit += delta
+
+    assert 0 < credit[1] < credit[0] <= 2.4
+    assert 0 < credit[2] < credit[0]
+    assert 0 < credit[6] < credit[0]
+    assert not credit[[3, 4, 5]].any()
+    # Rocks back past the edge and returns to the same successful pose.
+    # The over-edge clock and pose credit do not restart.
+    for gap in (-0.10, 0.08):
+        sample["whole_rear_rel_edge_m"][0] = gap
+        assert advance()[0].item() == 0
+    for scorer in (old, new):
+        scorer.finish(owned, controlled=owned)
+    assert old.drain_counts() == new.drain_counts()
+
+
+@pytest.mark.parametrize("reseed", [False, True])
+def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, reseed):
+    from native_stand.simulation.isaac.stair_backend import ATOMIC_BUDGET_KEY, atomic_dependencies
+
+    def reference(p):
+        return {"path": str(p), "sha256": file_sha256(p)}
+
+    if reseed:
+        from native_stand.learning.inference import InferenceSpec
+        from native_stand.tasks.stair import atomic
+
+        spec = InferenceSpec(
+            atomic.KIND,
+            atomic.DIM,
+            (256, 256, 128),
+            6,
+            atomic.input_contract(),
+            atomic.output_contract([0.18, 0.14, -0.18, 0.14]),
+        )
+        original = load_job_config(ATOMIC_RECIPE.with_name("stair_atomic025_fast_prepared.json"))
+        actor = tmp_path / "original_actor.pt"
+        actor.write_bytes(b"identified actor fixture")
+        original = replace(
+            original,
+            assets={**original.assets, "stair_atomic_policy": spec.record()},
+            initialization=InitializationConfig("actor_only", actor, file_sha256(actor)),
+        )
+        job = replace(original, ppo=replace(original.ppo, learning_rate=7.5e-6))
+    else:
+        original = load_job_config(NEW_RECIPE)
+        job = load_job_config(ATOMIC_RECIPE)
+    previous = tmp_path / "timed"
+    save = previous / "checkpoints/model_update_8.pt"
+    save.parent.mkdir(parents=True)
+    save.write_bytes(b"frozen checkpoint fixture")
+    saved = {
+        "checkpoint": str(save),
+        "update": 8,
+        "bytes": save.stat().st_size,
+        "sha256": file_sha256(save),
+        "stage": "formal",
+    }
+    record = {
+        "run": {
+            "run_id": previous.name,
+            "logical_run_id": "source-run",
+            "limits": {"formal_updates": 20},
+            "config": original.as_run_record(),
+        },
+        "state": {
+            "run_id": previous.name,
+            "stage": "formal",
+            "status": "STOPPED_BOUNDED",
+            "failure": None,
+            "updates_used": 8,
+            "latest_model": saved,
+        },
+        "budget": {
+            "authorized": True,
+            "used": {"formal": 8, "smoke": 0},
+            "limits": {"formal": 20, "smoke": 0},
+            "attempts": {"one": {"status": "STOPPED_BOUNDED", "updates": 8}},
+        },
+    }
+    table = {k: reference(write_json(previous / f"{k}.json", value)) for k, value in record.items()}
+    table["allocation"] = reference(
+        write_json(
+            tmp_path / "allocation.json",
+            {
+                "predecessor_run": str(previous),
+                "predecessor_charged_updates": 8,
+                "new_run": str(tmp_path / job.name),
+                "remaining_updates": 12,
+            },
+        )
+    )
+    job = replace(
+        job,
+        assets={**job.assets, ATOMIC_BUDGET_KEY: table},
+        limits=replace(job.limits, formal_updates=12),
+    )
+    assert atomic_dependencies(job)["atomic_stair_old_save"] == reference(save)
+    with pytest.raises(ValueError, match="remaining budget"):
+        atomic_dependencies(replace(job, limits=replace(job.limits, formal_updates=20)))
+    with pytest.raises(ValueError, match="remaining budget"):
+        atomic_dependencies(replace(job, name="another_run"))
+    if reseed:
+        with pytest.raises(ValueError, match="original Actor"):
+            atomic_dependencies(
+                replace(job, initialization=replace(job.initialization, sha256="0" * 64))
+            )
+        with pytest.raises(ValueError, match="execution contract"):
+            atomic_dependencies(replace(job, ppo=replace(job.ppo, learning_rate=9e-5)))
 
 
 class FrozenActor(torch.nn.Module):
@@ -299,6 +709,10 @@ class Core:
         self.identified_dr = NS(episodes=torch.zeros(n, dtype=torch.long))
         self.motion_timing = NS(base=NS(adopted=torch.zeros(n, 6), tick=0))
         self.wheel_sensor_ids = [0, 1]
+        self.sensor = NS(body_names=["left_wheel", "right_wheel", "robot"])
+        if skill.action_version == ATOMIC_ACTION:
+            self.cfg = NS(sim=NS(gravity=(0, 0, -9.81)))
+            self.robot = NS(data=NS(body_mass=NS(torch=torch.full((n, 3), 7.0))))
         self.recovery_snapshot = torch.zeros(n, 31)
         self.motion_road_exit = torch.zeros(n, dtype=torch.bool)
         self.last_request = torch.zeros(n, 6)
@@ -307,6 +721,9 @@ class Core:
         self.skill.initialize(self, {})
         self.skill.attach(self)
         self.sample = physical(n)
+        if skill.progress.atomic:
+            self.sample["body_weight_N"] = skill.body_weight_N
+            self.sample["tilt_speed_rad_s"] = torch.zeros(n)
         self.skill._measure = lambda: self.sample
         self.skill.contact_pairs = NS(
             read=lambda: (
@@ -371,6 +788,85 @@ def make_fixture(**skill_options):
     return TrainingEnvironment(core, NS(close=lambda: None), skill, {}, {}, {"output_contract": {}})
 
 
+def test_atomic_actor_consumer_discards_clock_and_restores_one_weight(tmp_path):
+    from native_stand.learning.inference import InferenceSpec, build_actor, from_source
+    from native_stand.learning.policies.factory import build_policy
+    from native_stand.learning.ppo.assembly import capture_full, restore_full
+    from native_stand.tasks.stair import atomic
+
+    prepared = load_job_config(ATOMIC_RECIPE)
+    d = decoder()
+    center = d.center.centers(torch.tensor([ATOMIC_STAND_HEIGHT]))[0].tolist()
+    spec = InferenceSpec(
+        atomic.KIND, 31, (16,), 6, atomic.input_contract(), atomic.output_contract(center)
+    )
+    actor = build_actor(spec)
+    seed = tmp_path / "actor.pt"
+    torch.save({"actor": actor.state_dict(), "inference_spec": spec.record()}, seed)
+    job = replace(
+        prepared,
+        model=replace(prepared.model, actor_hidden_dims=(16,), critic_hidden_dims=(16,)),
+        initialization=InitializationConfig("actor_only", seed, file_sha256(seed)),
+        assets={**prepared.assets, "stair_atomic_policy": spec.record()},
+        ppo=replace(prepared.ppo, epochs=1, minibatches=1, critic_warmup_updates=0),
+        runtime=replace(prepared.runtime, device="cpu", envs=2, steps_per_env=2),
+    )
+    skill = StairSkill(
+        FrozenActor(), d, d, reward_version=ATOMIC_REWARD, action_version=ATOMIC_ACTION
+    )
+    core = skill.environment_class(Core)(skill)
+    env = TrainingEnvironment(core, NS(close=lambda: None), skill, {}, {}, {}, job=job)
+    obs = env.observations()
+    assert (obs[ACTOR_KEY].shape, obs[CRITIC_KEY].shape) == ((2, 31), (2, 562))
+    assert obs[ACTOR_KEY][0, 22:].tolist() == [0, 0, 0.5, 0, 1, 0, 1, 0, 0]
+    assert obs[CRITIC_KEY][:, 513].eq(0.50).all() and env.history is None
+    assert torch.equal(obs[ACTOR_KEY][:, :22], core.student_obs[ACTOR_KEY][:, :22])
+    skill.progress.stair_ticks += 1600
+    newer = env._pack(core.observe())
+    assert torch.equal(obs[ACTOR_KEY], newer[ACTOR_KEY])
+    assert not torch.equal(obs[CRITIC_KEY], newer[CRITIC_KEY])
+    skill.progress.stair_ticks.zero_()
+    target = skill.command(torch.tensor([[2.0, 0.0]] * 2), None, False)
+    assert target[:, 2].eq(0.34).all()
+    skill.progress.approach_ticks.fill_(1000)
+    target = skill.command(torch.tensor([[2.0, 0.0]] * 2), None, False)
+    torch.testing.assert_close(target, torch.tensor([[2.0, 0.0, 0.40]] * 2))
+    assert env.prepare_rollout() == 1
+    obs = env.observations()
+    ppo = build_policy(job, obs, source=load_actor_source(seed))["ppo"]
+    ppo.critic_control_only = True
+    with torch.inference_mode():
+        for _ in range(2):
+            raw = ppo.act(obs)
+            original = raw.clone()
+            result = env.step(raw)
+            assert torch.equal(raw, original)
+            obs = env.observations()
+            ppo.process_env_step(obs, result["rewards"], result["dones"], {})
+    with torch.no_grad():
+        ppo.compute_returns(obs)
+    ppo.update()
+    assert ppo.mask_summary["valid_actor_samples"] == 2
+    assert ppo.mask_summary["actor_optimizer_steps"] == 1 and not ppo.actor.log_std.requires_grad
+    assert all(k == "log_std" or k.startswith("mlp.") for k in ppo.actor.state_dict())
+    full = capture_full(ppo, counters={"updates": 1})
+    saved = load_source(
+        save_full(
+            tmp_path / "u1.pt",
+            {
+                **full,
+                "inference_spec": spec.record(),
+                "output_contract": spec.output_contract,
+            },
+        )
+    )
+    restored = build_policy(job, obs, source=saved)["ppo"]
+    restore_full(restored, saved.payload)
+    with torch.no_grad():
+        torch.testing.assert_close(restored.actor(obs), ppo.actor(obs), rtol=0, atol=0)
+        torch.testing.assert_close(from_source(saved, spec).mean(obs[ACTOR_KEY]), ppo.actor(obs))
+
+
 def test_policy_handoff_blends_adopted_target_and_keeps_raw_and_transport():
     env = make_fixture()
     core, skill = env.core, env.skill
@@ -391,8 +887,157 @@ def test_policy_handoff_blends_adopted_target_and_keeps_raw_and_transport():
     assert not any(p.requires_grad for p in skill.motion_actor.parameters())
 
 
-def test_broken_contact_pairs_raise_instead_of_triggering_or_counting_task_failure():
-    env = make_fixture()
+def test_compact_stair_dispatch_matches_dense_through_contact_and_direct_reset():
+    dense, compact = make_fixture(), make_fixture(compact_execution=True)
+    requests = torch.full((2, 6), 0.25)
+    for step in range(5):
+        for env in (dense, compact):
+            if step == 2:
+                env.core.motion_road_exit[0] = True  # A Stair row can directly reset to Motion.
+            result = env.step(requests)
+            assert bool(result["dones"][0]) == (step == 2)
+            env.core.motion_road_exit.zero_()
+        assert torch.equal(dense.core.last_request, compact.core.last_request)
+        assert torch.equal(dense.skill.motion_owned, compact.skill.motion_owned)
+        assert torch.equal(dense.skill.stair_owned, compact.skill.stair_owned)
+        assert torch.equal(dense.skill.progress.ended, compact.skill.progress.ended)
+        assert torch.equal(dense.observations()[ACTOR_KEY], compact.observations()[ACTOR_KEY])
+    assert compact.skill.motion_forward_rows == 7
+    assert compact.skill.motion_dense_rows == 10
+
+
+def test_compact_stair_checks_before_actuation_and_before_final_observation_returns():
+    from native_stand.students.step_checks import StepChecks
+
+    env = make_fixture(compact_execution=True)
+    core, skill = env.core, env.skill
+    valid_input = torch.tensor(True)
+    observe = core.observe
+
+    def checked():
+        row = observe()
+        checks = StepChecks()
+        checks.require(valid_input, "previous observation invalid")
+        skill.queue_observation_checks(checks)
+        return row
+
+    core.observe = checked
+    with env.rollout_checks(2):
+        valid_input.fill_(False)
+        env.step(torch.full((2, 6), 0.25))
+        adopted = core.motion_timing.base.adopted.clone()
+        tick = core.motion_timing.base.tick
+        with pytest.raises(ValueError, match="previous observation invalid"):
+            env.step(torch.zeros(2, 6))
+        assert torch.equal(core.motion_timing.base.adopted, adopted)
+        assert tick == core.motion_timing.base.tick
+    skill.observation_checks = None
+    with env.rollout_checks(1), pytest.raises(ValueError, match="previous observation invalid"):
+        env.step(torch.zeros(2, 6))
+
+
+@pytest.mark.parametrize("reward_version", [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD])
+def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(reward_version):
+    original = Progress(2, "cpu", reward_version=reward_version)
+    candidate = Progress(2, "cpu", reward_version=reward_version)
+    graph = torch.compile(candidate.observe, backend="eager", fullgraph=True, dynamic=False)
+    sample = physical()
+    sample.update(body_weight_N=torch.full((2,), 175.0), tilt_speed_rad_s=torch.zeros(2))
+    motion = torch.tensor([True, False])
+    empty = torch.zeros(2, dtype=torch.bool)
+    sample["wheel_riser_N"][0, 1] = 6
+    original.observe(sample, approach=motion, stair=empty)
+    graph(sample, approach=motion, stair=empty)
+    sample["wheel_riser_N"].zero_()
+    sample["wheel_top_N"][0].fill_(80.0)
+    sample["other_up_N"].zero_()
+    sample["body_height_rel_tread_m"].fill_(0.25)
+    for name in (
+        "wheel_rear_rel_edge_m",
+        "wheel_bottom_rel_tread_m",
+        "whole_rear_rel_edge_m",
+        "wheel_fore_offset_m",
+    ):
+        sample[name].fill_(0.01)
+    for _ in range(STAND_TICKS):
+        original.observe(sample, approach=empty, stair=motion)
+        graph(sample, approach=empty, stair=motion)
+    assert candidate.finish(empty, controlled=motion)[1].tolist() == [True, False]
+    assert original.finish(empty, controlled=motion)[1].tolist() == [True, False]
+    torch.testing.assert_close(candidate.reward, original.reward, rtol=0, atol=0)
+    assert candidate.drain_counts() == original.drain_counts()
+
+
+@pytest.mark.parametrize(
+    ("recipe", "mode"),
+    [
+        ("stair_atomic025_fast_prepared.json", SERIAL_CONTINUATION),
+        (POST_CLEAR_RECIPE.name, POST_CLEAR_CONTINUATION),
+        (POST_CLEAR_RECIPE.name, GRANT_CONTINUATION),
+    ],
+)
+def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path, recipe, mode):
+    from native_stand.simulation.isaac import stair_backend as backend
+
+    job = load_job_config(ATOMIC_RECIPE.with_name(recipe))
+    job = replace(
+        job,
+        storage=replace(job.storage, background_checkpoints=False),
+        assets={
+            k: v
+            for k, v in job.assets.items()
+            if k not in (backend.PROPERTY_RESET_KEY, backend.SERIAL_EXECUTION_KEY)
+        },
+    )
+    reset = {backend.PROPERTY_RESET_KEY: backend.PROPERTY_RESET}
+    with pytest.raises(ValueError, match="model property reset"):
+        validate_job(replace(job, assets={**job.assets, **reset}))
+    validate_job(
+        replace(
+            job,
+            assets={**job.assets, backend.SERIAL_EXECUTION_KEY: backend.SERIAL_EXECUTION, **reset},
+        )
+    )
+    assets = {
+        **job.assets,
+        "preparation_only": False,
+        backend.SERIAL_EXECUTION_KEY: backend.SERIAL_EXECUTION,
+        backend.CONTINUATION_KEY: {"mode": mode},
+    }
+    job = replace(
+        job,
+        assets=assets,
+        limits=replace(job.limits, formal_updates=2),
+        initialization=InitializationConfig("full", tmp_path / "terminal.pt", "a" * 64),
+    )
+    assert build_task_from_registry(job_from_record(job.as_run_record())).actor_dim == 31
+    with pytest.raises(ValueError, match="初始化合同"):
+        build_task_from_registry(
+            replace(job, assets={**assets, backend.CONTINUATION_KEY: {"mode": "unknown"}})
+        )
+
+
+@pytest.mark.parametrize("age, added", [(0.25, 0.10), (0.40, 0.05), (0.55, 0.0)])
+def test_revised_plant_request_expands_only_coordinated_tuck(age, added):
+    env = make_fixture(reward_version=RECENTER_REWARD, action_version=TUCK_ACTION)
+    core, skill = env.core, env.skill
+    skill.progress.impact[:] = True
+    skill.progress.stair_ticks[:] = round(age / PHYSICS_DT)
+    raw = torch.tensor([[1.0, 1.0, 0.25, -1.0, 1.0, -0.25], [1.0, -1.0, 0.25, -1.0, -1.0, -0.25]])
+    before = raw.clone()
+    center = skill.student_decoder.decode(raw, center_height(skill.stair_age))["requested_target"]
+    requested, owned = skill.actions(core, raw)
+    actual = requested * skill.bridge_scale
+    assert torch.equal(raw, before) and owned.all()
+    assert torch.allclose(
+        actual[0] - center[0], torch.tensor([added, added, 0.0, -added, added, 0.0])
+    )
+    assert torch.allclose(actual[1], center[1])
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_broken_contact_pairs_raise_instead_of_triggering_or_counting_task_failure(compact):
+    env = make_fixture(compact_execution=compact)
     core = env.core
     core.skill.contact_pairs.read = lambda: (
         core.sample["wheel_top_N"],
@@ -434,6 +1079,7 @@ def test_contact_timeout_is_finite_and_never_credited_to_unowned_motion():
 
 
 def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_path, monkeypatch):
+    from native_stand.artifacts.metrics import MetricsWriter
     from native_stand.simulation.isaac import stair_backend
 
     job = load_job_config(RECIPE)
@@ -448,7 +1094,24 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     approach_model.write_bytes(b"identified CPU fixture source")
 
     def factory(job, measurement):
-        env = make_fixture(reward_version=job.reward.version)
+        if job.action.version == ATOMIC_ACTION:
+            d = decoder()
+            skill = StairSkill(
+                FrozenActor(),
+                d,
+                d,
+                reward_version=job.reward.version,
+                action_version=job.action.version,
+                compact_execution=stair_backend.SERIAL_EXECUTION_KEY in job.assets,
+            )
+            core = skill.environment_class(Core)(skill)
+            env = TrainingEnvironment(core, NS(close=lambda: None), skill, {}, {}, {}, job=job)
+            env.references["atomic_stair_seed"] = {
+                "path": str(atomic_seed),
+                "sha256": file_sha256(atomic_seed),
+            }
+        else:
+            env = make_fixture(reward_version=job.reward.version, action_version=job.action.version)
         env.references["motion_controller"] = {
             "path": str(approach_model),
             "sha256": file_sha256(approach_model),
@@ -688,6 +1351,35 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
             replace(repair, limits=replace(new.limits, formal_updates=3))
         )
 
+    revision = load_job_config(RECENTER_RECIPE)
+    recenter = replace(
+        repair,
+        model=replace(repair.model, action_version=revision.action.version),
+        action=revision.action,
+        reward=revision.reward,
+        curriculum=revision.curriculum,
+        assets={
+            **repair.assets,
+            "stair_impact_solver": revision.assets["stair_impact_solver"],
+            stair_backend.CONTINUATION_KEY: {
+                **repair_refs,
+                "mode": stair_backend.RECENTER_TRANSITION,
+            },
+        },
+    )
+    recentered = Context(recenter, tmp_path / "recenter")
+    assert _execute_stage(recentered, "formal", None).updates == 1
+    rs = load_source(recentered.saved["checkpoint"]).payload
+    assert (
+        rs["action_version"] == TUCK_ACTION
+        and rs["interface_version"] == latest.payload["interface_version"]
+    )
+    assert rs["output_contract"]["coordinated_tuck"]["max_leg_halfwidth_rad"] == 0.60
+    assert rs["stair_contract_sha256"] != latest.payload["stair_contract_sha256"]
+    assert rs["runtime_state"]["course"]["version"] == RECENTER_COURSE
+    assert "underbody_held" in recentered.metrics[0]["stair_ended_episodes"][0]
+    assert all(k == "log_std" or torch.isfinite(v).all() for k, v in rs["actor"].items())
+
     # A source repair can also follow a clean, bounded diagnostic. In that
     # case the selected full checkpoint must be at the final charged update.
     normal_state = json.loads(terminal.read_text())
@@ -717,3 +1409,297 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         )[1]["status"]
         == "STOPPED_BOUNDED"
     )
+
+    from native_stand.learning.inference import InferenceSpec, build_actor
+    from native_stand.tasks.stair import atomic
+
+    fast = load_job_config(ATOMIC_RECIPE.with_name("stair_atomic025_fast_prepared.json"))
+    spec = InferenceSpec(
+        atomic.KIND, 31, (16,), 6, atomic.input_contract(), atomic.output_contract([0.0] * 4)
+    )
+    atomic_seed = tmp_path / "atomic_actor.pt"
+    torch.save(
+        {"actor": build_actor(spec).state_dict(), "inference_spec": spec.record()}, atomic_seed
+    )
+    atomic_root = tmp_path / "atomic_source"
+    allocation = write_json(tmp_path / "initial_allocation.json", {"new_run": str(atomic_root)})
+    atomic_job = replace(
+        fast,
+        name=atomic_root.name,
+        model=replace(fast.model, actor_hidden_dims=(16,), critic_hidden_dims=(16,)),
+        runtime=job.runtime,
+        limits=job.limits,
+        ppo=replace(fast.ppo, epochs=1, minibatches=1, critic_warmup_updates=0),
+        initialization=InitializationConfig("actor_only", atomic_seed, file_sha256(atomic_seed)),
+        assets={
+            **fast.assets,
+            "stair_atomic_policy": spec.record(),
+            stair_backend.ATOMIC_BUDGET_KEY: {
+                "allocation": {"path": str(allocation), "sha256": file_sha256(allocation)}
+            },
+        },
+    )
+    original = Context(atomic_job, atomic_root)
+    assert _execute_stage(original, "formal", None).updates == 1
+    initial = load_source(original.saved["checkpoint"])
+    normal_state.update(
+        run_id=atomic_root.name, latest_model=original.saved, updates_used=1, samples_used=8
+    )
+    write_json(atomic_root / "state.json", normal_state)
+    normal_budget.update(limits={"formal": 5, "smoke": 0})
+    normal_budget["attempts"]["failed"]["updates"] = 1
+    write_json(atomic_root / "budget.json", normal_budget)
+    target = tmp_path / "atomic_serial"
+    serial_refs = {
+        "mode": stair_backend.SERIAL_CONTINUATION,
+        "target_run": str(target),
+        **{
+            f"source_{name}": {
+                "path": str(atomic_root / f"{name}.json"),
+                "sha256": file_sha256(atomic_root / f"{name}.json"),
+            }
+            for name in ("run", "state", "budget")
+        },
+    }
+    serial = replace(
+        atomic_job,
+        name=target.name,
+        initialization=InitializationConfig("full", initial.path, initial.sha256),
+        limits=replace(atomic_job.limits, formal_updates=4),
+        assets={
+            **atomic_job.assets,
+            stair_backend.CONTINUATION_KEY: serial_refs,
+            stair_backend.SERIAL_EXECUTION_KEY: stair_backend.SERIAL_EXECUTION,
+        },
+    )
+    with pytest.raises(ValueError, match="unspent budget"):
+        stair_backend.tread_continuation(replace(serial, limits=atomic_job.limits))
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(replace(serial, runtime=replace(job.runtime, envs=4)))
+    optimized = Context(serial, target)
+    assert _execute_stage(optimized, "formal", None).updates == 1
+    result = load_source(optimized.saved["checkpoint"]).payload
+    assert result["warmup_updates_done"] == 0
+    assert result["stair_contract_sha256"] == initial.payload["stair_contract_sha256"]
+    assert torch.equal(result["std"], initial.payload["std"])
+    assert result["runtime_state"]["course"]["window_start"] == 1
+    assert torch.equal(
+        result["runtime_state"]["reset_counters"],
+        initial.payload["runtime_state"]["reset_counters"] + 1,
+    )
+    assert result["optimizer"]["state"].keys() == initial.payload["optimizer"]["state"].keys()
+    for key, item in result["optimizer"]["state"].items():
+        assert item["step"] == initial.payload["optimizer"]["state"][key]["step"] + 1
+    assert (
+        optimized.metrics[0]["motion_controller_rows"]
+        < optimized.metrics[0]["motion_controller_dense_baseline_rows"]
+    )
+    trace = tmp_path / "published_metrics.jsonl"
+    assert MetricsWriter(trace, every_updates=1, tensorboard=False).write(optimized.metrics[0])
+    published = json.loads(trace.read_text())
+    for key in (
+        "motion_controller_rows",
+        "motion_controller_dense_baseline_rows",
+        "joined_observation_checks",
+    ):
+        assert published[key] == optimized.metrics[0][key]
+
+    # The predecessor is itself a full continuation. Keep its learner and
+    # exact balance; the declared reset exchange is the only added asset.
+    normal_state.update(run_id=target.name, latest_model=optimized.saved)
+    write_json(target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 4
+    write_json(target / "budget.json", normal_budget)
+    next_target = tmp_path / "atomic_buffered_reset"
+    buffered = replace(
+        serial,
+        name=next_target.name,
+        initialization=InitializationConfig(
+            "full", Path(optimized.saved["checkpoint"]), optimized.saved["sha256"]
+        ),
+        limits=replace(serial.limits, formal_updates=3),
+        assets={
+            **serial.assets,
+            stair_backend.PROPERTY_RESET_KEY: stair_backend.PROPERTY_RESET,
+            stair_backend.CONTINUATION_KEY: {
+                **serial_refs,
+                "target_run": str(next_target),
+                **{
+                    f"source_{name}": {
+                        "path": str(target / f"{name}.json"),
+                        "sha256": file_sha256(target / f"{name}.json"),
+                    }
+                    for name in ("run", "state", "budget")
+                },
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(buffered, assets={**buffered.assets, stair_backend.PROPERTY_RESET_KEY: "other"})
+        )
+    following = Context(buffered, next_target)
+    assert _execute_stage(following, "formal", None).updates == 1
+    continued = load_source(following.saved["checkpoint"]).payload
+    assert continued["stair_contract_sha256"] == result["stair_contract_sha256"]
+    assert torch.equal(continued["std"], result["std"])
+    for key, item in continued["optimizer"]["state"].items():
+        assert item["step"] == result["optimizer"]["state"][key]["step"] + 1
+
+    # Reward-only successor of a normally settled buffered run. A different
+    # init mode, unbound reward edit or budget would create a different job.
+    normal_state.update(run_id=next_target.name, latest_model=following.saved)
+    write_json(next_target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 3
+    write_json(next_target / "budget.json", normal_budget)
+    reward_target = tmp_path / "atomic_post_clear"
+    timed = replace(
+        buffered,
+        name=reward_target.name,
+        reward=replace(buffered.reward, version=POST_CLEAR_REWARD),
+        initialization=InitializationConfig(
+            "full", Path(following.saved["checkpoint"]), following.saved["sha256"]
+        ),
+        limits=replace(buffered.limits, formal_updates=2),
+        assets={
+            **buffered.assets,
+            stair_backend.CONTINUATION_KEY: {
+                "mode": POST_CLEAR_CONTINUATION,
+                "target_run": str(reward_target),
+                **{
+                    f"source_{name}": {
+                        "path": str(next_target / f"{name}.json"),
+                        "sha256": file_sha256(next_target / f"{name}.json"),
+                    }
+                    for name in ("run", "state", "budget")
+                },
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="only the rolling v3 to v4 reward change"):
+        stair_backend.tread_continuation(replace(timed, reward=replace(timed.reward, dt=0.02)))
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(
+                timed,
+                assets={
+                    k: v for k, v in timed.assets.items() if k != stair_backend.PROPERTY_RESET_KEY
+                },
+            )
+        )
+    revised = Context(timed, reward_target)
+    assert _execute_stage(revised, "formal", None).updates == 1
+    saved_timed = load_source(revised.saved["checkpoint"]).payload
+    assert saved_timed["stair_contract_sha256"] == continued["stair_contract_sha256"]
+    assert torch.equal(saved_timed["std"], continued["std"])
+    for key, item in saved_timed["optimizer"]["state"].items():
+        assert item["step"] == continued["optimizer"]["state"][key]["step"] + 1
+
+    # A new grant preserves learning and settlement, with an independent ceiling.
+    normal_state.update(run_id=reward_target.name, latest_model=revised.saved)
+    write_json(reward_target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 2
+    write_json(reward_target / "budget.json", normal_budget)
+    grant_target = tmp_path / "atomic_new_grant"
+    settled_refs = {
+        f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+        for path in (reward_target / name for name in ("run.json", "state.json", "budget.json"))
+    }
+    grant = write_json(
+        tmp_path / "new_grant.json",
+        {
+            "version": stair_backend.NEW_GRANT,
+            "status": "APPROVED",
+            "target_run": str(grant_target),
+            **settled_refs,
+            "source_checkpoint_sha256": revised.saved["sha256"],
+            "source_updates_charged": 1,
+            "retired_remaining_updates": 1,
+            "formal_updates": 10_000,
+            "wall_clock_s": None,
+        },
+    )
+    grant_lineage = {
+        **settled_refs,
+        "mode": GRANT_CONTINUATION,
+        "target_run": str(grant_target),
+    }
+    refresh = replace(
+        timed,
+        name=grant_target.name,
+        initialization=InitializationConfig(
+            "full", Path(revised.saved["checkpoint"]), revised.saved["sha256"]
+        ),
+        limits=replace(timed.limits, formal_updates=10_000),
+        assets={**timed.assets, stair_backend.CONTINUATION_KEY: grant_lineage},
+    )
+    with pytest.raises(ValueError, match="SHA-bound record"):
+        stair_backend.tread_continuation(refresh)
+    grant_lineage["new_authorization"] = {"path": str(grant), "sha256": file_sha256(grant)}
+    with pytest.raises(ValueError, match="differs from the settled source or allocation"):
+        stair_backend.tread_continuation(
+            replace(refresh, limits=replace(refresh.limits, formal_updates=10_001))
+        )
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(refresh, reward=replace(refresh.reward, version=ATOMIC_ROLLING_REWARD))
+        )
+    newborn = Context(refresh, grant_target)
+    assert _execute_stage(newborn, "formal", None).updates == 1
+    renewed = load_source(newborn.saved["checkpoint"]).payload
+    assert renewed["stair_contract_sha256"] == saved_timed["stair_contract_sha256"]
+    assert torch.equal(renewed["std"], saved_timed["std"])
+    assert renewed["warmup_updates_done"] == saved_timed["warmup_updates_done"]
+    for parameter, item in saved_timed["optimizer"]["state"].items():
+        assert renewed["optimizer"]["state"][parameter]["step"] == item["step"] + 1
+    for ref in settled_refs.values():
+        assert file_sha256(ref["path"]) == ref["sha256"]
+    receipt = read_json(grant_target / "source/stair_semantics.json")["reward_continuation"]
+    assert receipt["source_course_restored"] and receipt["allocated_updates"] == 10_000
+    assert receipt["new_authorization"] == grant_lineage["new_authorization"]
+
+    # The release switch uses the same v4 reward; only execution and the
+    # checkpoint queue are allowed to change. No device execution is needed
+    # to test admission of the serialized CUDA job.
+    v4_source = read_json(reward_target / "run.json")
+    v4_source["config"]["runtime"]["device"] = "cuda:0"
+    write_json(reward_target / "run.json", v4_source)
+    normal_state.update(run_id=reward_target.name, latest_model=revised.saved)
+    write_json(reward_target / "state.json", normal_state)
+    normal_budget["limits"]["formal"] = 2
+    write_json(reward_target / "budget.json", normal_budget)
+    pipeline_target = tmp_path / "atomic_pipeline"
+    pipeline = replace(
+        timed,
+        name=pipeline_target.name,
+        initialization=InitializationConfig(
+            "full", Path(revised.saved["checkpoint"]), revised.saved["sha256"]
+        ),
+        runtime=replace(timed.runtime, device="cuda:0"),
+        storage=replace(timed.storage, background_checkpoints=True),
+        limits=replace(timed.limits, formal_updates=1),
+        assets={
+            **timed.assets,
+            stair_backend.SERIAL_EXECUTION_KEY: stair_backend.PIPELINED_EXECUTION,
+            stair_backend.CONTINUATION_KEY: {
+                "mode": SERIAL_CONTINUATION,
+                "target_run": str(pipeline_target),
+                **{
+                    f"source_{name}": {
+                        "path": str(reward_target / f"{name}.json"),
+                        "sha256": file_sha256(reward_target / f"{name}.json"),
+                    }
+                    for name in ("run", "state", "budget")
+                },
+            },
+        },
+    )
+    assert stair_backend.tread_continuation(pipeline)[0] == v4_source
+    with pytest.raises(ValueError, match="unchanged storage"):
+        stair_backend.tread_continuation(
+            replace(pipeline, storage=replace(pipeline.storage, checkpoint_every_updates=2))
+        )
+    with pytest.raises(ValueError, match="learner or plant"):
+        stair_backend.tread_continuation(
+            replace(pipeline, reward=replace(pipeline.reward, version=ATOMIC_ROLLING_REWARD))
+        )

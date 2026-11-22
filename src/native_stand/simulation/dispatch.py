@@ -192,9 +192,15 @@ def require_supported(job: JobConfig, operation: str) -> None:
         raise DispatchError(f"未知操作: {operation}")
     from native_stand.tasks.registry import get_task_definition
 
-    task = get_task_definition(job.task)
-    execution = task.get("execution_contracts", {}).get(job.action.version, {})
-    if operation != "train" and (task.get("training_only") or execution.get("training_only")):
+    definition = get_task_definition(job.task)
+    if operation == "distill":
+        supervision = definition.get("supervision_contracts", {}).get(job.action.version)
+        if supervision is not None:
+            module = __import__(supervision, fromlist=["validate_job"])
+            module.validate_job(job)
+            return
+    execution = definition.get("execution_contracts", {}).get(job.action.version, {})
+    if operation != "train" and (definition.get("training_only") or execution.get("training_only")):
         raise DispatchError(f"{job.task} 当前仅接入训练")
     if operation == "train":
         backend_for(job)

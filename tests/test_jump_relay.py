@@ -21,7 +21,7 @@ from native_stand.simulation.dispatch import (
     require_supported,
 )
 from native_stand.simulation.jump_build import build
-from native_stand.simulation.jump_isaac_scene import TickDerivatives
+from native_stand.simulation.jump_isaac_scene import IsaacScene, TickDerivatives
 from native_stand.simulation.jump_relay_backend import allocation, preflight
 from native_stand.simulation.jump_relay_execution import (
     compensation_model,
@@ -213,29 +213,79 @@ def air_tick(air, sample, elapsed_ms, jump_ms, valid, forward, command):
 
 def test_next_cohort_can_reset_derivatives_created_by_inference_rollout():
     d = TickDerivatives(0.001)
-    rows = torch.arange(1)
-    velocity = torch.zeros(1, 4)
-    d.reset_rows(rows, 0, velocity)
+    stopped = torch.zeros(1, 12)
+    moving = torch.full_like(stopped, 0.1)
+    d.sample(0, stopped)
     with torch.inference_mode():
-        d.sample(1, velocity + 1)
-    # The public adapter calls this method outside inference mode.
+        d.sample(1, moving)
+    assert d.previous.is_inference() and d.acceleration.is_inference()
+
+    # Stub engine I/O; keep prepare_rollout -> _begin -> IsaacScene.reset ->
+    # TickDerivatives.reset_rows on the actual production call path.
+    scene = IsaacScene.__new__(IsaacScene)
+    scene.device, scene._ordered_reset, scene.dt = "cpu", False, 0.001
+    scene.actual_ticks, scene.reset_epoch, scene.derivatives = 1, 0, d
+    scene.ids = scene.all_ids = list(range(6))
+    data = SimpleNamespace(
+        default_root_state=torch.zeros(1, 13),
+        default_joint_pos=torch.zeros(1, 6),
+        root_link_lin_vel_w=moving[:, :3].clone(),
+        root_link_ang_vel_w=moving[:, 3:6].clone(),
+        joint_pos=torch.zeros(1, 6),
+        joint_vel=moving[:, 6:].clone(),
+    )
+
+    def root_velocity(*, root_velocity, env_ids):
+        data.root_link_lin_vel_w[env_ids.long()] = root_velocity[:, :3]
+        data.root_link_ang_vel_w[env_ids.long()] = root_velocity[:, 3:]
+
+    def joint_state(*, position, velocity, env_ids):
+        data.joint_pos[env_ids.long()] = position
+        data.joint_vel[env_ids.long()] = velocity
+
+    scene.robot = SimpleNamespace(
+        data=data,
+        joint_names=[f"joint_{i}" for i in range(6)],
+        write_root_link_pose_to_sim_index=lambda **kw: None,
+        write_root_com_velocity_to_sim_index=root_velocity,
+        write_joint_state_to_sim_index=joint_state,
+    )
+    scene.scene = SimpleNamespace(
+        env_origins=torch.zeros(1, 3),
+        reset=lambda ids: None,
+        write_data_to_sim=lambda: None,
+        update=lambda dt: None,
+    )
+    scene.sim = SimpleNamespace(forward=lambda: None)
+    scene.measured = lambda: {**packet(contact=True), "joint": torch.zeros(1, 3, 6)}
+
     env = IsaacRelay.__new__(IsaacRelay)
-    env._begin = lambda: d.reset_rows(rows, 1, velocity)
+    env.scene = scene
+    env.scene_requests = [{"drop_m": 0.0}]
+    env.pose = SimpleNamespace(q={}, root_support_height_m=0.34)
+    env._sample_dr = lambda nominal: torch.ones(1, 1)
     env.approach_range = (0, 0)
     env.rng = np.random.default_rng(7)
     env.command = torch.zeros(1, 3)
     env.command_v = torch.zeros(1)
+    env.control_fault = torch.zeros(1, dtype=torch.bool)
     env.measurement = SimpleNamespace(section=lambda _: nullcontext())
-    env.drive = SimpleNamespace(adopted=torch.zeros(1, 6))
+    reseeded = []
+    env.drive = SimpleNamespace(
+        adopted=torch.zeros(1, 6),
+        ids=torch.arange(1),
+        tick=1,
+        fresh_episode=lambda q, dq, scale: reseeded.append(dq.clone()),
+    )
     env.anchor = torch.zeros_like(env.drive.adopted)
     env.leg_center = torch.zeros(1, 4)
-    env.air = relay.AirProgress(env.command_v)
-    env.eligible, env.live, env.failed = map(torch.tensor, ([True], [True], [False]))
-    env.sample = {**packet(contact=True), "joint": torch.zeros(1, 3, 4)}
-    env.form_joint_cols = torch.arange(4)
+    env.form_joint_cols = torch.tensor([0, 1, 3, 4])
+    assert not torch.is_inference_mode_enabled()
     env.prepare_rollout()
-    torch.testing.assert_close(d.previous, velocity)
-    assert d.acceleration.count_nonzero() == 0 and d.tick == 1
+    assert scene.reset_epoch == 1 and scene.actual_ticks == d.tick == env.episode_start == 1
+    torch.testing.assert_close(d.previous, stopped)
+    assert d.acceleration.count_nonzero() == 0
+    assert len(reseeded) == 1 and reseeded[0].count_nonzero() == 0
     assert env.mode == "jump" and env.drive.jump_owned and env.air.form_ticks.item() == 1
 
 

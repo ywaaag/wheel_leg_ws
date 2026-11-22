@@ -10,13 +10,36 @@ from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.tasks.stair.spec import (
     ACTION,
+    ATOMIC_ACTION,
+    ATOMIC_REWARDS,
+    ATOMIC_ROLLING_REWARD,
+    CONTINUATION_KEY,
+    CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
+    GRANT_CONTINUATION,
     INTERFACE,
+    NEW_ACTION,
+    NEW_REWARD,
+    NEW_STAIR_SECONDS,
+    PIPELINED_EXECUTION,
+    POST_CLEAR_CONTINUATION,
+    POST_CLEAR_REWARD,
+    RECENTER_REWARD,
     REWARD,
+    ROLLING_EXECUTIONS,
+    ROLLING_FULL_CONTINUATIONS,
+    ROLLING_REWARDS,
+    SERIAL_CONTINUATION,
+    SERIAL_EXECUTION,
+    SERIAL_EXECUTION_KEY,
+    STAIR_IMPACT_SOLVER,
     TREAD_REWARD,
     build_task,
 )
+
+from .model_property_reset import ASSET_KEY as PROPERTY_RESET_KEY
+from .model_property_reset import VERSION as PROPERTY_RESET
 
 BINDINGS = (
     "motion_controller",
@@ -33,9 +56,12 @@ BINDINGS = (
     "physical_gpu_uuid",
 )
 LEARNER_SECTIONS = ("model", "observation", "action", "control", "ppo")
-CONTINUATION_KEY = "stair_tread_continuation"
 AFTER_FAULT = "stair_same_course_after_fault_v1"
 REPAIRED_SOURCE = "stair_same_course_source_revision_v1"
+RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
+NEW_BUDGET_KEY = "new_stair_budget_transfer"
+ATOMIC_BUDGET_KEY = "stair_atomic_budget_transfer"
+NEW_GRANT = "stair_training_grant_v1"
 
 
 def available(job):
@@ -66,9 +92,52 @@ def validate_job(job):
         raise ValueError(
             "Stair preparation must have zero updates; execution needs positive limits"
         )
-    if (CONTINUATION_KEY in job.assets) != (runnable and job.reward.version == TREAD_REWARD):
+    serial = job.assets.get(SERIAL_EXECUTION_KEY)
+    if serial is not None and (
+        serial not in ROLLING_EXECUTIONS or job.reward.version not in ROLLING_REWARDS
+    ):
+        raise ValueError("Unknown Stair execution optimization or unsupported recipe")
+    if job.storage.background_checkpoints != (serial == PIPELINED_EXECUTION):
+        raise ValueError("Stair pipe requires its explicit background checkpoint configuration")
+    if PROPERTY_RESET_KEY in job.assets and (
+        job.assets[PROPERTY_RESET_KEY] != PROPERTY_RESET or serial not in ROLLING_EXECUTIONS
+    ):
+        raise ValueError(
+            "Stair model property reset requires the rolling serial execution contract"
+        )
+    atomic_full = (
+        runnable and job.action.version == ATOMIC_ACTION and job.initialization.mode == "full"
+    )
+    if (CONTINUATION_KEY in job.assets) != (
+        atomic_full or (runnable and job.reward.version in (TREAD_REWARD, RECENTER_REWARD))
+    ):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
-    if job.assets.keys() == {"preparation_only"}:
+    if atomic_full and (
+        serial not in ROLLING_EXECUTIONS
+        or job.assets[CONTINUATION_KEY].get("mode") not in ROLLING_FULL_CONTINUATIONS
+    ):
+        raise ValueError(
+            "Atomic Stair full initialization requires its explicit execution continuation"
+        )
+    if (NEW_BUDGET_KEY in job.assets) != (runnable and job.reward.version == NEW_REWARD):
+        raise ValueError("New Stair requires the previous settled allowance and its BC admission")
+    if (ATOMIC_BUDGET_KEY in job.assets) != (runnable and job.reward.version in ATOMIC_REWARDS):
+        raise ValueError(
+            "Atomic Stair requires the exact unspent allowance of its settled predecessor"
+        )
+    solver = (
+        STAIR_IMPACT_SOLVER
+        if job.reward.version in (RECENTER_REWARD, *CONTINUOUS_REWARDS)
+        else None
+    )
+    if job.assets.get("stair_impact_solver") != solver:
+        raise ValueError("Stair impact solver must match the recipe's physical contract")
+    if prepared and job.assets.keys() <= {
+        "preparation_only",
+        "stair_impact_solver",
+        SERIAL_EXECUTION_KEY,
+        PROPERTY_RESET_KEY,
+    }:
         return
     missing = set(BINDINGS) - job.assets.keys()
     if missing:
@@ -102,19 +171,276 @@ def validate_job(job):
     load_scene(job.assets["stair_scene"])
 
 
+def new_stair_dependencies(job):
+    """Transfer only the remaining allowance; the old learner remains archived."""
+    if job.action.version != NEW_ACTION:
+        return {}
+    from native_stand.learning.inference import InferenceSpec
+    from native_stand.learning.ppo.stair_continuous import inference_spec
+
+    spec = InferenceSpec.from_record(job.assets["new_stair_policy"])
+    inference_spec(spec)
+    table = job.assets[NEW_BUDGET_KEY]
+    keys = {"old_run", "old_state", "old_budget", "old_allocation", "seed_evidence"}
+    if set(table) != keys:
+        raise ValueError("New Stair transfer is missing bound records")
+    values = {}
+    for k, ref in table.items():
+        if set(ref) != {"path", "sha256"} or file_sha256(ref["path"]) != ref["sha256"]:
+            raise ValueError("New Stair input record differs: " + k)
+        values[k] = read_json(ref["path"])
+    run, state, budget = (values[f"old_{k}"] for k in ("run", "state", "budget"))
+    root = Path(table["old_run"]["path"]).resolve().parent
+    used = budget["used"]["formal"]
+    limit = budget["limits"]["formal"]
+    allocation = values["old_allocation"]
+    latest = state["latest_model"]
+    if (
+        any(
+            Path(table[f"old_{k}"]["path"]).resolve() != root / f"{k}.json"
+            for k in ("run", "state", "budget")
+        )
+        or Path(allocation["new_run"]).resolve() != root
+        or run["run_id"] != state["run_id"]
+        or run["config"]["reward"]["version"] != RECENTER_REWARD
+        or state["status"] != "STOPPED_BOUNDED"
+        or state["failure"] is not None
+        or type(used) is not int
+        or not 0 < used < limit
+        or budget["authorized"] is not True
+        or budget["used"]["smoke"] != 0
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+        or state["updates_used"] != used
+        or latest["update"] != used
+        or latest["stage"] != "formal"
+        or state["stage"] != "formal"
+        or file_sha256(latest["checkpoint"]) != latest["sha256"]
+        or limit != run["limits"]["formal_updates"]
+        or limit != allocation["new_allocation"]
+        or limit + allocation["charged_before_new_run"] != allocation["grant_updates"]
+        or job.limits.formal_updates != limit - used
+        or job.limits.chain_wall_s is not None
+        or allocation["wall_clock_limit_s"] is not None
+    ):
+        raise ValueError("New Stair must carry exactly the settled remaining online allowance")
+    old_assets = RuntimePaths.from_assets(job.assets).view(run["config"]["assets"])
+    for k in (*BINDINGS, "motion_execution_optimization", "stair_impact_solver"):
+        if job.assets.get(k) != old_assets.get(k):
+            raise ValueError("New Stair plant/cohort source differs: " + k)
+    seed = values["seed_evidence"]
+    proof = seed["proof"]
+    if file_sha256(proof["path"]) != proof["sha256"]:
+        raise ValueError("New Stair closed-loop qualification receipt differs")
+    result = read_json(proof["path"])
+    init = job.initialization
+    if (
+        seed["student"]["sha256"] != init.sha256
+        or Path(seed["student"]["path"]).resolve() != init.checkpoint.resolve()
+        or result["student"]["sha256"] != init.sha256
+        or result["student_spec"] != job.assets["new_stair_policy"]
+        or result["PPO"] != 0
+        or result["BC"] != 0
+        or not any(
+            g["behavior"] == "student"
+            and g["role"] == "final"
+            and g["stood"] > 0
+            and not g["coach_recovery"]
+            for g in result["groups"]
+        )
+    ):
+        raise ValueError(
+            "New Stair admission requires the autonomous fixed Actor that stood in closed loop"
+        )
+    return {
+        **{f"new_stair_{k}": ref for k, ref in table.items()},
+        "new_stair_closed_loop": proof,
+        "new_stair_seed": {"path": str(init.checkpoint), "sha256": init.sha256},
+        "new_stair_old_save": {"path": latest["checkpoint"], "sha256": latest["sha256"]},
+    }
+
+
+def atomic_dependencies(job):
+    """Adopt the settled predecessor's balance for a new 31D Actor-only attempt."""
+    if job.action.version != ATOMIC_ACTION:
+        return {}
+    if job.initialization.mode == "full":
+        # Keep the original actor admission and its physical dependencies. The
+        # immediate predecessor's settled budget is separately bound below.
+        from native_stand.artifacts.runtime_paths import execution_job
+        from native_stand.experiments.config import job_from_record
+
+        previous, _, _ = tread_continuation(job)
+        return atomic_dependencies(execution_job(job_from_record(previous["config"])))
+    table = job.assets[ATOMIC_BUDGET_KEY]
+    names = ("run", "state", "budget")
+    if set(table) != {*names, "allocation"}:
+        raise ValueError("Atomic Stair transfer requires prior run, terminal state and budget")
+    root = Path(table["run"]["path"]).resolve().parent
+    for name in names:
+        ref = table[name]
+        if (
+            set(ref) != {"path", "sha256"}
+            or Path(ref["path"]).resolve() != root / f"{name}.json"
+            or file_sha256(ref["path"]) != ref["sha256"]
+        ):
+            raise ValueError("Atomic Stair predecessor record differs: " + name)
+    run, state, budget = (read_json(table[k]["path"]) for k in names)
+    allocation = table["allocation"]
+    if (
+        set(allocation) != {"path", "sha256"}
+        or file_sha256(allocation["path"]) != allocation["sha256"]
+    ):
+        raise ValueError("Atomic Stair allocation identity differs")
+    target = read_json(allocation["path"])
+    old = run["config"]
+    timed_source = (old["action"]["version"], old["reward"]["version"]) == (NEW_ACTION, NEW_REWARD)
+    rolling_reseed = (
+        old["action"]["version"] == ATOMIC_ACTION
+        and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
+    )
+    used, limit = budget["used"]["formal"], budget["limits"]["formal"]
+    latest = state.get("latest_model") or {}
+    path = Path(latest.get("checkpoint", "")).resolve()
+    if (
+        not (timed_source or rolling_reseed)
+        or not run.get("logical_run_id")
+        or state["run_id"] != run["run_id"]
+        or state["stage"] != "formal"
+        or state["status"] != "STOPPED_BOUNDED"
+        or state["failure"] is not None
+        or budget["authorized"] is not True
+        or budget["used"]["smoke"] != 0
+        or budget["limits"]["smoke"] != 0
+        or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or not 0 < used < limit
+        or limit != run["limits"]["formal_updates"]
+        or used != state["updates_used"]
+        or used != latest.get("update")
+        or latest.get("stage") != "formal"
+        or path.parent != root / "checkpoints"
+        or path.stat().st_size != latest.get("bytes")
+        or file_sha256(path) != latest.get("sha256")
+        or job.limits.formal_updates != limit - used
+        or job.limits.chain_wall_s is not None
+        or target
+        != {
+            "predecessor_run": str(root),
+            "predecessor_charged_updates": used,
+            "new_run": str(Path(target["new_run"]).resolve()),
+            "remaining_updates": limit - used,
+        }
+        or Path(target["new_run"]).name != job.name
+    ):
+        raise ValueError(
+            "Atomic Stair requires a settled predecessor with a complete save and its exact remaining budget"
+        )
+    paths = RuntimePaths.from_assets(job.assets)
+    if rolling_reseed:
+        current = job.as_run_record()
+        prior_init = old["initialization"]
+        prior_ppo = old["ppo"]
+        if (
+            prior_init["mode"] != "actor_only"
+            or job.initialization.mode != "actor_only"
+            or prior_init["sha256"] != job.initialization.sha256
+            or any(
+                json_digest(old[key]) != json_digest(current[key])
+                for key in (
+                    "model",
+                    "observation",
+                    "action",
+                    "control",
+                    "reward",
+                    "curriculum",
+                    "runtime",
+                )
+            )
+            or job.ppo.learning_rate > prior_ppo["learning_rate"]
+            or json_digest(current["ppo"])
+            != json_digest({**prior_ppo, "learning_rate": job.ppo.learning_rate})
+            or json_digest(paths.view(old["assets"]["stair_atomic_policy"]))
+            != json_digest(job.assets["stair_atomic_policy"])
+        ):
+            raise ValueError(
+                "Stair rolling reseed must keep the original Actor and execution contract"
+            )
+    for name in (*BINDINGS, "motion_execution_optimization", "stair_impact_solver"):
+        if paths.view(old["assets"].get(name)) != job.assets.get(name):
+            raise ValueError("Atomic Stair physical or frozen controller source differs: " + name)
+    return {
+        **{f"atomic_stair_old_{k}": v for k, v in table.items()},
+        "atomic_stair_old_save": {"path": str(path), "sha256": latest["sha256"]},
+        "atomic_stair_seed": {
+            "path": str(job.initialization.checkpoint),
+            "sha256": job.initialization.sha256,
+        },
+    }
+
+
+def _validate_new_grant(job, paths, grant_ref, refs, target, used, remaining):
+    if (
+        not isinstance(grant_ref, dict)
+        or set(grant_ref) != {"path", "sha256"}
+        or file_sha256(grant_ref["path"]) != grant_ref["sha256"]
+    ):
+        raise ValueError("Stair new authorization requires its own SHA-bound record")
+    grant = paths.read(grant_ref["path"])
+    if (
+        type(grant.get("formal_updates")) is not int
+        or job.limits.formal_updates <= 0
+        or grant
+        != {
+            "version": NEW_GRANT,
+            "status": "APPROVED",
+            "target_run": str(Path(target).resolve()),
+            **refs,
+            "source_checkpoint_sha256": job.initialization.sha256,
+            "source_updates_charged": used,
+            "retired_remaining_updates": remaining,
+            "formal_updates": job.limits.formal_updates,
+            "wall_clock_s": job.limits.chain_wall_s,
+        }
+    ):
+        raise ValueError("Stair new authorization differs from the settled source or allocation")
+
+
 def tread_continuation(job):
-    """Bind the latest full save; fully charge the old run even after a fault."""
-    if job.reward.version != TREAD_REWARD or job.initialization.mode != "full":
+    """Bind the latest full save and an exact remaining or newly authorized allowance."""
+    if (
+        job.reward.version not in (TREAD_REWARD, RECENTER_REWARD, *ROLLING_REWARDS)
+        or job.initialization.mode != "full"
+    ):
         return None
     paths = RuntimePaths.from_assets(job.assets)
     refs = paths.view(job.assets[CONTINUATION_KEY])
     mode = refs.pop("mode", None)
-    if mode not in (None, AFTER_FAULT, REPAIRED_SOURCE):
+    if mode not in (
+        None,
+        AFTER_FAULT,
+        REPAIRED_SOURCE,
+        RECENTER_TRANSITION,
+        *ROLLING_FULL_CONTINUATIONS,
+    ):
         raise ValueError("Unknown Stair continuation mode")
-    same_course = mode is not None
+    serial = mode in ROLLING_FULL_CONTINUATIONS
+    post_clear = mode == POST_CLEAR_CONTINUATION
+    renewed = mode == GRANT_CONTINUATION
+    same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE) or serial
+    recenter = mode == RECENTER_TRANSITION
+    target = refs.pop("target_run", None) if serial else None
+    new_grant = refs.pop("new_authorization", None) if renewed else None
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Stair continuation needs run, terminal state and budget references")
     root = Path(refs["source_run"]["path"]).resolve().parent
+    if serial and (
+        not isinstance(target, str)
+        or not Path(target).is_absolute()
+        or Path(target).resolve().name != job.name
+        or Path(target).resolve() == root
+    ):
+        raise ValueError("Stair full continuation requires a distinct, bound target run")
     values = []
     for label, name in (("run", "run.json"), ("state", "state.json"), ("budget", "budget.json")):
         ref = refs[f"source_{label}"]
@@ -129,6 +455,7 @@ def tread_continuation(job):
     model_update = latest.get("update")
     init = job.initialization
     stopped = state["status"] == "STOPPED_BOUNDED" and state["failure"] is None
+    completed = renewed and state["status"] == "COMPLETED" and state["failure"] is None
     failed = (
         state["status"] == "FAILED"
         and bool(state["failure"])
@@ -137,36 +464,103 @@ def tread_continuation(job):
     if (
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
-        or not ((stopped and mode != AFTER_FAULT) or (failed and same_course))
+        or not (
+            ((stopped or completed) and mode != AFTER_FAULT)
+            or (failed and not serial and (same_course or recenter))
+        )
         or state["stage"] != "formal"
         or budget["authorized"] is not True
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
         or budget["used"]["smoke"] != 0
         or budget["limits"]["smoke"] != 0
         or limit != run["limits"]["formal_updates"]
-        or not 0 < used < limit
+        or not 0 < used <= limit
+        or (used == limit and not renewed)
         or state["updates_used"] != used
         or latest.get("stage") != "formal"
         or type(model_update) is not int
         or not 0 < model_update <= used
-        or (stopped and model_update != used)
+        or ((stopped or completed) and model_update != used)
         or latest.get("sha256") != init.sha256
         or Path(paths.resolve(latest.get("checkpoint", ""))).resolve() != init.checkpoint.resolve()
         or init.checkpoint.resolve().parent != root / "checkpoints"
         or latest.get("bytes") != init.checkpoint.stat().st_size
-        or job.limits.formal_updates != limit - used
+        or (not renewed and job.limits.formal_updates != limit - used)
     ):
         raise ValueError(
-            "Stair continuation requires the latest full save and exact unspent budget"
+            "Stair continuation requires the latest full save and exact unspent budget or new grant"
         )
     old, current = run["config"], job.as_run_record()
+    old_execution = old["assets"].get(SERIAL_EXECUTION_KEY)
+    execution = job.assets.get(SERIAL_EXECUTION_KEY)
+    pipelined_upgrade = (
+        mode == SERIAL_CONTINUATION
+        and old_execution == SERIAL_EXECUTION
+        and execution == PIPELINED_EXECUTION
+    )
     unchanged = (*LEARNER_SECTIONS, "task", "algorithm", "backend", "runtime", "evaluation")
     if same_course:
-        unchanged += ("reward", "curriculum")
+        unchanged += ("curriculum",)
+        if not post_clear:
+            unchanged += ("reward",)
+    if post_clear and (
+        job.reward.version != POST_CLEAR_REWARD
+        or current["reward"] != {**old["reward"], "version": POST_CLEAR_REWARD}
+        or old["reward"]["version"] != ATOMIC_ROLLING_REWARD
+        or old_execution not in ROLLING_EXECUTIONS
+    ):
+        raise ValueError(
+            "Stair post-clear continuation allows only the rolling v3 to v4 reward change"
+        )
+    if recenter:
+        if old["reward"]["version"] != TREAD_REWARD or job.reward.version != RECENTER_REWARD:
+            raise ValueError("Stair recenter requires the previous dual tread recipe")
+        if old["model"]["action_version"] != ACTION or old["action"]["version"] != ACTION:
+            raise ValueError("Stair recenter requires the unmodified source 050 action contract")
+        current = {
+            **current,
+            "model": {**current["model"], "action_version": ACTION},
+            "action": {**current["action"], "version": ACTION},
+        }
     mutable_assets = {"source_release", CONTINUATION_KEY}
+    if serial:
+        old_storage = {"background_checkpoints": False, **old["storage"]}
+        if pipelined_upgrade:
+            old_storage["background_checkpoints"] = True
+        if (
+            job.action.version != ATOMIC_ACTION
+            or job.reward.version not in ROLLING_REWARDS
+            or execution not in ROLLING_EXECUTIONS
+            or sum(a["updates"] for a in budget["attempts"].values()) != used
+            or budget.get("sample_limit") is not None
+            or job.limits.sample_limit is not None
+            or job.limits.chain_wall_s is not None
+            or job.limits.evaluation_wall_s is not None
+            or current["notifications"] != old["notifications"]
+            or old_storage != {"background_checkpoints": False, **current["storage"]}
+        ):
+            raise ValueError(
+                "Stair full continuation requires unchanged storage, notice and settled budget"
+            )
+        if (old_execution is None and execution == SERIAL_EXECUTION) or pipelined_upgrade:
+            mutable_assets.add(SERIAL_EXECUTION_KEY)
+        if (
+            mode == SERIAL_CONTINUATION
+            and PROPERTY_RESET_KEY not in old["assets"]
+            and job.assets.get(PROPERTY_RESET_KEY) == PROPERTY_RESET
+        ):
+            mutable_assets.add(PROPERTY_RESET_KEY)
+    if recenter:
+        if (
+            "stair_impact_solver" in old["assets"]
+            or job.assets.get("stair_impact_solver") != STAIR_IMPACT_SOLVER
+        ):
+            raise ValueError("Stair recenter requires the declared impact solver transition")
+        mutable_assets.add("stair_impact_solver")
     if (
         (
             not same_course
+            and not recenter
             and (old["reward"]["version"], old["curriculum"]["version"]) != (REWARD, COURSE)
         )
         or any(paths.view(old[k]) != current[k] for k in unchanged)
@@ -176,6 +570,9 @@ def tread_continuation(job):
         raise ValueError(
             "Stair continuation differs from the declared reward/course transition or changes the learner or plant"
         )
+    if renewed:
+        _validate_new_grant(job, paths, new_grant, refs, target, used, limit - used)
+        refs["new_authorization"] = new_grant
     return run, state, refs
 
 
@@ -186,6 +583,7 @@ def validate_tread_source(continuation, payload, dependencies):
     groups = optimizer["param_groups"]
     saved = state["latest_model"]["update"]
     samples_per_update = config["runtime"]["envs"] * config["runtime"]["steps_per_env"]
+    atomic = config["action"]["version"] == ATOMIC_ACTION
     if (
         payload.get("run_identity") != str(Path(refs["source_run"]["path"]).resolve().parent)
         or payload.get("logical_run_id") != run["logical_run_id"]
@@ -196,13 +594,18 @@ def validate_tread_source(continuation, payload, dependencies):
             payload.get("action_version"),
             payload.get("critic_privileged_version"),
         )
-        != (INTERFACE, ACTION, CRITIC)
+        != (
+            config["model"]["interface"] if atomic else INTERFACE,
+            config["action"]["version"],
+            CRITIC,
+        )
         or payload["counters"].get("updates") != saved
         or payload["counters"].get("samples") != saved * samples_per_update
         or state["samples_used"] != state["updates_used"] * samples_per_update
         or payload.get("update") != saved
         or payload.get("stage") != "formal"
-        or payload.get("warmup_updates_done") != 0
+        or payload.get("warmup_updates_done")
+        != (config["ppo"]["critic_warmup_updates"] if atomic else 0)
         or payload.get("source_identity") != run["source"]
         or payload.get("runtime_state", {}).get("course", {}).get("version")
         != config["curriculum"]["version"]
@@ -214,6 +617,27 @@ def validate_tread_source(continuation, payload, dependencies):
         != {k: v["sha256"] for k, v in dependencies.items()}
     ):
         raise ValueError("Stair continuation source is not the bound complete learner")
+    if atomic:
+        import torch
+
+        from native_stand.learning.inference import InferenceSpec
+        from native_stand.tasks.stair.course import Course
+
+        spec = InferenceSpec.from_record(config["assets"]["stair_atomic_policy"])
+        runtime = payload["runtime_state"]
+        resets = runtime.get("reset_counters")
+        if (
+            payload.get("inference_spec") != spec.record()
+            or payload.get("output_contract") != spec.output_contract
+            or runtime.get("version") != spec.input_contract["version"]
+            or runtime.get("physical_resume") is not False
+            or not torch.is_tensor(resets)
+            or resets.shape != (config["runtime"]["envs"],)
+            or resets.dtype != torch.long
+            or bool((resets < 0).any())
+        ):
+            raise ValueError("Stair full continuation has different inference or reset state")
+        Course(config["curriculum"]["version"]).restore(runtime["course"])
 
 
 def _inputs(job):
@@ -241,6 +665,8 @@ def _inputs(job):
             for key in ("asset", "colleague_config", "asset_module")
         },
         "V4": {"path": response["contract"], "sha256": response["contract_sha256"]},
+        **new_stair_dependencies(job),
+        **atomic_dependencies(job),
     }
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
@@ -271,6 +697,19 @@ def preflight(job):
         from native_stand.simulation.engine import initialization_payload
 
         validate_tread_source(continuation, initialization_payload(job).payload, references)
+    if job.action.version == NEW_ACTION:
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.ppo.stair_continuous import build_actor
+
+        build_actor(job, load_actor_source(references["new_stair_seed"]["path"]))
+    if job.action.version == ATOMIC_ACTION:
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.ppo.stair_atomic import build_actor
+
+        if continuation is None:
+            build_actor(job, load_actor_source(references["atomic_stair_seed"]["path"]))
+        else:
+            build_actor(job, initialization_payload(job))
     from .motion_backend import v4_resource_preflight
 
     card = job.runtime.device.rsplit(":", 1)[1]
@@ -325,7 +764,8 @@ def plant_spec(template, job, motion_source):
     state = {"DR_episode_counters": [0] * job.runtime.envs}
     spec["student_training"]["height_dr_state"] = state
     spec["motion_height_dr"]["state"] = state
-    spec["curriculum"].update(episode_length_s=APPROACH_SECONDS + STAIR_SECONDS + 2, stages=[stage])
+    timeout = NEW_STAIR_SECONDS if job.reward.version in CONTINUOUS_REWARDS else STAIR_SECONDS
+    spec["curriculum"].update(episode_length_s=APPROACH_SECONDS + timeout + 2, stages=[stage])
     spec["curriculum"].pop("episode_curriculum", None)
     spec["action_output"] = motion_source["output_contract"]
     spec.update(
@@ -359,6 +799,16 @@ def make_measured_env(job, measurement):
         raise ValueError("Stair Motion controller SHA differs")
     motion_run = read_json(references["motion_controller_run"]["path"])
     actor, decoder = load_motion_controller(loaded.payload, motion_run, template, job)
+    if job.action.version == ATOMIC_ACTION:
+        import torch
+
+        from native_stand.learning.ppo.stair_atomic import inference_spec
+
+        center = decoder.center.centers(torch.tensor([job.control.height_command_m]))[0].tolist()
+        if center != inference_spec(job).output_contract["center_rad"]:
+            raise ValueError(
+                "Atomic Stair decoder center must match the frozen 0.25 m support center"
+            )
     spec = plant_spec(template, job, loaded.payload)
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys
@@ -385,7 +835,16 @@ def make_measured_env(job, measurement):
 
         # Independent action version; the same physical center table is
         # intentionally reused for initial balance, and only Stair blends.
-        skill = StairSkill(actor, decoder, decoder, reward_version=job.reward.version)
+        skill = StairSkill(
+            actor,
+            decoder,
+            decoder,
+            reward_version=job.reward.version,
+            action_version=job.action.version,
+            solver=job.assets.get("stair_impact_solver"),
+            compact_execution=job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS,
+            fused_geometry=job.assets.get(SERIAL_EXECUTION_KEY) == PIPELINED_EXECUTION,
+        )
         core = environment(
             spec,
             "MotionZeroStudent",
@@ -400,7 +859,7 @@ def make_measured_env(job, measurement):
         from native_stand.command_v6.runtime.configure import verify_asset_import
 
         verify_asset_import(spec)
-        return TrainingEnvironment(core, app, skill, framework, references, loaded.payload)
+        return TrainingEnvironment(core, app, skill, framework, references, loaded.payload, job=job)
     except BaseException as primary:
         for resource in (core, app):
             if resource is not None:

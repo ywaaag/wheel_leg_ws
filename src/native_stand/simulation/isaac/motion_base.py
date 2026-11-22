@@ -122,7 +122,11 @@ class MotionStudentEnv(TrainingStudentEnv):
             # Final full-V4 Critic owns all863 columns; keep actor sampling in outer layers.
             obs.pop("student_critic", None)
             if combined:
-                self.motion_observation_checks.verify()
+                stair = getattr(self, "stair_runtime", None)
+                if getattr(stair, "defer_observation_checks", False):
+                    stair.queue_observation_checks(self.motion_observation_checks)
+                else:
+                    self.motion_observation_checks.verify()
                 self.motion_observation_checks = None
             self.student_obs = obs
             return obs

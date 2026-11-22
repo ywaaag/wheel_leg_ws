@@ -299,7 +299,7 @@ def dr_factory(base_class, config, noise, *, optimize_reset=False):
                 from .model_property_reset import ModelPropertyReset
 
                 self.model_property_reset = ModelPropertyReset(
-                    self, physics_tensor, native_arguments
+                    self, physics_tensor, native_arguments, compliant=True
                 )
 
         def _physics(self, ids):
