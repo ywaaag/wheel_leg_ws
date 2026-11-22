@@ -738,12 +738,16 @@ def main(argv: list[str] | None = None) -> int:
             if (record.get("config") or {}).get("algorithm") == "distillation":
                 from native_stand.experiments.distillation_job import run_distillation_worker
 
-                return run_distillation_worker(
+                exit_code = run_distillation_worker(
                     run_dir,
                     job_from_record(record["config"]),
                     handshake_fd=args.handshake_fd,
                     attempt_suffix=args.attempt_suffix,
                 )
+                state = store.read()
+                status = "FAILED" if exit_code else state["status"]
+                failure = state.get("failure") or ("BC worker failed" if exit_code else None)
+                return exit_code
         # 先按预算决定阶段，再创建attempt：不把"smoke"写死成第一选择。
         planned = _plan_stages(run_dir, only=args.stage)
         context = _new_context(run_dir, planned[0], suffix=args.attempt_suffix)

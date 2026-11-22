@@ -1,6 +1,7 @@
 """A CPU fit consumes verified, time-routed Jump labels through the public lifecycle."""
 
 import json
+import os
 from dataclasses import replace
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 import torch
 from test_jump_relay import prepared
 
-from native_stand.artifacts.io import file_sha256, identified_digest, write_npz
+from native_stand.artifacts.io import file_sha256, identified_digest, write_json, write_npz
 from native_stand.experiments.config import job_from_record
 from native_stand.experiments.supervision import (
     PhaseConfig,
@@ -22,6 +23,7 @@ from native_stand.simulation.dispatch import DispatchError, require_supported
 from native_stand.tasks.jump import relay
 from native_stand.tasks.jump import relay_supervision as bc
 from native_stand.tasks.motion.encoding import encode_task
+from native_stand.tasks.registry import build_task_from_registry
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 
@@ -131,6 +133,7 @@ def test_relay_supervision_publishes_reloadable_actor_and_disjoint_splits(tmp_pa
     job, arrays = supervision_job(tmp_path)
     job = job_from_record(bind(job, tmp_path / "labels.npz", arrays).as_run_record())
     require_supported(job, "distill")
+    assert build_task_from_registry(job).contract == relay.contract(job)
     with pytest.raises(DispatchError):
         require_supported(job, "train")
     assert preflight(job)["physical_preflight"] is False
@@ -180,3 +183,33 @@ def test_relay_supervision_rejects_misbound_input_before_fit(tmp_path, invalid, 
     job = bind(job, tmp_path / "labels.npz", arrays)
     with pytest.raises(ValueError, match=match):
         preflight(job)
+
+
+def test_distill_worker_records_preclaim_task_failure(tmp_path):
+    from native_stand.experiments.budget import Budget
+    from native_stand.experiments.state import RunStateStore
+    from native_stand.experiments.worker import main
+
+    job, arrays = supervision_job(tmp_path)
+    job = bind(job, tmp_path / "labels.npz", arrays)
+    wrong = replace(job, backend="isaac")
+    write_json(tmp_path / "run.json", dict(config=wrong.as_run_record()))
+    budget = Budget.create(
+        tmp_path / "budget.json",
+        smoke_updates=0,
+        formal_updates=0,
+        distill_rounds=2,
+        distillation=True,
+    )
+    store = RunStateStore(tmp_path)
+    store.create(run_id=tmp_path.name, owner={"pid": os.getpid() + 1}, stage="distill")
+    reader, writer = os.pipe()
+    try:
+        assert main(["--run-dir", str(tmp_path), "--handshake-fd", str(writer)]) == 1
+        msg = json.loads(os.read(reader, 4096))
+    finally:
+        os.close(reader)
+        os.close(writer)
+    assert store.read()["status"] == msg["status"] == "FAILED"
+    assert "bounded CPU labels" in msg["failure"] == store.read()["failure"]
+    assert budget.used() == dict(smoke=0, formal=0, distill=0)
