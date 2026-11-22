@@ -677,11 +677,14 @@ def environment_class(base):
             low, high = self.stair_runtime.bounds()
             origin = self.scene.env_origins
             edge = self.motion_stair_edges
-            # Include Capsule closest features and all oriented-box separating axes.
+            # Include the Capsule and Cylinder edge features and all oriented-box axes.
             # Clearance proxies are distinct from actual solver contact depths.
             from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
-            from native_stand.simulation.terrain_geometry import primitive_box_gaps
+            from native_stand.simulation.terrain_geometry import (
+                prepare_stair_shape_indices,
+                primitive_box_gaps,
+            )
 
             bottom = torch.stack((origin[:, 0] - 2.5, edge, origin[:, 2]), -1)
             top = torch.stack(
@@ -690,9 +693,7 @@ def environment_class(base):
             runtime = self.stair_runtime
             if getattr(runtime, "fused_geometry", False):
                 helper = self.DR_geometry_support
-                if not hasattr(helper, "stair_box_indices"):
-                    # Authoring order is static; initialize once outside the graph.
-                    helper.stair_box_indices = (helper.kind == 0).nonzero(as_tuple=True)[0]
+                prepare_stair_shape_indices(helper)
                 box_gaps = runtime.box_gaps_kernel
                 geometry = {"bounds": (low, high)}
             else:

@@ -44,6 +44,7 @@ from native_stand.tasks.stair.spec import (
     ATOMIC_ROLLING_REWARD,
     ATOMIC_STAND_HEIGHT,
     CRITIC_DIM,
+    FAULT_CONTINUATION,
     GRANT_CONTINUATION,
     NEW_COURSE,
     NEW_REWARD,
@@ -974,6 +975,7 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         ("stair_atomic025_fast_prepared.json", SERIAL_CONTINUATION),
         (POST_CLEAR_RECIPE.name, POST_CLEAR_CONTINUATION),
         (POST_CLEAR_RECIPE.name, GRANT_CONTINUATION),
+        (POST_CLEAR_RECIPE.name, FAULT_CONTINUATION),
     ],
 )
 def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path, recipe, mode):
@@ -1657,6 +1659,74 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     receipt = read_json(grant_target / "source/stair_semantics.json")["reward_continuation"]
     assert receipt["source_course_restored"] and receipt["allocated_updates"] == 10_000
     assert receipt["new_authorization"] == grant_lineage["new_authorization"]
+
+    # The repair inherits the old learner, including its saved course, but the
+    # completed updates after that save have already spent their authorization.
+    repair_target = tmp_path / "atomic_after_fault"
+    write_json(
+        grant_target / "state.json",
+        {
+            **normal_state,
+            "run_id": grant_target.name,
+            "latest_model": newborn.saved,
+            "updates_used": 3,
+            "samples_used": 3 * refresh.runtime.samples_per_update,
+            "status": "FAILED",
+            "failure": "step safety fixture",
+        },
+    )
+    write_json(
+        grant_target / "budget.json",
+        {
+            **normal_budget,
+            "limits": {"smoke": 0, "formal": 10_000},
+            "used": {"smoke": 0, "formal": 3},
+            "attempts": {"failed": {"status": "FAILED", "updates": 3}},
+        },
+    )
+    fault_refs = {
+        f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+        for path in (grant_target / name for name in ("run.json", "state.json", "budget.json"))
+    }
+    repair_lineage = {**fault_refs, "mode": FAULT_CONTINUATION, "target_run": str(repair_target)}
+    repair = replace(
+        refresh,
+        name=repair_target.name,
+        initialization=InitializationConfig(
+            "full", Path(newborn.saved["checkpoint"]), newborn.saved["sha256"]
+        ),
+        limits=replace(refresh.limits, formal_updates=9_997),
+        assets={**refresh.assets, stair_backend.CONTINUATION_KEY: repair_lineage},
+    )
+    with pytest.raises(ValueError, match="exact unspent budget"):
+        stair_backend.tread_continuation(
+            replace(repair, limits=replace(repair.limits, formal_updates=9_999))
+        )
+    with pytest.raises(ValueError, match="exact unspent budget"):
+        stair_backend.tread_continuation(
+            replace(
+                repair,
+                assets={
+                    **repair.assets,
+                    stair_backend.CONTINUATION_KEY: {**repair_lineage, "mode": SERIAL_CONTINUATION},
+                },
+            )
+        )
+    repaired = Context(repair, repair_target)
+    assert _execute_stage(repaired, "formal", None).updates == 1
+    repaired_payload = load_source(repaired.saved["checkpoint"]).payload
+    assert repaired_payload["stair_contract_sha256"] == renewed["stair_contract_sha256"]
+    assert (
+        repaired_payload["runtime_state"]["course"]["level"]
+        == renewed["runtime_state"]["course"]["level"]
+    )
+    for parameter, item in renewed["optimizer"]["state"].items():
+        assert repaired_payload["optimizer"]["state"][parameter]["step"] == item["step"] + 1
+    receipt = read_json(repair_target / "source/stair_semantics.json")["reward_continuation"]
+    assert receipt["previous_updates_charged"] == 3 and receipt["charged_without_checkpoint"] == 2
+    assert receipt["source_course_restored"] and receipt["allocated_updates"] == 9_997
+    for ref in fault_refs.values():
+        assert file_sha256(ref["path"]) == ref["sha256"]
 
     # The release switch uses the same v4 reward; only execution and the
     # checkpoint queue are allowed to change. No device execution is needed

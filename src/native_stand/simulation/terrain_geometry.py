@@ -126,10 +126,62 @@ def _oriented_box_projections(edges, center, size, lower, upper):
     )
 
 
+def _cylinder_edge_projections(transform, center, radius, half_length, axis, lower, upper):
+    """Additional separating directions in the planes normal to the nearest box edges."""
+    front, back = center - upper, lower - center
+    sides = torch.where(front >= back, 1.0, -1.0)
+    distance = torch.maximum(front, back)
+    face = transform * sides[..., None]
+    axial_mask = torch.nn.functional.one_hot(axis, 3).bool()[None, :, None, :]
+    axial = (face * axial_mask).sum(-1)
+    radial = face.masked_fill(axial_mask, 0)
+
+    # Each axis uses two neighboring signed face normals: n(t)=(1-t)n0+t*n1.
+    # The true support radius is h*abs(axial(t)) + r*norm(radial(t)). On each
+    # side of the cap-sign change the unnormalized gap is linear minus a
+    # square root of a quadratic. Test its stationary point and the cap kink.
+    distance_delta = distance.roll(-1, -1) - distance
+    axial_delta = axial.roll(-1, -1) - axial
+    radial_next = radial.roll(-1, -2)
+    radial_delta = radial_next - radial
+    c = radial_delta.square().sum(-1)
+    b = (radial * radial_delta).sum(-1)
+    determinant = torch.linalg.cross(radial, radial_next).square().sum(-1)
+    axial_height = axial_delta * half_length[:, None]
+    base_slope = distance_delta / radius[:, None]
+    cap_slope = axial_height / radius[:, None]
+
+    def candidate(slope):
+        offset = slope * (determinant / (c - slope.square()).clamp_min(1e-12)).sqrt()
+        return (-b + offset) / c.clamp_min(1e-12)
+
+    kink = -axial / torch.where(axial_delta.abs() > 1e-12, axial_delta, 1.0)
+
+    def gap(t):
+        t = t.clamp(0, 1)
+        disk = (radial + t[..., None] * radial_delta).norm(dim=-1)
+        caps = (axial + t * axial_delta).abs()
+        support = disk * radius[:, None] + caps * half_length[:, None]
+        return (distance + t * distance_delta - support) / ((1 - t).square() + t.square()).sqrt()
+
+    regular = torch.maximum(
+        gap(candidate(base_slope - cap_slope)), gap(candidate(base_slope + cap_slope))
+    )
+    return torch.maximum(gap(kink), regular).amax(-1)
+
+
+def prepare_stair_shape_indices(helper):
+    """Collider kinds are static; resolve their indices before CUDA compilation."""
+    if not hasattr(helper, "stair_box_indices"):
+        helper.stair_box_indices = (helper.kind == 0).nonzero(as_tuple=True)[0]
+    if not hasattr(helper, "stair_cylinder_indices"):
+        helper.stair_cylinder_indices = (helper.kind == 3).nonzero(as_tuple=True)[0]
+
+
 def primitive_box_gaps(
     helper, positions, quaternions, lower, upper, quat_inverse, quat_apply, *, bounds=None
 ):
-    """Primitive separation, with full box SAT and Capsule/box closest features.
+    """Primitive separation including the finite cylinder's projected edge features.
 
     A Capsule's center-to-box axis can falsely overlap a step even while its
     entire segment is clear. Its closest segment/box pair supplies a separating
@@ -165,9 +217,7 @@ def primitive_box_gaps(
         center - half_segment, center + half_segment, box_low, box_high
     )
     gap = torch.where(helper.kind == 2, torch.maximum(gap, separation(closest)), gap)
-    if not hasattr(helper, "stair_box_indices"):
-        # Shape identities are immutable across all rows and resets.
-        helper.stair_box_indices = (helper.kind == 0).nonzero(as_tuple=True)[0]
+    prepare_stair_shape_indices(helper)
     cubes = helper.stair_box_indices
     if len(cubes) > 0:
         cube_q = q[:, cubes, None, :].expand(-1, -1, 3, -1)
@@ -176,6 +226,21 @@ def primitive_box_gaps(
             quat_apply(cube_q, body_edges), center[:, cubes], helper.size[cubes], box_low, box_high
         )
         gap[:, cubes] = torch.maximum(gap[:, cubes], extra)
+    cylinders = helper.stair_cylinder_indices
+    if len(cylinders) > 0:
+        cyl_q = q[:, cylinders, None, :].expand(-1, -1, 3, -1)
+        local_columns = helper.rotation[cylinders].transpose(-1, -2).expand(len(q), -1, -1, -1)
+        world_transform = quat_apply(cyl_q, local_columns).transpose(-1, -2)
+        extra = _cylinder_edge_projections(
+            world_transform,
+            center[:, cylinders],
+            helper.radius[cylinders],
+            helper.height[cylinders],
+            helper.axis[cylinders],
+            box_low,
+            box_high,
+        )
+        gap[:, cylinders] = torch.maximum(gap[:, cylinders], extra)
     return gap
 
 

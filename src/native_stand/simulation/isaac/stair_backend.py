@@ -17,6 +17,7 @@ from native_stand.tasks.stair.spec import (
     CONTINUOUS_REWARDS,
     COURSE,
     CRITIC,
+    FAULT_CONTINUATION,
     GRANT_CONTINUATION,
     INTERFACE,
     NEW_ACTION,
@@ -427,6 +428,7 @@ def tread_continuation(job):
     serial = mode in ROLLING_FULL_CONTINUATIONS
     post_clear = mode == POST_CLEAR_CONTINUATION
     renewed = mode == GRANT_CONTINUATION
+    repair_rolling = mode == FAULT_CONTINUATION
     same_course = mode in (AFTER_FAULT, REPAIRED_SOURCE) or serial
     recenter = mode == RECENTER_TRANSITION
     target = refs.pop("target_run", None) if serial else None
@@ -465,8 +467,8 @@ def tread_continuation(job):
         state["run_id"] != run["run_id"]
         or not run.get("logical_run_id")
         or not (
-            ((stopped or completed) and mode != AFTER_FAULT)
-            or (failed and not serial and (same_course or recenter))
+            ((stopped or completed) and mode not in (AFTER_FAULT, FAULT_CONTINUATION))
+            or (failed and (repair_rolling or (not serial and (same_course or recenter))))
         )
         or state["stage"] != "formal"
         or budget["authorized"] is not True

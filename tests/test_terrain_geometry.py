@@ -76,6 +76,38 @@ def test_authored_chassis_box_can_clear_riser_top_edge_with_world_bounds_overlap
     assert gaps[1, 0] == pytest.approx(-0.007, abs=1e-10)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_finite_main_wheel_edge_clearance_keeps_true_penetration_guard(dtype):
+    from native_stand.simulation.terrain_geometry import primitive_box_gaps
+
+    # Production u162 fault snapshot, translated to the riser. The old axes
+    # reported -5.295 mm while n=(0,-.94608,.32394) separates by +0.0168 mm.
+    # The second row uses a known 7 mm overlap through a solid riser face.
+    positions = torch.tensor(
+        [[[0.114408493041992, -0.034629821777344, 0.23931749165058136]], [[0, -0.053, 0.1]]],
+        dtype=dtype,
+    )
+    q = positions.new_tensor(
+        [[[-0.702304720879, 0.460611969233, -0.284012466669, 0.462538123131]], [[0, 0, 0, 1]]]
+    )
+    q = q / q.norm(dim=-1, keepdim=True)
+    matrix = torch.eye(4, dtype=dtype)
+    matrix[:3, :3] = positions.new_tensor(
+        [
+            [6.4012113643e-7, 0, 0.9999999999997953],
+            [0, 1, 0],
+            [-0.9999999999997953, 0, 6.4012113643e-7],
+        ]
+    )
+    shape = dict(body="robot", type="Cylinder", radius=0.06, height=0.033, axis="Z")
+    helper = GeometryGaps([(shape, 0, matrix)], {}, "cpu", dtype)
+    lo = positions.new_tensor([[-2.5, 0, 0]]).expand(2, -1)
+    hi = positions.new_tensor([[2.5, 5, 0.2]]).expand(2, -1)
+    gaps = primitive_box_gaps(helper, positions, q, lo, hi, inverse, rotate)
+    assert gaps[0, 0] == pytest.approx(0.000016822883, abs=2e-7)
+    assert gaps[1, 0] == pytest.approx(-0.007, abs=2e-8)
+
+
 @pytest.mark.parametrize(
     "start,end,distance",
     [

@@ -130,6 +130,7 @@ class StairSkill(StairGeometry):
                 "compiled_cuda": torch.device(env.device).type == "cuda",
                 "reuses_bounds_same_physics_tick_and_reset_epoch": True,
                 "full_capsule_and_box_separation": True,
+                "cylinder_edge_projections": True,
             }
         if self.progress.recenter is not None or self.progress.continuous is not None:
             self.non_main_contact = torch.tensor(
@@ -461,8 +462,9 @@ class StairSkill(StairGeometry):
         gaps = env._stair_geometry_values
         q = data.joint_pos.torch
         margins = torch.minimum(q - env.joint_limits[:, 0], env.joint_limits[:, 1] - q)
+        penetration_limit = env.recovery_config["initialization"]["severe_penetration_m"]
         summary.update(
-            severe_penetration_m=env.recovery_config["initialization"]["severe_penetration_m"],
+            severe_penetration_m=penetration_limit,
             closure_limit_m=env.cfg.closure_fault_m,
             closure_each_m=selected(env.closure_each),
             joint_limit_margin_rad=selected(margins),
@@ -472,6 +474,11 @@ class StairSkill(StairGeometry):
             effort_nm=selected(env.effort),
             root_state=selected(data.root_state_w.torch),
             causes={name: selected(value) for name, value in env.terminal_causes.items()},
+            runtime_fault_components={
+                "closed_chain_error": selected(env.closure_each.amax(-1) > env.cfg.closure_fault_m),
+                "geometry_clearance": selected(gaps["gaps_m"].amin(-1) < -penetration_limit),
+                "joint_outside": selected((margins < -1e-3).any(-1)),
+            },
             geometry={name: selected(value) for name, value in gaps.items()},
             colliders=[{**shape, "body_index": body} for shape, body, _ in env.geometry],
             body_names=list(env.robot.body_names),

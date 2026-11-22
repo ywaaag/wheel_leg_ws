@@ -31,7 +31,13 @@ CONTINUATION_KEY = "stair_tread_continuation"
 SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
 POST_CLEAR_CONTINUATION = "stair_rolling_recenter_full_v1"
 GRANT_CONTINUATION = "stair_rolling_full_new_grant_v1"
-ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION, GRANT_CONTINUATION)
+FAULT_CONTINUATION = "stair_rolling_full_after_fault_v1"
+ROLLING_FULL_CONTINUATIONS = (
+    SERIAL_CONTINUATION,
+    POST_CLEAR_CONTINUATION,
+    GRANT_CONTINUATION,
+    FAULT_CONTINUATION,
+)
 SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 SERIAL_EXECUTION = "stair_serial_compact_v1"
 PIPELINED_EXECUTION = "stair_pipelined_geometry_v2"
@@ -149,7 +155,7 @@ def build_task(job):
     continuation_mode = job.assets.get(CONTINUATION_KEY, {}).get("mode")
     rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS and (
         (
-            continuation_mode in (SERIAL_CONTINUATION, GRANT_CONTINUATION)
+            continuation_mode in (SERIAL_CONTINUATION, GRANT_CONTINUATION, FAULT_CONTINUATION)
             and job.reward.version in ROLLING_REWARDS
         )
         or (

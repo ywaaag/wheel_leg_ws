@@ -86,7 +86,7 @@ Stair Actor为25D：原22列本体感知与实际采用的previous，加接管�
 
 `wheel-leg train --config configs/jobs/stair020_tread_support_prepared.json --dry-run`只解析零额度配方。正式接续需要SHA绑定的Motion接近模型、V4模板与冻结数值依赖、台阶、SDK、当次GPU声明，以及上一版run、终态、账本和最后一个完整保存点。新版接续Actor/Critic、Adam、std和RNG，保留原输入含义，只换奖励和课程；不继承旧课程窗口和碰撞姿态，formal上限使用旧run的余额。首轮GPU smoke用该账本的`--max-updates`串行限界；同run恢复新版完整checkpoint时保留新版课程，仍重新构造合法物理回合。旧`stair020_handoff_prepared.json`及其运行结果按冻结v1解释。GPU首更、固定checkpoint验证和实机能力分别留证。
 
-独立Stair的工程故障在自动复位前截取触发行，保存在当次attempt的`runtime_fault_detail.json`。台阶和下层净空分开保存：倾斜底盘盒对台阶使用完整分离轴，避免包围盒在棱边重叠时误报；Capsule保留线段与台阶盒的最近特征；原5mm保护和实体接触不变。几何净空不能代替PhysX实测接触深度。同配方修复经新run显式绑定前一run终态、账本和登记的最新完整保存点，按真实更新数结算，模型回退不退款。物理回合和课程窗口重新开始。
+独立Stair的工程故障在自动复位前截取触发行，保存在当次attempt的`runtime_fault_detail.json`，分别列出闭链、几何净空和关节越限检查。倾斜底盘盒对台阶使用完整分离轴；Capsule保留线段与台阶盒的最近特征；有限圆柱轮补测近侧棱边平面的分离方向，使用实际有限宽度与圆盘半径。台阶和下层净空分开保存，原5mm保护和实体接触不变；几何净空不能代替PhysX实测接触深度。同配方修复经新run显式绑定前一run终态、账本和登记的最新完整保存点，按真实更新数结算，模型回退不退款。物理回合和课程窗口重新开始。
 
 用户授权后，可在运行配方设置`notifications.enabled=true`和明确的HAPI `target`。公共worker结算并写出终态后发送一次，attempt中保留`terminal_notification.json`；通知失败不改变训练终态。不轮询日志，也不从通知自动提交一个新worker。
 
@@ -139,6 +139,8 @@ Stair 可在该执行合同下启用 `assets.motion_model_property_reset=motion_
 换冻结源码时用 `initialization.mode=full` 和 `assets.stair_tread_continuation.mode=stair_rolling_full_execution_v1` 绑定唯一目标 run、上一 run 正常终态、账本与最新完整保存点。完整恢复 Actor、Critic、两组 Adam、探索标准差、RNG、原课程档位和完成窗确认，不重复 warmup。新 run 从合法物理 reset 开始，丢弃上一 run 未完成的统计窗；原消耗保留，新额度只用旧余额。接续保持相同采样规模和模型合同，按 `diagnostics.performance_measurement` 显式记录分段计时。
 
 用户明确刷新 Stair 额度时，使用 `stair_rolling_full_new_grant_v1` 在唯一新 run 完整接续。`new_authorization` 绑定授权记录的路径和 SHA256；记录须与已结算的来源 run、终态、账本、最新完整检查点及目标 run 一致，分别列出旧消耗、退役余额和此次正式上限。新额度不叠加旧余额；旧账本原样保留。奖励、课程、物理、采样规模和学习状态沿用原合同。此后暂停和恢复使用新 run 的原账本。
+
+滚动 Stair 工程修复使用 `stair_rolling_full_after_fault_v1`。仅接受已结算的失败 run 和该 run 登记的最新完整保存点，沿用原奖励、课程、执行合同与采样规模。保留保存点内的学习和课程状态，未保存的更新按旧账本扣除；新 run 只有原授权剩余量。
 
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：
 
