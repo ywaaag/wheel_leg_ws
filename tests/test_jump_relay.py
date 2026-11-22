@@ -59,7 +59,7 @@ def test_formal_relay_uses_generic_policy_and_rejects_a_stale_contract():
     td = TensorDict(
         dict(
             student_actor=torch.zeros(2, 33),
-            student_critic=torch.zeros(2, 576),
+            student_critic=torch.zeros(2, 580),
             recovery_actor_valid=torch.ones(2, 1, dtype=torch.bool),
         ),
         batch_size=[2],
@@ -197,26 +197,39 @@ def packet(*, contact, guide=False, h=0.0, vz=0.0, forward=1.0):
     )
 
 
+def air_tick(air, sample, elapsed_ms, jump_ms, valid, forward, command):
+    return air.tick(
+        sample,
+        elapsed_ms,
+        jump_ms,
+        valid,
+        forward,
+        command,
+        leg_q=forward.new_zeros((len(forward), 4)),
+        observed=valid,
+    )
+
+
 def test_first_flight_requires_real_clearance_and_progress_cannot_be_replayed():
     v = torch.tensor([1.0])
     valid = torch.tensor([True])
     a = relay.AirProgress(v)
     jump_ms = 700
-    assert a.tick(packet(contact=True), 1, jump_ms, valid, v, v).item() == 0
+    assert air_tick(a, packet(contact=True), 1, jump_ms, valid, v, v).item() == 0
     for t in range(2, 40):
-        a.tick(packet(contact=False, guide=True, h=0.10, vz=0.5), t, jump_ms, valid, v, v)
+        air_tick(a, packet(contact=False, guide=True, h=0.10, vz=0.5), t, jump_ms, valid, v, v)
     assert not a.taken.any() and a.rise.item() == 0
     for t in range(40, 59):
-        a.tick(packet(contact=False, h=0.01, vz=0.5), t, jump_ms, valid, v, v)
+        air_tick(a, packet(contact=False, h=0.01, vz=0.5), t, jump_ms, valid, v, v)
     assert not a.taken.any()
-    assert a.tick(packet(contact=False, h=0.02, vz=0.6), 59, jump_ms, valid, v, v).item() > 0
+    assert air_tick(a, packet(contact=False, h=0.02, vz=0.6), 59, jump_ms, valid, v, v).item() > 0
     assert a.takeoff_ms.item() == 40
-    assert a.tick(packet(contact=False, h=0.25, vz=0.0), 60, jump_ms, valid, v, v).item() > 0
+    assert air_tick(a, packet(contact=False, h=0.25, vz=0.0), 60, jump_ms, valid, v, v).item() > 0
     assert a.rise.item() > 0.20  # No 2 cm reward ceiling.
-    assert a.tick(packet(contact=False, h=0.20), 61, jump_ms, valid, v, v).item() == 0
-    a.tick(packet(contact=True, h=0.0), 62, jump_ms, valid, v, v)
+    assert air_tick(a, packet(contact=False, h=0.20), 61, jump_ms, valid, v, v).item() == 0
+    air_tick(a, packet(contact=True, h=0.0), 62, jump_ms, valid, v, v)
     assert a.landed.item()
-    assert a.tick(packet(contact=False, h=0.5, vz=0.8), 63, jump_ms, valid, v, v).item() == 0
+    assert air_tick(a, packet(contact=False, h=0.5, vz=0.8), 63, jump_ms, valid, v, v).item() == 0
     catch = relay.Catch(v)
     for t in range(1, 1201):
         catch.tick(packet(contact=True), t, 1200, v, v)
@@ -230,14 +243,18 @@ def test_height_cannot_pay_for_a_crash_and_tuck_turns_off_before_landing():
     a = relay.AirProgress(v)
     rewards = []
     for ms in range(1, 41):
-        rewards.append(a.tick(packet(contact=True, vz=2.5), ms, 700, valid, v, v).item())
+        rewards.append(air_tick(a, packet(contact=True, vz=2.5), ms, 700, valid, v, v).item())
     for ms in range(41, 62):
-        rewards.append(a.tick(packet(contact=False, h=0.02, vz=1), ms, 700, valid, v, v).item())
-    rewards.append(a.tick(packet(contact=False, h=0.25, vz=1), 100, 700, valid, v, v).item())
+        rewards.append(
+            air_tick(a, packet(contact=False, h=0.02, vz=1), ms, 700, valid, v, v).item()
+        )
+    rewards.append(air_tick(a, packet(contact=False, h=0.25, vz=1), 100, 700, valid, v, v).item())
     tuck = a.tuck.clone()
-    rewards.append(a.tick(packet(contact=False, h=0.65, vz=-0.1), 120, 700, valid, v, v).item())
+    rewards.append(
+        air_tick(a, packet(contact=False, h=0.65, vz=-0.1), 120, 700, valid, v, v).item()
+    )
     assert torch.equal(a.tuck, tuck)
-    rewards.append(a.tick(packet(contact=False, h=1.0, vz=0.1), 551, 700, valid, v, v).item())
+    rewards.append(air_tick(a, packet(contact=False, h=1.0, vz=0.1), 551, 700, valid, v, v).item())
     assert torch.equal(a.tuck, tuck)
     assert a.wheel.item() == pytest.approx(1.0)
     mass = torch.tensor([12.0])
@@ -249,6 +266,76 @@ def test_height_cannot_pay_for_a_crash_and_tuck_turns_off_before_landing():
     assert caught == pytest.approx(20 + 20 * a.rise.item() + 16 * a.wheel.item())
     assert relay.landing_pose_error(packet(contact=True)).item() == 0
     assert relay.landing_pose_error(packet(contact=False, h=0.15)).item() > 0
+
+
+def test_form_tracks_measured_mirror_wrap_and_level_on_the_first_fault_frame():
+    v = torch.tensor([1.0])
+    observed = torch.tensor([True])
+    air = relay.AirProgress(v)
+    nominal = packet(contact=True)
+    air.observe_form(nominal, torch.tensor([[-0.2, 0.15, 0.2, 0.15]]), observed)
+    fault = {
+        **packet(contact=True),
+        "length": torch.tensor([[0.30, 0.26]]),
+        "swing": torch.tensor([[torch.pi - 0.02, -torch.pi + 0.02]]),
+        "tilt": torch.tensor([[0.10, 0.16]]),  # pitch, roll
+    }
+    air.tick(
+        fault,
+        1,
+        700,
+        ~observed,
+        v,
+        v,
+        leg_q=torch.tensor([[-0.3, 0.21, 0.5, 0.15]]),
+        observed=observed,
+    )
+    air.observe_form({**fault, "tilt": torch.tensor([[2.0, 1.5]])}, torch.ones(1, 4), ~observed)
+    torch.testing.assert_close(
+        air.form_peak[0],
+        torch.tensor([0.04, 0.04, 0.16, 0.10, 0.20, 0.06]),
+        atol=4e-7,
+        rtol=0,
+    )
+    torch.testing.assert_close(air.level_rms()[0], torch.tensor([0.16, 0.10]) / 2**0.5)
+    assert air.form_ticks.item() == 2
+    symmetric, level, quality = air.form_quality()
+    assert not symmetric.item() and not level.item()
+    air.rise.fill_(0.2)
+    air.wheel.fill_(0.25)
+    mass = torch.tensor([12.0])
+    expected = 20 + 8 * quality.item()
+    assert 20 < expected < 28
+    assert air.terminal_reward(observed, mass).item() == pytest.approx(expected)
+
+
+def test_yaw_is_not_damped_and_interrupted_cost_reserves_missing_ticks():
+    v = torch.tensor([1.0])
+    valid = torch.tensor([True])
+    air = relay.AirProgress(v)
+    p = packet(contact=True)
+    air.observe_form(p, torch.zeros(1, 4), valid)
+    p["omega"][0, 1] = 5.0
+    assert air_tick(air, p, 1, 700, valid, v, v).item() == 0.0
+    p["omega"][0, (0, 2)] = 1.0
+    assert air_tick(air, p, 2, 700, valid, v, v).item() == pytest.approx(-2 / 3000)
+    budget = 700 * 0.001 * relay.PROCESS_COST_RATE_BOUND
+    debit = air.settle_interrupted_process_cost(valid, 700).item()
+    assert debit == pytest.approx(budget * 698 / 700)
+    assert air.process_cost.item() < budget < 10.0
+
+
+def test_catch_rejects_six_degree_tilt_and_keeps_the_new_upright_gate():
+    v = torch.tensor([1.0])
+    air = relay.AirProgress(v)
+    air.taken.fill_(True)
+    air.landed.fill_(True)
+    for rad, ok in ((0.085, True), (0.105, False)):
+        catch = relay.Catch(v)
+        p = {**packet(contact=True), "tilt": torch.tensor([[0.0, rad]])}
+        for ms in range(1, 1201):
+            catch.tick(p, ms, 1200, v, v)
+        assert catch.success(air, torch.tensor([True])).item() is ok
 
 
 @pytest.mark.parametrize(
@@ -300,6 +387,7 @@ def test_last_jump_step_credits_full_catch_and_charges_each_failure_once():
     env.mode, env.phase_ms, env.jump_ms = "jump", 690, 700
     env.live, env.failed = torch.tensor([True, False, True]), torch.tensor([False, True, False])
     env.air = relay.AirProgress(torch.zeros(3))
+    env.air.form_ticks.fill_(701)
     env.air.rise[0], env.air.wheel[0] = 0.2, 0.25
     env.episode_return = torch.tensor([1.0, -19.0, 0.8])
     env.scene = SimpleNamespace(physics=SimpleNamespace(mass=torch.ones(3, 4)))
@@ -334,6 +422,7 @@ def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_
         marks,
         dict(
             COM_rise_m=(torch.tensor([0.25, 999.0, 0.15]), takeoff),
+            max_jump_roll_rad=(torch.tensor([0.10, 0.20, 0.05]), ones),
             impact_N=(torch.tensor([0.0, 1.0, 999.0]), zero),
         ),
     )
@@ -353,6 +442,7 @@ def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_
     assert logged["jump_relay/rates/takeoff_rate"] == (2 / 3, 7)
     assert logged["jump_relay/rates/catch_rate"] == (1 / 3, 7)
     assert logged["jump_relay/course_level"] == (0.0, 7)
+    assert logged["jump_relay/maxima/max_jump_roll_rad"] == (pytest.approx(0.20), 7)
     assert logged["jump_relay/counts/failed_positive_return"] == (0.0, 7)
     assert logged["valid_actor_samples"] == (123.0, 7)
 
@@ -410,11 +500,31 @@ def test_observation_and_timer_blend_keep_motion_columns_and_previous():
 
 def test_dr_unlock_counts_failed_approaches_and_requires_moving_clearance():
     c = relay.CourseWindow()
-    too_few = [(500, 8, 8, 8, 8, 8, 0, 8, 0, 8, 0)] * 3
-    for _ in range(20):
-        c.record(too_few)
-    assert c.level == 0
-    success = [(100, 100, 90, 80, 70, 40, 0, 85, 10, 95, 0)] * 3
+
+    def rates(**marks):
+        entire = dict(
+            attempted=100,
+            eligible=100,
+            took_off=90,
+            fast=80,
+            caught=70,
+            virtual_clear=40,
+            symmetric_takeoff=70,
+            level_takeoff=60,
+            quality_caught=50,
+            quality_virtual_clear=31,
+        )
+        return [({**entire, **marks}).get(key, 0) for key in relay.OUTCOME_FIELDS]
+
+    for bad in (
+        [rates(attempted=500)] * 3,
+        [rates(quality_caught=0)] * 3,
+        [rates(), rates(), rates(quality_virtual_clear=10)],
+    ):
+        for _ in range(20):
+            c.record(bad)
+        assert c.level == 0
+    success = [rates()] * 3
     for _ in range(19):
         c.record(success)
     saved = c.state_dict()

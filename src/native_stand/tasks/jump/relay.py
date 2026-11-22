@@ -11,10 +11,10 @@ from native_stand.tasks.motion.execution_limits import MotorLimits
 
 ACTION = "jump_relay_centered_150_80_v2"
 INTERFACE = "jump_motion31_time33_v1"
-CRITIC = "jump_relay_v4_causal576_v2"
-COURSE = "jump_relay_flat_dr_v2"
-REWARD = "jump_relay_catch_gated_v2"
-PROTOCOL = "jump_relay_training_only_v2"
+CRITIC = "jump_relay_v4_causal580_v3"
+COURSE = "jump_relay_flat_dr_v3"
+REWARD = "jump_relay_catch_form_v3"
+PROTOCOL = "jump_relay_training_only_v3"
 EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
 BLEND_MS = 30
@@ -31,6 +31,11 @@ WHEEL_SCALE = 80.0
 HANDOFF_CLEARANCE_M = 0.05
 HANDOFF_TILT_RAD = math.radians(5)
 HANDOFF_LEG_M = (0.28, 0.32)
+SYMMETRY_LIMITS = (0.025, 0.15)  # length difference (m), wrapped swing difference (rad)
+LEVEL_LIMITS_RAD = (math.radians(5), math.radians(8))  # roll, pitch
+CATCH_TILT_RAD = math.radians(5)
+TILT_RATE_SCALE_RAD_S = 1.0
+FORWARD_ERROR_CAP_M_S = 2.0
 
 # Explicit checkpoint layout. All histories contain past ticks, never future inputs.
 FIELDS = (
@@ -59,6 +64,7 @@ FIELDS = (
     ("blend_anchor", 6),
     ("physical_stroke", 2),
     ("controller_state", 12),
+    ("jump_form_peaks", 4),  # length, swing, roll, pitch; scaled by their respective limits
 )
 CRITIC_DIM = sum(n for _, n in FIELDS)
 
@@ -77,9 +83,21 @@ CRITIC_DIM = sum(n for _, n in FIELDS)
     CAUGHT_RISE,
     CAUGHT_WHEEL,
     LANDING_POSE,
-) = WEIGHTS = (0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -0.75, -0.8, 20.0, -20.0, -0.8, 20.0, 16.0, -1.5)
+    TILT_RATE,
+) = WEIGHTS = (0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -4.5, -4.5, 20.0, -20.0, -0.8, 20.0, 16.0, -0.9, -1.0)
 PUSH_SPEED_CAP = 2.4
 POSITIVE_SHAPING_BOUND = PUSH_SPEED_CAP * PUSH + LIFT + AIR_RISE + AIR_WHEEL + AIR_TUCK
+PROCESS_COST_RATE_BOUND = -(
+    FORWARD * FORWARD_ERROR_CAP_M_S + SYMMETRY + ALIGN + LANDING_POSE + TILT_RATE
+)
+FORM_PEAK_FIELDS = (
+    "max_leg_length_diff_m",
+    "max_swing_diff_rad",
+    "max_jump_roll_rad",
+    "max_jump_pitch_rad",
+    "max_hip_mirror_error_rad",
+    "max_active_mirror_error_rad",
+)
 OUTCOME_FIELDS = (
     "attempted",
     "eligible",
@@ -92,6 +110,10 @@ OUTCOME_FIELDS = (
     "fell_or_faulted",
     "entry_near_command",
     "failed_positive_return",
+    "symmetric_takeoff",
+    "level_takeoff",
+    "quality_caught",
+    "quality_virtual_clear",
 )
 
 
@@ -119,7 +141,16 @@ def contract(job):
             jump_ms=rule["jump_ms"],
             training_catch_ms=rule["catch_ms"],
             training_catch_stable_ms=STABLE_MS,
+            training_catch_tilt_rad=CATCH_TILT_RAD,
             blend_ms=BLEND_MS,
+        ),
+        training_form=dict(
+            leg_length_diff_m=SYMMETRY_LIMITS[0],
+            swing_diff_rad=SYMMETRY_LIMITS[1],
+            roll_rad=LEVEL_LIMITS_RAD[0],
+            pitch_rad=LEVEL_LIMITS_RAD[1],
+            tilt_rate_scale_rad_s=TILT_RATE_SCALE_RAD_S,
+            quality_window="Jump trigger through last 1ms sample before return or termination",
         ),
         motion_actor_sha256=job.assets.get("jump_bindings", {})
         .get("motion_actor", {})
@@ -209,7 +240,9 @@ def build_task(job):
         or approach_min % POLICY_MS
         or approach_max % POLICY_MS
         or job.runtime.steps_per_env * POLICY_MS != jump
-        or -FAILURE * job.ppo.gamma ** (job.runtime.steps_per_env - 1) <= POSITIVE_SHAPING_BOUND
+        or jump * 0.001 * PROCESS_COST_RATE_BOUND > 10.0
+        or -FAILURE * job.ppo.gamma ** (job.runtime.steps_per_env - 1)
+        <= POSITIVE_SHAPING_BOUND + jump * 0.001 * PROCESS_COST_RATE_BOUND
         or any(
             x in job.assets
             for x in (
@@ -290,6 +323,49 @@ class AirProgress:
         ):
             setattr(self, name, reference.new_zeros(n))
         self.in_clearance = torch.zeros(n, **marks)
+        self.form_ticks = torch.zeros_like(self.streak)
+        self.form_peak = reference.new_zeros((n, len(FORM_PEAK_FIELDS)))
+        self.level_squares = reference.new_zeros((n, 2))
+        self.form_limits = reference.new_tensor((*SYMMETRY_LIMITS, *LEVEL_LIMITS_RAD))
+        self.process_cost = reference.new_zeros(n)
+
+    def observe_form(self, sample, leg_q, observed):
+        """Track measured form at the trigger and through the first terminal tick."""
+        left, right = sample["length"].unbind(-1)
+        forward_left, forward_right = sample["swing"].unbind(-1)
+        delta = forward_left - forward_right
+        swing = torch.atan2(delta.sin(), delta.cos())
+        hip_l, active_l, hip_r, active_r = leg_q.unbind(-1)
+        # CAD up +Y, forward -Z. Scene angles are projected (pitch X, roll Z).
+        pitch, roll = sample["tilt"].unbind(-1)
+        form = torch.stack(
+            (left - right, swing, roll, pitch, hip_l + hip_r, active_l - active_r), -1
+        )
+        measured = torch.where(observed[:, None], form.abs(), 0.0)
+        self.form_peak.copy_(torch.maximum(self.form_peak, measured))
+        self.level_squares.add_(measured[:, 2:4].square())
+        self.form_ticks.add_(observed)
+        return measured[:, :4] / self.form_limits
+
+    def form_memory(self):
+        return self.form_peak[:, :4] / self.form_limits
+
+    def form_quality(self):
+        peaks = self.form_memory()
+        sym = peaks[:, :2].amax(-1)
+        level = peaks[:, 2:].amax(-1)
+        return sym <= 1, level <= 1, (sym.clamp_min(1) * level.clamp_min(1)).reciprocal()
+
+    def level_rms(self):
+        return (self.level_squares / self.form_ticks[:, None].clamp_min(1)).sqrt()
+
+    def settle_interrupted_process_cost(self, ended, jump_ms):
+        # The trigger is recorded at t=0. An early fall must not improve a
+        # matched prefix by skipping any of the remaining process costs.
+        missing = (jump_ms + 1 - self.form_ticks).clamp(0, jump_ms)
+        debit = torch.where(ended, missing * (0.001 * PROCESS_COST_RATE_BOUND), 0.0)
+        self.process_cost.add_(debit)
+        return debit
 
     def track_landing(self, sample, elapsed_ms, valid):
         contact = (sample["normal"] > 2.0).any(-1) | sample["guide_contact"] | sample["restricted"]
@@ -307,7 +383,7 @@ class AirProgress:
             )
         )
 
-    def tick(self, sample, elapsed_ms, jump_ms, valid, forward, command):
+    def tick(self, sample, elapsed_ms, jump_ms, valid, forward, command, *, leg_q, observed):
         z = sample["COM"][:, 2]
         vz = sample["COMv"][:, 2]
         present = sample["normal"] > 2.0
@@ -355,18 +431,29 @@ class AirProgress:
             )
         )
         self.in_clearance.copy_(passed)
-        dx = sample["length"][:, 0] - sample["length"][:, 1]
-        da = sample["swing"][:, 0] - sample["swing"][:, 1]
-        da = torch.atan2(da.sin(), da.cos())
-        symmetric = ((dx / 0.05).square() + (da / 0.25).square()).clamp_max(4.0)
-        aligned = (sample["tilt"] / 0.35).square().sum(-1).clamp_max(5.0)
+        form_sq = self.observe_form(sample, leg_q, observed).square()
+        symmetry = form_sq[:, :2].sum(-1)
+        alignment = form_sq[:, 2:].sum(-1)
+        # Angular rate about body X/Z damps pitch/roll; body Y is yaw.
+        omega = sample["omega"]
+        rate = (omega[:, 0].square() + omega[:, 2].square()) / TILT_RATE_SCALE_RAD_S**2
         close_guide = (1.0 - (guide - wheel).abs() / 0.08).clamp_min(0.0)
         short = ((0.31 - sample["length"].amax(-1)) / 0.12).clamp(0, 1)
         rear = ((-sample["swing"].amax(-1) + 0.12) / 0.60).clamp(0, 1)
         tucked = wheel.clamp_min(0) * close_guide * (0.25 + 0.40 * short + 0.35 * rear)
         near_handoff = elapsed_ms > jump_ms - PREPARE_LANDING_MS
         tuck_open = first_flight & (vz >= 0) & (not near_handoff)
-        preparing = self.taken & valid & ((~self.landed & (vz < 0)) | near_handoff)
+        preparing = self.taken & ((~self.landed & (vz < 0)) | near_handoff)
+        process = 0.001 * torch.where(
+            observed,
+            FORWARD * forward_error.clamp_max(FORWARD_ERROR_CAP_M_S)
+            + SYMMETRY * symmetry / (1.0 + symmetry)
+            + ALIGN * alignment / (1.0 + alignment)
+            + TILT_RATE * rate / (1.0 + rate)
+            + LANDING_POSE * preparing * landing_pose_error(sample).clamp_max(1.0),
+            0.0,
+        )
+        self.process_cost.sub_(process)
         return (
             PUSH
             * credit(
@@ -379,17 +466,13 @@ class AirProgress:
             * credit(self.rise, (z - self.start_z).clamp_min(0), first_flight, bounded=True)
             + AIR_WHEEL * credit(self.wheel, wheel, first_flight, bounded=True)
             + AIR_TUCK * credit(self.tuck, tucked, tuck_open, bounded=True)
-            + 0.001
-            * (
-                valid
-                * (FORWARD * forward_error.clamp_max(2.0) + SYMMETRY * symmetric + ALIGN * aligned)
-                + LANDING_POSE * preparing * landing_pose_error(sample)
-            )
+            + process
         )
 
     def terminal_reward(self, success, mass):
         """Score the last Jump transition, after Motion proves the outcome."""
-        achievement = CATCH + CAUGHT_RISE * self.rise + CAUGHT_WHEEL * self.wheel
+        quality = self.form_quality()[2]
+        achievement = CATCH + quality * (CAUGHT_RISE * self.rise + CAUGHT_WHEEL * self.wheel)
         impact = ((self.land_peak / (9.81 * mass) - 8.0) / 12.0).clamp(0, 3)
         return torch.where(success, achievement, FAILURE) + IMPACT * impact
 
@@ -431,7 +514,7 @@ class Catch:
         if elapsed_ms > catch_ms - STABLE_MS:
             self.dual.add_((sample["normal"] > 2.0).all(-1))
             self.last_good.copy_(
-                (sample["tilt"].abs().amax(-1) <= 0.13962634)
+                (sample["tilt"].abs().amax(-1) <= CATCH_TILT_RAD)
                 & (sample["omega"].norm(dim=-1) <= 0.55)
                 & (sample["COMv"][:, 2].abs() <= 0.18)
                 & ((sample["root"][:, 2] - HEIGHT).abs() <= 0.05)
@@ -483,6 +566,9 @@ def summarise_outcomes(speed_band, marks, statistics):
             plant_fault_rate=ratio("plant_fault", "attempted"),
             entry_near_command_rate=ratio("entry_near_command", "eligible"),
             fell_or_faulted_rate=ratio("fell_or_faulted", "attempted"),
+            symmetric_takeoff_rate=ratio("symmetric_takeoff", "took_off"),
+            level_takeoff_rate=ratio("level_takeoff", "took_off"),
+            quality_catch_rate=ratio("quality_caught", "attempted"),
         ),
         statistic_samples=dict(zip(statistics, map(int, samples), strict=True)),
         means={
@@ -511,17 +597,22 @@ class CourseWindow:
             [a + b for a, b in zip(x, y, strict=True)]
             for x, y in zip(self.counts, rows, strict=True)
         ]
+
+        def ready(i, row):
+            counts = dict(zip(OUTCOME_FIELDS, row, strict=True))
+            seen = counts["attempted"]
+            return (
+                seen >= 128
+                and counts["fast"] >= 0.60 * seen
+                and counts["quality_caught"] >= 0.45 * seen
+                and (i == 0 or counts["quality_virtual_clear"] >= 0.30 * seen)
+                and counts["plant_fault"] <= 0.01 * seen
+            )
+
         if (
             self.level == 0
             and self.cohorts >= 20
-            and all(
-                seen >= 128
-                and fast >= 0.60 * seen
-                and success >= 0.45 * seen
-                and (i == 0 or virtual >= 0.30 * seen)
-                and faults <= 0.01 * seen
-                for i, (seen, _, _, fast, success, virtual, faults, *_) in enumerate(self.counts)
-            )
+            and all(ready(i, row) for i, row in enumerate(self.counts))
         ):
             self.level = 1
         if self.cohorts >= 20:

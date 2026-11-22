@@ -15,7 +15,7 @@ from native_stand.simulation.jump_isaac import _on_tensor_stream, open_process_a
 from native_stand.simulation.jump_isaac_scene import tensor
 from native_stand.tasks.jump import relay
 from native_stand.tasks.jump.geometry import ClosedChain
-from native_stand.tasks.motion.encoding import encode_frame, encode_task
+from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
 from native_stand.tasks.recovery.cubic_randomization import draw
 
 from .jump_relay_execution import RelayDrive
@@ -86,6 +86,11 @@ class IsaacRelay:
             fit,
             self.pose,
             measure_guides=True,
+        )
+        self.form_joint_cols = torch.tensor(
+            [self.scene.all_ids.index(self.scene.ids[k]) for k in LEGS],
+            device=self.device,
+            dtype=torch.long,
         )
         self.scene.reset_measurement = self.measurement
         self.board = build(self.output / "jump_abi4.so", measurement=self.measurement)
@@ -279,11 +284,20 @@ class IsaacRelay:
         self.control_fault |= ~torch.isfinite(m["root"]).all(-1) | ~torch.isfinite(q).all(-1)
         self.plant_fault |= numeric
         contact_failure = m["restricted"]  # only scoring/termination, never a switch signal
+        if jumping:
+            observed = self.live & ~self.failed & ~self.control_fault
         self.failed |= contact_failure | numeric
         reward = None
         if jumping:
             reward = self.air.tick(
-                m, elapsed_ms, self.jump_ms, self.live & ~self.failed, motion, self.command_v
+                m,
+                elapsed_ms,
+                self.jump_ms,
+                observed & ~self.failed,
+                motion,
+                self.command_v,
+                leg_q=m["joint"][:, 0].index_select(1, self.form_joint_cols),
+                observed=observed,
             )
         elif catching:
             self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
@@ -320,6 +334,11 @@ class IsaacRelay:
         self.live &= self.eligible
         if not bool(self.live.any()):
             raise RuntimeError("No physical Jump cohort after frozen Motion approach")
+        self.air.observe_form(
+            self.sample,
+            self.sample["joint"][:, 0].index_select(1, self.form_joint_cols),
+            self.eligible,
+        )
         self.air.supported.copy_((self.sample["normal"] > 2.0).all(-1) & self.eligible)
         self.mode = "jump"
         self.drive.jump_owned = True
@@ -356,19 +375,29 @@ class IsaacRelay:
         failed_return = self.episode_return
         entry_error = (self.trigger_speed - self.command_v).abs()
         high_speed = entered & (self.command_v >= 1.8)
+        form_measured = entered & (air.form_ticks > 0)
+        full_jump = air.form_ticks == self.jump_ms + 1
+        symmetric, level, form_quality = air.form_quality()
+        quality_caught = success & symmetric & level & full_jump
+        virtual = took_off & (air.span >= 0.10)
         marks = dict(
             attempted=torch.ones_like(entered),
             eligible=entered,
             took_off=took_off,
             fast=took_off & (air.takeoff_ms <= relay.QUICK_MS),
             caught=success,
-            virtual_clear=took_off & (air.span >= 0.10),
+            virtual_clear=virtual,
             plant_fault=self.plant_fault,
             landed=landed,
             fell_or_faulted=self.failed,
             entry_near_command=entered & (entry_error <= 0.30),
             failed_positive_return=failed_outcome & (failed_return > 0.0),
+            symmetric_takeoff=took_off & symmetric & full_jump,
+            level_takeoff=took_off & level & full_jump,
+            quality_caught=quality_caught,
+            quality_virtual_clear=quality_caught & virtual,
         )
+        roll_rms, pitch_rms = air.level_rms().unbind(-1)
         stats = dict(
             actual_entry_forward_m_s=(self.trigger_speed, entered),
             entry_speed_abs_error_m_s=(entry_error, entered),
@@ -390,6 +419,14 @@ class IsaacRelay:
             handoff_pose_error=(relay.landing_pose_error(handoff), took_off),
             failed_return=(failed_return, failed_outcome),
             caught_return=(self.episode_return, success),
+            process_cost=(air.process_cost, entered),
+            jump_roll_rms_rad=(roll_rms, form_measured),
+            jump_pitch_rms_rad=(pitch_rms, form_measured),
+            catch_form_quality=(form_quality, success),
+            **{
+                key: (peak, form_measured)
+                for key, peak in zip(relay.FORM_PEAK_FIELDS, air.form_peak.unbind(-1), strict=True)
+            },
         )
         scope, summary = relay.summarise_outcomes(self.speed_band, marks, stats)
         self.last = dict(
@@ -416,7 +453,9 @@ class IsaacRelay:
         self.phase_ms += 10
         ended = active & self.failed
         self.live &= ~ended
-        reward += relay.FAILURE * ended
+        reward += relay.FAILURE * ended - self.air.settle_interrupted_process_cost(
+            ended, self.jump_ms
+        )
         if self.phase_ms == self.jump_ms:
             handoff, success = self._motion_return()
             credit = self.air.terminal_reward(success, self.scene.physics.mass.sum(-1))
@@ -514,6 +553,7 @@ class IsaacRelay:
             self.anchor / scales,
             m["spring"],
             control,
+            self.air.form_memory(),
         )
         if not getattr(self, "_critic_verified", False):
             for (name, width), v in zip(relay.FIELDS, vals, strict=True):

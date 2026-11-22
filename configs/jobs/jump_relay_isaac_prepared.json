@@ -7,20 +7,20 @@
     "interface": "jump_motion31_time33_v1",
     "action_version": "jump_relay_centered_150_80_v2",
     "actor_input": 33,
-    "critic_input": 576,
+    "critic_input": 580,
     "actor_hidden_dims": [512, 512, 256],
     "critic_hidden_dims": [512, 512, 256],
-    "critic_privileged_version": "jump_relay_v4_causal576_v2"
+    "critic_privileged_version": "jump_relay_v4_causal580_v3"
   },
-  "observation": {"actor_dim": 33, "critic_dim": 576},
+  "observation": {"actor_dim": 33, "critic_dim": 580},
   "action": {"version": "jump_relay_centered_150_80_v2", "leg_scale_rad": 1.5, "wheel_scale_rad_s": 80.0},
   "reward": {
-    "version": "jump_relay_catch_gated_v2",
-    "weights": [0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -0.75, -0.8, 20.0, -20.0, -0.8, 20.0, 16.0, -1.5],
+    "version": "jump_relay_catch_form_v3",
+    "weights": [0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -4.5, -4.5, 20.0, -20.0, -0.8, 20.0, 16.0, -0.9, -1.0],
     "fields": {}
   },
-  "curriculum": {"version": "jump_relay_flat_dr_v2", "stage": 0, "stages": []},
-  "evaluation": {"protocol_version": "jump_relay_training_only_v2", "seconds": 2.6, "conditions": []},
+  "curriculum": {"version": "jump_relay_flat_dr_v3", "stage": 0, "stages": []},
+  "evaluation": {"protocol_version": "jump_relay_training_only_v3", "seconds": 2.6, "conditions": []},
   "runtime": {"envs": 2048, "steps_per_env": 70, "seed": 2026112203},
   "ppo": {
     "learning_rate": 0.0001,

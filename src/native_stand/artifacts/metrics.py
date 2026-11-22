@@ -65,6 +65,17 @@ PERFORMANCE_KEYS = (
     "stair_training_window",
 )
 
+RELAY_FORM_SCALARS = (
+    "max_leg_length_diff_m",
+    "max_swing_diff_rad",
+    "max_hip_mirror_error_rad",
+    "max_active_mirror_error_rad",
+    "max_jump_roll_rad",
+    "max_jump_pitch_rad",
+    "jump_roll_rms_rad",
+    "jump_pitch_rms_rad",
+)
+
 RELAY_BOARD_FIELDS = {
     "rates": (
         "takeoff_rate",
@@ -72,9 +83,25 @@ RELAY_BOARD_FIELDS = {
         "catch_given_takeoff_rate",
         "plant_fault_rate",
         "entry_near_command_rate",
+        "symmetric_takeoff_rate",
+        "level_takeoff_rate",
+        "quality_catch_rate",
     ),
-    "means": ("COM_rise_m", "wheel_clearance_m", "entry_speed_abs_error_m_s", "failed_return"),
-    "maxima": ("COM_rise_m", "wheel_clearance_m", "failed_return"),
+    "means": (
+        "COM_rise_m",
+        "wheel_clearance_m",
+        "entry_speed_abs_error_m_s",
+        "failed_return",
+        "catch_form_quality",
+        *RELAY_FORM_SCALARS,
+    ),
+    "maxima": (
+        "COM_rise_m",
+        "wheel_clearance_m",
+        "failed_return",
+        "process_cost",
+        *RELAY_FORM_SCALARS,
+    ),
     "counts": ("failed_positive_return",),
 }
 
