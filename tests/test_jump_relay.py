@@ -21,6 +21,7 @@ from native_stand.simulation.dispatch import (
     require_supported,
 )
 from native_stand.simulation.jump_build import build
+from native_stand.simulation.jump_isaac_scene import TickDerivatives
 from native_stand.simulation.jump_relay_backend import allocation, preflight
 from native_stand.simulation.jump_relay_execution import (
     compensation_model,
@@ -208,6 +209,34 @@ def air_tick(air, sample, elapsed_ms, jump_ms, valid, forward, command):
         leg_q=forward.new_zeros((len(forward), 4)),
         observed=valid,
     )
+
+
+def test_next_cohort_can_reset_derivatives_created_by_inference_rollout():
+    d = TickDerivatives(0.001)
+    rows = torch.arange(1)
+    velocity = torch.zeros(1, 4)
+    d.reset_rows(rows, 0, velocity)
+    with torch.inference_mode():
+        d.sample(1, velocity + 1)
+    # The public adapter calls this method outside inference mode.
+    env = IsaacRelay.__new__(IsaacRelay)
+    env._begin = lambda: d.reset_rows(rows, 1, velocity)
+    env.approach_range = (0, 0)
+    env.rng = np.random.default_rng(7)
+    env.command = torch.zeros(1, 3)
+    env.command_v = torch.zeros(1)
+    env.measurement = SimpleNamespace(section=lambda _: nullcontext())
+    env.drive = SimpleNamespace(adopted=torch.zeros(1, 6))
+    env.anchor = torch.zeros_like(env.drive.adopted)
+    env.leg_center = torch.zeros(1, 4)
+    env.air = relay.AirProgress(env.command_v)
+    env.eligible, env.live, env.failed = map(torch.tensor, ([True], [True], [False]))
+    env.sample = {**packet(contact=True), "joint": torch.zeros(1, 3, 4)}
+    env.form_joint_cols = torch.arange(4)
+    env.prepare_rollout()
+    torch.testing.assert_close(d.previous, velocity)
+    assert d.acceleration.count_nonzero() == 0 and d.tick == 1
+    assert env.mode == "jump" and env.drive.jump_owned and env.air.form_ticks.item() == 1
 
 
 def test_first_flight_requires_real_clearance_and_progress_cannot_be_replayed():

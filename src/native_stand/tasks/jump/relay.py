@@ -220,7 +220,7 @@ def build_task(job):
         or job.curriculum.stages
         or job.evaluation.protocol_version != PROTOCOL
         or job.evaluation.conditions
-        or job.initialization.mode != "scratch"
+        or job.initialization.mode not in ("scratch", "full")
         or job.ppo.critic_warmup_updates
         or job.ppo.dq_gain_coefficient
         or job.ppo.boundary_coefficient

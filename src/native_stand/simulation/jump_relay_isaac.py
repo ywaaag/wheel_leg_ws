@@ -316,8 +316,13 @@ class IsaacRelay:
         return out
 
     @_on_tensor_stream
+    @torch.inference_mode()
     def prepare_rollout(self):
-        """Frozen prefix outside learner storage; all rows switch on the same tick."""
+        """Keep reset and approach on the same inference boundary as the driven slot.
+
+        SDK and derivative readbacks cached by the previous rollout can be
+        inference tensors. A reset at the same tick must be able to write them.
+        """
         self._begin()
         lo, hi = self.approach_range
         approach_ms = int(self.rng.integers(lo // 10, hi // 10 + 1)) * 10
@@ -589,6 +594,10 @@ class IsaacRelay:
             raise ValueError("Jump relay runtime checkpoint differs")
         self.course.restore(state["course"])
         self.rng.bit_generator.state = state["nominal_rng"]
+
+    def initialize_from_training_state(self, state):
+        # Source repair: a fresh PhysX cohort with the same learning course and RNG.
+        self.load_runtime_state(state)
 
     def close(self):
         if sys.exc_info()[0] is not None:

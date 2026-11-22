@@ -5,7 +5,7 @@ from pathlib import Path
 from time import monotonic
 
 from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
-from native_stand.simulation.engine import GenericPPOAdapter
+from native_stand.simulation.engine import GenericPPOAdapter, initialization_payload
 from native_stand.tasks.jump import relay
 
 REQUIRED = {
@@ -26,7 +26,12 @@ def validate_job(job):
     relay.build_task(job)
     refs = job.assets.get("jump_bindings", {})
     if job.assets.get("preparation_only") is True:
-        if job.limits.formal_updates or job.limits.smoke_updates or refs:
+        if (
+            job.limits.formal_updates
+            or job.limits.smoke_updates
+            or refs
+            or job.initialization.mode != "scratch"
+        ):
             raise ValueError("Prepared Jump relay config must have no allocation or bound files")
         return
     if not refs.keys() >= REQUIRED:
@@ -41,7 +46,8 @@ def validate_job(job):
     validate_execution_sources(job)
     verify_geometry(job.assets)
     r = job.assets["jump_isaac"]
-    allocation(job)
+    grant = allocation(job)
+    validate_repaired_source(job, grant)
     if (
         job.assets.get("jump_ground") != "native_plane_v1"
         or job.assets.get("jump_wheel_collision") is not None
@@ -133,6 +139,73 @@ def _read_binding(ref):
     return read_json(path)
 
 
+def learner_binding(job):
+    return json_digest(
+        dict(
+            task=relay.contract(job),
+            critic=list(relay.FIELDS),
+            reward=relay.WEIGHTS,
+            source={k: v["sha256"] for k, v in job.assets["jump_bindings"].items()},
+            course=job.curriculum.version,
+            gamma=job.ppo.gamma,
+            num_envs=job.runtime.envs,
+        )
+    )
+
+
+def validate_repaired_source(job, grant):
+    """Only the latest complete learner of the same contract can cross a source repair."""
+    if job.initialization.mode != "full":
+        return
+    prior = grant.get("prior_allocation", {})
+    if not {"run", "state", "budget", "checkpoint", "run_id", "used_PPO_updates"} <= prior.keys():
+        raise ValueError("Jump relay full initialization requires a bound predecessor")
+    path = Path(prior["run"]["path"]).resolve()
+    run = _read_binding(prior["run"])
+    state = _read_binding(prior["state"])
+    latest = state["latest_model"] or {}
+    checkpoint = Path(prior["checkpoint"]["path"]).resolve()
+    prior_updates = prior["used_PPO_updates"]
+    if (
+        run["run_id"] != prior["run_id"]
+        or state["run_id"] != prior["run_id"]
+        or state["updates_used"] != prior_updates
+        or not prior_updates > 0
+        or latest.get("update") != prior_updates
+        or latest.get("sha256") != job.initialization.sha256
+        or prior["checkpoint"]["sha256"] != job.initialization.sha256
+        or checkpoint != Path(job.initialization.checkpoint).resolve()
+        or checkpoint != Path(latest["checkpoint"]).resolve()
+        or not checkpoint.is_relative_to(path.parent / "checkpoints")
+        or Path(prior["state"]["path"]).resolve() != path.parent / "state.json"
+        or Path(prior["budget"]["path"]).resolve() != path.parent / "budget.json"
+    ):
+        raise ValueError("Jump relay full initialization is not the predecessor's latest save")
+    source = initialization_payload(job)
+    payload = source.payload
+    current, old = job.as_run_record(), run["config"]
+    keys = ("model", "observation", "action", "control", "reward", "curriculum", "ppo")
+    if (
+        payload.get("run_identity") != str(path.parent)
+        or payload.get("source_identity") != run["source"]
+        or payload.get("relay_binding") != learner_binding(job)
+        or payload.get("config_contract_sha256") != json_digest({k: current[k] for k in keys})
+        or any(json_digest(old[k]) != json_digest(current[k]) for k in keys)
+        or payload.get("runtime_state", {}).get("version") != relay.EXECUTION
+        or payload.get("runtime_state", {}).get("physical_restore") is not False
+        or payload.get("runtime_state", {}).get("course", {}).get("version") != relay.COURSE
+        or payload.get("counters", {}).get("updates") != prior_updates
+        or payload.get("warmup_updates_done") != 0
+        or not payload.get("training_rng")
+        or len(payload["optimizer"].get("param_groups", [])) != 2
+        or any(
+            old["runtime"][k] != current["runtime"][k]
+            for k in ("envs", "steps_per_env", "device", "seed")
+        )
+    ):
+        raise ValueError("Jump relay full initialization changes the learner contract")
+
+
 def available(job):
     return (
         job.action.version == relay.ACTION and job.backend == "isaac",
@@ -203,17 +276,7 @@ class RelayAdapter(GenericPPOAdapter):
         grant = allocation(job)
         if context.run_dir.name != grant["run_id"]:
             raise ValueError("Jump relay allocation belongs to one named run")
-        self.binding = json_digest(
-            dict(
-                task=relay.contract(job),
-                critic=list(relay.FIELDS),
-                reward=relay.WEIGHTS,
-                source={k: v["sha256"] for k, v in refs.items()},
-                course=job.curriculum.version,
-                gamma=job.ppo.gamma,
-                num_envs=job.runtime.envs,
-            )
-        )
+        self.binding = learner_binding(job)
         if resume_from is not None and (
             resume_from.payload.get("relay_binding") != self.binding
             or resume_from.payload.get("action_version") != relay.ACTION
