@@ -40,6 +40,7 @@ from native_stand.tasks.jump.dense_reward import (
 )
 from native_stand.tasks.jump.geometry import CHANNELS
 from native_stand.tasks.jump.isaac_contract import TRAINING
+from native_stand.tasks.jump.outcome import motor_request_mode
 from native_stand.tasks.jump.unified import BALANCE
 from native_stand.tasks.jump.unified_reward import VERSION as REWARD_VERSION
 from native_stand.tasks.jump.unified_reward import LaunchShapePacket, UnifiedPacket, UnifiedReward
@@ -82,6 +83,7 @@ def execution_readback(execution, inverse):
             else "PhysX state->CPU inverse model; simulation hypothesis, no contact observation"
         ),
         control_implementation=type(execution).__module__ + "." + type(execution).__qualname__,
+        C_v4_motor_request_field=getattr(execution, "motor_request_field", "final_model_nm"),
         inverse_implementation=type(inverse).__module__ + "." + type(inverse).__qualname__,
         contact_generation_device="See collision_readback; independent from C/inverse placement",
     )
@@ -353,6 +355,7 @@ class IsaacJump:
 
             execution_factory = CudaExecution
             execution_kwargs["cuda_output"] = self.output / "cuda_firmware"
+            execution_kwargs["motor_request"] = motor_request_mode(self.job)
             self.device_inverse = DeviceInverse(self.inverse, self.num_envs, self.device)
         if self.outcome_objective:
             from native_stand.simulation.jump_unified import job_controller_config

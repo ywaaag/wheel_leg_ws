@@ -148,6 +148,11 @@ def build_policy(job, observations, *, device="cpu", source=None, version=VERSIO
 
     def restore_state(state):
         nonlocal source_supervised_updates
+        source_semantics = state.get("jump_learning_semantics") or {}
+        source_controller = source_semantics.get("controller") or {}
+        target_controller = semantics.get("controller") or {}
+        if source_controller.get("sim_motor_request") != target_controller.get("sim_motor_request"):
+            raise ValueError("Jump full restore cannot change the simulated motor request")
         if (semantics["objective"] is not None or "jump_learning_semantics" in state) and (
             state.get("jump_learning_semantics") != semantics
         ):

@@ -14,6 +14,7 @@ STATIONARY_PROFILE = "stationary_supported_attempt_v1"
 STATIONARY_CONFIG_ID = 0x4A050404
 ISAAC_CONTACT_CONFIG_ID = 0x4A050405
 ISAAC_CONTACT_PROFILE = "isaac_measured_contact_after_entry_v1"
+V4_PD_ONLY = "v4_pd_only_v1"
 
 
 def isaac_contact(job):
@@ -27,6 +28,26 @@ def isaac_contact(job):
     ):
         raise ValueError("Measured contact FSM requires the explicit Isaac mechanical stop profile")
     return value is not None
+
+
+def motor_request_mode(job):
+    value = job.assets.get("jump_motor_request")
+    if value is None:
+        return None
+    if value != V4_PD_ONLY:
+        raise ValueError("Unknown Jump motor request profile")
+    if (
+        not isaac_contact(job)
+        or job.assets.get("jump_ground") != "native_plane_v1"
+        or job.assets.get("jump_balance_collection") is not None
+        or job.algorithm != "ppo"
+    ):
+        raise ValueError("Jump V4 PD-only requires measured-contact Isaac PPO on native Plane")
+    if job.assets.get("jump_physics_transition") is not None:
+        raise ValueError(
+            "Jump V4 PD-only requires a new execution cohort, with no legacy full migration"
+        )
+    return value
 
 
 def attempt_entry(job):
@@ -144,4 +165,6 @@ def controller_record(job=None):
             deployment_compatible=False,
         )
         result["motion_limits"]["task_violation"] = "supported_before_takeoff_only"
+    if job is not None and (mode := motor_request_mode(job)) is not None:
+        result["sim_motor_request"] = mode
     return result

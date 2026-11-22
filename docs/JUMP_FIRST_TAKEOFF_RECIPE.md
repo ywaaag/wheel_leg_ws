@@ -8,6 +8,7 @@ Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回�
 
 | 配方 | 用途与版本 |
 |---|---|
+| `configs/jobs/jump_v4_pd_only_isaac_overrides.json` | 已绑定 Isaac 实测接触配方的 V4 等效执行；只改送入 V4 的电机请求，零额度 |
 | `configs/jobs/jump_launch_shape_isaac_overrides.json` | 已绑定 v5 Isaac 配方的 v6 双腿蹬地与空中轮底目标；零额度，旧模型仅作 Actor 初始化 |
 | `configs/jobs/jump_complete_practice_isaac_overrides.json` | 应用于已绑定的 v5 配方：落稳档混入完整跳跃；零额度 |
 | `configs/jobs/jump_effective_push_isaac_prepared.json` | 有效蹬地设计：4096×64，显式stationary控制、有效腿电机奖励v3；零额度，正式接续须绑定终态完整学习来源与原授权剩额 |
@@ -78,6 +79,10 @@ Jump 的名义质量、质心、惯量和材质在建场时写入并做 PhysX �
 机械止挡v4在原生Plane和原Cylinder下使用新的派生USD。用 `scripts/build_jump_mechanical_stops.py --asset USD --description FK_JSON --springs SPRING_JSON --output DIR` 离线生成，绑定原USD、弹簧锚点及约155–215mm标称实测行程。弹簧与膝共用上下两段刚体，因此可以用被动膝关节的双侧角限位约束行程，不新增闭链约束或改驱动。以C/FSM开放区间126–373mm为硬保护，派生限位留2mm求解余量；这是仿真工程余量，不是重新测得的硬件极限。派生USD、FK和`jump_mechanical_stops`合同用SHA绑定，Isaac启动逐行读回实际关节限位。
 
 机械止挡不产生气弹簧的预紧力。现有 40 N·m Isaac 配方施加电机、V4 等效 NET 和摩擦被动力；C 弹簧补偿进入电机限矩，没有独立的气弹簧轴向力。面向实机的显式弹簧模型应以两端真实锚点施加等大反向力，保留电机 40 N·m 与现有机械止挡。350 N 为铭牌名义力，压缩／释放曲线、滞回和左右差异未识别。V4 的负载和刚度是随原系统拟合的净响应，另一条显式弹簧配方必须核对或重拟合其残余项；不能直接给 V4 再叠加一份完整物理弹簧。
+
+已绑定的实测接触 Isaac PPO 配方可显式选择 `assets.jump_motor_request=v4_pd_only_v1`，与 Motion／Recovery 的等效仿真口径一致。真实 C/FSM 仍编码、采用目标、计算 PD 和检查反馈；CUDA 执行器将 C 帧中补偿前的 `limited_nm` 送入 V4。腿 40 N·m、轮 4.8 N·m，V4 的延迟、响应、NET、机械止挡和任务奖励均不变。历史配方直接使用补偿后的 `final_model_nm`，不随代码升级切换。建场收据 `C_v4_motor_request_field` 记录实际选中的列。这个等效配方仍没有实体弹簧，不能从电机通道推断实机节能。
+
+将零额度覆盖项合入新作业，保留原依赖 SHA，去掉旧 `jump_physics_transition`，用绑定 ABI4 Actor-only 初始化后可做干预对照；旧 checkpoint 的完整学习状态不能跨这个执行边界恢复，即使 Critic 列数相同。新执行身份经原 CLI、训练与冻结回放共用，部署联锁及板端 C 保持原合同。
 
 `jump_contact_feedback=isaac_measured_contact_after_entry_v1`显式选择Isaac专用C/FSM。起跳入口仍要求逆模型估计的双轮支撑；接受后，C用实测轮法向力>1N标记接触，无接触且该轮净空>2mm标记离地，其余为未确认。保留原去抖、阶段超时、数据年龄、腿长保护、37D观测和电机限矩。止挡反力不会经逆模型误成接地判定；逆模型读数仍可作为诊断。使用这个合同的checkpoint只在配套Isaac回放/训练中有效，MuJoCo播放器和部署导出明确拒绝。
 
