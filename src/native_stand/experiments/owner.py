@@ -206,11 +206,36 @@ def run_frozen_diagnostic(
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
             raise
-    if process.returncode or not (output / "result.json").is_file():
+    receipt_path = output / "result.json"
+    receipt = read_json(receipt_path)
+    # Kit can fail during teardown after the bounded probe has committed all
+    # physics and trace counters. Keep that exit distinct from physics faults.
+    post_result_segfault = (
+        process.returncode == -signal.SIGSEGV
+        and receipt
+        and receipt["protocol_sha256"] == file_sha256(config)
+        and receipt["all_cases_executed"]
+        and sum(g["physics_steps"] for model in receipt["results"] for g in model["groups"])
+        == receipt["physics_steps"]
+        and all(
+            file_sha256(g["trace"]["path"]) == g["trace"]["sha256"]
+            for model in receipt["results"]
+            for g in model["groups"]
+        )
+    )
+    if not receipt or (process.returncode and not post_result_segfault):
         raise RuntimeError(
             f"Frozen diagnostic failed ({process.returncode}); see {output / 'isaac.log'}"
         )
-    write_json(process_path, {**record, "finished": True})
+    write_json(
+        process_path,
+        {
+            **record,
+            "finished": True,
+            "exit_code": process.returncode,
+            "post_result_segfault": bool(post_result_segfault),
+        },
+    )
 
 
 def run_paths(run_dir: str | Path) -> dict[str, Path]:

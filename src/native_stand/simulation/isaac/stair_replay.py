@@ -103,7 +103,7 @@ def _make_plant(job, template, refs, tap):
     handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
         app = AppLauncher(
-            dict(headless=True, device=job.runtime.device, multi_gpu=False, fast_shutdown=False)
+            dict(headless=True, device=job.runtime.device, multi_gpu=False, fast_shutdown=True)
         ).app
     finally:
         for sig, handler in handlers.items():
@@ -635,6 +635,7 @@ def execute_frozen_replay(protocol_path):
                 protocol_sha256=file_sha256(path),
                 partition=protocol["partition"],
                 task="stair",
+                diagnostic_source_sha256=file_sha256(__file__),
                 source_release=release,
                 execution_contract=contract,
                 frozen_motion=refs["motion_controller"],
