@@ -590,17 +590,16 @@ def cmd_distill(args) -> int:
         ):
             raise CommandError("--max-rounds必须在本配方监督额度内", EXIT_INVALID)
         if args.dry_run:
+            plan = job.supervision.plan()
+            if job.assets.get("stair_distillation"):
+                plan.update(
+                    stair_replay=job.assets["stair_distillation"],
+                    collection_policy_steps=None,
+                    physical_row_steps_cap=sum(p.steps for p in job.supervision.phases),
+                )
             _emit(
                 args,
-                {
-                    "action": "distill-plan",
-                    **job.supervision.plan(),
-                    **(
-                        {"stair_replay": job.assets["stair_distillation"]}
-                        if job.assets.get("stair_distillation")
-                        else {}
-                    ),
-                },
+                {"action": "distill-plan", **plan},
                 text="监督流程计划；未加载模型或启动引擎",
             )
             return EXIT_OK

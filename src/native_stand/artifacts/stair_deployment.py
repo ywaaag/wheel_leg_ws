@@ -44,6 +44,7 @@ def binding(run, checkpoint, golden, *, onnx):
         decoder="one fixed-center cubic decoder inside PT/ONNX/StairActorPhysical",
         previous="write only on actual transport adoption; never write for shadow inference",
         isaac_scope=report["capability"],
+        confirm_within_1s=(report["chosen"].get("paired") or {}).get("confirm_within_1s"),
         deployable=False,
         live_recognition="NOT_RUN",
         return_to_motion="NOT_RUN",

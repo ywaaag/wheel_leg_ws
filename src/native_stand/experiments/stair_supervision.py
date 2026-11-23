@@ -329,13 +329,19 @@ def paired(teacher, student):
     retained = sum(a[k]["rolling"] and b[k]["rolling"] for k in a)
     developed = len(a) - len(source_gaps)
     metrics = student["summary"]
-    score = (-metrics["safety_ended"], retained, *stair_replay.score(metrics)[1:])
+    score = (
+        -metrics["safety_ended"] - (len(b) - metrics["terminal"]),
+        retained,
+        *stair_replay.score(metrics)[1:],
+    )
     accepted = (
         not source_gaps
         and developed == retained
         and metrics["terminal"] == len(a)
         and metrics["safety_ended"] == 0
     )
+    quick_source = teacher["summary"]["within_1s"]
+    quick_student = student["summary"]["within_1s"]
     return dict(
         teacher_qualified=developed,
         retained=retained,
@@ -343,6 +349,12 @@ def paired(teacher, student):
         episodes=len(a),
         score=list(score),
         limited_isaac_pass=accepted,
+        confirm_within_1s=dict(
+            teacher=quick_source,
+            student=quick_student,
+            source_gap=quick_source < len(a),
+            all_cases_met=quick_student == len(a),
+        ),
     )
 
 
