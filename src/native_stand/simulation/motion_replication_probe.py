@@ -572,7 +572,7 @@ def from_file(path, *, dry_run=False, stop_requested=None, diagnostic_controller
                     physical_episode_keys=np.full(mask.sum(), key),
                     roles=np.full(mask.sum(), case["role"]),
                     sample_ids=np.array([f"{key}:{i}" for i in np.flatnonzero(mask)]),
-                    control_owner=np.full(mask.sum(), 2),
+                    control_owner=trace["control_owner"][mask].copy(),
                     transition_valid=np.full(mask.sum(), termination is None),
                     condition_scenario=np.full(mask.sum(), case["scenario"]),
                 ),
