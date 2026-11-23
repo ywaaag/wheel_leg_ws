@@ -64,6 +64,8 @@ def encode_frame(
     previous_legs: torch.Tensor,
     previous_wheels: torch.Tensor,
     reference: torch.Tensor,
+    *,
+    finite_fault_mask=None,
 ) -> torch.Tensor:
     """编码一帧22维观测。previous是实际采用的物理目标，不是原始动作。"""
     if q.shape[-1] != 6 or dq.shape != q.shape or reference.shape != q.shape:
@@ -85,8 +87,11 @@ def encode_frame(
     )
     if frame.shape[-1] != FRAME_DIM:
         raise ValueError(f"帧维数应为{FRAME_DIM}，实际{frame.shape[-1]}")
-    if not torch.isfinite(frame).all():
-        raise ValueError("观测出现非有限值")
+    if finite_fault_mask is None:
+        if not torch.isfinite(frame).all():
+            raise ValueError("观测出现非有限值")
+    else:
+        finite_fault_mask.logical_or_(~torch.isfinite(frame).all(-1))
     return frame
 
 

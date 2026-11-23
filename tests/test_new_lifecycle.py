@@ -160,7 +160,7 @@ def test_save_failure_fails_run_and_blocks_next_stage(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("task", "failure_at"),
-    [("jump", None), ("jump", "write"), ("jump", "retention"), ("stair", None)],
+    [("jump", None), ("jump", "write"), ("jump", "retention"), ("stair", None), ("relay", None)],
 )
 def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     tmp_path, monkeypatch, task, failure_at
@@ -175,12 +175,13 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     from native_stand.artifacts.retention import read_inventory
     from native_stand.simulation.isaac.stair_training import StairAdapter
     from native_stand.simulation.jump_adapter import JumpAdapter
+    from native_stand.simulation.jump_relay_backend import RelayAdapter
     from native_stand.tasks.jump.adaptive_course import CourseConfig
 
     jump = task == "jump"
     config = _config(
         tmp_path,
-        task=task,
+        task="jump" if task == "relay" else task,
         backend="isaac",
         limits={"smoke_updates": 0, "formal_updates": 4},
         runtime={"device": "cuda:0"},
@@ -220,7 +221,9 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                 raise OSError("simulated retention failure")
         return report
 
-    class Adapter(JumpAdapter if jump else StairAdapter):
+    base = {"jump": JumpAdapter, "stair": StairAdapter, "relay": RelayAdapter}[task]
+
+    class Adapter(base):
         def build(self, context, *args):
             self.weight = torch.tensor([0.0])
             self.pending = None

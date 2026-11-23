@@ -955,9 +955,7 @@ def _validate_cross_section(job: JobConfig) -> None:
         raise ConfigError("Motion PPO 需要明确的critic私有信息版本")
     if job.task == "recovery" and job.action.version.startswith("motion31"):
         raise ConfigError("recovery任务不能用Motion动作版本；请显式声明动作语义")
-    # actor_only的两种合法组合（各校验一次）：
-    # ① Recovery物理Gaussian（isaac_recovery/mujoco，须声明训练合同与准备产物）
-    # ② Isaac Motion 015/80（显式C0协议 + runtime_template）
+    # 仅允许已接通真实 Actor 初始化与来源校验的任务合同。
     recovery_cubic = (
         job.task == "recovery"
         and job.backend in ("mujoco", "isaac_recovery")
@@ -1000,10 +998,15 @@ def _validate_cross_section(job: JobConfig) -> None:
             and job.action.version
             in ("jump_unified_raw37_wheel48_v1", "jump_isaac_ABI4_raw37_wheel48_v1")
         )
+        or (
+            (job.task, job.backend, job.algorithm) == ("jump", "isaac", "ppo")
+            and job.action.version == "jump_relay_centered_150_80_v2"
+            and job.curriculum.version == "jump_relay_tuck_speed_dr_v4"
+        )
     ):
         raise ConfigError(
             "actor_only只接入：Recovery物理Gaussian（isaac_recovery/mujoco，含训练合同）"
-            "、显式准入的Isaac Motion 015/80或050/80、ABI4 Jump或新Stair作业"
+            "、显式准入的Isaac Motion 015/80或050/80、ABI4/接力Jump或新Stair作业"
         )
     if job.storage.save_traces and job.storage.trace_max_bytes == 0:
         raise ConfigError("storage.save_traces=true 需要正的trace_max_bytes")

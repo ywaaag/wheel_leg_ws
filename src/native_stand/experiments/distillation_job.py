@@ -376,7 +376,14 @@ def run_distillation_worker(
             # reserve未发生等情况：如实记录结算失败，不扫描账本猜归属。
             write_json(directory / "settlement_error.json", {"error": repr(settle_exc)})
         try:
-            store.terminal("FAILED", failure=failure, writer_pid=os.getpid())
+            # The context can fail before the worker takes ownership. Only the
+            # still-unclaimed submission may be settled by that failing worker.
+            store.terminal(
+                "FAILED",
+                failure=failure,
+                writer_pid=os.getpid(),
+                allow_foreign=store.read().get("status") == "SUBMITTED",
+            )
         except Exception as state_exc:
             write_json(directory / "state_error.json", {"error": repr(state_exc)})
         write_json(directory / "worker_failure.json", {"error": failure})

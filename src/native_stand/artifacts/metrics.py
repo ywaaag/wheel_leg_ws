@@ -42,6 +42,7 @@ SCALAR_KEYS = (
     "stair_owned_samples",
     "non_stair_samples",
     "frozen_motion_catchup_steps",
+    "valid_actor_samples",
     "motion_controller_rows",
     "motion_controller_dense_baseline_rows",
     "joined_observation_checks",
@@ -61,9 +62,74 @@ PERFORMANCE_KEYS = (
     "stage_mean_wall_seconds",
     "jump_episode_window",
     "jump_phase_seconds",
+    "jump_relay",
+    "jump_relay_course",
     "stair_ended_episodes",
     "stair_training_window",
 )
+
+RELAY_FORM_SCALARS = (
+    "max_leg_length_diff_m",
+    "max_swing_diff_rad",
+    "max_hip_mirror_error_rad",
+    "max_active_mirror_error_rad",
+    "max_jump_roll_rad",
+    "max_jump_pitch_rad",
+    "jump_roll_rms_rad",
+    "jump_pitch_rms_rad",
+)
+
+RELAY_BOARD_FIELDS = {
+    "rates": (
+        "takeoff_rate",
+        "catch_rate",
+        "catch_given_takeoff_rate",
+        "plant_fault_rate",
+        "entry_near_command_rate",
+        "symmetric_takeoff_rate",
+        "level_takeoff_rate",
+        "quality_catch_rate",
+        "tuck_given_takeoff_rate",
+        "caught_tuck_rate",
+        "quality_virtual_clear_rate",
+        "high_actual_entry_rate",
+    ),
+    "means": (
+        "COM_rise_m",
+        "wheel_clearance_m",
+        "entry_speed_abs_error_m_s",
+        "failed_return",
+        "catch_form_quality",
+        "tuck_score",
+        "ascent_min_main_to_guide_gap_m",
+        "ascent_min_longer_leg_m",
+        "caught_ascent_main_to_guide_gap_m",
+        "caught_clearance_span_m",
+        *RELAY_FORM_SCALARS,
+    ),
+    "maxima": (
+        "COM_rise_m",
+        "wheel_clearance_m",
+        "failed_return",
+        "process_cost",
+        *RELAY_FORM_SCALARS,
+    ),
+    "counts": ("failed_positive_return",),
+}
+
+
+def _relay_scalars(record):
+    relay = record.get("jump_relay")
+    if isinstance(relay, Mapping):
+        for group, fields in RELAY_BOARD_FIELDS.items():
+            group_values = relay.get(group, {})
+            for key in fields:
+                yield f"jump_relay/{group}/{key}", group_values.get(key)
+        for key in ("stage_used", "approach_ms", "catch_executed_ms"):
+            yield f"jump_relay/{key}", relay.get(key)
+    course = record.get("jump_relay_course")
+    if isinstance(course, Mapping):
+        yield "jump_relay/course_level", course.get("level")
 
 
 class MetricsWriter:
@@ -108,7 +174,7 @@ class MetricsWriter:
         self.rows_written += 1
         self._last_update = update
         if self._board is not None:
-            for key, value in record.items():
+            for key, value in (*record.items(), *_relay_scalars(record)):
                 if key != "update" and isinstance(value, int | float):
                     self._board.add_scalar(key, float(value), update)
         return True
