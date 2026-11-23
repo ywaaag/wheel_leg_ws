@@ -118,11 +118,13 @@ Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_sh
 
 与 Motion／Recovery 对齐的 V4 等效执行可应用 `configs/jobs/jump_v4_pd_only_isaac_overrides.json`：沿实测接触 Isaac 配方使用原 C/FSM、V4 和限矩，送入 V4 的电机请求取补偿前的 PD。此覆盖项不分配更新，旧补偿执行版本的完整 checkpoint 不跨用。
 
-PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
+PPO更新、监督round、实际监督优化步和物理子步分别记账。compare未配置物理步数时只读已有开发数据；显式闭环配方按实际物理子步记账。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
 
 最新完整恢复点、各目标候选、selected/pin及真实来源依赖取并集保护。项目级ModelIndex为唯一权威，多消费者分别登记；本轮不清理真实文件。BC latest与selected用途不同。数据域变化时重新计算incumbent开发损失基线，旧best作为历史保留。
 
 `configs/jobs/dual_teacher_offline_import.json`是可审阅配方，真实提交仍因旧142条数据索引中的NPZ缺失而拒绝；dry-run成功不等于数据齐全。换目录必须使用SHA绑定RuntimePaths及显式handoff，不改旧文件。
+
+Stair 单网络电控蒸馏使用 `wheel-leg distill --config configs/jobs/stair_mcu31_distill_local.json --dry-run --json` 核对已绑定的 Teacher、数据和预算。固定权重闭环走同一冻结 Isaac 植物；Student 冻结后用独立留出验证，再用 `wheel-leg export` 发布 PT、ONNX 和 C99 候选。运行、评分和边界见[Stair 电控 Actor](docs/MOTION_DISTILLATION_WORKFLOW.md#stair-电控-actor)。
 
 ## 性能观测
 
