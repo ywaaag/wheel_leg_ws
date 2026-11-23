@@ -143,11 +143,10 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
             if "teacher_actions" in payload
             else None
         )
-        phases = (
-            payload["condition_recovery_phase"].copy()
-            if "condition_recovery_phase" in payload
-            else None
-        )
+        phase_columns = {"condition_recovery_phase", "condition_stair_focus"} & set(payload.files)
+        if len(phase_columns) > 1:
+            raise DistillationError("Ambiguous supervision phase telemetry")
+        phases = payload[next(iter(phase_columns))].copy() if phase_columns else None
         label_owner = payload["teacher_owner"].copy() if "teacher_owner" in payload else None
         provenance = None
         local_response = {

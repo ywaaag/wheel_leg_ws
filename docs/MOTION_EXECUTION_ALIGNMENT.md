@@ -267,6 +267,7 @@ Isaac 可通过 `assets.motion_model_property_reset: motion_physx_property_reset
 | 015 Motion | 原poly5中心+0.15×mean，轮80×mean | 原mean只解码一次 |
 | 050 Motion | 自身支撑中心+0.50×mean，轮80×mean | 原mean只解码一次 |
 | 本轮Recovery2100 | 固定中心的三次绝对腿目标，轮100×mean | PT/ONNX已输出物理目标；生成C的Physical接口内部解码一次 |
+| 单网络 Stair 0.25m | 冻结 0.25m 中心的三次绝对腿目标，轮100×mean | PT/ONNX已输出物理目标；`StairActorPhysical` 用共享 C 解码一次 |
 
 这些合同的31D输入归一化和实际previous分别保持原定义。golden记录归一化输入、mean/物理输出空间与rad、rad/s单位；SHA绑定数据行仍需由生产者证明真实状态来源和资格。
 源码SHA、合同SHA、主机库SHA与实际BIN/HEX SHA分别留证。主机C/ONNX一致不等于ARM时序、补偿后限矩链、CAN或实机能力通过；本节不改变已有015限流或硬件参数。

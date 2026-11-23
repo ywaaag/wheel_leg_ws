@@ -157,6 +157,60 @@ def process_identity(pid: int, token: str, *, start_ticks: str | None = None) ->
     return {"status": "OK", "pid": pid, "start_ticks": state["start_ticks"]}
 
 
+def run_frozen_diagnostic(program, consumer, config, output, *, env, wall_s, stop_requested):
+    """One fixed-policy child with an isolated source import root and stop receipt."""
+    from contextlib import suppress
+
+    if consumer != "execute_frozen_replay":
+        raise ValueError("Unregistered frozen diagnostic consumer")
+    script = "import runpy,sys; runpy.run_path(sys.argv[1])[sys.argv[2]](sys.argv[3])"
+    process_path = config.with_suffix(".process.json")
+    deadline = time.monotonic() + wall_s
+    stop_at = None
+    with (
+        (output / "isaac.log").open("xb") as log,
+        subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(program), consumer, str(config)],
+            env=env,
+            cwd=output,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        ) as process,
+    ):
+        record = dict(
+            pid=process.pid,
+            start_ticks=process_state(process.pid).get("start_ticks"),
+            command_token=str(config),
+            finished=False,
+        )
+        write_json(process_path, record)
+        try:
+            while process.poll() is None:
+                now = time.monotonic()
+                if stop_at is None and (
+                    now >= deadline or (stop_requested is not None and stop_requested())
+                ):
+                    reason = "wall_limit" if now >= deadline else "stop_requested"
+                    write_json(output / "stop.json", dict(reason=reason))
+                    stop_at = now
+                if stop_at is not None and now - stop_at > 45:
+                    raise TimeoutError(
+                        "Frozen diagnostic did not stop; physical counters need audit"
+                    )
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1.0)
+        except BaseException:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+    if process.returncode or not (output / "result.json").is_file():
+        raise RuntimeError(
+            f"Frozen diagnostic failed ({process.returncode}); see {output / 'isaac.log'}"
+        )
+    write_json(process_path, {**record, "finished": True})
+
+
 def run_paths(run_dir: str | Path) -> dict[str, Path]:
     directory = Path(run_dir)
     return {

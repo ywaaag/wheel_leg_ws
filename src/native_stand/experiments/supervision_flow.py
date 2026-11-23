@@ -19,6 +19,7 @@ def execute(
     on_round_complete,
     on_round_saved,
     on_physical_steps=None,
+    account_physics=None,
     collector=None,
     index=None,
     logical_run_id=None,
@@ -36,6 +37,12 @@ def execute(
     paths = RuntimePaths.from_assets(job.assets)
     job = execution_job(job)
     recipe = job.supervision
+    stair = None
+    if job.assets.get("stair_distillation"):
+        from . import stair_supervision as stair
+
+        if account_physics is None:
+            raise ValueError("Stair supervision requires durable physical accounting")
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     state_file = root / "supervision_state.json"
@@ -107,9 +114,26 @@ def execute(
             if stop_requested():
                 return state, False
             phase = phases[cursor]
+            if stair is not None and state.get("stair_finalize") and not phase.final:
+                state["phase_cursor"] = cursor + 1
+                write_json(state_file, state)
+                continue
             folder = root / f"phase_{cursor:03d}_{phase.operation}"
             folder.mkdir(exist_ok=True)
-            if phase.operation == "collect":
+            if phase.operation == "collect" and stair is not None:
+                ref = stair.collect(
+                    job,
+                    state["closed_loop_candidate"],
+                    folder,
+                    cursor,
+                    stop_requested,
+                    account_physics,
+                )
+                if ref is None:
+                    return state, False
+                state["dataset"] = ref
+                state["collections"].append(ref)
+            elif phase.operation == "collect":
                 if collector is None:
                     from native_stand.simulation.collection import collect
 
@@ -200,7 +224,7 @@ def execute(
                 # missing routing evidence is still rejected, never filled with 0.
                 names = set().union(*(teacher.required_conditions() for teacher in teachers))
                 if recipe.objective:
-                    names.add("recovery_phase")
+                    names.add(stair.PHASE_COLUMN if stair is not None else "recovery_phase")
                 autonomous_stair = recipe.student["kind"] == "stair_autonomous_physical"
                 if autonomous_stair:
                     from native_stand.tasks.stair import autonomous_supervision
@@ -506,6 +530,11 @@ def execute(
                 if saved["round"] - base < phase.rounds:
                     return state, False
                 state.pop("fit_base", None)
+            elif phase.operation == "compare" and stair is not None:
+                if not stair.compare(
+                    job, folder, root, state, phase.final, stop_requested, account_physics
+                ):
+                    return state, False
             elif phase.operation == "compare":
                 if phase.steps:
                     from native_stand.artifacts.dataset import expand_sources

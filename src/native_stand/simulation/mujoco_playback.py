@@ -17,12 +17,22 @@ from .playback_execution import WHEELS, PlaybackExecution
 
 
 class MotionPlayer:
-    def __init__(self, plan, payload, core, *, actor=None, diagnostic_target_transform=None):
+    def __init__(
+        self,
+        plan,
+        payload,
+        core,
+        *,
+        actor=None,
+        diagnostic_target_transform=None,
+        diagnostic_controller=None,
+    ):
         import mujoco
 
         self.mj = mujoco
         self.plan = plan
         self.diagnostic_target_transform = diagnostic_target_transform
+        self.diagnostic_controller = diagnostic_controller
         self.physics_dt = plan.job.control.physics_dt_s
         refs = plan.assets["bindings"]
         from native_stand.simulation.scenes import initial_catalog, scene_for
@@ -191,27 +201,36 @@ class MotionPlayer:
             observation = e.observation(
                 gyro, gravity, command, skill=0 if self.plan.job.task == "motion" else 1
             )
-            if controls.teacher:
-                if self.teacher is None:
-                    raise ValueError("该模型没有绑定Teacher")
-                network = self.teacher
-                decoder = self.teacher_core
-            else:
-                network = self.actor
-                decoder = e.core
-            with torch.inference_mode():
-                inputs = torch.from_numpy(observation[None])
-                value = (
-                    network.mean(inputs)
-                    if controls.teacher
-                    else network({"student_actor": inputs}, stochastic_output=False)
-                )
-                raw = value[0].numpy()
-            requested = (
-                raw.copy()
-                if not controls.teacher and self.actor_spec.kind == "recovery_physical"
-                else decoder.decode(raw, float(command[2]))
+            decision = (
+                self.diagnostic_controller.select(self, observation)
+                if self.diagnostic_controller is not None and not controls.teacher
+                else None
             )
+            owner = "Teacher" if controls.teacher else "Student"
+            if decision is None:
+                if controls.teacher:
+                    if self.teacher is None:
+                        raise ValueError("该模型没有绑定Teacher")
+                    network = self.teacher
+                    decoder = self.teacher_core
+                else:
+                    network = self.actor
+                    decoder = e.core
+                with torch.inference_mode():
+                    inputs = torch.from_numpy(observation[None])
+                    value = (
+                        network.mean(inputs)
+                        if controls.teacher
+                        else network({"student_actor": inputs}, stochastic_output=False)
+                    )
+                    raw = value[0].numpy()
+                requested = (
+                    raw.copy()
+                    if not controls.teacher and self.actor_spec.kind == "recovery_physical"
+                    else decoder.decode(raw, float(command[2]))
+                )
+            else:
+                owner, observation, raw, requested = decision
             source_requested = requested.copy()
             if self.diagnostic_target_transform is not None and not controls.teacher:
                 requested = self.diagnostic_target_transform(raw, float(command[2]), requested)
@@ -226,7 +245,7 @@ class MotionPlayer:
                 source_requested=source_requested,
                 previous=e.core.adopted.copy(),
                 observation=observation.copy(),
-                owner="Teacher" if controls.teacher else "Student",
+                owner=owner,
             )
         motor, NET = e.step(d.qpos[self.qids], d.qvel[self.vids])
         d.ctrl[self.actuator_ids] = motor / self.actuator_gears
@@ -254,6 +273,8 @@ class MotionPlayer:
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("播放器物理状态非有限")
         self.mj.mj_forward(m, d)
+        if self.diagnostic_controller is not None:
+            self.diagnostic_controller.observe(self)
         for a, b in self.loop_sites:
             if np.linalg.norm(d.site_xpos[a] - d.site_xpos[b]) > 0.005:
                 raise ValueError("播放器闭链残差超过5mm；未投影状态")

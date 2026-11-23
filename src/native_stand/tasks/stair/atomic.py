@@ -82,6 +82,7 @@ def validate_job(job):
     from native_stand.learning.inference import InferenceSpec
 
     fit = job.supervision
+    replay = job.assets.get("stair_distillation")
     if (
         (job.task, job.algorithm, job.backend) != ("stair", "distillation", "cpu")
         or job.runtime.device != "cpu"
@@ -99,14 +100,29 @@ def validate_job(job):
         or (job.action.leg_scale_rad, job.action.wheel_scale_rad_s) != (0.15, 100.0)
         or job.control.height_command_m != ATOMIC_STAND_HEIGHT
         or fit is None
-        or fit.dataset.get("kind") != LABELS
+        or ((replay is None) != (fit.dataset.get("kind") == LABELS))
         or fit.student.get("kind") != KIND
         or fit.student_labels != {"kind": "physical"}
         or tuple(fit.student["hidden_dims"]) != job.model.actor_hidden_dims
         or fit.objective is None
     ):
         raise ValueError("Atomic Stair fit requires SHA-bound physical labels, without online PPO")
-    InferenceSpec.from_record(fit.student)
+    student = InferenceSpec.from_record(fit.student)
+    if replay is not None:
+        if len(fit.teachers) != 1 or not fit.teachers[0].qualified:
+            raise ValueError("Stair replay supervision requires exactly one qualified Teacher")
+        teacher = fit.teachers[0]
+        source = InferenceSpec.from_record(teacher.inference)
+        if (
+            source.kind != KIND
+            or source.input_contract != student.input_contract
+            or source.output_contract != student.output_contract
+            or teacher.labels != {"kind": "physical"}
+            or teacher.conditions
+            or teacher.observation_adapter is not None
+            or teacher.action_adapter is not None
+        ):
+            raise ValueError("Stair Teacher and Student must use the same atomic physical contract")
 
 
 def label_teachers(teachers):
