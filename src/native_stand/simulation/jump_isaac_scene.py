@@ -681,9 +681,7 @@ class IsaacScene:
         return distance[:, :n], distance[:, n:]
 
     def reset(self, ids, requests, initial):
-        self.reset_epoch += 1
         rows = torch.as_tensor(ids, device=self.device, dtype=torch.long)
-        device_ids = rows.int()
         q = tensor(self.robot.data.default_joint_pos).index_select(0, rows)
         for name, value in initial.q.items():
             q[:, self.robot.joint_names.index(name)] = value
@@ -694,12 +692,30 @@ class IsaacScene:
         )
         root[:, 3:7] = root.new_tensor([0.7071067811865476, 0.0, 0.0, 0.7071067811865476])
         root[:, 7:] = 0
-        self.robot.write_root_link_pose_to_sim_index(root_pose=root[:, :7], env_ids=device_ids)
+        self._write_reset_state(rows, root[:, :7], root[:, 7:], q, torch.zeros_like(q))
+
+    def capture_relay_frame(self):
+        """A same-pool kinematic reset seed; PhysX contact caches are not serialized."""
+        data = self.robot.data
+        return (
+            tensor(data.root_link_pose_w).clone(),
+            tensor(data.root_com_vel_w).clone(),
+            tensor(data.joint_pos).clone(),
+            tensor(data.joint_vel).clone(),
+        )
+
+    def reset_to_relay_frame(self, rows, frame):
+        self._write_reset_state(rows, *frame)
+
+    def _write_reset_state(self, rows, pose, com_velocity, joint_pos, joint_vel):
+        self.reset_epoch += 1
+        device_ids = rows.int()
+        self.robot.write_root_link_pose_to_sim_index(root_pose=pose, env_ids=device_ids)
         self.robot.write_root_com_velocity_to_sim_index(
-            root_velocity=root[:, 7:], env_ids=device_ids
+            root_velocity=com_velocity, env_ids=device_ids
         )
         self.robot.write_joint_state_to_sim_index(
-            position=q, velocity=torch.zeros_like(q), env_ids=device_ids
+            position=joint_pos, velocity=joint_vel, env_ids=device_ids
         )
         self.scene.reset(device_ids)
         self.scene.write_data_to_sim()

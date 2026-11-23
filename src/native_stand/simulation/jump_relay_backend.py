@@ -373,6 +373,7 @@ class RelayAdapter(GenericPPOAdapter):
                 motion_hardware_verified=False,
                 physics=read_json(self.env.output / "construction.json"),
                 physical_resume=False,
+                training_start=job.assets.get("jump_relay_start", "fresh_motion"),
                 only_jump_optimizer_samples=True,
                 all_physics_ticks_counted=True,
                 source_release=job.assets.get("source_release"),

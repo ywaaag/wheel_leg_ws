@@ -65,6 +65,15 @@ class RelayDrive(Execution):
         self.pd_ok.fill_(True)
         self.fault.zero_()
 
+    def capture_approach_frame(self):
+        # Keep causal V4 and sensor/target rings with their logical clock.
+        # The op-5 C motor function is stateless; the next PD sample fills
+        # its input again from the restored execution and real physics.
+        frame = self.state_dict()
+        for name in ("q", "dq", "command"):
+            frame["tensors"].pop(name, None)
+        return frame
+
     def _pd(self, held_q, held_dq, _):
         s = self.sample
         ops = self.c

@@ -140,6 +140,23 @@ def tuck_course(job):
     return job.curriculum.version == TUCK_COURSE
 
 
+def approach_reuses(job):
+    """Bound training-only start sampling; the Actor and handover stay identical."""
+    start = job.assets.get("jump_relay_start")
+    if start is None and "jump_relay_start" not in job.assets:
+        return 0
+    if (
+        not tuck_course(job)
+        or not isinstance(start, dict)
+        or set(start) != {"version", "max_reuses"}
+        or start["version"] != "measured_motion_frame_v1"
+        or type(start["max_reuses"]) is not int
+        or not 1 <= start["max_reuses"] <= 3
+    ):
+        raise ValueError("Jump relay frame start requires the tuck course and 1 to 3 reuses")
+    return start["max_reuses"]
+
+
 def critic_fields(job):
     return TUCK_FIELDS if tuck_course(job) else FIELDS
 
@@ -202,6 +219,7 @@ class RelayTask:
 
 
 def build_task(job):
+    approach_reuses(job)
     rule = job.assets.get("jump_relay", {})
     jump, catch = rule.get("jump_ms"), rule.get("catch_ms")
     approach_min, approach_max = rule.get("approach_min_ms"), rule.get("approach_max_ms")

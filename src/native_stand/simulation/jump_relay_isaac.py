@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,16 @@ from .jump_relay_execution import RelayDrive
 CATCH_CHECK_MS = 50
 
 
+@dataclass(frozen=True)
+class MotionStartFrame:
+    level: int
+    approach_ms: int
+    plant: tuple
+    drive: dict
+    failed: torch.Tensor
+    plant_fault: torch.Tensor
+
+
 class IsaacRelay:
     infinite_horizon = False
 
@@ -37,6 +48,10 @@ class IsaacRelay:
         self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
         self.tuck_enabled = relay.tuck_course(job)
         self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
+        self.max_approach_reuses = relay.approach_reuses(job)
+        self._start_frame = None
+        self._start_frame_uses = 0
+        self.approach_replayed = False
         self.critic_fields = relay.critic_fields(job)
         self.rng = np.random.default_rng(job.runtime.seed)
         self.app = self.scene = None
@@ -146,6 +161,7 @@ class IsaacRelay:
                 actor_width=relay.ACTOR_DIM,
                 critic_width=self.job.model.critic_input,
                 state_restore="fresh physical cohort",
+                training_start=self.job.assets.get("jump_relay_start", "fresh_motion"),
             ),
         )
 
@@ -226,6 +242,11 @@ class IsaacRelay:
         self.scene.reset(v.ids, self.scene_requests, self.pose)
         q, dq = self._binding_packet()
         v.fresh_episode(q, dq, scale)
+        self._reset_rollout()
+        self.sample = self.scene.measured()
+
+    def _reset_rollout(self):
+        v = self.drive
         self.episode_start = v.tick
         self.phase_ms = 0
         self.mode = "approach"
@@ -243,7 +264,54 @@ class IsaacRelay:
         self.anchor.copy_(v.adopted)
         self.sensor = None
         self.obs = None
-        self.sample = self.scene.measured()
+
+    def _remember_motion_frame(self, approach_ms):
+        self._start_frame = MotionStartFrame(
+            level=self.sample_level,
+            approach_ms=approach_ms,
+            plant=self.scene.capture_relay_frame(),
+            drive=self.drive.capture_approach_frame(),
+            failed=self.failed.clone(),
+            plant_fault=self.plant_fault.clone(),
+        )
+        self._start_frame_uses = 0
+
+    def _replay_motion_frame(self, frame):
+        # Same row order and unchanged mass, friction, command and DR.
+        v = self.drive
+        with self.measurement.section("jump_relay_restore_motion_frame"):
+            self.scene.reset_to_relay_frame(v.ids, frame.plant)
+            v.load_state_dict(frame.drive)
+            self._reset_rollout()
+            self.failed.copy_(frame.failed)
+            self.plant_fault.copy_(frame.plant_fault)
+            self.sample = self.scene.measured()
+        self.command[:, 0].copy_(self.command_v)
+        v.jump_owned = False
+        v.command = self.command
+        with self.measurement.section("jump_relay_motion_approach"):
+            # Forward/reset does not establish real contact. Let PhysX solve
+            # the last Motion interval before reading support or routing Jump.
+            self._interval(self._motion_target(), frame.approach_ms - relay.POLICY_MS)
+        self.approach_ms = relay.POLICY_MS
+        self._start_frame_uses += 1
+
+    def _approach_motion(self):
+        self._begin()
+        lo, hi = self.approach_range
+        if getattr(self, "tuck_enabled", False) and self.sample_level:
+            lo += self.course.approach_extra_ms
+            hi += self.course.approach_extra_ms
+        slots = self.rng.integers(lo // relay.POLICY_MS, hi // relay.POLICY_MS + 1)
+        self.approach_ms = approach_ms = int(slots) * relay.POLICY_MS
+        self.drive.jump_owned = False
+        self.drive.command = self.command
+        with self.measurement.section("jump_relay_motion_approach"):
+            for ms in range(0, approach_ms, relay.POLICY_MS):
+                self.command[:, 0].copy_(self.command_v * min(1.0, ms / 250.0))
+                if self.max_approach_reuses and ms == approach_ms - relay.POLICY_MS:
+                    self._remember_motion_frame(approach_ms)
+                self._interval(self._motion_target(), ms)
 
     def _motion_obs(self):
         if self.sensor is not None and self.sensor[0] == self.drive.tick:
@@ -345,19 +413,16 @@ class IsaacRelay:
         SDK and derivative readbacks cached by the previous rollout can be
         inference tensors. A reset at the same tick must be able to write them.
         """
-        self._begin()
-        lo, hi = self.approach_range
-        if getattr(self, "tuck_enabled", False) and self.sample_level:
-            lo += self.course.approach_extra_ms
-            hi += self.course.approach_extra_ms
-        approach_ms = int(self.rng.integers(lo // 10, hi // 10 + 1)) * 10
-        self.approach_ms = approach_ms
-        self.drive.jump_owned = False
-        self.drive.command = self.command
-        with self.measurement.section("jump_relay_motion_approach"):
-            for ms in range(0, approach_ms, 10):
-                self.command[:, 0].copy_(self.command_v * min(1.0, ms / 250.0))
-                self._interval(self._motion_target(), ms)
+        frame = self._start_frame
+        self.approach_replayed = (
+            frame is not None
+            and frame.level == self.course.level
+            and self._start_frame_uses < self.max_approach_reuses
+        )
+        if self.approach_replayed:
+            self._replay_motion_frame(frame)
+        else:
+            self._approach_motion()
         self.command[:, 0].copy_(self.command_v)
         self.sensor = None
         self.eligible &= ~self.failed
@@ -492,7 +557,15 @@ class IsaacRelay:
         )
         if tuck:
             self.last["stage_name"] = self.course.levels[self.sample_level]
-        self.course.record(scope)
+        self.last["approach_source"] = (
+            "measured_motion_frame" if self.approach_replayed else "fresh"
+        )
+        self.last["course_consumed"] = not self.approach_replayed
+        if self.approach_replayed:
+            self.last["source_approach_ms"] = self._start_frame.approach_ms
+            self.last["approach_reuse_index"] = self._start_frame_uses
+        else:
+            self.course.record(scope)
 
     @_on_tensor_stream
     def step(self, raw):
@@ -646,6 +719,9 @@ class IsaacRelay:
             raise ValueError("Jump relay runtime checkpoint differs")
         self.course.restore(state["course"])
         self.rng.bit_generator.state = state["nominal_rng"]
+        # PhysX and the frame bank are process-local, not part of a learner restore.
+        self._start_frame = None
+        self._start_frame_uses = 0
 
     def initialize_from_training_state(self, state):
         # Source repair: a fresh PhysX cohort with the same learning course and RNG.

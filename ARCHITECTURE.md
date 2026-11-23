@@ -359,6 +359,8 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 定时接力合同由 registry 分派至 `jump_relay_backend`，再经公共 driver 和 GenericPPOAdapter 装配。`tasks.jump.relay` 定义绝对动作目标、接稳后结算的奖励、课程与 33D/580D 布局。Isaac 后端复用 Jump 的 PhysX 场景、硬止挡、CUDA 候选 C 和 V4；两次交接从采用目标插值 30 ms，不重置传感、目标或力矩历史。Actor 与定时路由均无接触输入。训练从实际关节及重力姿态读回算双腿对称与水平质量，其因果峰值只进 Critic。冻结 Motion 接稳步不进存储；其结果进入末个 Jump 策略步。适配器把每次正常 PPO 的结果和课程交给公共 MetricsWriter，JSONL 保留结构，TensorBoard 提取标量。仅支持该合同的 Isaac 训练。旧接力和原地 Jump 按各自冻结合同运行。
 
+可选的 Jump 收腿配方起点复用由 `IsaacRelay` 调度：同一环境池复用最后一个 Motion 控制帧前的运动学状态及 V4 环形队列，`IsaacScene` 通过原 reset 写入边界复位，随后推进一个 10 ms Motion 帧再交棒。物理 tick 保持累计；V4 恢复缓存帧的逻辑时钟。缓存与 DR 同期、仅存在进程 GPU 内；课程只消费完整新逼近回合，学习状态保存仍只记录课程和 RNG，不宣称恢复 PhysX 接触流形。
+
 正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
 
 `jump_isaac_scene`拥有场景及物理读回，当前配方选择原Cylinder＋native Plane，不改源USD。net法向力只在无self/cross-env碰撞、无其他props的显式场景中作为地面接触，不做filtered matrix失败后的fallback。原薄盒、authored凸包与新的`wheel_convex30_cooked_v1`各自绑定独立物理身份；后者通过`jump_collision_readback`读取实际顶点/面/变换，不能将authored误差界或GPU dynamics标签当成窄相设备证明。旧凸包合同语义不变，cooked校验不进入native Plane默认。

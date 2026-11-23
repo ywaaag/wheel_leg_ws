@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +16,9 @@ from native_stand.experiments.config import InitializationConfig, job_from_recor
 from native_stand.learning.inference import build_actor
 from native_stand.learning.policies.factory import build_policy
 from native_stand.learning.ppo.networks import initial_std
+from native_stand.learning.ppo.performance import Measurement
 from native_stand.simulation.jump_isaac_scene import IsaacScene
+from native_stand.simulation.jump_relay_execution import RelayDrive
 from native_stand.simulation.jump_relay_isaac import IsaacRelay
 from native_stand.simulation.recovery_isaac.execution import Execution
 from native_stand.tasks.jump import relay, relay_supervision
@@ -27,6 +30,124 @@ def tuck_job():
     return load_job_config(
         Path(__file__).parents[1] / "configs/jobs/jump_relay_tuck_isaac_prepared.json"
     )
+
+
+def test_frame_start_is_bounded_and_does_not_change_the_policy_contract():
+    base = tuck_job()
+    valid = dict(version="measured_motion_frame_v1", max_reuses=3)
+    job = replace(base, assets={**base.assets, "jump_relay_start": valid})
+    assert relay.approach_reuses(job_from_record(job.as_run_record())) == 3
+    assert relay.build_task(job).contract == relay.build_task(base).contract
+    assert relay.approach_reuses(base) == 0
+    for limit in (True, 0, 4):
+        j = replace(job, assets={**job.assets, "jump_relay_start": {**valid, "max_reuses": limit}})
+        with pytest.raises(ValueError, match="1 to 3 reuses"):
+            relay.build_task(j)
+    old = prepared()
+    with pytest.raises(ValueError, match="tuck course"):
+        relay.build_task(replace(old, assets={**old.assets, "jump_relay_start": valid}))
+
+
+def test_frame_start_restores_measured_state_and_runs_exactly_one_motion_step():
+    env = IsaacRelay.__new__(IsaacRelay)
+    env.tuck_enabled = True
+    env.approach_range = (800, 800)
+    env.max_approach_reuses = 1
+    env._start_frame = None
+    env._start_frame_uses = 0
+    env.rng = np.random.default_rng(7)
+    env.course = relay.TuckCourseWindow()
+    env.measurement = Measurement()
+    env.command_v = torch.tensor([1.0])
+    env.command = torch.zeros(1, 3)
+    env.anchor = torch.zeros(1, 6)
+    env.leg_center = torch.zeros(1, 4)
+    env.control_fault = torch.zeros(1, dtype=torch.bool)
+    env.form_joint_cols = torch.tensor([0, 1, 3, 4])
+    drive = env.drive = RelayDrive.__new__(RelayDrive)
+    drive.n, drive.tick = 1, 0
+    drive.caps, drive.ids = torch.tensor([[40.0, 40.0, 4.8] * 2]), torch.arange(1)
+    drive.adopted = torch.zeros(1, 6)
+    drive.targets = torch.zeros(128, 1, 6)
+    drive.leg = SimpleNamespace(tick=0, queue=torch.zeros(128, 2, 2))
+    scene = env.scene = IsaacScene.__new__(IsaacScene)
+    scene.actual_ticks = 0
+    data = SimpleNamespace(
+        root_link_pose_w=torch.zeros(1, 7),
+        root_com_vel_w=torch.ones(1, 6),
+        joint_pos=torch.zeros(1, 38),
+        joint_vel=torch.full((1, 38), 0.5),
+    )
+    scene.robot = SimpleNamespace(data=data)
+    fresh_starts = []
+    restored = []
+    calls = []
+
+    def fresh():
+        env.sample_level = env.course.level
+        fresh_starts.append(scene.actual_ticks)
+        env._reset_rollout()
+        env.sample = scene.measured()
+
+    def write(rows, *frame):
+        assert rows.tolist() == [0]
+        restored.append(tuple(x.clone() for x in frame))
+        for key, value in zip(vars(data), frame, strict=True):
+            getattr(data, key).copy_(value)
+        env.sample = scene.measured()
+
+    def measured():
+        return {
+            **packet(contact=True),
+            "COMv": torch.tensor([[0.0, 1.0, 0.0]]),
+            "joint": torch.stack((data.joint_pos, data.joint_vel), 1),
+        }
+
+    def interval(target, ms):
+        assert not drive.jump_owned and env.mode == "approach"
+        assert drive.tick == drive.leg.tick
+        calls.append((ms, target.clone(), drive.leg.queue[2].clone()))
+        scene.actual_ticks += 10
+        drive.tick += 10
+        drive.leg.tick += 10
+        drive.adopted.add_(0.001)
+        drive.targets[2].add_(0.001)
+        drive.leg.queue[2].add_(0.002)
+        data.root_link_pose_w.add_(0.001)
+        data.joint_pos.add_(0.002)
+        env.sample = scene.measured()
+
+    env._begin = fresh
+    scene._write_reset_state = write
+    scene.measured = measured
+    env._motion_target = lambda: drive.targets[2]
+    env._interval = interval
+    env.prepare_rollout()
+    assert len(calls) == 80 and env.approach_ms == 800
+    expected = calls[-1]
+    old_anchor = env.anchor.clone()
+    data.joint_vel.zero_()
+    data.root_com_vel_w.zero_()
+    drive.tick += 1900
+    drive.leg.tick += 1900
+    drive.adopted.zero_()
+    drive.targets.zero_()
+    drive.leg.queue.zero_()
+    scene.actual_ticks += 1900
+    env.prepare_rollout()
+    assert env.mode == "jump" and drive.jump_owned and env.phase_ms == 0
+    assert len(calls) == 81 and env.approach_ms == 10 and env.approach_replayed
+    assert drive.tick == drive.leg.tick == 800 and scene.actual_ticks == 2710
+    assert calls[-1][0] == expected[0] == 790
+    torch.testing.assert_close(calls[-1][1:], expected[1:])
+    torch.testing.assert_close(env.anchor, old_anchor)
+    assert restored[-1][1].tolist() == [[1.0] * 6]
+    assert restored[-1][-1].tolist() == [[0.5] * 38]
+    env.prepare_rollout()
+    assert len(fresh_starts) == 2 and not env.approach_replayed
+    env.course.level = 1
+    env.prepare_rollout()
+    assert len(fresh_starts) == 3 and env.approach_ms == 1400
 
 
 def test_bc_actor_bootstrap_uses_declared_policy_and_fresh_learner(tmp_path):
@@ -196,7 +317,8 @@ def test_nonfinite_device_targets_are_latched_before_entering_the_queue():
     assert e.request_tick.tolist() == [50, 50, 50]
 
 
-def test_completed_relay_publishes_tuck_counts_in_their_real_bands():
+@pytest.mark.parametrize("replayed", [False, True])
+def test_completed_relay_publishes_tuck_counts_in_their_real_bands(replayed):
     e = IsaacRelay.__new__(IsaacRelay)
     e.tuck_enabled = True
     e.command_v = torch.tensor([0.0, 0.8, 1.9])
@@ -208,6 +330,9 @@ def test_completed_relay_publishes_tuck_counts_in_their_real_bands():
     e.episode_return = torch.tensor([20.0, -20.0, 23.0])
     e.sample_level = 0
     e.approach_ms, e.jump_ms, e.catch_ms, e.catch_executed_ms = 1000, 700, 1200, 1200
+    e.approach_replayed = replayed
+    e._start_frame = SimpleNamespace(approach_ms=1000)
+    e._start_frame_uses = int(replayed)
     e.course = relay.TuckCourseWindow()
     e.air = a = relay.AirProgress(e.command_v, tuck_course=True)
     a.taken[:] = torch.tensor([True, False, True])
@@ -228,7 +353,7 @@ def test_completed_relay_publishes_tuck_counts_in_their_real_bands():
     assert e.last["counts"]["attempted"] == 3 and e.last["counts"]["caught"] == 2
     assert e.last["rates"]["high_actual_entry_rate"] == 1.0
     assert e.last["means"]["ascent_min_main_to_guide_gap_m"] == pytest.approx(0.11)
-    assert (
-        e.course.cohorts == 1
-        and e.course.counts[2][relay.TUCK_OUTCOME_FIELDS.index("caught_tuck")] == 1
-    )
+    assert e.course.cohorts == int(not replayed) and e.course.counts[2][
+        relay.TUCK_OUTCOME_FIELDS.index("caught_tuck")
+    ] == int(not replayed)
+    assert e.last["course_consumed"] is not replayed

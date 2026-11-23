@@ -266,6 +266,8 @@ def test_next_cohort_can_reset_derivatives_created_by_inference_rollout():
     scene.measured = lambda: {**packet(contact=True), "joint": torch.zeros(1, 3, 6)}
 
     env = IsaacRelay.__new__(IsaacRelay)
+    env._start_frame = None
+    env.max_approach_reuses = 0
     env.scene = scene
     env.scene_requests = [{"drop_m": 0.0}]
     env.pose = SimpleNamespace(q={}, root_support_height_m=0.34)
