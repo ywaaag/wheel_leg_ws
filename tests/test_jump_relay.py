@@ -11,7 +11,8 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from native_stand.artifacts.io import file_sha256, read_jsonl, write_json
+from native_stand.artifacts.checkpoint import save_full
+from native_stand.artifacts.io import file_sha256, json_digest, read_jsonl, write_json
 from native_stand.artifacts.metrics import MetricsWriter
 from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.learning.policies.factory import build_policy
@@ -22,7 +23,12 @@ from native_stand.simulation.dispatch import (
 )
 from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_isaac_scene import IsaacScene, TickDerivatives
-from native_stand.simulation.jump_relay_backend import allocation, preflight
+from native_stand.simulation.jump_relay_backend import (
+    allocation,
+    learner_binding,
+    preflight,
+    validate_repaired_source,
+)
 from native_stand.simulation.jump_relay_execution import (
     compensation_model,
     equivalent_request,
@@ -562,6 +568,103 @@ def test_successor_allocation_conserves_the_paused_run_budget(tmp_path):
         else:
             with pytest.raises(ValueError, match="remaining allocation"):
                 allocation(j)
+
+
+def test_failed_predecessor_can_recover_latest_save_without_refunding_updates(tmp_path):
+    def bound(name, value):
+        path = write_json(tmp_path / name, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    job = prepared()
+    job = replace(job, assets={**job.assets, "jump_bindings": {}})
+    config, source = job.as_run_record(), {"modules_sha256": "bound source"}
+    checkpoint = save_full(
+        tmp_path / "checkpoints/model_update_1.pt",
+        dict(
+            actor={},
+            critic={},
+            optimizer={"param_groups": [{}, {}]},
+            std=torch.ones(6),
+            rng=torch.get_rng_state(),
+            training_rng={"torch": torch.get_rng_state()},
+            warmup_updates_done=0,
+            counters={"updates": 1},
+            run_identity=str(tmp_path),
+            source_identity=source,
+            relay_binding=learner_binding(job),
+            config_contract_sha256=json_digest(
+                {
+                    k: config[k]
+                    for k in (
+                        "model",
+                        "observation",
+                        "action",
+                        "control",
+                        "reward",
+                        "curriculum",
+                        "ppo",
+                    )
+                }
+            ),
+            runtime_state=dict(
+                version=relay.EXECUTION,
+                physical_restore=False,
+                course={"version": job.curriculum.version},
+            ),
+        ),
+    )
+    digest = file_sha256(checkpoint)
+    state = dict(
+        run_id="old",
+        status="FAILED",
+        failure="checkpoint enqueue failed",
+        updates_used=100,
+        latest_model=dict(checkpoint=str(checkpoint), sha256=digest, update=1),
+    )
+    prior = dict(
+        run_id="old",
+        total_PPO_updates=9989,
+        used_PPO_updates=100,
+        checkpoint_update=1,
+        uncheckpointed_updates=99,
+        checkpoint=dict(path=str(checkpoint), sha256=digest),
+        run=bound("run.json", dict(run_id="old", config=config, source=source)),
+        state=bound("state.json", state),
+        budget=bound(
+            "budget.json", dict(limits=dict(formal=9989, smoke=0), used=dict(formal=100, smoke=0))
+        ),
+    )
+    grant = dict(
+        run_id="new",
+        total_PPO_updates=9889,
+        chain_wall_s=None,
+        legacy_not_a_resume_source=True,
+        prior_allocation=prior,
+    )
+    auth = bound("allocation.json", grant)
+    job = replace(
+        job,
+        limits=replace(job.limits, formal_updates=9889),
+        initialization=replace(
+            job.initialization, mode="full", checkpoint=checkpoint, sha256=digest
+        ),
+        assets={
+            **job.assets,
+            "relay_authorization": auth,
+            "jump_isaac": {"resource_policy": {"authorization": auth}},
+        },
+    )
+    validate_repaired_source(job, allocation(job))
+    with pytest.raises(ValueError, match="saved and charged updates separately"):
+        validate_repaired_source(
+            job, {**grant, "prior_allocation": {**prior, "uncheckpointed_updates": 0}}
+        )
+    settled = bound("state.json", {**state, "status": "STOPPED_BOUNDED", "failure": None})
+    with pytest.raises(ValueError, match="saved and charged updates separately"):
+        validate_repaired_source(job, {**grant, "prior_allocation": {**prior, "state": settled}})
+    newer = bound("state.json", {**state, "latest_model": {**state["latest_model"], "update": 2}})
+    with pytest.raises(ValueError, match="latest save"):
+        validate_repaired_source(job, {**grant, "prior_allocation": {**prior, "state": newer}})
 
 
 def test_observation_and_timer_blend_keep_motion_columns_and_previous():

@@ -183,12 +183,24 @@ def validate_repaired_source(job, grant):
     latest = state["latest_model"] or {}
     checkpoint = Path(prior["checkpoint"]["path"]).resolve()
     prior_updates = prior["used_PPO_updates"]
+    saved_update = prior.get("checkpoint_update", prior_updates)
+    uncheckpointed = prior.get("uncheckpointed_updates", 0)
+    if (
+        type(prior_updates) is not int
+        or type(saved_update) is not int
+        or not 0 < saved_update <= prior_updates
+        or type(uncheckpointed) is not int
+        or uncheckpointed != prior_updates - saved_update
+        or (uncheckpointed and (state["status"] != "FAILED" or not state.get("failure")))
+    ):
+        raise ValueError(
+            "Jump relay repaired source must bind saved and charged updates separately"
+        )
     if (
         run["run_id"] != prior["run_id"]
         or state["run_id"] != prior["run_id"]
         or state["updates_used"] != prior_updates
-        or not prior_updates > 0
-        or latest.get("update") != prior_updates
+        or latest.get("update") != saved_update
         or latest.get("sha256") != job.initialization.sha256
         or prior["checkpoint"]["sha256"] != job.initialization.sha256
         or checkpoint != Path(job.initialization.checkpoint).resolve()
@@ -212,7 +224,7 @@ def validate_repaired_source(job, grant):
         or payload.get("runtime_state", {}).get("physical_restore") is not False
         or payload.get("runtime_state", {}).get("course", {}).get("version")
         != job.curriculum.version
-        or payload.get("counters", {}).get("updates") != prior_updates
+        or payload.get("counters", {}).get("updates") != saved_update
         or payload.get("warmup_updates_done") != 0
         or not payload.get("training_rng")
         or len(payload["optimizer"].get("param_groups", [])) != 2
@@ -281,6 +293,11 @@ def make_stage_adapter(backend):
 
 
 class RelayAdapter(GenericPPOAdapter):
+    def checkpoint_publication(self, context, state):
+        # Relay publishes outcome metrics each update and has no checkpoint
+        # candidate window. The common writer still indexes and prunes saves.
+        return None, ()
+
     def build(self, context, stage, resume_from):
         import random
 

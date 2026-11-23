@@ -28,6 +28,8 @@ BC 使用独立的监督轮额度，保存可恢复状态与 Actor 候选。数�
 
 Isaac 上保持 1/5/10 ms。固定高度下 Motion 目标中心、轮几何与锚点常驻设备，批量核对闭链和弹簧行程，不生成 33D Relay 不消费的加速度和滑移派生量。非有限目标按行隔离，仍在策略边界报错；碰撞和限矩规则未变。按公共 driver 首次完整保存，然后每 100 次更新后台保存。运行速度应按真实逼近、跳跃、接稳及保存分段核实。
 
+若故障时已计费的更新比最后的完整保存点更新，不能在原 run 直接 `resume`。修复源码后，新 run 用 `initialization.mode=full`，绑定前序 run、终态、账本及其最新完整 checkpoint 的 SHA。前序分配需分别记录 `checkpoint_update`、`used_PPO_updates` 和 `uncheckpointed_updates`；差额不退款。Actor、Critic、优化器、RNG 和课程从实际保存点恢复，PhysX 从新一批真实 reset 开始。
+
 ## 历史原地跳合同与正式入口
 
 Jump使用独立Actor负责准备、PUSH、腾空、落地、落稳及自身回到BALANCE。Motion仅提供已有补教来源，运行时没有Motion专家切换。`own_completion`表示Jump自身FSM完成，不表示已交回Motion。
