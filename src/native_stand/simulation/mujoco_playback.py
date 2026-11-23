@@ -97,7 +97,7 @@ class MotionPlayer:
 
         solver_refs = dict(
             ground=self.terrain.ground_ids
-            if self.terrain is not None
+            if plan.assets.get("terrain_map")
             else mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground"),
             wheels=[
                 mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, n)
