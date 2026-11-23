@@ -17,6 +17,8 @@ from .playback_execution import WHEELS, PlaybackExecution
 
 
 class MotionPlayer:
+    diagnostic_controller = None
+
     def __init__(
         self,
         plan,
