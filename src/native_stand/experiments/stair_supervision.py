@@ -350,6 +350,35 @@ def collect(job, source, folder, cursor, stop_requested, account):
     return collection or {**job.supervision.dataset, "complete": True}
 
 
+def _register_evaluation(root, folder, receipt, assessment, *, final):
+    from native_stand.artifacts import evaluation
+
+    evidence = assessment["evidence"]
+    candidate = assessment["chosen"]["model"]["checkpoint"]
+    selected = next(r for r in evidence["results"] if r["model"] == assessment["chosen"]["model"])
+    kind = "final" if final else "best"
+    record = evaluation.build_result(
+        kind=kind,
+        model=dict(checkpoint=candidate["path"], sha256=candidate["sha256"]),
+        protocol=dict(
+            version=stair_replay.VERSION,
+            scope=evidence["partition"],
+            plant=evidence["execution_contract"],
+            comparison=receipt,
+        ),
+        conditions=[
+            dict(
+                condition=f"Stair_20cm_level_{r['level']}", per_env=r["episodes"], trace=r["trace"]
+            )
+            for r in selected["groups"]
+        ],
+    )
+    record["capability_accepted"] = final and assessment["capability"] == "ACCEPTED_LIMITED_ISAAC"
+    path = root.parent / "evaluations" / f"stair_{folder.name}.json"
+    immutable_json(path, record)
+    evaluation.register(root.parent / "evaluations", kind=kind, path=path, result=record)
+
+
 def compare(job, folder, root, state, final, stop_requested, account):
     cfg = configuration(job)
     teacher = job.supervision.teachers[0]
@@ -422,6 +451,7 @@ def compare(job, folder, root, state, final, stop_requested, account):
             else "NOT_ACCEPTED"
         )
         state["stair_final"] = immutable_json(root / "independent_final.json", record)
+        _register_evaluation(root, folder, state["stair_final"], record, final=True)
     else:
         if not cached:
             state["stair_development_teacher"] = immutable_json(
@@ -430,6 +460,7 @@ def compare(job, folder, root, state, final, stop_requested, account):
         result_ref = immutable_json(folder / "closed_loop.json", record)
         score = best["paired"]["score"]
         if "best_closed_loop" not in state or score > state["best_closed_loop"]:
+            _register_evaluation(root, folder, result_ref, record, final=False)
             state.update(
                 best_closed_loop=score,
                 closed_loop_candidate=best["model"]["checkpoint"],

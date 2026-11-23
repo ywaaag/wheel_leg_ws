@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from .io import file_sha256, read_json, write_json
+from .io import file_sha256, read_json, write_json, write_npz
 
 
 def binding(run, checkpoint, golden, *, onnx):
@@ -27,7 +27,9 @@ def binding(run, checkpoint, golden, *, onnx):
         raise ValueError("Stair export does not match the frozen evaluated Actor")
     probe = report["evidence"]
     actor = next(m for m in probe["results"] if m["model"]["name"] == "student_frozen")
-    if not any(g["trace"]["sha256"] == golden["sha256"] for g in actor["groups"]):
+    if actor["model"]["checkpoint"]["sha256"] != selected["sha256"] or not any(
+        g["trace"]["sha256"] == golden["sha256"] for g in actor["groups"]
+    ):
         raise ValueError("Stair golden must be real observations from the frozen Student")
     execution = dict(
         version="stair_atomic_handoff_candidate_v1",
@@ -98,16 +100,24 @@ def check_execution(directory, core, x, y, source, caps):
         )
         np.testing.assert_allclose(encoded, obs, atol=3e-6, rtol=1e-6)
         observation_error = max(observation_error, max_error(encoded, obs))
-        # Shadow requests are not the adopted cache. Only actual execution is
-        # passed to Adopt; expected clipped and recorded targets remain separate.
-        hypothetical = np.clip(requested, lower, upper)
-        out = core.adopt(requested, lower, upper)
-        np.testing.assert_allclose(out, hypothetical, atol=1e-6, rtol=0)
-        protect_error = max(protect_error, max_error(out, hypothetical))
-        core.adopt(after, lower, upper)
-        request, limited = core.pd(q, dq, target=out, caps=caps)
-        expected = 0.2 * (out - dq)
-        expected[legs] = 40 * (out[legs] - q) - 2 * dq[legs]
+        # A shadow decode cannot write the adoption cache. Exercise bounded
+        # protection on a separate hypothetical request to hit both limits.
+        synthetic = requested + np.array([2, -2, 200, -2, 2, -200], np.float32)
+        hypothetical = np.clip(synthetic, lower, upper)
+        saved = core.adopted.copy()
+        protected = np.empty(6, np.float32)
+        if core.lib.RLPolicyProtect(
+            synthetic.ctypes.data, lower.ctypes.data, upper.ctypes.data, protected.ctypes.data
+        ):
+            raise ValueError("C target protection rejected finite input")
+        np.testing.assert_array_equal(core.adopted, saved)
+        np.testing.assert_allclose(protected, hypothetical, atol=1e-6, rtol=0)
+        protect_error = max(protect_error, max_error(protected, hypothetical))
+        adopted = core.adopt(after, lower, upper)
+        np.testing.assert_allclose(adopted, after, atol=1e-6, rtol=0)
+        request, limited = core.pd(q, dq, caps=caps)
+        expected = 0.2 * (adopted - dq)
+        expected[legs] = 40 * (adopted[legs] - q) - 2 * dq[legs]
         np.testing.assert_allclose(request, expected, atol=3e-5, rtol=1e-6)
         np.testing.assert_allclose(
             limited, expected.clip(-np.asarray(caps), caps), atol=3e-5, rtol=1e-6
@@ -130,6 +140,18 @@ def check_execution(directory, core, x, y, source, caps):
         first_handoff_adopted_max_abs_error=max_error(actual_after[first], first_requested),
         first_handoff_delta_budget="existing 1/3 blend; no independent detector or switch-back tested",
         physical_capture="fixed-weight Isaac; host shared C; not firmware or hardware",
+    )
+    write_npz(
+        Path(directory) / "stair_transport_golden.npz",
+        dict(
+            source_indices=indices,
+            observation=x,
+            physical_actor_output=observed_target,
+            previous_adopted=actual_previous,
+            entry_target=entry,
+            post_step_adopted=actual_after,
+            first_owned=first,
+        ),
     )
     write_json(Path(directory) / "stair_execution_golden.json", result)
     return result
