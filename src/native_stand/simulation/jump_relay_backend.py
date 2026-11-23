@@ -48,6 +48,13 @@ def validate_job(job):
     r = job.assets["jump_isaac"]
     grant = allocation(job)
     validate_repaired_source(job, grant)
+    if relay.tuck_course(job) and job.initialization.mode == "scratch":
+        raise ValueError("Jump tuck training requires its BC Actor or a complete learner")
+    if job.initialization.mode == "actor_only":
+        from native_stand.artifacts.checkpoint import load_actor_source
+        from native_stand.learning.ppo.jump_relay import bootstrap_actor
+
+        bootstrap_actor(job, load_actor_source(job.initialization.checkpoint))
     if (
         job.assets.get("jump_ground") != "native_plane_v1"
         or job.assets.get("jump_wheel_collision") is not None
@@ -129,6 +136,11 @@ def allocation(job):
             or record["total_PPO_updates"] != prior["total_PPO_updates"] - prior["used_PPO_updates"]
         ):
             raise ValueError("Jump relay predecessor and remaining allocation differ")
+    if job.initialization.mode == "actor_only" and (
+        "prior_allocation" not in record
+        or record.get("actor_initialization") != _bootstrap_ref(job)
+    ):
+        raise ValueError("Jump relay BC Actor and predecessor must share one allocation")
     return record
 
 
@@ -139,12 +151,17 @@ def _read_binding(ref):
     return read_json(path)
 
 
+def _bootstrap_ref(job):
+    init = job.initialization
+    return dict(path=str(init.checkpoint), sha256=init.sha256)
+
+
 def learner_binding(job):
     return json_digest(
         dict(
             task=relay.contract(job),
-            critic=list(relay.FIELDS),
-            reward=relay.WEIGHTS,
+            critic=list(relay.critic_fields(job)),
+            reward=job.reward.weights,
             source={k: v["sha256"] for k, v in job.assets["jump_bindings"].items()},
             course=job.curriculum.version,
             gamma=job.ppo.gamma,
@@ -193,7 +210,8 @@ def validate_repaired_source(job, grant):
         or any(json_digest(old[k]) != json_digest(current[k]) for k in keys)
         or payload.get("runtime_state", {}).get("version") != relay.EXECUTION
         or payload.get("runtime_state", {}).get("physical_restore") is not False
-        or payload.get("runtime_state", {}).get("course", {}).get("version") != relay.COURSE
+        or payload.get("runtime_state", {}).get("course", {}).get("version")
+        != job.curriculum.version
         or payload.get("counters", {}).get("updates") != prior_updates
         or payload.get("warmup_updates_done") != 0
         or not payload.get("training_rng")
@@ -281,6 +299,8 @@ class RelayAdapter(GenericPPOAdapter):
             resume_from.payload.get("relay_binding") != self.binding
             or resume_from.payload.get("action_version") != relay.ACTION
             or resume_from.payload.get("runtime_state", {}).get("version") != relay.EXECUTION
+            or resume_from.payload.get("runtime_state", {}).get("course", {}).get("version")
+            != job.curriculum.version
         ):
             raise ValueError("Relay cannot restore the stationary Jump learner or another contract")
         random.seed(job.runtime.seed)
@@ -300,23 +320,38 @@ class RelayAdapter(GenericPPOAdapter):
                 },
             )
             src = refs["motion_actor"]
-            context.refs.register_many(
-                [
+            refs_to_register = [
+                ModelReference(
+                    src["sha256"],
+                    src["path"],
+                    ("control",),
+                    context.run_dir.name,
+                    reason="Frozen Motion050; training never optimizes it",
+                )
+            ]
+            if job.initialization.mode == "actor_only":
+                src = _bootstrap_ref(job)
+                refs_to_register.append(
                     ModelReference(
                         src["sha256"],
                         src["path"],
-                        ("control",),
+                        ("initialization",),
                         context.run_dir.name,
-                        reason="Frozen Motion050; training never optimizes it",
+                        reason="Only the Jump BC mean initializes the new PPO learner",
                     )
-                ]
-            )
+                )
+            context.refs.register_many(refs_to_register)
         write_json(
             context.output / "jump_relay_semantics.json",
             dict(
                 binding=self.binding,
                 output=relay.contract(job),
-                critic_layout=list(relay.FIELDS),
+                critic_layout=list(relay.critic_fields(job)),
+                reward_version=job.reward.version,
+                course_version=job.curriculum.version,
+                actor_initialization=_bootstrap_ref(job)
+                if job.initialization.mode == "actor_only"
+                else None,
                 motion_actor=refs["motion_actor"],
                 motion_hardware_verified=False,
                 physics=read_json(self.env.output / "construction.json"),
@@ -346,12 +381,15 @@ class RelayAdapter(GenericPPOAdapter):
 
     def capture(self, context, counters):
         state = super().capture(context, counters)
+        refs = self.job.assets["jump_bindings"]
+        if self.job.initialization.mode == "actor_only":
+            refs = {**refs, "relay_bootstrap_actor": _bootstrap_ref(self.job)}
         state.update(
             relay_binding=self.binding,
             action_version=relay.ACTION,
             interface_version=relay.INTERFACE,
-            critic_privileged_version=relay.CRITIC,
+            critic_privileged_version=self.job.model.critic_privileged_version,
             output_contract=relay.contract(self.job),
-            required_dependencies=self.job.assets["jump_bindings"],
+            required_dependencies=refs,
         )
         return state

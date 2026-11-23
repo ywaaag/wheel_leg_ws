@@ -89,6 +89,10 @@ RELAY_BOARD_FIELDS = {
         "symmetric_takeoff_rate",
         "level_takeoff_rate",
         "quality_catch_rate",
+        "tuck_given_takeoff_rate",
+        "caught_tuck_rate",
+        "quality_virtual_clear_rate",
+        "high_actual_entry_rate",
     ),
     "means": (
         "COM_rise_m",
@@ -96,6 +100,11 @@ RELAY_BOARD_FIELDS = {
         "entry_speed_abs_error_m_s",
         "failed_return",
         "catch_form_quality",
+        "tuck_score",
+        "ascent_min_main_to_guide_gap_m",
+        "ascent_min_longer_leg_m",
+        "caught_ascent_main_to_guide_gap_m",
+        "caught_clearance_span_m",
         *RELAY_FORM_SCALARS,
     ),
     "maxima": (

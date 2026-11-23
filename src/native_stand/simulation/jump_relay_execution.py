@@ -34,8 +34,10 @@ def equivalent_request(motor, compensation, scale, *, jump_owned):
 
 
 class RelayDrive(Execution):
-    def __init__(self, response, binding, out, count, device, caps):
-        super().__init__(response, Response, count, device=device, effort_caps=caps)
+    def __init__(self, response, binding, out, count, device, caps, *, track_hp10=True):
+        super().__init__(
+            response, Response, count, device=device, effort_caps=caps, track_hp10=track_hp10
+        )
         host = UnifiedJump(binding["path"], count, library_sha=binding["sha256"])
         self.c = CudaControl(host, out, self.device)
         self.leg.external_pd = self._pd

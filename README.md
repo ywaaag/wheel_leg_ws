@@ -114,6 +114,8 @@ Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_sh
 
 33D 接力另支持 `wheel-leg distill --config CONFIG --dry-run` 检查有界 CPU 补教配方。实跑须绑定 Motion050 和新版物理轨迹中的预计算标签，输出独立的 BC Actor；起跳、接稳和速度仍以同世界闭环实测为准。
 
+接力收腿 PPO 使用 `configs/jobs/jump_relay_tuck_isaac_prepared.json`。真实运行只继承已绑定 BC Actor 的均值网络，新建 585D Critic 和 PPO 状态；课程按正常回合先学收腿、净空和接稳，再扩速和随机化。用 `wheel-leg train --config CONFIG --dry-run --json` 核对预算、动作和来源。
+
 与 Motion／Recovery 对齐的 V4 等效执行可应用 `configs/jobs/jump_v4_pd_only_isaac_overrides.json`：沿实测接触 Isaac 配方使用原 C/FSM、V4 和限矩，送入 V4 的电机请求取补偿前的 PD。此覆盖项不分配更新，旧补偿执行版本的完整 checkpoint 不跨用。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare只读已有开发数据，不额外采样。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。

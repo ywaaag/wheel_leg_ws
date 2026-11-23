@@ -335,6 +335,7 @@ class IsaacScene:
         *,
         physical_parameters_factory=None,
         measure_guides=False,
+        relay_readback=False,
     ):
         import isaaclab.sim as sim_utils
         from isaaclab.actuators import IdealPDActuatorCfg
@@ -349,6 +350,7 @@ class IsaacScene:
 
         self.apply, self.inverse = quat_apply, quat_apply_inverse
         self.device, self.num_envs = job.runtime.device, job.runtime.envs
+        self.relay_readback = relay_readback
         self._ordered_reset = job.assets.get("jump_isaac", {}).get("tensor_io") == ORDERED_TENSOR_IO
         self.job_asset = dict(job.assets["jump_bindings"]["asset"])
         stops = stop_record(job.assets)
@@ -596,6 +598,31 @@ class IsaacScene:
             for j in description["loops"]
         ]
         self.geometry = description
+        self.world_down = torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32, device=self.device)
+        self.world_up = -self.world_down
+        self.wheel_cylinders = []
+        for body in self.wheel_ids:
+            shape = next(
+                g
+                for g in description["collision_shapes"]
+                if g["body"] == self.robot.body_names[body] and g["kind"] == "Cylinder"
+            )
+            frame = np.asarray(shape["body_frame"])
+            self.wheel_cylinders.append(
+                (
+                    body,
+                    self.world_down.new_tensor(frame[:3, 3]),
+                    self.world_down.new_tensor(frame[:3, shape["axis"]]),
+                    shape["radius"],
+                    shape["half_height"],
+                )
+            )
+        if self.relay_readback:
+            pairs = [
+                anchor for pair in (*self.spring_anchors, *self.loop_anchors) for anchor in pair
+            ]
+            self.anchor_pair_bodies = torch.tensor([body for body, _ in pairs], device=self.device)
+            self.anchor_pair_locals = torch.stack(tuple(local for _, local in pairs))
         self.wheel_convex_points = {}
         if (
             self.physical_contract.get("clearance_reference")
@@ -643,6 +670,15 @@ class IsaacScene:
         return tensor(d.body_pos_w)[:, body] + self.apply(
             tensor(d.body_quat_w)[:, body], local.expand(self.num_envs, -1)
         )
+
+    def _relay_anchor_distances(self, body_pos, body_quat):
+        points = body_pos.index_select(1, self.anchor_pair_bodies) + self.apply(
+            body_quat.index_select(1, self.anchor_pair_bodies),
+            self.anchor_pair_locals.expand(self.num_envs, -1, -1),
+        )
+        distance = (points[:, ::2] - points[:, 1::2]).norm(dim=-1)
+        n = len(self.spring_anchors)
+        return distance[:, :n], distance[:, n:]
 
     def reset(self, ids, requests, initial):
         self.reset_epoch += 1
@@ -724,9 +760,13 @@ class IsaacScene:
         )
         q = tensor(d.joint_pos)[:, self.all_ids]
         v = tensor(d.joint_vel)[:, self.all_ids]
-        derivatives = self.derivatives.sample(self.actual_ticks, torch.cat((root[:, 7:13], v), -1))
-        acceleration = derivatives[:, :6]
-        joint = torch.stack((q, v, derivatives[:, 6:]), 1)
+        if self.relay_readback:
+            joint = torch.stack((q, v), 1)
+        else:
+            derivatives = self.derivatives.sample(
+                self.actual_ticks, torch.cat((root[:, 7:13], v), -1)
+            )
+            joint = torch.stack((q, v, derivatives[:, 6:]), 1)
         lengths = []
         swings = []
         for k, (parent, local) in enumerate(self.leg_anchors):
@@ -736,20 +776,25 @@ class IsaacScene:
             )
             lengths.append(offset[:, 1:3].norm(dim=-1))
             swings.append(torch.atan2(-offset[:, 2], -offset[:, 1]))
-        spring = torch.stack(
-            [
-                (self.anchor(*pair[0]) - self.anchor(*pair[1])).norm(dim=-1)
-                for pair in self.spring_anchors
-            ],
-            -1,
-        )
-        closure = torch.stack(
-            [
-                (self.anchor(*pair[0]) - self.anchor(*pair[1])).norm(dim=-1)
-                for pair in self.loop_anchors
-            ],
-            -1,
-        )
+        if self.relay_readback:
+            spring, closure = self._relay_anchor_distances(
+                tensor(d.body_pos_w), tensor(d.body_quat_w)
+            )
+        else:
+            spring = torch.stack(
+                [
+                    (self.anchor(*pair[0]) - self.anchor(*pair[1])).norm(dim=-1)
+                    for pair in self.spring_anchors
+                ],
+                -1,
+            )
+            closure = torch.stack(
+                [
+                    (self.anchor(*pair[0]) - self.anchor(*pair[1])).norm(dim=-1)
+                    for pair in self.loop_anchors
+                ],
+                -1,
+            )
         ground = ground_contact_forces(
             self.sensor.data,
             self.physical_contract.get("ground_collision") == "native_static_plane",
@@ -762,9 +807,7 @@ class IsaacScene:
         mass = self.physics.mass
         COM = (mass[..., None] * com_pos).sum(1) / mass.sum(1, keepdim=True)
         COMv = (mass[..., None] * com_vel).sum(1) / mass.sum(1, keepdim=True)
-        gravity = self.inverse(
-            root[:, 3:7], root.new_tensor([0, 0, -1.0]).expand(self.num_envs, -1)
-        )
+        gravity = self.inverse(root[:, 3:7], self.world_down.expand(self.num_envs, -1))
         tilt = torch.stack(
             (
                 torch.atan2(gravity[:, 2], -gravity[:, 1]),
@@ -775,27 +818,17 @@ class IsaacScene:
         omega = self.inverse(root[:, 3:7], root[:, 10:13])
         clearance = []
         slip = []
-        for body in self.wheel_ids:
-            body_name = self.robot.body_names[body]
-            shape = next(
-                g
-                for g in self.geometry["collision_shapes"]
-                if g["body"] == body_name and g["kind"] == "Cylinder"
-            )
-            frame = np.asarray(shape["body_frame"])
-            center = self.anchor(body, root.new_tensor(frame[:3, 3]))
+        for body, local_center, local_axis, radius, half_height in self.wheel_cylinders:
+            center = self.anchor(body, local_center)
             axis = self.apply(
                 tensor(d.body_quat_w)[:, body],
-                root.new_tensor(frame[:3, shape["axis"]]).expand(self.num_envs, -1),
+                local_axis.expand(self.num_envs, -1),
             )
-            radius = shape["radius"]
-            clearance.append(
-                cylinder_bottom(center[:, 2], axis[:, 2], radius, shape["half_height"])
-            )
+            clearance.append(cylinder_bottom(center[:, 2], axis[:, 2], radius, half_height))
             if body in self.wheel_convex_points:
                 local_up = self.inverse(
                     tensor(d.body_quat_w)[:, body],
-                    root.new_tensor([0, 0, 1.0]).expand(self.num_envs, -1),
+                    self.world_up.expand(self.num_envs, -1),
                 )
                 # The cooked vertex set was verified within 65 nm on this
                 # runtime. Reserve 0.1 um for cooking/readback roundoff.
@@ -805,16 +838,17 @@ class IsaacScene:
                     - 1e-7
                 )
                 clearance[-1] = torch.minimum(clearance[-1], convex)
-            local_bottom = center.clone()
-            local_bottom[:, 2] -= radius
-            velocity_at = tensor(d.body_com_lin_vel_w)[:, body] + torch.cross(
-                tensor(d.body_ang_vel_w)[:, body], local_bottom - com_pos[:, body], dim=-1
-            )
-            slip.append(velocity_at[:, :2].norm(dim=-1))
+            if not self.relay_readback:
+                local_bottom = center.clone()
+                local_bottom[:, 2] -= radius
+                velocity_at = com_vel[:, body] + torch.cross(
+                    tensor(d.body_ang_vel_w)[:, body], local_bottom - com_pos[:, body], dim=-1
+                )
+                slip.append(velocity_at[:, :2].norm(dim=-1))
         result = dict(
             root=root,
             joint=joint,
-            acceleration=acceleration,
+            **({} if self.relay_readback else {"acceleration": derivatives[:, :6]}),
             COM=COM,
             COMv=COMv,
             length=torch.stack(lengths, -1),
@@ -827,7 +861,7 @@ class IsaacScene:
             tilt=tilt,
             omega=omega,
             clearance=torch.stack(clearance, -1),
-            slip=torch.stack(slip, -1),
+            **({"gravity": gravity} if self.relay_readback else {"slip": torch.stack(slip, -1)}),
         )
         if self.guide_cylinders is not None:
             bodies, local_center, local_axis, radii, half_heights = self.guide_cylinders

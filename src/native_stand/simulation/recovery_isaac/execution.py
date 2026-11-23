@@ -33,7 +33,15 @@ def nominal_timing():
 
 class Execution:
     def __init__(
-        self, contract, response_class, n, *, device="cpu", dtype=torch.float32, effort_caps=CAPS
+        self,
+        contract,
+        response_class,
+        n,
+        *,
+        device="cpu",
+        dtype=torch.float32,
+        effort_caps=CAPS,
+        track_hp10=True,
     ):
         self.n = n
         self.device = torch.device(device)
@@ -53,7 +61,9 @@ class Execution:
         if tuple(effort_caps) not in (tuple(CAPS), (40.0, 40.0, 4.8, 40.0, 40.0, 4.8)):
             raise ValueError("未知Recovery电机限矩合同")
         self.caps = x.new_tensor(effort_caps).expand(n, -1).clone()
-        self.lower = x.new_tensor([-1.5, -1.5, -100, -1.5, -1.5, -100]).expand(n, -1).clone()
+        self.range_lo = x.new_tensor([-1.5, -1.5, -100, -1.5, -1.5, -100])
+        self.range_hi = -self.range_lo
+        self.lower = self.range_lo.expand(n, -1).clone()
         self.upper = -self.lower
         self.raw = x.new_zeros(n, 6)
         self.range_request = self.raw.clone()
@@ -68,6 +78,7 @@ class Execution:
         self.targets = x.new_zeros(128, n, 6)
         self.origins = torch.zeros(128, n, device=device, dtype=torch.long)
         self.wheel_queue = x.new_zeros(128, n, 2)
+        self.wheel_columns = torch.arange(2, device=device)[None]
         self.motors = self.targets.clone()
         self.NETs = self.targets.clone()
         timing = nominal_timing()
@@ -96,6 +107,8 @@ class Execution:
         self.hp_low = x.new_zeros(n, 4)
         self.hp_power = x.new_zeros(n, 4)
         self.hp_count = torch.zeros(n, device=device, dtype=torch.long)
+        self.track_hp10 = track_hp10
+        self.hp_alpha = 1 - torch.exp(x.new_tensor(-2 * torch.pi * 10 * 0.001))
 
     def pair(self, v):
         return (v[:, self.columns] * self.sign).reshape(-1, 2)
@@ -148,13 +161,17 @@ class Execution:
         self.hp_power[ids] = 0
         self.hp_count[ids] = 0
 
-    def submit(self, raw):
-        if raw.shape != (self.n, 6) or not bool(torch.isfinite(raw).all()):
+    def submit(self, raw, *, fault_mask=None):
+        if raw.shape != (self.n, 6):
             raise ValueError("Finite raw physical N×6 required")
+        if fault_mask is None:
+            if not bool(torch.isfinite(raw).all()):
+                raise ValueError("Finite raw physical N×6 required")
+        else:
+            fault_mask.logical_or_(~torch.isfinite(raw).all(-1))
+            raw = torch.where(fault_mask[:, None], self.adopted, raw)
         self.raw.copy_(raw)
-        lo = raw.new_tensor([-1.5, -1.5, -100, -1.5, -1.5, -100])
-        hi = -lo
-        self.range_request.copy_(torch.maximum(lo, torch.minimum(hi, raw)))
+        self.range_request.copy_(raw.clamp(self.range_lo, self.range_hi))
         self.requested.copy_(
             torch.maximum(self.lower, torch.minimum(self.upper, self.range_request))
         )
@@ -194,7 +211,7 @@ class Execution:
         self.motor[:, WHEELS] = self.wheel_queue[
             (t - self.wheel_delay) % 128,
             self.ids[:, None],
-            torch.arange(2, device=self.device)[None],
+            self.wheel_columns,
         ]
         self.motors[t % 128] = self.motor
         self.NETs[t % 128] = self.NET
@@ -202,10 +219,11 @@ class Execution:
         self.omega.copy_(self.pair(dq))
         self.last_q.copy_(q)
         self.last_dq.copy_(dq)
-        alpha = 1 - torch.exp(q.new_tensor(-2 * torch.pi * 10 * 0.001))
-        self.hp_low += alpha * (dq[:, LEGS] - self.hp_low)
-        self.hp_power += (dq[:, LEGS] - self.hp_low).square()
-        self.hp_count += 1
+        if self.track_hp10:
+            velocity = dq[:, LEGS]
+            self.hp_low += self.hp_alpha * (velocity - self.hp_low)
+            self.hp_power += (velocity - self.hp_low).square()
+            self.hp_count += 1
         self.tick += 1
         overload = (abs(self.NET[:, LEGS]) > 200).any(-1)
         if fault_mask is not None:

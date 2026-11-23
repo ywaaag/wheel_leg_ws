@@ -115,6 +115,11 @@ TASKS: dict[str, dict] = {
             },
         },
         "policy_contracts": {
+            "jump_relay_centered_150_80_v2": {
+                "module": "native_stand.learning.ppo.jump_relay",
+                "symbol": "build_policy",
+                "interface": "jump_motion31_time33_v1",
+            },
             "jump_isaac_ABI4_raw37_wheel48_v1": {
                 "module": "native_stand.learning.ppo.jump_isaac",
                 "symbol": "build_policy",

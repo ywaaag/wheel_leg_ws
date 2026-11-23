@@ -14,6 +14,9 @@ INTERFACE = "jump_motion31_time33_v1"
 CRITIC = "jump_relay_v4_causal580_v3"
 COURSE = "jump_relay_flat_dr_v3"
 REWARD = "jump_relay_catch_form_v3"
+TUCK_CRITIC = "jump_relay_v4_causal585_v4"
+TUCK_COURSE = "jump_relay_tuck_speed_dr_v4"
+TUCK_REWARD = "jump_relay_tuck_clearance_catch_v4"
 PROTOCOL = "jump_relay_training_only_v3"
 EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
@@ -67,6 +70,14 @@ FIELDS = (
     ("jump_form_peaks", 4),  # length, swing, roll, pitch; scaled by their respective limits
 )
 CRITIC_DIM = sum(n for _, n in FIELDS)
+TUCK_FIELDS = (*FIELDS, ("tuck_progress_memory", 5))
+TUCK_CRITIC_DIM = sum(n for _, n in TUCK_FIELDS)
+TUCK_DWELL_MS = 20
+TUCK_WHEEL_M = 0.04
+TUCK_GUIDE_GAP_M = 0.12
+TUCK_LEG_M = 0.27
+TUCK_CATCH_BONUS = 5.0
+SPAN_CATCH_BONUS = 3.0
 
 (
     PUSH,
@@ -85,6 +96,7 @@ CRITIC_DIM = sum(n for _, n in FIELDS)
     LANDING_POSE,
     TILT_RATE,
 ) = WEIGHTS = (0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -4.5, -4.5, 20.0, -20.0, -0.8, 20.0, 16.0, -0.9, -1.0)
+TUCK_WEIGHTS = (*WEIGHTS[:2], 0.60, 0.65, 0.75, *WEIGHTS[5:])
 PUSH_SPEED_CAP = 2.4
 POSITIVE_SHAPING_BOUND = PUSH_SPEED_CAP * PUSH + LIFT + AIR_RISE + AIR_WHEEL + AIR_TUCK
 PROCESS_COST_RATE_BOUND = -(
@@ -115,6 +127,21 @@ OUTCOME_FIELDS = (
     "quality_caught",
     "quality_virtual_clear",
 )
+TUCK_OUTCOME_FIELDS = (
+    *OUTCOME_FIELDS,
+    "tuck_milestone",
+    "caught_tuck",
+    "high_command_attempted",
+    "high_actual_entry",
+)
+
+
+def tuck_course(job):
+    return job.curriculum.version == TUCK_COURSE
+
+
+def critic_fields(job):
+    return TUCK_FIELDS if tuck_course(job) else FIELDS
 
 
 def contract(job):
@@ -178,13 +205,16 @@ def build_task(job):
     rule = job.assets.get("jump_relay", {})
     jump, catch = rule.get("jump_ms"), rule.get("catch_ms")
     approach_min, approach_max = rule.get("approach_min_ms"), rule.get("approach_max_ms")
+    tuck = tuck_course(job)
+    critic, critic_dim = (TUCK_CRITIC, TUCK_CRITIC_DIM) if tuck else (CRITIC, CRITIC_DIM)
+    reward, weights = (TUCK_REWARD, TUCK_WEIGHTS) if tuck else (REWARD, WEIGHTS)
     if (
         (job.task, job.algorithm, job.backend) != ("jump", "ppo", "isaac")
         or vars(job.observation)
         != dict(
             frame_dim=22,
             actor_dim=ACTOR_DIM,
-            critic_dim=CRITIC_DIM,
+            critic_dim=critic_dim,
             leg_input_scale_rad=1.5,
             wheel_input_scale_rad_s=100.0,
         )
@@ -195,7 +225,7 @@ def build_task(job):
             job.model.critic_privileged_version,
             job.model.action_version,
         )
-        != (INTERFACE, ACTOR_DIM, CRITIC_DIM, CRITIC, ACTION)
+        != (INTERFACE, ACTOR_DIM, critic_dim, critic, ACTION)
         or (
             job.action.version,
             job.action.order,
@@ -214,13 +244,14 @@ def build_task(job):
             job.control.effort_limits_nm,
         )
         != (0.001, 0.005, 0.01, 40.0, 2.0, 0.2, HEIGHT, MotorLimits().caps)
-        or (job.reward.version, job.reward.weights, job.reward.dt) != (REWARD, WEIGHTS, 0.01)
+        or (job.reward.version, job.reward.weights, job.reward.dt) != (reward, weights, 0.01)
         or job.reward.fields
-        or (job.curriculum.version, job.curriculum.stage) != (COURSE, 0)
+        or (job.curriculum.version, job.curriculum.stage) != (TUCK_COURSE if tuck else COURSE, 0)
         or job.curriculum.stages
         or job.evaluation.protocol_version != PROTOCOL
         or job.evaluation.conditions
-        or job.initialization.mode not in ("scratch", "full")
+        or job.initialization.mode
+        not in (("scratch", "full", "actor_only") if tuck else ("scratch", "full"))
         or job.ppo.critic_warmup_updates
         or job.ppo.dq_gain_coefficient
         or job.ppo.boundary_coefficient
@@ -254,7 +285,7 @@ def build_task(job):
         )
     ):
         raise ValueError(
-            "Jump relay needs its explicit time33/causal576, fixed-time and scratch contract"
+            "Jump relay needs its explicit time33 causal Critic, fixed-time and initialization contract"
         )
     return RelayTask(job, contract(job))
 
@@ -300,7 +331,8 @@ def landing_pose_error(sample):
 class AirProgress:
     """Each episode credits one genuine takeoff and one first flight."""
 
-    def __init__(self, reference):
+    def __init__(self, reference, *, tuck_course=False):
+        self.tuck_course = tuck_course
         n = len(reference)
         marks = dict(device=reference.device, dtype=torch.bool)
         for name in ("supported", "taken", "landed"):
@@ -328,6 +360,12 @@ class AirProgress:
         self.level_squares = reference.new_zeros((n, 2))
         self.form_limits = reference.new_tensor((*SYMMETRY_LIMITS, *LEVEL_LIMITS_RAD))
         self.process_cost = reference.new_zeros(n)
+        if tuck_course:
+            self.guide_gap_min = reference.new_ones(n)
+            self.longer_leg_min = reference.new_ones(n)
+            self.tuck_measured = torch.zeros(n, **marks)
+            self.tuck_ready = torch.zeros(n, **marks)
+            self.tuck_streak = torch.zeros_like(self.streak)
 
     def observe_form(self, sample, leg_q, observed):
         """Track measured form at the trigger and through the first terminal tick."""
@@ -381,6 +419,44 @@ class AirProgress:
             torch.where(
                 window, torch.maximum(self.land_peak, sample["normal"].sum(-1)), self.land_peak
             )
+        )
+
+    def _tuck_progress(self, wheel, guide, sample, open_window):
+        gap = (guide - wheel).abs()
+        length = sample["length"].amax(-1)
+        rear = sample["swing"].amax(-1)
+        lifted = open_window & (wheel >= TUCK_WHEEL_M)
+        self.tuck_measured |= lifted
+        self.guide_gap_min.copy_(
+            torch.where(lifted, torch.minimum(gap, self.guide_gap_min), self.guide_gap_min)
+        )
+        self.longer_leg_min.copy_(
+            torch.where(lifted, torch.minimum(length, self.longer_leg_min), self.longer_leg_min)
+        )
+        aligned = lifted & (gap <= TUCK_GUIDE_GAP_M) & (length <= TUCK_LEG_M)
+        self.tuck_streak.copy_(
+            torch.where(aligned, (self.tuck_streak + 1).clamp_max(TUCK_DWELL_MS), 0)
+        )
+        self.tuck_ready |= self.tuck_streak >= TUCK_DWELL_MS
+        clearance = wheel.clamp_min(0.0)
+        # Smooth from the measured ~16 cm gap. Independent shortening and rear
+        # swing terms do not wait for either leg to qualify at the same tick.
+        aligned_score = 0.10 / (0.10 + gap)
+        short_score = ((0.30 - length) / 0.10).clamp(0.0, 1.0)
+        rear_score = ((0.06 - rear) / 0.50).clamp(0.0, 1.0)
+        shape = 0.50 * aligned_score + 0.35 * short_score + 0.15 * rear_score
+        return clearance / (clearance + 0.05) * shape
+
+    def tuck_memory(self):
+        return torch.stack(
+            (
+                self.guide_gap_min,
+                self.longer_leg_min,
+                self.tuck_measured,
+                self.tuck_streak / TUCK_DWELL_MS,
+                self.tuck_ready,
+            ),
+            -1,
         )
 
     def tick(self, sample, elapsed_ms, jump_ms, valid, forward, command, *, leg_q, observed):
@@ -437,12 +513,17 @@ class AirProgress:
         # Angular rate about body X/Z damps pitch/roll; body Y is yaw.
         omega = sample["omega"]
         rate = (omega[:, 0].square() + omega[:, 2].square()) / TILT_RATE_SCALE_RAD_S**2
-        close_guide = (1.0 - (guide - wheel).abs() / 0.08).clamp_min(0.0)
-        short = ((0.31 - sample["length"].amax(-1)) / 0.12).clamp(0, 1)
-        rear = ((-sample["swing"].amax(-1) + 0.12) / 0.60).clamp(0, 1)
-        tucked = wheel.clamp_min(0) * close_guide * (0.25 + 0.40 * short + 0.35 * rear)
         near_handoff = elapsed_ms > jump_ms - PREPARE_LANDING_MS
         tuck_open = first_flight & (vz >= 0) & (not near_handoff)
+        if self.tuck_course:
+            tucked = self._tuck_progress(wheel, guide, sample, tuck_open)
+            weights = TUCK_WEIGHTS
+        else:
+            close_guide = (1.0 - (guide - wheel).abs() / 0.08).clamp_min(0.0)
+            short = ((0.31 - sample["length"].amax(-1)) / 0.12).clamp(0, 1)
+            rear = ((-sample["swing"].amax(-1) + 0.12) / 0.60).clamp(0, 1)
+            tucked = wheel.clamp_min(0) * close_guide * (0.25 + 0.40 * short + 0.35 * rear)
+            weights = WEIGHTS
         preparing = self.taken & ((~self.landed & (vz < 0)) | near_handoff)
         process = 0.001 * torch.where(
             observed,
@@ -462,17 +543,24 @@ class AirProgress:
                 ground & ~self.taken & (elapsed_ms <= QUICK_MS),
             )
             + LIFT * lift * (0.25 + 0.75 * (1.0 - self.takeoff_ms / 500.0).clamp(0, 1))
-            + AIR_RISE
+            + weights[2]
             * credit(self.rise, (z - self.start_z).clamp_min(0), first_flight, bounded=True)
-            + AIR_WHEEL * credit(self.wheel, wheel, first_flight, bounded=True)
-            + AIR_TUCK * credit(self.tuck, tucked, tuck_open, bounded=True)
+            + weights[3] * credit(self.wheel, wheel, first_flight, bounded=True)
+            + weights[4] * credit(self.tuck, tucked, tuck_open, bounded=not self.tuck_course)
             + process
         )
 
     def terminal_reward(self, success, mass):
         """Score the last Jump transition, after Motion proves the outcome."""
         quality = self.form_quality()[2]
-        achievement = CATCH + quality * (CAUGHT_RISE * self.rise + CAUGHT_WHEEL * self.wheel)
+        bonus = CAUGHT_RISE * self.rise + CAUGHT_WHEEL * self.wheel
+        if self.tuck_course:
+            bonus = (
+                bonus
+                + TUCK_CATCH_BONUS * self.tuck
+                + SPAN_CATCH_BONUS * (self.span / 0.20).clamp_max(1.0)
+            )
+        achievement = CATCH + quality * bonus
         impact = ((self.land_peak / (9.81 * mass) - 8.0) / 12.0).clamp(0, 3)
         return torch.where(success, achievement, FAILURE) + IMPACT * impact
 
@@ -534,9 +622,10 @@ class Catch:
         )
 
 
-def summarise_outcomes(speed_band, marks, statistics):
+def summarise_outcomes(speed_band, marks, statistics, *, tuck_course=False):
     """Reduce on the device, read one small receipt, keep empty populations null."""
-    counts = torch.stack(tuple(marks[key] for key in OUTCOME_FIELDS), -1).long()
+    fields = TUCK_OUTCOME_FIELDS if tuck_course else OUTCOME_FIELDS
+    counts = torch.stack(tuple(marks[key] for key in fields), -1).long()
     bands = counts.new_zeros((3, counts.shape[1]))
     bands.index_add_(0, speed_band, counts)
     values = torch.stack(tuple(value for value, _ in statistics.values()), -1)
@@ -547,7 +636,7 @@ def summarise_outcomes(speed_band, marks, statistics):
     packed = torch.cat((bands.flatten().float(), samples, totals, maxima)).cpu().tolist()
     width = len(OUTCOME_FIELDS)
     band_counts = [list(map(int, packed[i * width : (i + 1) * width])) for i in range(3)]
-    total_counts = dict(zip(OUTCOME_FIELDS, map(sum, zip(*band_counts, strict=True)), strict=True))
+    total_counts = dict(zip(fields, map(sum, zip(*band_counts, strict=True)), strict=True))
     n = len(statistics)
     samples, totals, maxima = (
         packed[3 * width + i * n : 3 * width + (i + 1) * n] for i in range(3)
@@ -557,7 +646,7 @@ def summarise_outcomes(speed_band, marks, statistics):
         return total_counts[a] / total_counts[b] if total_counts[b] else None
 
     summary = dict(
-        speed_bands=[dict(zip(OUTCOME_FIELDS, row, strict=True)) for row in band_counts],
+        speed_bands=[dict(zip(fields, row, strict=True)) for row in band_counts],
         counts=total_counts,
         rates=dict(
             takeoff_rate=ratio("took_off", "attempted"),
@@ -580,16 +669,30 @@ def summarise_outcomes(speed_band, marks, statistics):
             for key, peak, size in zip(statistics, maxima, samples, strict=True)
         },
     )
+    if tuck_course:
+        summary["rates"].update(
+            tuck_given_takeoff_rate=ratio("tuck_milestone", "took_off"),
+            caught_tuck_rate=ratio("caught_tuck", "attempted"),
+            quality_virtual_clear_rate=ratio("quality_virtual_clear", "attempted"),
+            high_actual_entry_rate=ratio("high_actual_entry", "high_command_attempted"),
+        )
     return band_counts, summary
 
 
 class CourseWindow:
     """Advance DR only on completed relay episodes, in all sampled speed bands."""
 
+    hard_level = 1
+
     def __init__(self):
         self.level = 0
         self.cohorts = 0
         self.counts = [[0] * len(OUTCOME_FIELDS) for _ in range(3)]
+
+    def commands(self, rng, n):
+        speed = rng.uniform(0.0, 2.0, n)
+        speed[::8] = 0.0
+        return speed
 
     def record(self, rows):
         self.cohorts += 1
@@ -642,3 +745,96 @@ class CourseWindow:
             raise ValueError("Jump relay saved course differs")
         self.level, self.cohorts = state["level"], state["cohorts"]
         self.counts = [list(x) for x in rows]
+
+
+class TuckCourseWindow(CourseWindow):
+    """Use normal completed PPO cohorts to unlock speed and only then harder DR."""
+
+    window = 10
+    hard_level = 2
+    levels = ("low_mid_tuck", "full_speed_clearance", "full_speed_dr")
+    approach_extra_ms = 600
+
+    def __init__(self):
+        self.level = self.cohorts = self.qualified_windows = 0
+        self._clear_counts()
+
+    def _clear_counts(self):
+        self.counts = [[0] * len(TUCK_OUTCOME_FIELDS) for _ in range(3)]
+
+    def commands(self, rng, n):
+        if self.level:
+            return super().commands(rng, n)
+        speed = rng.uniform(0.32, 1.32, n)
+        speed[::8] = 0.0
+        # Keep a small high-command rehearsal slice and evaluate it separately.
+        speed[1::8] = rng.uniform(1.34, 2.0, len(speed[1::8]))
+        return speed
+
+    def _qualifies(self):
+        for i, row in enumerate(self.counts[: 2 + self.level]):
+            c = dict(zip(TUCK_OUTCOME_FIELDS, row, strict=True))
+            seen = c["attempted"]
+            if not (
+                seen >= 128
+                and c["fast"] >= 0.60 * seen
+                and c["caught"] >= 0.50 * seen
+                and c["quality_caught"] >= 0.20 * seen
+                and c["caught_tuck"] >= 0.25 * seen
+                and c["plant_fault"] <= 0.01 * seen
+            ):
+                return False
+            if self.level and i and c["quality_virtual_clear"] < 0.25 * seen:
+                return False
+            if i == 2 and (
+                c["high_command_attempted"] < 128
+                or c["high_actual_entry"] < 0.55 * c["high_command_attempted"]
+            ):
+                return False
+        return True
+
+    def record(self, rows):
+        self.cohorts += 1
+        self.counts = [
+            [a + b for a, b in zip(x, y, strict=True)]
+            for x, y in zip(self.counts, rows, strict=True)
+        ]
+        if self.cohorts == self.window:
+            if self.level < self.hard_level and self._qualifies():
+                self.qualified_windows += 1
+                if self.qualified_windows == 2:
+                    self.level += 1
+                    self.qualified_windows = 0
+            else:
+                self.qualified_windows = 0
+            self.cohorts = 0
+            self._clear_counts()
+
+    def state_dict(self):
+        return dict(
+            version=TUCK_COURSE,
+            level=self.level,
+            cohorts=self.cohorts,
+            counts=[list(row) for row in self.counts],
+            qualified_windows=self.qualified_windows,
+        )
+
+    def restore(self, state):
+        if (
+            state.get("version") != TUCK_COURSE
+            or state["level"] not in range(len(self.levels))
+            or not 0 <= state["cohorts"] < self.window
+            or state["qualified_windows"] not in (0, 1)
+            or (state["level"] == self.hard_level and state["qualified_windows"])
+            or len(state["counts"]) != 3
+            or any(
+                len(row) != len(TUCK_OUTCOME_FIELDS)
+                or any(type(x) is not int or x < 0 for x in row)
+                for row in state["counts"]
+            )
+        ):
+            raise ValueError("Jump tuck course saved state differs")
+        self.level = state["level"]
+        self.cohorts = state["cohorts"]
+        self.qualified_windows = state["qualified_windows"]
+        self.counts = [list(row) for row in state["counts"]]

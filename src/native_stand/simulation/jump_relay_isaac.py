@@ -35,7 +35,9 @@ class IsaacRelay:
         rule = job.assets["jump_relay"]
         self.jump_ms, self.catch_ms = rule["jump_ms"], rule["catch_ms"]
         self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
-        self.course = relay.CourseWindow()
+        self.tuck_enabled = relay.tuck_course(job)
+        self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
+        self.critic_fields = relay.critic_fields(job)
         self.rng = np.random.default_rng(job.runtime.seed)
         self.app = self.scene = None
         self._app_exit_code = 1
@@ -86,6 +88,7 @@ class IsaacRelay:
             fit,
             self.pose,
             measure_guides=True,
+            relay_readback=self.tuck_enabled,
         )
         self.form_joint_cols = torch.tensor(
             [self.scene.all_ids.index(self.scene.ids[k]) for k in LEGS],
@@ -101,11 +104,19 @@ class IsaacRelay:
             self.num_envs,
             self.device,
             self.job.control.effort_limits_nm,
+            track_hp10=not self.tuck_enabled,
         )
         v = self.drive
         self.motion = self.motion.to(self.device).eval().requires_grad_(False)
         self.height = v.last_q.new_full((self.num_envs,), relay.HEIGHT)
         self.leg_center = self.decoder.center.centers(self.height)
+        if self.tuck_enabled:
+            self.motion_center = relay.jump_reference(
+                self.leg_center, torch.zeros_like(self.height)
+            )
+            self.motion_scale = self.height.new_tensor(
+                [self.decoder.leg_scale, self.decoder.leg_scale, self.decoder.wheel_scale] * 2
+            )
         self.action_scale, self.action_cap = relay.jump_action_bounds(self.height)
         self.anchor = v.adopted.clone()
         self.command = v.last_q.new_zeros((self.num_envs, 3))
@@ -133,7 +144,7 @@ class IsaacRelay:
                 nominal_pose_m=self.pose.root_support_height_m,
                 jump_leg_center_rad=self.leg_center[0].cpu().tolist(),
                 actor_width=relay.ACTOR_DIM,
-                critic_width=relay.CRITIC_DIM,
+                critic_width=self.job.model.critic_input,
                 state_restore="fresh physical cohort",
             ),
         )
@@ -149,7 +160,8 @@ class IsaacRelay:
         r = self.rng
         stage = self.course.level
         self.sample_level = stage
-        s0, s1 = ((0.85, 1.15), (0.7, 1.3))[stage]
+        hard = stage == self.course.hard_level
+        s0, s1 = (0.7, 1.3) if hard else (0.85, 1.15)
         scale = np.ones(n) if nominal else r.uniform(s0, s1, n)
         if nominal:
             speed = np.zeros(n)
@@ -166,12 +178,10 @@ class IsaacRelay:
                 20.0,
             ]
         else:
-            speed = r.uniform(0.0, 2.0, n)
-            # Explicit zero-speed anchors form part of each speed window.
-            speed[::8] = 0
+            speed = self.course.commands(r, n)
             rows = [
                 draw(1.0, r)
-                if stage
+                if hard
                 else dict(
                     root_mass_scale=r.uniform(0.97, 1.03),
                     root_inertia_scale=1.0,
@@ -219,7 +229,9 @@ class IsaacRelay:
         self.episode_start = v.tick
         self.phase_ms = 0
         self.mode = "approach"
-        self.air = relay.AirProgress(self.command_v)
+        self.air = relay.AirProgress(
+            self.command_v, tuck_course=getattr(self, "tuck_enabled", False)
+        )
         self.catch = relay.Catch(self.command_v)
         self.episode_return = torch.zeros_like(self.command_v)
         self.live = torch.ones_like(self.control_fault)
@@ -239,14 +251,16 @@ class IsaacRelay:
         m = self.sample
         v = self.drive
         q, dq = self._binding_packet()
+        tuck = getattr(self, "tuck_enabled", False)
         true = encode_frame(
             m["omega"],
-            self.scene.inverse(m["root"][:, 3:7], self.gravity),
+            m["gravity"] if tuck else self.scene.inverse(m["root"][:, 3:7], self.gravity),
             q,
             dq,
             v.adopted[:, [0, 1, 3, 4]],
             v.adopted[:, [2, 5]],
             self.reference_q,
+            finite_fault_mask=self.control_fault if tuck else None,
         )[:, :16]
         sensed = v.report(true, q, dq)[:, :22]
         obs = torch.cat((sensed, encode_task(self.command)), -1)
@@ -256,25 +270,30 @@ class IsaacRelay:
     def _motion_target(self):
         obs, _ = self._motion_obs()
         raw = self.motion.mean(obs)
+        if self.tuck_enabled:
+            self.control_fault |= ~torch.isfinite(raw).all(-1)
+            return self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
         return self.decoder.decode(raw, self.height)["requested_target"]
 
     def _physics(self, elapsed_ms, *, jumping=False, catching=False):
         scene, v = self.scene, self.drive
         q, dq = self._binding_packet()
         a = self.sample
-        if v.tick % 5 == 0:
+        if v.tick % 5 == 0 and "gravity" not in a:
             a = {**a, "gravity": scene.inverse(a["root"][:, 3:7], self.gravity)}
         with self.measurement.section("jump_relay_v4", synchronize=False):
             motor, net, equivalent = v.step_relay(q, dq, a)
         with self.measurement.section("jump_relay_PhysX", synchronize=False):
             # Mechanical/numeric violations mask future commands for those
             # isolated rows. Scoring contacts never change policy ownership.
-            valid_actuation = ~(self.plant_fault | v.fault | ~v.pd_ok)[:, None]
-            scene.apply_effort(
-                torch.where(valid_actuation, motor, 0.0),
-                torch.where(valid_actuation, net + equivalent, 0.0),
-            )
-            m = self.sample = scene.measured()
+            valid_actuation = ~(self.plant_fault | self.control_fault | v.fault | ~v.pd_ok)[:, None]
+            with self.measurement.section("jump_relay_PhysX_advance", synchronize=False):
+                scene.apply_effort(
+                    torch.where(valid_actuation, motor, 0.0),
+                    torch.where(valid_actuation, net + equivalent, 0.0),
+                )
+            with self.measurement.section("jump_relay_device_readback", synchronize=False):
+                m = self.sample = scene.measured()
         self.substeps += 1
         self.measurement.count("jump_actual_engine_ticks", self.num_envs)
         motion = m["COMv"][:, 1]
@@ -305,7 +324,10 @@ class IsaacRelay:
         return reward
 
     def _interval(self, target, ms, *, jumping=False, catching=False):
-        self.drive.submit(target)
+        if getattr(self, "tuck_enabled", False):
+            self.drive.submit(target, fault_mask=self.control_fault)
+        else:
+            self.drive.submit(target)
         out = self.command_v.new_zeros(self.num_envs) if jumping else None
         for i in range(relay.POLICY_MS):
             earned = self._physics(ms + i + 1, jumping=jumping, catching=catching)
@@ -325,6 +347,9 @@ class IsaacRelay:
         """
         self._begin()
         lo, hi = self.approach_range
+        if getattr(self, "tuck_enabled", False) and self.sample_level:
+            lo += self.course.approach_extra_ms
+            hi += self.course.approach_extra_ms
         approach_ms = int(self.rng.integers(lo // 10, hi // 10 + 1)) * 10
         self.approach_ms = approach_ms
         self.drive.jump_owned = False
@@ -433,7 +458,28 @@ class IsaacRelay:
                 for key, peak in zip(relay.FORM_PEAK_FIELDS, air.form_peak.unbind(-1), strict=True)
             },
         )
-        scope, summary = relay.summarise_outcomes(self.speed_band, marks, stats)
+        tuck = getattr(self, "tuck_enabled", False)
+        if tuck:
+            high_cmd = self.command_v >= 1.8
+            tuck_reached = took_off & air.tuck_ready
+            marks.update(
+                tuck_milestone=tuck_reached,
+                caught_tuck=success & tuck_reached,
+                high_command_attempted=high_cmd,
+                high_actual_entry=entered
+                & high_cmd
+                & (entry_error <= 0.30)
+                & (self.trigger_speed >= 1.65),
+                quality_virtual_clear=quality_caught & virtual & tuck_reached,
+            )
+            stats.update(
+                tuck_score=(air.tuck, took_off),
+                ascent_min_main_to_guide_gap_m=(air.guide_gap_min, took_off & air.tuck_measured),
+                ascent_min_longer_leg_m=(air.longer_leg_min, took_off & air.tuck_measured),
+                caught_ascent_main_to_guide_gap_m=(air.guide_gap_min, success & air.tuck_measured),
+                caught_clearance_span_m=(air.span, success),
+            )
+        scope, summary = relay.summarise_outcomes(self.speed_band, marks, stats, tuck_course=tuck)
         self.last = dict(
             **summary,
             approach_ms=self.approach_ms,
@@ -444,12 +490,16 @@ class IsaacRelay:
             normal_outcomes=True,
             stage_used=self.sample_level,
         )
+        if tuck:
+            self.last["stage_name"] = self.course.levels[self.sample_level]
         self.course.record(scope)
 
     @_on_tensor_stream
     def step(self, raw):
         if self.mode != "jump" or not 0 <= self.phase_ms < self.jump_ms:
             raise RuntimeError("Jump action outside the timed slot")
+        if getattr(self, "tuck_enabled", False):
+            self.control_fault |= ~torch.isfinite(raw).all(-1)
         active = self.live.clone()
         decoded = relay.jump_target(raw, self.jump_reference, self.action_scale, self.action_cap)
         reward = self._interval(
@@ -560,8 +610,10 @@ class IsaacRelay:
             control,
             self.air.form_memory(),
         )
+        if self.tuck_enabled:
+            vals = (*vals, self.air.tuck_memory())
         if not getattr(self, "_critic_verified", False):
-            for (name, width), v in zip(relay.FIELDS, vals, strict=True):
+            for (name, width), v in zip(self.critic_fields, vals, strict=True):
                 if v.shape != (n, width):
                     raise ValueError(
                         f"Jump relay Critic {name} is {tuple(v.shape)}, expected {n}×{width}"
