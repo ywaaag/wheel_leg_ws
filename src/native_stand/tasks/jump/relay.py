@@ -634,7 +634,7 @@ def summarise_outcomes(speed_band, marks, statistics, *, tuck_course=False):
     totals = torch.where(masks, values, 0.0).sum(0)
     maxima = values.masked_fill(~masks, -torch.inf).amax(0)
     packed = torch.cat((bands.flatten().float(), samples, totals, maxima)).cpu().tolist()
-    width = len(OUTCOME_FIELDS)
+    width = len(fields)
     band_counts = [list(map(int, packed[i * width : (i + 1) * width])) for i in range(3)]
     total_counts = dict(zip(fields, map(sum, zip(*band_counts, strict=True)), strict=True))
     n = len(statistics)

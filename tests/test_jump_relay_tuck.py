@@ -16,6 +16,7 @@ from native_stand.learning.inference import build_actor
 from native_stand.learning.policies.factory import build_policy
 from native_stand.learning.ppo.networks import initial_std
 from native_stand.simulation.jump_isaac_scene import IsaacScene
+from native_stand.simulation.jump_relay_isaac import IsaacRelay
 from native_stand.simulation.recovery_isaac.execution import Execution
 from native_stand.tasks.jump import relay, relay_supervision
 
@@ -193,3 +194,41 @@ def test_nonfinite_device_targets_are_latched_before_entering_the_queue():
     torch.testing.assert_close(target[0], torch.ones(6))
     torch.testing.assert_close(target[1:], e.adopted[1:])
     assert e.request_tick.tolist() == [50, 50, 50]
+
+
+def test_completed_relay_publishes_tuck_counts_in_their_real_bands():
+    e = IsaacRelay.__new__(IsaacRelay)
+    e.tuck_enabled = True
+    e.command_v = torch.tensor([0.0, 0.8, 1.9])
+    e.trigger_speed = torch.tensor([0.1, 0.75, 1.8])
+    e.speed_band = torch.arange(3)
+    e.eligible = torch.tensor([True, True, True])
+    e.failed = torch.tensor([False, True, False])
+    e.plant_fault = torch.tensor([False, True, False])
+    e.episode_return = torch.tensor([20.0, -20.0, 23.0])
+    e.sample_level = 0
+    e.approach_ms, e.jump_ms, e.catch_ms, e.catch_executed_ms = 1000, 700, 1200, 1200
+    e.course = relay.TuckCourseWindow()
+    e.air = a = relay.AirProgress(e.command_v, tuck_course=True)
+    a.taken[:] = torch.tensor([True, False, True])
+    a.landed.copy_(a.taken)
+    a.tuck_ready[2] = True
+    a.tuck_measured.copy_(a.taken)
+    a.guide_gap_min[a.taken] = torch.tensor([0.15, 0.07])
+    a.span[2] = 0.14
+    a.form_ticks[:] = 701
+    handoff = {
+        key: value.expand(3, *value.shape[1:]) for key, value in packet(contact=True).items()
+    }
+    e._record_outcomes(handoff, torch.tensor([True, False, True]))
+    b0, b1, b2 = e.last["speed_bands"]
+    assert b0["caught"] == 1 and b0["caught_tuck"] == 0
+    assert b1["plant_fault"] == 1 and b1["caught"] == 0
+    assert b2["high_command_attempted"] == b2["high_actual_entry"] == b2["caught_tuck"] == 1
+    assert e.last["counts"]["attempted"] == 3 and e.last["counts"]["caught"] == 2
+    assert e.last["rates"]["high_actual_entry_rate"] == 1.0
+    assert e.last["means"]["ascent_min_main_to_guide_gap_m"] == pytest.approx(0.11)
+    assert (
+        e.course.cohorts == 1
+        and e.course.counts[2][relay.TUCK_OUTCOME_FIELDS.index("caught_tuck")] == 1
+    )
