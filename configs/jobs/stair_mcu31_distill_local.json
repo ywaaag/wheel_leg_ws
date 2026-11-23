@@ -1,0 +1,536 @@
+{
+  "schema_version": 1,
+  "name": "stair_mcu31_distill_local",
+  "preset": "motion48_supported_v1",
+  "task": "stair",
+  "algorithm": "distillation",
+  "backend": "cpu",
+  "model": {
+    "interface": "stair_mcu31_goal025_v1",
+    "actor_hidden_dims": [
+      256,
+      128,
+      64
+    ],
+    "critic_hidden_dims": [
+      512,
+      512,
+      256
+    ],
+    "actor_input": 31,
+    "critic_input": 562,
+    "critic_privileged_version": "stair_v4_causal562_v1",
+    "action_version": "stair_atomic_physical025_v1",
+    "kind": "mlp"
+  },
+  "action": {
+    "dim": 6,
+    "order": [
+      "left_hip_pitch",
+      "left_active_link_pitch",
+      "left_wheel_spin",
+      "right_hip_pitch",
+      "right_active_link_pitch",
+      "right_wheel_spin"
+    ],
+    "leg_scale_rad": 0.15,
+    "wheel_scale_rad_s": 100.0,
+    "version": "stair_atomic_physical025_v1"
+  },
+  "observation": {
+    "frame_dim": 22,
+    "actor_dim": 31,
+    "critic_dim": 562,
+    "leg_input_scale_rad": 1.5,
+    "wheel_input_scale_rad_s": 100.0
+  },
+  "control": {
+    "physics_dt_s": 0.001,
+    "pd_dt_s": 0.005,
+    "policy_dt_s": 0.01,
+    "leg_kp": 40.0,
+    "leg_kd": 2.0,
+    "wheel_kv": 0.2,
+    "effort_limits_nm": [
+      40.0,
+      40.0,
+      4.8,
+      40.0,
+      40.0,
+      4.8
+    ],
+    "height_command_m": 0.25
+  },
+  "runtime": {
+    "envs": 1,
+    "steps_per_env": 1,
+    "seed": 2026112405,
+    "device": "cpu",
+    "headless": true,
+    "source_release_root": "/mnt/training-hdd/kellen-training/source_releases",
+    "source_release_mount": "/mnt/training-hdd",
+    "source_release_mount_uuid": "ad7f4261-7b27-4ccc-9df0-509b5c7fc8e4"
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": 10800,
+    "evaluation_wall_s": 1200
+  },
+  "storage": {
+    "tensorboard": false,
+    "max_output_bytes": 805306368,
+    "terminal_reserve_bytes": 16777216
+  },
+  "assets": {
+    "stair_distillation": {
+      "version": "stair_atomic_distill_v1",
+      "patience": 2,
+      "replay": {
+        "version": "stair_atomic_isaac_replay_v1",
+        "plant": {
+          "path": "/home/kellen/wheel_leg_training_data/stair_mcu31_delivery_20261123/teacher_inputs/v5-u2800/run.json",
+          "sha256": "795bf22a70648a3617df0731e4ba43690939fabad379ddeb17ed5e13cf7ff4b3"
+        },
+        "gpu_uuid": "GPU-e704e7d4-2965-4712-9759-ba6b9910bd72",
+        "shared_GPU_allowed": true,
+        "bounded_physical_io_only": true,
+        "max_policy_steps": 1250,
+        "wall_s": 1200,
+        "max_output_bytes": 134217728,
+        "minimum_free_bytes": 8589934592,
+        "minimum_free_mib": 16000,
+        "session_id": "92a2290d-297d-4fab-ab6f-dfd02ae7c477"
+      },
+      "train_groups": [
+        [
+          {
+            "level": 2,
+            "counters": [
+              8356275,
+              1159453,
+              6131212,
+              2737906,
+              7774503,
+              2678288,
+              2815278,
+              1743730,
+              5832744,
+              3808649,
+              6950043,
+              8522028,
+              3308514,
+              3352264,
+              4950367,
+              3048605,
+              8255416,
+              5933937
+            ]
+          }
+        ],
+        [
+          {
+            "level": 0,
+            "counters": [
+              4080507,
+              2160997,
+              5464200,
+              5755709,
+              6208880,
+              5613029,
+              6646390,
+              4536965,
+              3081099,
+              9399312,
+              1225087,
+              9406578,
+              1534047,
+              2349927,
+              1857779,
+              3529305,
+              6048133,
+              3356158
+            ]
+          }
+        ],
+        [
+          {
+            "level": 2,
+            "counters": [
+              3329170,
+              4452844,
+              2693175,
+              6331869,
+              5549863,
+              5247468,
+              4437229,
+              6828235,
+              4713368,
+              7295814,
+              7439620,
+              7279760,
+              6752303,
+              2472169,
+              7111019,
+              5753730,
+              6393418,
+              8500456
+            ]
+          }
+        ]
+      ],
+      "development_groups": [
+        {
+          "level": 2,
+          "counters": [
+            2178396,
+            8466332,
+            2868179,
+            8964700,
+            3817330,
+            3399848,
+            3991883,
+            6451499,
+            3431869,
+            5719442,
+            8227927,
+            4579380
+          ]
+        }
+      ],
+      "holdout_groups": [
+        {
+          "level": 0,
+          "counters": [
+            2140251,
+            3265998,
+            3406006,
+            8839774,
+            1520897,
+            2485344,
+            4708522,
+            8340796
+          ]
+        },
+        {
+          "level": 2,
+          "counters": [
+            6614452,
+            1295657,
+            4780415,
+            2329965,
+            1235464,
+            5881446,
+            4518436,
+            9427218
+          ]
+        }
+      ],
+      "qualification": {
+        "path": "/home/kellen/wheel_leg_training_data/stair_mcu31_delivery_20261123/teacher_selection.json",
+        "sha256": "1fe0834078bb747cd4b58feed240c15d62fa76fa56258e9f07b1a8ae76c14662"
+      },
+      "envelope": {
+        "path": "/home/kellen/wheel_leg_training_data/stair_mcu31_delivery_20261123/anchor_dataset/envelope.json",
+        "sha256": "a4757ae6770510c205c99f1ba2a56b45fa09cf25f696984a30861aa9bb62896c"
+      },
+      "design": {
+        "path": "/home/kellen/wheel_leg_training_data/stair_mcu31_delivery_20261123/learning_plan_v2.json",
+        "sha256": "5b74a5f02e6f7cf05c13658a2ea7a1c36d27daa2575c79f352e920754ba7b20c"
+      }
+    },
+    "delayed_execution": {
+      "version": "motion48_v4_wheel_reported_delay_actor20_dr_v2",
+      "actor_packet_nominal_ms": 20,
+      "actor_leg_packet_nominal_ms": 20,
+      "actor_packet_DR_support_ms": [
+        0,
+        10,
+        20
+      ],
+      "target_nominal_ms": 5,
+      "wheel_channels": [
+        2,
+        5
+      ],
+      "wheel_transport_nominal_ms": [
+        7,
+        11
+      ],
+      "wheel_tau_ms": [
+        0.0,
+        0.0
+      ],
+      "wheel_transport_DR_halfwidth_ms": 4.0,
+      "wheel_delay_semantics": "reported combined onset, represented once as post-PD transport; not an independently measured pure delay",
+      "leg_response": "complete V4 tuple and existing DR; no additional20ms motor delay",
+      "DR": "existing reset-only per-env curriculum, nominal anchors retained",
+      "previous": "actual locally adopted physical target; not sensor-delayed",
+      "input_scales": [
+        1.5,
+        100.0
+      ],
+      "motor_limits_unchanged": false
+    }
+  },
+  "supervision": {
+    "teachers": [
+      {
+        "name": "v5-u2900",
+        "path": "/home/kellen/wheel_leg_training_data/stair_mcu31_delivery_20261123/teacher_inputs/v5-u2900/full.pt",
+        "sha256": "43a35ec9785900b2cbc808347056d97539258714b890d626cd468cd1b414dfe0",
+        "inference": {
+          "kind": "stair_atomic_physical",
+          "input_dim": 31,
+          "hidden_dims": [
+            256,
+            256,
+            128
+          ],
+          "output_dim": 6,
+          "input_contract": {
+            "version": "stair_mcu31_goal025_v1",
+            "frame_encoding": "multiskill_mcu_v2",
+            "fields": [
+              {
+                "name": "v4_motion22_proprio_with_adopted_previous",
+                "width": 22
+              },
+              {
+                "name": "vx_yaw_height_mcu_commands",
+                "width": 3
+              },
+              {
+                "name": "mcu_skill_and_jump_onehots",
+                "width": 6
+              }
+            ],
+            "period_s": 0.01,
+            "history_lag_ticks": [],
+            "stand_command": [
+              0.0,
+              0.0,
+              0.25
+            ],
+            "height_reference": "body root above tread",
+            "skill": "Recovery",
+            "jump": "NONE",
+            "leg_q_and_previous_scale_rad": 1.5,
+            "wheel_previous_scale_rad_s": 100.0
+          },
+          "output_contract": {
+            "action_version": "stair_atomic_physical025_v1",
+            "input_version": "stair_mcu31_goal025_v1",
+            "stand_height_command_m": 0.25,
+            "height_reference": "body root above tread",
+            "decoder": "recovery_centered_cubic_v1",
+            "center_rad": [
+              0.17588132619857788,
+              0.14704227447509766,
+              -0.17588132619857788,
+              0.14704227447509766
+            ],
+            "center_slope_rad": 0.15,
+            "leg_lower_rad": [
+              -1.5,
+              -1.5,
+              -1.5,
+              -1.5
+            ],
+            "leg_upper_rad": [
+              1.5,
+              1.5,
+              1.5,
+              1.5
+            ],
+            "wheel_scale_rad_s": 100.0,
+            "output_order_model": [
+              "left_hip_pitch",
+              "left_active_link_pitch",
+              "left_wheel_spin",
+              "right_hip_pitch",
+              "right_active_link_pitch",
+              "right_wheel_spin"
+            ],
+            "raw_action": "physical Gaussian before execution protection",
+            "previous": "actual_adopted_physical_target"
+          },
+          "activation": "ELU"
+        },
+        "labels": {
+          "kind": "physical"
+        }
+      }
+    ],
+    "dataset": {
+      "path": "/home/kellen/wheel_leg_training_data/stair_mcu31_delivery_20261123/anchor_dataset/observations.npz",
+      "sha256": "562a88395cf2247c3b5e06e373e7a71295702256fd055bbb35410d897407be5b"
+    },
+    "student": {
+      "kind": "stair_atomic_physical",
+      "input_dim": 31,
+      "hidden_dims": [
+        256,
+        128,
+        64
+      ],
+      "output_dim": 6,
+      "input_contract": {
+        "version": "stair_mcu31_goal025_v1",
+        "frame_encoding": "multiskill_mcu_v2",
+        "fields": [
+          {
+            "name": "v4_motion22_proprio_with_adopted_previous",
+            "width": 22
+          },
+          {
+            "name": "vx_yaw_height_mcu_commands",
+            "width": 3
+          },
+          {
+            "name": "mcu_skill_and_jump_onehots",
+            "width": 6
+          }
+        ],
+        "period_s": 0.01,
+        "history_lag_ticks": [],
+        "stand_command": [
+          0.0,
+          0.0,
+          0.25
+        ],
+        "height_reference": "body root above tread",
+        "skill": "Recovery",
+        "jump": "NONE",
+        "leg_q_and_previous_scale_rad": 1.5,
+        "wheel_previous_scale_rad_s": 100.0
+      },
+      "output_contract": {
+        "action_version": "stair_atomic_physical025_v1",
+        "input_version": "stair_mcu31_goal025_v1",
+        "stand_height_command_m": 0.25,
+        "height_reference": "body root above tread",
+        "decoder": "recovery_centered_cubic_v1",
+        "center_rad": [
+          0.17588132619857788,
+          0.14704227447509766,
+          -0.17588132619857788,
+          0.14704227447509766
+        ],
+        "center_slope_rad": 0.15,
+        "leg_lower_rad": [
+          -1.5,
+          -1.5,
+          -1.5,
+          -1.5
+        ],
+        "leg_upper_rad": [
+          1.5,
+          1.5,
+          1.5,
+          1.5
+        ],
+        "wheel_scale_rad_s": 100.0,
+        "output_order_model": [
+          "left_hip_pitch",
+          "left_active_link_pitch",
+          "left_wheel_spin",
+          "right_hip_pitch",
+          "right_active_link_pitch",
+          "right_wheel_spin"
+        ],
+        "raw_action": "physical Gaussian before execution protection",
+        "previous": "actual_adopted_physical_target"
+      },
+      "activation": "ELU"
+    },
+    "student_labels": {
+      "kind": "physical"
+    },
+    "phases": [
+      {
+        "operation": "label"
+      },
+      {
+        "operation": "fit",
+        "rounds": 40
+      },
+      {
+        "operation": "compare",
+        "steps": 450000
+      },
+      {
+        "operation": "collect",
+        "steps": 225000
+      },
+      {
+        "operation": "label"
+      },
+      {
+        "operation": "fit",
+        "rounds": 12
+      },
+      {
+        "operation": "compare",
+        "steps": 450000
+      },
+      {
+        "operation": "collect",
+        "steps": 225000
+      },
+      {
+        "operation": "label"
+      },
+      {
+        "operation": "fit",
+        "rounds": 12
+      },
+      {
+        "operation": "compare",
+        "steps": 450000
+      },
+      {
+        "operation": "collect",
+        "steps": 225000
+      },
+      {
+        "operation": "label"
+      },
+      {
+        "operation": "fit",
+        "rounds": 12
+      },
+      {
+        "operation": "compare",
+        "steps": 450000
+      },
+      {
+        "operation": "compare",
+        "steps": 400000,
+        "final": true
+      }
+    ],
+    "objective": {
+      "kind": "stair_wheel_logit_huber_v1",
+      "scales": [
+        0.05,
+        0.05,
+        10,
+        0.05,
+        0.05,
+        10
+      ],
+      "phase_weights": {
+        "0": 1.2,
+        "1": 2,
+        "2": 3,
+        "3": 3,
+        "4": 2
+      },
+      "updates_per_round": 128,
+      "wheel_logit_weight": 0.08
+    },
+    "batch_size": 256,
+    "learning_rate": 0.0006
+  }
+}
