@@ -96,6 +96,8 @@ def execute(
         dependencies.append(recipe.initial_student)
     if recipe.dataset.get("kind") == "episode_dataset_view_v1":
         dependencies.extend(read_json(recipe.dataset["path"])["sources"])
+    if stair is not None:
+        dependencies.extend(stair.evidence_dependencies(job))
     if index:
         from native_stand.artifacts.model_refs import ModelReference
 
@@ -104,7 +106,12 @@ def execute(
             if file_sha256(ref["path"]) != ref["sha256"]:
                 raise ValueError("Supervision dependency SHA differs")
             references.append(
-                ModelReference(ref["sha256"], ref["path"], ("distillation",), run=str(root))
+                ModelReference(
+                    ref["sha256"],
+                    ref["path"],
+                    ("distillation",),
+                    run=root.parent.name if stair is not None else str(root),
+                )
             )
         index.register_many(references)
     environment = None
@@ -133,6 +140,16 @@ def execute(
                     return state, False
                 state["dataset"] = ref
                 state["collections"].append(ref)
+                if index:
+                    index.register(
+                        ModelReference(
+                            ref["sha256"],
+                            ref["path"],
+                            ("distillation",),
+                            run=root.parent.name,
+                            kind="collection_chunk",
+                        )
+                    )
             elif phase.operation == "collect":
                 if collector is None:
                     from native_stand.simulation.collection import collect
@@ -435,6 +452,16 @@ def execute(
                     ),
                 )
                 state["dataset"] = dict(path=str(output), sha256=file_sha256(output))
+                if stair is not None and index:
+                    index.register(
+                        ModelReference(
+                            state["dataset"]["sha256"],
+                            state["dataset"]["path"],
+                            ("distillation",),
+                            run=root.parent.name,
+                            kind="stair_labels",
+                        )
+                    )
             elif phase.operation == "fit":
                 ref = state["dataset"]
                 if file_sha256(ref["path"]) != ref["sha256"]:

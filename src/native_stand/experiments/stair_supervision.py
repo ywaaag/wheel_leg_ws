@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from pathlib import Path
 
 from native_stand.artifacts.io import file_sha256, read_json, write_json, write_npz
@@ -45,22 +46,136 @@ def replay_from_file(path, *, dry_run=False, stop_requested=None):
         "MKL_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
     }
-    # Process contains only a fixed-policy plant and evidence writer. Separate
-    # import roots are required because the active release is immutable.
+    if len(protocol["models"]) == 1 and len(protocol["groups"]) == 1:
+        _one_replay(plan_path, output, env, protocol["wall_s"], stop_requested)
+        result = read_json(output / "result.json")
+    else:
+        result = _paired_replay(plan_path, output, protocol, env, stop_requested)
+    if result["protocol_sha256"] != file_sha256(plan_path):
+        raise ValueError("Stair replay result does not bind this exact protocol")
+    return result
+
+
+def _one_replay(path, output, env, wall_s, stop_requested, *, identity_file=None):
     from .owner import run_frozen_diagnostic
 
     run_frozen_diagnostic(
         stair_replay.__file__,
         "execute_frozen_replay",
-        plan_path,
+        path,
         output,
         env=env,
-        wall_s=protocol["wall_s"],
+        wall_s=wall_s,
         stop_requested=stop_requested,
+        identity_file=identity_file,
     )
     result = read_json(output / "result.json")
-    if result["protocol_sha256"] != file_sha256(plan_path):
-        raise ValueError("Stair replay result does not bind this exact protocol")
+    if result["protocol_sha256"] != file_sha256(path):
+        raise ValueError("Stair child receipt does not bind this protocol")
+    return result
+
+
+def _paired_replay(path, output, protocol, env, stop_requested):
+    """Each model/case batch starts at the same frozen simulator clock.
+
+    The released sensor hash uses absolute ticks. A fresh plant is needed to
+    pair the noise sequence as well as reset counters and DR parameters.
+    """
+    from native_stand.artifacts.io import tree_bytes
+
+    started = time.monotonic()
+    results, child_receipts, total = [], [], 0
+    common, stopped = None, False
+    for mi, model in enumerate(protocol["models"]):
+        groups = []
+        for gi, group in enumerate(protocol["groups"]):
+            wall = protocol["wall_s"] - (time.monotonic() - started)
+            if (
+                wall < 30
+                or (stop_requested is not None and stop_requested())
+                or tree_bytes(output) >= protocol["max_output_bytes"] - 8 * 2**20
+            ):
+                stopped = True
+                break
+            child = output / f"model_{mi:02d}_group_{gi:02d}"
+            document = child.with_suffix(".json")
+            immutable_json(
+                document, {**protocol, "models": [model], "groups": [group], "output": str(child)}
+            )
+            child.mkdir()
+            try:
+                row = _one_replay(
+                    document,
+                    child,
+                    env,
+                    wall,
+                    stop_requested,
+                    identity_file=path.with_suffix(".process.json"),
+                )
+            except BaseException:
+                progress = read_json(child / "progress.json", {})
+                if progress:
+                    write_json(
+                        output / "progress.json",
+                        dict(
+                            physics_steps=total + progress["physics_steps"],
+                            child=str(document),
+                        ),
+                    )
+                raise
+            if common is None:
+                common = {
+                    k: row[k]
+                    for k in (
+                        "version",
+                        "partition",
+                        "task",
+                        "source_release",
+                        "execution_contract",
+                        "frozen_motion",
+                        "physics",
+                        "gpu",
+                        "deterministic_actor_mean",
+                        "hardware",
+                    )
+                }
+            total += row["physics_steps"]
+            child_receipts.append(reference(child / "result.json"))
+            write_json(
+                output / "progress.json", dict(physics_steps=total, children=len(child_receipts))
+            )
+            if not row["all_cases_executed"]:
+                stopped = True
+                break
+            groups.extend(row["results"][0]["groups"])
+        results.append(
+            dict(
+                model=model,
+                groups=groups,
+                summary=stair_replay.summarize(
+                    [episode for receipt in groups for episode in receipt["episodes"]]
+                ),
+            )
+        )
+        if stopped:
+            break
+    if common is None:
+        common = dict(version=stair_replay.VERSION, partition=protocol["partition"], task="stair")
+    if not stopped:
+        for candidate in results[1:]:
+            require_same_plant_rows(results[0], candidate)
+    ranking = sorted(results, key=lambda row: stair_replay.score(row["summary"]), reverse=True)
+    result = dict(
+        **common,
+        protocol_sha256=file_sha256(path),
+        all_cases_executed=not stopped,
+        physics_steps=total,
+        results=results,
+        ranking=[r["model"]["name"] for r in ranking],
+        aligned_disturbance_clock=True,
+        child_receipts=child_receipts,
+    )
+    immutable_json(output / "result.json", result)
     return result
 
 
@@ -124,6 +239,11 @@ def validate(job):
         raise ValueError("Stair qualification, train, dev, and final seeds must be disjoint")
     if len(cfg["train_groups"]) != sum(p.operation == "collect" for p in job.supervision.phases):
         raise ValueError("Each Stair DAgger collection requires distinct bounded cases")
+    bounds = replay_bounds(design)
+    physical = iter(bounds)
+    for phase in job.supervision.phases:
+        if phase.operation in ("collect", "compare") and phase.steps != next(physical):
+            raise ValueError("Stair phase physical allocation differs from its replay groups")
     plan = {
         **cfg["replay"],
         "partition": "development",
@@ -144,6 +264,35 @@ def validate(job):
         raise ValueError("Stair workflow must finish with a separate frozen holdout")
 
 
+def replay_bounds(design):
+    """Worst-case actual 1 kHz row-steps for each physical phase."""
+    tick_cap = design["replay"]["max_policy_steps"] * 10
+    train = iter(design["train_groups"])
+    for phase in design["phases"]:
+        if phase["operation"] == "collect":
+            yield tick_cap * sum(len(g["counters"]) for g in next(train))
+        elif phase["operation"] == "compare":
+            final = phase.get("final", False)
+            key = "holdout_groups" if final else "development_groups"
+            yield (2 if final else 3) * tick_cap * sum(len(g["counters"]) for g in design[key])
+
+
+def evidence_dependencies(job):
+    cfg = configuration(job)
+    plant = cfg["replay"]["plant"]
+    envelope = read_json(stair_replay.bound(cfg["envelope"]))
+    frozen = read_json(stair_replay.bound(plant))
+    return [
+        cfg["qualification"],
+        cfg["envelope"],
+        cfg["design"],
+        envelope["source"],
+        plant,
+        frozen["source"]["release"],
+        frozen["config"]["assets"]["motion_controller"],
+    ]
+
+
 def _episodes(candidate):
     return [ep for group in candidate["groups"] for ep in group["episodes"]]
 
@@ -161,7 +310,8 @@ def require_same_plant_rows(teacher, student):
             np.load(stair_replay.bound(b["trace"]), allow_pickle=False) as y,
         ):
             if (
-                not np.array_equal(x["reset_counters"], y["reset_counters"])
+                a["noise_clock_start_tick"] != b["noise_clock_start_tick"]
+                or not np.array_equal(x["reset_counters"], y["reset_counters"])
                 or not np.allclose(x["initial"], y["initial"], rtol=0, atol=2e-5)
                 or not np.array_equal(x["perturbation"], y["perturbation"])
             ):
@@ -336,10 +486,20 @@ def collect(job, source, folder, cursor, stop_requested, account):
         return None
     envelope = read_json(stair_replay.bound(cfg["envelope"]))
     collection, denied = _materialize(result["results"][0], folder, role="train", envelope=envelope)
+    from collections import Counter
+
+    import numpy as np
+
+    focus = Counter()
+    if collection:
+        with np.load(collection["path"], allow_pickle=False) as data:
+            focus.update(str(k) for k in data["condition_stair_focus"][data["transition_valid"]])
     write_json(
         folder / "coverage.json",
         dict(
             unknown_rows=denied,
+            admitted_rows=sum(focus.values()),
+            admitted_by_focus=dict(focus),
             collection=collection,
             behavior=result["results"][0]["summary"],
             plant=result["execution_contract"],
@@ -473,17 +633,22 @@ def compare(job, folder, root, state, final, stop_requested, account):
             state["stair_finalize"] = "DEVELOPMENT_PASS"
         elif state["no_improvement"] >= cfg["patience"]:
             state["stair_finalize"] = "PLATEAU_REVIEW"
+            coverage = [read_json(p) for p in sorted(root.glob("phase_*_collect/coverage.json"))]
+            unknown = sum(c["unknown_rows"] for c in coverage)
+            admitted = sum(c["admitted_rows"] for c in coverage)
             immutable_json(
                 root / "plateau_review.json",
                 dict(
                     development=result_ref,
                     source_gap=bool(best["paired"]["source_gaps"]),
                     best=state["closed_loop_candidate"],
-                    checks=[
-                        "teacher source coverage",
-                        "unlabelled visible states",
-                        "student capacity",
-                    ],
+                    data_coverage=dict(
+                        admitted=admitted,
+                        unknown=unknown,
+                        unknown_fraction=unknown / max(1, admitted + unknown),
+                        blocks=coverage,
+                    ),
+                    capacity="UNRESOLVED; needs a same-data wider Actor comparison",
                 ),
             )
     return True

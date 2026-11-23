@@ -266,7 +266,9 @@ def _record(plant, tap, actor, group, protocol, target, model, stop_file):
                 distance[:, None],
                 data.root_pos_w.torch - core.scene.env_origins,
                 data.root_quat_w.torch,
+                data.root_vel_w.torch,
                 data.joint_pos.torch,
+                data.joint_vel.torch,
             ),
             dim=-1,
         )
@@ -487,6 +489,7 @@ def _record(plant, tap, actor, group, protocol, target, model, stop_file):
         trace=ref(trace),
         episodes=details,
         physics_steps=ticks * rows,
+        noise_clock_start_tick=int(start),
         interruption=interruption,
     )
     print(f"ENDED {model} {summarize(details)}", flush=True)

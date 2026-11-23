@@ -157,14 +157,16 @@ def process_identity(pid: int, token: str, *, start_ticks: str | None = None) ->
     return {"status": "OK", "pid": pid, "start_ticks": state["start_ticks"]}
 
 
-def run_frozen_diagnostic(program, consumer, config, output, *, env, wall_s, stop_requested):
+def run_frozen_diagnostic(
+    program, consumer, config, output, *, env, wall_s, stop_requested, identity_file=None
+):
     """One fixed-policy child with an isolated source import root and stop receipt."""
     from contextlib import suppress
 
     if consumer != "execute_frozen_replay":
         raise ValueError("Unregistered frozen diagnostic consumer")
     script = "import runpy,sys; runpy.run_path(sys.argv[1])[sys.argv[2]](sys.argv[3])"
-    process_path = config.with_suffix(".process.json")
+    process_path = identity_file or config.with_suffix(".process.json")
     deadline = time.monotonic() + wall_s
     stop_at = None
     with (
