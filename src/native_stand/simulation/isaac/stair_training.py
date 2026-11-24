@@ -535,13 +535,18 @@ class StairAdapter(GenericPPOAdapter):
             dict(zip(env.course.fields, row, strict=True)) for row in rows
         ]
         if env.paired:
+            coverage = self._read_coverage()
             metrics["stair_paired_rollout"] = {
                 "policies": metrics["learners"],
                 "shared_rollout_windows": metrics["shared_rollout_windows"],
                 "physical_transitions": metrics["shared_physical_transitions"],
                 "minimum_adopted_per_policy": metrics["minimum_adopted_samples"],
-                "adopted_by_cohort": self._read_coverage(),
+                "adopted_by_cohort": coverage,
             }
+            for name, stats in metrics["learners"].items():
+                self.measurement.count(f"paired.ppo.{name}", stats["adopted_samples"])
+            for name, total in (coverage or {}).items():
+                self.measurement.count(f"paired.physical.{name}", total)
             if env.skill.fixed_every:
                 metrics["stair_frozen_approach_episodes"] = [
                     dict(zip(env.course.fields, row, strict=True))
