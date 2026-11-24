@@ -202,8 +202,8 @@
         2.2
       ],
       "approach_height_m": 0.4,
-      "raise_ramp_ms": 500,
-      "approach_speed_ramp_ms": 500,
+      "raise_ramp_ms": 250,
+      "approach_speed_ramp_ms": 300,
       "stair_goal_m": 0.25,
       "return_height_m": [
         0.385,

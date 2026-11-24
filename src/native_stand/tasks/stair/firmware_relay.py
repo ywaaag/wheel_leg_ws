@@ -25,9 +25,9 @@ MAIN_SUPPORT_SHARE = 0.70
 READY_TILT_RAD = 0.0872664626
 READY_OMEGA_RAD_S = 0.35
 READY_VX_MPS = 0.15
-RAISE_RAMP_MS = 500
+RAISE_RAMP_MS = 250
 RAISE_READY_MS = 60
-APPROACH_SPEED_RAMP_MS = 500
+APPROACH_SPEED_RAMP_MS = 300
 HEIGHT_040_BOUNDS_M = (0.385, 0.415)
 MIN_TREAD_MARGIN_M = 0.02
 
@@ -190,11 +190,16 @@ class RaiseGate:
         nominal_weight_N,
         approach_command_mps,
     ):
-        self.return_ms.masked_fill_(first_motion_adoption & (self.return_ms < 0), now_ms)
-        ramp = ((now_ms - self.return_ms) / RAISE_RAMP_MS).clamp(0, 1)
+        self.return_ms.masked_fill_(
+            first_motion_adoption & motion_owns & (self.return_ms < 0), now_ms
+        )
+        returned = self.return_ms >= 0
+        raise_elapsed_ms = torch.where(returned, now_ms - self.return_ms, 0)
+        ramp = (raise_elapsed_ms / RAISE_RAMP_MS).clamp(0, 1)
         requested_height = 0.25 + 0.15 * ramp
         valid = (
-            (self.return_ms >= 0)
+            returned
+            & (raise_elapsed_ms >= RAISE_RAMP_MS)
             & motion_owns
             & feedback_fresh
             & ((adopted_height_m - 0.40).abs() <= 1e-6)

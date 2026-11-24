@@ -103,19 +103,23 @@ def test_raise_command_waits_for_actual_motion_adoption_and_bilateral_feedback()
         approach_command_mps=torch.full((2,), 2.0),
     )
     h, vx, released = operator.step(1000, **values)
-    assert h[0] == 0.25 and not vx.any() and not released.any()
+    assert h.tolist() == [0.25, 0.25] and not vx.any() and not released.any()
     values["first_motion_adoption"].fill_(False)
+    h, vx, released = operator.step(1125, **values)
+    assert h.tolist() == pytest.approx([0.325, 0.25]) and not vx.any() and not released.any()
     values["adopted_height_m"].fill_(0.40)
-    h, vx, released = operator.step(1500, **values)
-    assert h[0] == 0.40 and not released.any() and not vx.any()
+    h, vx, released = operator.step(1250, **values)
+    assert h.tolist() == pytest.approx([0.40, 0.25]) and not released.any() and not vx.any()
     values["estimated_wheel_N"][0, 1] = 90
-    for tick in range(1505, 1570, 5):
+    for tick in range(1255, 1320, 5):
         _, vx, released = operator.step(tick, **values)
-        assert released.tolist() == [tick == 1565, False] and not vx.any()
-    _, vx, released = operator.step(1570, **values)
-    assert vx.tolist() == pytest.approx([0.02, 0.0]) and not released.any()
+        assert released.tolist() == [tick == 1315, False] and not vx.any()
+    _, vx, released = operator.step(1320, **values)
+    assert vx.tolist() == pytest.approx([2.0 / 60, 0.0]) and not released.any()
+    _, vx, released = operator.step(1615, **values)
+    assert vx.tolist() == [2.0, 0.0] and not released.any()
     operator.reset(torch.tensor([0]))
-    assert not operator.step(1575, **values)[1].any()
+    assert not operator.step(1620, **values)[1].any()
 
 
 def test_true_support_requires_both_wheels_and_discounts_front_push_on_first_tread():
