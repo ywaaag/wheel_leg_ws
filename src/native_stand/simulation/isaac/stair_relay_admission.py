@@ -16,7 +16,7 @@ def _read_ref(ref):
     return read_json(ref["path"])
 
 
-def _settled(refs, task, paths, *, coverage_failure=False):
+def _settled(refs, task, paths, *, repair_mode=None):
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Shared-world source needs its run, state and budget")
     parent = Path(refs["source_run"]["path"]).resolve().parent
@@ -28,18 +28,24 @@ def _settled(refs, task, paths, *, coverage_failure=False):
     save = Path(paths.resolve(latest.get("checkpoint", ""))).resolve()
     used = budget["used"]["formal"]
     limit = budget["limits"]["formal"]
-    terminal = (
-        state["status"] in ("COMPLETED", "STOPPED_BOUNDED") and state["failure"] is None
-        if not coverage_failure
-        else state["status"] == "FAILED"
-        and (state["failure"] or "").startswith(
+    failure = state["failure"] or ""
+    if repair_mode == relay.PAIRED_REPAIR:
+        relevant = failure.startswith(
             (
                 'RuntimeError("Shared world found insufficient C-adopted rows',
                 "PairedCoverageError('Shared world found insufficient C-adopted rows",
             )
         )
-        and budget["attempts"][state["attempt_id"]]["status"] == "FAILED"
-    )
+    else:
+        relevant = failure == "StairStepFault('step safety: runtime fault')"
+    if repair_mode is None:
+        terminal = state["status"] in ("COMPLETED", "STOPPED_BOUNDED") and not failure
+    else:
+        terminal = (
+            state["status"] == "FAILED"
+            and relevant
+            and budget["attempts"][state["attempt_id"]]["status"] == "FAILED"
+        )
     if (
         run["run_id"] != state["run_id"]
         or run["config"]["task"] != task
@@ -50,7 +56,7 @@ def _settled(refs, task, paths, *, coverage_failure=False):
         or sum(a["updates"] for a in budget["attempts"].values() if a["stage"] == "formal") != used
         or state["updates_used"] != used
         or not 0 < latest.get("update", 0) <= used <= limit
-        or (task == "stair" and not coverage_failure and latest["update"] != used)
+        or (task == "stair" and repair_mode is None and latest["update"] != used)
         or latest["stage"] != "formal"
         or save.parent != parent / "checkpoints"
         or not save.is_file()
@@ -76,8 +82,13 @@ def validate_runtime(job):
     ):
         raise ValueError("Shared-world recipe needs a synchronous save at every course review")
     mode = job.assets[CONTINUATION_KEY]["mode"]
-    if (mode == relay.PAIRED_REPAIR) != (value["paired"]["version"] == relay.PAIRED_COVERAGE):
-        raise ValueError("The coverage repair must carry its exact frozen-approach recipe")
+    recipes = {
+        relay.CONTINUATION: relay.PAIRED,
+        relay.PAIRED_REPAIR: relay.PAIRED_COVERAGE,
+        relay.PAIRED_FLAT_REPAIR: relay.PAIRED_FLAT_GUARD,
+    }
+    if recipes.get(mode) != value["paired"]["version"]:
+        raise ValueError("The shared-world continuation must carry its exact recipe")
     ref = value["device_library"]
     parity = _read_ref(value["device_parity"])
     if (
@@ -95,7 +106,7 @@ def continuation(job):
 
     paths = RuntimePaths.from_assets(job.assets)
     bound = paths.view(job.assets[CONTINUATION_KEY])
-    if bound.get("mode") == relay.PAIRED_REPAIR:
+    if bound.get("mode") in relay.PAIRED_REPAIRS:
         return _repair_continuation(job, paths, bound)
     required = {"source_run", "source_state", "source_budget"}
     if (
@@ -171,22 +182,29 @@ def continuation(job):
 
 def _repair_continuation(job, paths, bound):
     required = {"source_run", "source_state", "source_budget"}
-    if set(bound) != required | {"mode", "target_run"}:
-        raise ValueError("Paired coverage repair requires sealed predecessor references")
+    flat_repair = bound["mode"] == relay.PAIRED_FLAT_REPAIR
+    fault_keys = {"source_fault"} if flat_repair else set()
+    if set(bound) != required | {"mode", "target_run"} | fault_keys:
+        raise ValueError("Paired repair requires sealed predecessor references")
     target = Path(bound["target_run"])
     if (
         not target.is_absolute()
         or target.name != job.name
         or target.resolve() == Path(bound["source_run"]["path"]).resolve().parent
     ):
-        raise ValueError("Paired coverage repair is assigned to one new run")
+        raise ValueError("Paired repair is assigned to one new run")
     refs = {k: bound[k] for k in sorted(required)}
-    run, state, save, used, left = _settled(refs, "stair", paths, coverage_failure=True)
+    run, state, save, used, left = _settled(refs, "stair", paths, repair_mode=bound["mode"])
     budget = _read_ref(refs["source_budget"])
     prior = run["config"]
     current = job.as_run_record()
     previous_runtime = paths.view(prior["assets"][relay.RUNTIME])
-    expected_runtime = {**previous_runtime, "paired": relay.paired_recipe(relay.PAIRED_COVERAGE)}
+    from_version, to_version = (
+        (relay.PAIRED_COVERAGE, relay.PAIRED_FLAT_GUARD)
+        if flat_repair
+        else (relay.PAIRED, relay.PAIRED_COVERAGE)
+    )
+    expected_runtime = {**previous_runtime, "paired": relay.paired_recipe(to_version)}
     mutable_assets = {"source_release", CONTINUATION_KEY, relay.RUNTIME}
     per_policy = {"motion": used, "stair": used}
     if (
@@ -206,6 +224,7 @@ def _repair_continuation(job, paths, bound):
             "sha256": job.initialization.sha256,
         }
         or job.assets[relay.RUNTIME] != expected_runtime
+        or previous_runtime["paired"] != relay.paired_recipe(from_version)
         or any(
             paths.view(prior[key]) != current[key]
             for key in (
@@ -228,10 +247,39 @@ def _repair_continuation(job, paths, bound):
         or {k: paths.view(v) for k, v in prior["assets"].items() if k not in mutable_assets}
         != {k: v for k, v in job.assets.items() if k not in mutable_assets}
     ):
-        raise ValueError(
-            "Paired coverage repair must preserve both learners and the exact remaining grant"
-        )
+        raise ValueError("Paired repair must preserve both learners and the exact remaining grant")
+    if flat_repair:
+        fault_path = bound["source_fault"]
+        attempt = budget["attempts"][state["attempt_id"]]
+        if (
+            Path(fault_path["path"]).resolve()
+            != Path(attempt["output_dir"]).resolve() / "runtime_fault_detail.json"
+        ):
+            raise ValueError(
+                "Paired projection repair needs the failed attempt's pre-reset receipt"
+            )
+        _validate_projection_receipt(_read_ref(fault_path), used)
+        refs["source_fault"] = fault_path
     return run, state, refs
+
+
+def _validate_projection_receipt(fault, used):
+    if (
+        fault["update_before_fault"] != used
+        or fault["failure"] != "step safety: runtime fault"
+        or len(fault["rows"]) != 1
+        or fault["impact"] != [False]
+        or fault["geometry"]["stair_rows"] != [False]
+        or fault["runtime_fault_components"]
+        != {
+            "closed_chain_error": [False],
+            "geometry_clearance": [True],
+            "joint_outside": [False],
+        }
+        or fault["contact_buffer_fault"] != [False]
+        or any(v != [False] for k, v in fault["causes"].items() if k != "closure")
+    ):
+        raise ValueError("Paired repair only accepts a single flat projection fault receipt")
 
 
 def validate_paired_learner(payload, prior, job):

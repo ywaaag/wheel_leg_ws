@@ -51,19 +51,31 @@ class PairedRollout:
                                 actions[name] = ppo.act(obs[name])
                         step = env.step_pair(actions)
                         obs = env.paired_observations()
+                        invalid = step.get("invalid_transition")
                         for i, name in enumerate(pending):
                             ppo = self.learners[name]
                             adopted = step[name]["adopted"].reshape(-1, 1)
                             mask = ppo.transition.observations[CONTROL_KEY]
                             mask &= adopted
                             reward = step[name]["reward"].reshape(-1, 1)
+                            dones = step[name].get("dones", step["dones"])
+                            if invalid is not None:
+                                mask &= ~invalid.reshape(-1, 1)
+                                totals[i] += reward.masked_fill(invalid.reshape(-1, 1), 0.0).sum()
+                                # Terminate the broken interval with zero TD
+                                # error at its valid pre-action observation.
+                                # Neither solver output nor reset state can
+                                # enter the preceding valid return.
+                                reward = torch.where(
+                                    invalid.reshape(-1, 1), ppo.transition.values, reward
+                                )
+                                dones = dones | invalid.reshape_as(dones)
+                            else:
+                                totals[i] += reward.sum()
                             counts[i] += mask.sum()
-                            totals[i] += reward.sum()
                             # A peer can control an interval; its consequences stay
                             # on the physical GAE time line, never in this Actor loss.
-                            ppo.process_env_step(
-                                obs[name], reward, step[name].get("dones", step["dones"]), {}
-                            )
+                            ppo.process_env_step(obs[name], reward, dones, {})
                 readback = torch.stack((counts.float(), totals)).cpu().tolist()
                 for i, name in enumerate(pending):
                     ppo = self.learners[name]

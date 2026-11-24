@@ -90,7 +90,7 @@ def validate_job(job):
     from native_stand.tasks.stair.firmware_relay import (
         CONTINUATION as FIRMWARE_CONTINUATION,
     )
-    from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIR
+    from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIRS
 
     build_task(job)
     if not re.fullmatch(r"cuda:[0-9]+", job.runtime.device) or not job.runtime.headless:
@@ -130,7 +130,7 @@ def validate_job(job):
     if atomic_full and (
         serial not in ROLLING_EXECUTIONS
         or job.assets[CONTINUATION_KEY].get("mode")
-        not in (*ROLLING_FULL_CONTINUATIONS, FIRMWARE_CONTINUATION, PAIRED_REPAIR)
+        not in (*ROLLING_FULL_CONTINUATIONS, FIRMWARE_CONTINUATION, *PAIRED_REPAIRS)
     ):
         raise ValueError(
             "Atomic Stair full initialization requires its explicit execution continuation"
@@ -776,14 +776,14 @@ def validate_submission_target(job, runs_root, run_id):
 def validate_training_source(job, continuation, source, references):
     from native_stand.artifacts.runtime_paths import execution_job
     from native_stand.experiments.config import job_from_record
-    from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIR, RUNTIME
+    from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIRS, RUNTIME
 
     paired = RUNTIME in job.assets
     if paired:
         old_job = execution_job(job_from_record(continuation[0]["config"]))
         _, references = _inputs(old_job)
     validate_tread_source(continuation, source, references)
-    if paired and job.assets[CONTINUATION_KEY]["mode"] == PAIRED_REPAIR:
+    if paired and job.assets[CONTINUATION_KEY]["mode"] in PAIRED_REPAIRS:
         from native_stand.artifacts.checkpoint import load_source
 
         from .stair_relay_admission import validate_paired_learner
@@ -893,10 +893,15 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
     if skill_factory is not None or probe_envs is not None:
         from dataclasses import replace
 
+        from native_stand.tasks.stair.firmware_relay import PAIRED_FLAT_GUARD
+
+        # The flat fault probe also needs one representative spin rehearsal row.
+        paired_version = job.assets.get(RUNTIME, {}).get("paired", {}).get("version")
+        probe_limit = 32 if paired_version == PAIRED_FLAT_GUARD else 4
         if (
             (skill_factory is None and RUNTIME not in job.assets)
             or type(probe_envs) is not int
-            or not (2 if RUNTIME in job.assets else 1) <= probe_envs <= 4
+            or not (2 if RUNTIME in job.assets else 1) <= probe_envs <= probe_limit
         ):
             raise ValueError("Stair diagnostic control injection needs a bounded physical probe")
         # Resolve and validate the original continued learner before using a

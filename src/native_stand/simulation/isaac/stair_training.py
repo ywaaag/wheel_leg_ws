@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 
-from native_stand.artifacts.io import json_digest, read_json, write_json
+from native_stand.artifacts.io import append_jsonl, json_digest, read_json, write_json
 from native_stand.artifacts.model_refs import ModelReference, register_dependencies
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.learning.ppo.source_anchor import KEY as RETENTION_KEY
@@ -66,7 +66,7 @@ class TrainingEnvironment:
         self.steps_to_observation_check = None
         mode = None if job is None else job.assets.get(CONTINUATION_KEY, {}).get("mode")
         self.full_execution_continuation = mode in ROLLING_FULL_CONTINUATIONS
-        self.paired_repair = mode == relay.PAIRED_REPAIR
+        self.paired_repair = mode in relay.PAIRED_REPAIRS
         transition = ROLLING_REWARD_TRANSITIONS.get(mode)
         self.reward_change_continuation = transition is not None
         self.source_course_version = (
@@ -184,6 +184,11 @@ class TrainingEnvironment:
             "dones": result["dones"],
             "stair": {"reward": result["rewards"], "adopted": self.skill.actual_sample},
             "motion": motion,
+            **(
+                {"invalid_transition": self.skill.invalid_step}
+                if self.skill.flat_fault_rule
+                else {}
+            ),
         }
 
     def step(self, actions):
@@ -304,8 +309,8 @@ class StairAdapter(GenericPPOAdapter):
     def build(self, context, stage, resume_from):
         mode = context.job.assets.get(CONTINUATION_KEY, {}).get("mode")
         full_execution = mode in ROLLING_FULL_CONTINUATIONS
-        paired_repair = mode == relay.PAIRED_REPAIR
-        paired = mode in (relay.CONTINUATION, relay.PAIRED_REPAIR)
+        paired_repair = mode in relay.PAIRED_REPAIRS
+        paired = mode in (relay.CONTINUATION, *relay.PAIRED_REPAIRS)
         if full_execution or paired:
             target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
             if target != context.run_dir.resolve():
@@ -478,6 +483,8 @@ class StairAdapter(GenericPPOAdapter):
         if self.env.paired:
             from native_stand.learning.ppo.paired import PairedCoverageError
 
+            skill = self.env.skill
+            skill.isolated_faults.clear()
             try:
                 self.pair_update_number = context.updates_used + 1
                 return self.pair.update(self.env, stop_requested=context.stop_requested)
@@ -497,6 +504,23 @@ class StairAdapter(GenericPPOAdapter):
             except StairStepFault as fault:
                 self.write_fault(context, fault)
                 raise
+            finally:
+                if skill.isolated_faults:
+                    import sys
+
+                    primary = sys.exc_info()[1]
+                    try:
+                        append_jsonl(
+                            context.output / "isolated_runtime_rows.jsonl",
+                            [
+                                {"update_before_fault": context.updates_used, **r}
+                                for r in skill.isolated_faults
+                            ],
+                        )
+                    except Exception as err:
+                        if primary is None:
+                            raise
+                        primary.add_note(f"Isolated Stair fault receipt failed: {err!r}")
         start = time.monotonic()
         try:
             if self.env.skill.compact_execution:
@@ -542,6 +566,7 @@ class StairAdapter(GenericPPOAdapter):
                 "physical_transitions": metrics["shared_physical_transitions"],
                 "minimum_adopted_per_policy": metrics["minimum_adopted_samples"],
                 "adopted_by_cohort": coverage,
+                "isolated_runtime_rows": len(env.skill.isolated_faults),
             }
             for name, stats in metrics["learners"].items():
                 self.measurement.count(f"paired.ppo.{name}", stats["adopted_samples"])

@@ -16,6 +16,10 @@ RUNTIME = "stair_firmware_runtime"
 PAIRED = "stair_motion_paired_v1"
 PAIRED_COVERAGE = "stair_motion_paired_approach_coverage_v2"
 PAIRED_REPAIR = "stair_motion_paired_full_after_coverage_v1"
+PAIRED_FLAT_GUARD = "stair_motion_paired_flat_projection_isolation_v3"
+PAIRED_FLAT_REPAIR = "stair_motion_paired_full_after_flat_projection_v1"
+PAIRED_REPAIRS = (PAIRED_REPAIR, PAIRED_FLAT_REPAIR)
+PAIRED_VERSIONS = (PAIRED, PAIRED_COVERAGE, PAIRED_FLAT_GUARD)
 MOTION_CRITIC = "motion_stair_shared_causal511_v1"
 MOTION_CRITIC_DIM = 511
 CONTINUATION = "stair_rolling_firmware_relay_new_grant_v1"
@@ -174,7 +178,7 @@ def reward_fields():
 
 
 def paired_recipe(version=PAIRED):
-    if version not in (PAIRED, PAIRED_COVERAGE):
+    if version not in PAIRED_VERSIONS:
         raise ValueError("Unknown paired Stair contract")
     recipe = {
         "version": version,
@@ -187,13 +191,20 @@ def paired_recipe(version=PAIRED):
         "max_empty_rollouts": 24,
         "budget_unit": "one_completed_update_of_each_learner",
     }
-    if version == PAIRED_COVERAGE:
+    if version != PAIRED:
         recipe.update(
             frozen_first_approach_every=4,
             frozen_approach_excluded_from_promotion=True,
             motion_reward_reference="tracking_cost_with_matched_handoff_bonus",
             motion_gae_boundary="first_actual_stair_adoption_on_each_riser",
         )
+    if version == PAIRED_FLAT_GUARD:
+        recipe["flat_spin_projection_isolation"] = {
+            "max_per_update": 1,
+            "maximum_excess_m": 0.001,
+            "maximum_flagged_wheel_load_N": 2.0,
+            "invalid_transition_bootstrap": "pre_action_value",
+        }
     return recipe
 
 

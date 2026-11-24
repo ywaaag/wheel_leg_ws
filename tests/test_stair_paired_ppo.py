@@ -8,7 +8,8 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 
 
 @pytest.mark.skipif(importlib.util.find_spec("rsl_rl") is None, reason="PPO runtime not installed")
-def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp_path):
+@pytest.mark.parametrize("isolate", [False, True])
+def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp_path, isolate):
     import torch
     from tensordict import TensorDict
 
@@ -53,13 +54,21 @@ def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp
                 "motion": [True, False, False, False],
                 "stair": [False, False, self.steps > 4, False],
             }
-            return {
+            result = {
                 "dones": torch.zeros(4, dtype=torch.bool),
                 **{
                     k: {"adopted": torch.tensor(masks[k]), "reward": actions[k][:, 0] * self.steps}
                     for k in actions
                 },
             }
+            if isolate:
+                suspect = torch.zeros(4, dtype=torch.bool)
+                if self.steps == 2:
+                    suspect[0] = True
+                if self.steps == 6:
+                    suspect[2] = True
+                result["invalid_transition"] = suspect
+            return result
 
     env = SharedFixture()
     ppo = {
@@ -84,6 +93,11 @@ def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp
                 atol=1e-5,
                 rtol=1e-5,
             )
+            if isolate:
+                row = 0 if k == "motion" else 2
+                assert not mask[1, row]
+                assert p.storage.dones[1, row, 0]
+                torch.testing.assert_close(p.storage.returns[1, row], p.storage.values[1, row])
             seen[k] = mask.clone()
             return original()
 
@@ -94,8 +108,8 @@ def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp
     assert result["shared_physical_transitions"] == 32
     assert result["learners"]["motion"]["rollout_window"] == 1
     assert result["learners"]["stair"]["rollout_window"] == 2
-    assert seen["motion"].sum(0).tolist() == [4, 0, 0, 0]
-    assert seen["stair"].sum(0).tolist() == [0, 0, 4, 0]
+    assert seen["motion"].sum(0).tolist() == [4 - isolate, 0, 0, 0]
+    assert seen["stair"].sum(0).tolist() == [0, 0, 4 - isolate, 0]
     for key, learner in ppo.items():
         assert result["learners"][key]["actor_optimizer_steps"] == 1
         assert result["learners"][key]["critic_optimizer_steps"] == 1
@@ -164,6 +178,45 @@ def test_frozen_approach_outcomes_do_not_unlock_the_live_course():
     )
     assert density[0].item() == pytest.approx(0.0, abs=1e-6)
     assert density[1] < density[0]
+
+
+def test_flat_spin_isolation_keeps_geometry_and_other_safety_limits():
+    import torch
+
+    from native_stand.simulation.isaac.stair_row_safety import isolated_flat_spin_candidate
+    from native_stand.tasks.stair import firmware_relay as relay
+
+    gaps = torch.tensor(
+        [
+            [-0.005045, 0.0, 0.035],  # Single unloaded main wheel, exact fault shape.
+            [-0.005045, 0.0, 0.035],  # Same gap, stair or other cohort.
+            [-0.005045, 0.0, 0.035],  # Same gap, closure fault.
+            [0.010, 0.0, -0.005045],  # Non-main-wheel collider.
+            [-0.012, 0.0, 0.035],  # Deep penetration.
+            [-0.005045, 0.0, 0.035],  # A loaded affected wheel.
+            [-0.005045, -0.0052, 0.035],  # Both main wheels affected.
+            [-0.004999, 0.0, 0.035],  # A legal gap is not a reset.
+            [-0.005045, float("nan"), 0.035],
+        ]
+    )
+    keep = torch.ones(len(gaps), dtype=torch.bool)
+    cohort = keep.clone()
+    cohort[1] = False
+    other = ~keep
+    other[2] = True
+    loads = torch.zeros(len(gaps), 2)
+    loads[5, 0] = 102.0
+    result = isolated_flat_spin_candidate(
+        gaps,
+        torch.tensor([0, 1]),
+        loads,
+        in_scope=cohort,
+        physical_fault=keep,
+        other_fault=other,
+        penetration_limit_m=0.005,
+        config=relay.paired_recipe(relay.PAIRED_FLAT_GUARD)["flat_spin_projection_isolation"],
+    )
+    assert result.tolist() == [True, *([False] * (len(gaps) - 1))]
 
 
 def test_paired_budget_preserves_completed_peer_after_interrupted_pair(tmp_path):

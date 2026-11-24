@@ -7,6 +7,7 @@ from native_stand.tasks.stair.firmware_relay import COURSE, STAGES, RelayEpisode
 from native_stand.tasks.stair.spec import CONTACT_PATCH, POLICY_DT, STAND_HEIGHT
 
 from .stair_relay_probe import FirmwareStairProbe
+from .stair_row_safety import isolated_flat_spin_candidate
 
 
 class FirmwareStairSkill(FirmwareStairProbe):
@@ -16,6 +17,7 @@ class FirmwareStairSkill(FirmwareStairProbe):
     def __init__(self, *args, paired_settings=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.fixed_every = (paired_settings or {}).get("frozen_first_approach_every")
+        self.flat_fault_rule = (paired_settings or {}).get("flat_spin_projection_isolation")
 
     def attach(self, env):
         self.scene_level = env.stage_spec["stair_relay_geometry"]["level"]
@@ -46,6 +48,22 @@ class FirmwareStairSkill(FirmwareStairProbe):
         self.motion_segment_done = self.stopped.clone()
         self.motion_handoff_credit = self.motion_rewards.clone()
         self.relay_sample_counts = self.starts.new_zeros(4)
+        self.invalid_step = torch.zeros_like(self.stopped)
+        self.isolated_faults = []
+        if self.flat_fault_rule:
+            self.spin_rehearsal = (
+                self.rehearsal & (self.rehearsal_xy[:, 0] == 0) & (self.rehearsal_xy[:, 1] != 0)
+            )
+            cols = []
+            for i in env.wheel_body_ids:
+                body = int(i)
+                (column,) = [
+                    k
+                    for k, (s, b, _) in enumerate(env.geometry)
+                    if b == body and s["type"] == "Cylinder"
+                ]
+                cols.append(column)
+            self.wheel_projection_columns = self.starts.new_tensor(cols)
         env.motion_stair_readback["firmware_control"] = {
             "device_library": self.binding,
             "native_adoption": True,
@@ -59,6 +77,8 @@ class FirmwareStairSkill(FirmwareStairProbe):
         }
         if self.fixed_every:
             env.motion_stair_readback["frozen_approach_rows"] = self.frozen_rows.numel()
+        if self.flat_fault_rule:
+            env.motion_stair_readback["flat_spin_projection_isolation"] = self.flat_fault_rule
 
     def set_level(self, level):
         # Geometry is authored at scene construction: no grade may be reported
@@ -214,10 +234,13 @@ class FirmwareStairSkill(FirmwareStairProbe):
             self.second_pairs = None
 
     def _terminal_and_next_motion(self, safety_end, guards):
+        self.invalid_step.zero_()
         names, masks = zip(*guards, ("C device bridge error", self.bad_native_status), strict=True)
         failed = torch.stack(masks).any(-1)
         if bool(failed.any()):
-            self._raise_fault(masks, names, failed.tolist())
+            if not self.flat_fault_rule:
+                self._raise_fault(masks, names, failed.tolist())
+            self._isolate_or_raise(names, masks)
         lesson = self.lesson
         success = lesson.complete if lesson.second else self.raised & lesson.raised
         # Matched flat runout is a normal control ending, never a fictitious stair.
@@ -225,7 +248,8 @@ class FirmwareStairSkill(FirmwareStairProbe):
         ended = success | unsafe | safety_end | (lesson.clock >= 8500)
         if not lesson.second:
             ended |= self.raised
-        success &= ~unsafe
+        ended |= self.invalid_step
+        success &= ~(unsafe | self.invalid_step)
         self.progress.reward.add_(
             8.0 * (success & lesson.second) - 5.0 * (ended & ~success & ~self.flat)
         )
@@ -239,7 +263,7 @@ class FirmwareStairSkill(FirmwareStairProbe):
             self.relay_sample_counts.add_(
                 torch.stack(
                     (
-                        (self.actual_motion & ~self.frozen_sample).sum(),
+                        (self.actual_motion & ~self.frozen_sample & ~self.invalid_step).sum(),
                         (self.actual_motion & self.frozen_sample).sum(),
                         (self.actual_sample & ~self.frozen_approach).sum(),
                         (self.actual_sample & self.frozen_approach).sum(),
@@ -247,7 +271,49 @@ class FirmwareStairSkill(FirmwareStairProbe):
                 )
             )
         self._score_motion(safety_end | unsafe, success)
+        if self.flat_fault_rule:
+            self.motion_rewards.masked_fill_(self.invalid_step, 0.0)
+            self.progress.reward.masked_fill_(self.invalid_step, 0.0)
         return ended, success
+
+    def _isolate_or_raise(self, names, masks):
+        env = self.env
+        runtime = names.index("runtime fault")
+        other = torch.stack(masks[:runtime] + masks[runtime + 1 :]).any(0)
+        candidate = isolated_flat_spin_candidate(
+            env._stair_geometry_values["gaps_m"],
+            self.wheel_projection_columns,
+            env.contact_force,
+            in_scope=self.spin_rehearsal
+            & self.flat
+            & self.motion_owned
+            & self.ordinary(env)
+            & ~self.stopped
+            & ~env.motion_road_exit,
+            physical_fault=masks[runtime],
+            other_fault=other
+            | (env.closure_each.amax(-1) > env.cfg.closure_fault_m)
+            | torch.stack([v for k, v in env.terminal_causes.items() if k != "closure"]).any(0),
+            penetration_limit_m=env.recovery_config["initialization"]["severe_penetration_m"],
+            config=self.flat_fault_rule,
+        )
+        hard = masks[:runtime] + (masks[runtime] & ~candidate,) + masks[runtime + 1 :]
+        if (
+            int(candidate.sum()) + len(self.isolated_faults)
+            > self.flat_fault_rule["max_per_update"]
+        ):
+            hard += (candidate,)
+            names += ("flat projection isolation limit",)
+        retained = torch.stack(hard).any(-1).tolist()
+        if any(retained):
+            self._raise_fault(hard, names, retained)
+        self.invalid_step.copy_(candidate)
+        self.isolated_faults.append(
+            {
+                "kind": "flat_spin_main_wheel_projection",
+                **self.fault_detail(candidate),
+            }
+        )
 
     def _score_motion(self, unsafe, success):
         from ground_height import from_env
