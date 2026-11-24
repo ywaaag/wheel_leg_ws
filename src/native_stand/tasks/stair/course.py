@@ -1,5 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
+from . import firmware_relay
 from .continuous_support import (
     BODY_LOAD_FIELDS,
     EDGE_CATCH_FIELDS,
@@ -74,6 +75,13 @@ COURSES = {
     ATOMIC_FAST_COURSE: (NEW_LEVELS, ATOMIC_TIMED_FIELDS),
     ATOMIC_ROLLING_COURSE: (NEW_LEVELS, ROLLING_FIELDS),
     EDGE_CATCH_COURSE: (NEW_LEVELS, (*ROLLING_FIELDS, *EDGE_CATCH_FIELDS)),
+    firmware_relay.COURSE: (
+        tuple(
+            (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
+            for s in firmware_relay.STAGES
+        ),
+        firmware_relay.FIELDS,
+    ),
 }
 REVIEW_EVERY = 50
 MINIMUM_IMPACTS = 64
@@ -91,12 +99,18 @@ class Course:
         self.window_start = 1
 
     def record(self, rows):
+        if self.version == firmware_relay.COURSE:
+            rows = tuple(rows)
+            for row in rows:
+                self._validate_firmware_row(dict(zip(self.fields, row, strict=True)))
         for target, row in zip(self.window, rows, strict=True):
             for i, value in enumerate(row):
                 target[i] += value
 
     def review(self, update):
-        if update % REVIEW_EVERY:
+        if update % REVIEW_EVERY or (
+            self.version == firmware_relay.COURSE and update < self.window_start
+        ):
             return None
         level = self.level
         gate, bounds, dr_strength, threshold = self.levels[level]
@@ -108,7 +122,18 @@ class Course:
         fraction = row[gate] / touches if touches else None
         coverage = touches / row["ended"] if row["ended"] else None
         enough = touches >= MINIMUM_IMPACTS and coverage is not None and coverage >= 0.50
-        passed = enough and fraction is not None and fraction >= threshold
+        if self.version == firmware_relay.COURSE:
+            decision = self._validate_firmware_row(row, level=level)
+            coverage = (
+                touches / (row["ended"] - row["flat_ended"])
+                if row["ended"] > row["flat_ended"]
+                else None
+            )
+        else:
+            decision = (
+                "PASSED" if enough and fraction >= threshold else "FAILED" if enough else "UNKNOWN"
+            )
+        passed = decision == "PASSED"
         self.streak = self.streak + 1 if passed else 0
         if self.streak >= CONFIRMATIONS:
             if level == len(self.levels) - 1:
@@ -129,13 +154,34 @@ class Course:
             "counted_after_impact_fraction": fraction,
             "impact_fraction": coverage,
             "threshold": threshold,
-            "decision": "PASSED" if passed else "FAILED" if enough else "UNKNOWN",
+            "decision": decision,
             "target_confirmed_in_training": self.confirmed,
             "rows": results,
         }
         self.window_start = update + 1
         self.window = [[0] * len(self.fields) for _ in self.levels]
         return review
+
+    @staticmethod
+    def _validate_firmware_row(row, *, level=0):
+        if any(type(value) is not int for value in row.values()) or not (
+            0
+            <= row["motion_return_and_raise"]
+            <= row["matched_adoption"]
+            <= row["matched_detection"]
+            <= row["impact"]
+        ):
+            raise ValueError("Stair firmware relay event ordering differs")
+        return firmware_relay.review(
+            level,
+            ended=row["ended"],
+            first_impacts=row["impact"],
+            returned_and_raised=row["motion_return_and_raise"],
+            complete_relays=row["complete_relay"],
+            unsafe=row["unsafe_end"],
+            flat_ended=row["flat_ended"],
+            flat_false_detections=row["flat_false_detection"],
+        )
 
     def state_dict(self):
         return {
@@ -176,6 +222,9 @@ class Course:
             )
         ):
             raise ValueError("Stair checkpoint course state differs or is invalid")
+        if self.version == firmware_relay.COURSE:
+            for row in rows:
+                self._validate_firmware_row(dict(zip(self.fields, row, strict=True)))
         for row in (
             rows
             if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)

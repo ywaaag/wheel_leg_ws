@@ -67,6 +67,10 @@ NEW_GRANT = "stair_training_grant_v1"
 
 
 def available(job):
+    from native_stand.tasks.stair.firmware_relay import ASSET
+
+    if ASSET in job.assets:
+        return False, "Stair firmware relay is prepared; Isaac live C authority is not wired"
     if job.assets.get("preparation_only") and ("runtime_template" not in job.assets):
         return False, "Stair preparation has no bound V4 plant"
     if importlib.util.find_spec("isaaclab") is None:
@@ -80,6 +84,7 @@ def validate_job(job):
     from native_stand.tasks.motion.delayed_execution import validate_configuration
     from native_stand.tasks.motion.execution_limits import validate as motor_limits
     from native_stand.tasks.stair.course import REVIEW_EVERY
+    from native_stand.tasks.stair.firmware_relay import ASSET as FIRMWARE_RELAY
 
     build_task(job)
     if not re.fullmatch(r"cuda:[0-9]+", job.runtime.device) or not job.runtime.headless:
@@ -95,8 +100,10 @@ def validate_job(job):
             "Stair preparation must have zero updates; execution needs positive limits"
         )
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
+    relay = FIRMWARE_RELAY in job.assets
     if serial is not None and (
-        serial not in ROLLING_EXECUTIONS or job.reward.version not in ROLLING_REWARDS
+        serial not in ROLLING_EXECUTIONS
+        or (job.reward.version not in ROLLING_REWARDS and not relay)
     ):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
     if job.storage.background_checkpoints != (serial == PIPELINED_EXECUTION):
@@ -129,7 +136,7 @@ def validate_job(job):
         )
     solver = (
         STAIR_IMPACT_SOLVER
-        if job.reward.version in (RECENTER_REWARD, *CONTINUOUS_REWARDS)
+        if job.reward.version in (RECENTER_REWARD, *CONTINUOUS_REWARDS) or relay
         else None
     )
     if job.assets.get("stair_impact_solver") != solver:
@@ -139,6 +146,7 @@ def validate_job(job):
         "stair_impact_solver",
         SERIAL_EXECUTION_KEY,
         PROPERTY_RESET_KEY,
+        FIRMWARE_RELAY,
     }:
         return
     missing = set(BINDINGS) - job.assets.keys()

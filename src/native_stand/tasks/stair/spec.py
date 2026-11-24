@@ -145,10 +145,30 @@ def build_task(job):
         )
         contract.validate_job(job)
         return StairTask(job)
+    from . import firmware_relay
+
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
+    relay = (
+        job.curriculum.version == firmware_relay.COURSE
+        or job.reward.version == firmware_relay.REWARD
+        or firmware_relay.ASSET in job.assets
+    )
+    if relay:
+        if (
+            not prepared
+            or job.limits.formal_updates
+            or job.limits.smoke_updates
+            or job.reward.version != firmware_relay.REWARD
+            or job.assets.get(firmware_relay.ASSET) != firmware_relay.recipe()
+        ):
+            raise ValueError(
+                "Stair firmware relay is a zero-allocation preparation until live C execution is wired"
+            )
+        course, weights = firmware_relay.COURSE, firmware_relay.WEIGHTS
     new = job.reward.version in CONTINUOUS_REWARDS
     atomic = job.reward.version in ATOMIC_REWARDS
+    new, atomic = new or relay, atomic or relay
     interface, actor_dim, action, leg, wheel = INTERFACE, ACTOR_DIM, ACTION, 0.50, 80.0
     if new:
         from .autonomous_supervision import DIM, INPUT
@@ -220,13 +240,17 @@ def build_task(job):
             ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT,
         )
         or job.reward.weights != weights
-        or job.reward.fields
+        or (job.reward.fields != firmware_relay.reward_fields() if relay else job.reward.fields)
         or (
             job.reward.version in (POST_CLEAR_REWARD, EDGE_CATCH_REWARD)
             and not (prepared or rolling_full)
         )
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
-        or job.curriculum.stages
+        or (
+            tuple(job.curriculum.stages) != firmware_relay.stages()
+            if relay
+            else job.curriculum.stages
+        )
         or job.initialization.mode != init_mode
         or job.ppo.critic_warmup_updates != (2 if new else 0)
         or job.ppo.dq_gain_coefficient != 0

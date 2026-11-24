@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "name": "stair020_firmware_relay_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "stair",
+  "model": {
+    "interface": "stair_mcu31_goal025_v1",
+    "actor_input": 31,
+    "critic_input": 562,
+    "actor_hidden_dims": [
+      256,
+      256,
+      128
+    ],
+    "critic_hidden_dims": [
+      512,
+      512,
+      256
+    ],
+    "critic_privileged_version": "stair_v4_causal562_v1",
+    "action_version": "stair_atomic_physical025_v1"
+  },
+  "observation": {
+    "actor_dim": 31,
+    "critic_dim": 562
+  },
+  "action": {
+    "version": "stair_atomic_physical025_v1",
+    "leg_scale_rad": 0.15,
+    "wheel_scale_rad_s": 100.0
+  },
+  "control": {
+    "height_command_m": 0.25
+  },
+  "reward": {
+    "version": "stair020_firmware_relay_support_v1",
+    "weights": [
+      0.5,
+      2.25,
+      1.5,
+      1.75,
+      1.25,
+      0.75,
+      -0.85,
+      -1.0,
+      0.5,
+      8.0,
+      -5.0,
+      0.0
+    ],
+    "fields": {
+      "support_widths": {
+        "height_m": [
+          0.07,
+          0.025
+        ],
+        "tilt_rad": [
+          0.25,
+          0.0872664626
+        ]
+      },
+      "first_tread_stop_widths_mps": [
+        0.5,
+        0.15
+      ],
+      "loss_of_buffer_widths_m": [
+        0.2,
+        0.05
+      ],
+      "per_second": {
+        "time": -0.35,
+        "auxiliary_body_weight": -0.8,
+        "buffer_loss": -1.1
+      },
+      "first_tread_awards": {
+        "catch": 0.8,
+        "return": 1.0,
+        "stable_raise": 3.0
+      },
+      "final_dwell_award": 8.0,
+      "unsafe_end": -5.0
+    }
+  },
+  "curriculum": {
+    "version": "stair020_firmware_relay_v1",
+    "stage": 0,
+    "stages": [
+      {
+        "risers": 1,
+        "first_tread_m": 5.0,
+        "gate": "motion_return_and_raise",
+        "minimum_fraction": 0.75,
+        "max_dr_strength": 0.0,
+        "spawn_edge_distance_m": [
+          1.65,
+          2.85
+        ]
+      },
+      {
+        "risers": 2,
+        "first_tread_m": 5.0,
+        "gate": "complete_relay",
+        "minimum_fraction": 0.7,
+        "max_dr_strength": 0.0,
+        "spawn_edge_distance_m": [
+          1.65,
+          2.85
+        ]
+      },
+      {
+        "risers": 2,
+        "first_tread_m": 1.5,
+        "gate": "complete_relay",
+        "minimum_fraction": 0.7,
+        "max_dr_strength": 0.0,
+        "spawn_edge_distance_m": [
+          1.65,
+          2.85
+        ]
+      },
+      {
+        "risers": 2,
+        "first_tread_m": 0.9,
+        "gate": "complete_relay",
+        "minimum_fraction": 0.7,
+        "max_dr_strength": 0.25,
+        "spawn_edge_distance_m": [
+          1.65,
+          2.85
+        ]
+      },
+      {
+        "risers": 2,
+        "first_tread_m": 0.5,
+        "gate": "complete_relay",
+        "minimum_fraction": 0.7,
+        "max_dr_strength": 0.25,
+        "spawn_edge_distance_m": [
+          1.65,
+          2.85
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "protocol_version": "stair_training_only_v1",
+    "seconds": 5.0,
+    "conditions": []
+  },
+  "runtime": {
+    "envs": 2048,
+    "steps_per_env": 64,
+    "seed": 2026112088
+  },
+  "ppo": {
+    "learning_rate": 7.5e-06,
+    "critic_learning_rate": 9e-05,
+    "gamma": 0.995,
+    "lam": 0.97,
+    "clip": 0.12,
+    "critic_warmup_updates": 2,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.012,
+    "exploration_wheel_rad_s": 1.5
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null,
+    "evaluation_wall_s": null
+  },
+  "storage": {
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 2,
+    "tensorboard": false,
+    "metrics_every_updates": 1,
+    "background_checkpoints": true
+  },
+  "assets": {
+    "preparation_only": true,
+    "stair_impact_solver": {
+      "version": "stair_impact_tgs64_v1",
+      "position_iterations": 64,
+      "velocity_iterations": 6
+    },
+    "stair_execution_optimization": "stair_pipelined_geometry_v2",
+    "motion_model_property_reset": "motion_physx_property_reset_v1",
+    "stair_firmware_relay": {
+      "version": "stair020_firmware_relay_v1",
+      "controller": "firmware_c",
+      "firmware_commit": "021139c8bc2c7478c144572f0057180a5955d829",
+      "firmware_pd_period_ms": 5,
+      "firmware_policy_period_ms": 10,
+      "firmware_support_window_ms": 500,
+      "firmware_min_loaded_ms": 475,
+      "rise_m": 0.2,
+      "width_m": 5.0,
+      "final_tread_m": 5.0,
+      "approach_command_mps": [
+        1.6,
+        2.2
+      ],
+      "approach_height_m": 0.4,
+      "raise_ramp_ms": 500,
+      "approach_speed_ramp_ms": 500,
+      "stair_goal_m": 0.25,
+      "return_height_m": [
+        0.385,
+        0.415
+      ],
+      "return_ready_ms": 60,
+      "ready_forward_abs_mps": 0.15,
+      "ready_tilt_abs_rad": 0.0872664626,
+      "ready_omega_abs_rad_s": 0.35,
+      "main_wheel_min_N": 2.0,
+      "main_weight_fraction": 0.6,
+      "main_support_share": 0.7,
+      "main_catch_ms": 60,
+      "auxiliary_grace_ms": 40,
+      "minimum_tread_margin_m": 0.02,
+      "riser_contact_threshold_N": 5.0,
+      "flat_control_fraction": 0.1,
+      "final_true_support_ms": 500,
+      "minimum_first_impacts": 64,
+      "minimum_flat_episodes": 32,
+      "minimum_impact_coverage": 0.5,
+      "maximum_unsafe_fraction": 0.05,
+      "maximum_flat_false_detection_fraction": 0.01,
+      "review_every_updates": 50,
+      "consecutive_confirmations": 2,
+      "training_only": true
+    }
+  }
+}
