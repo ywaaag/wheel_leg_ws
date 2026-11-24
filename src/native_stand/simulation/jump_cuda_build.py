@@ -31,6 +31,10 @@ __global__ void run(int op, RLJumpState *s, RLJumpInput *i, const RLJumpConfig *
    if(rc[k]<0) memset(f+k,0,sizeof(RLJumpFrame));
    if(rc[k]==1) RLJumpUpstreamMotorCommand(i+k,i[k].upstream_target,f+k);
  }
+ if(op==5) {
+   memset(f+k,0,sizeof(RLJumpFrame));
+   rc[k]=RLJumpMotorCommand(i+k,i[k].upstream_target,f+k);
+ }
 }
 extern "C" int launch(int op,void*s,void*i,void*c,void*f,void*old,void*a,void*mask,void*rc,unsigned n,unsigned now,void*stream) {
  run<<<(n+127)/128,128,0,(cudaStream_t)stream>>>(op,(RLJumpState*)s,(RLJumpInput*)i,(RLJumpConfig*)c,(RLJumpFrame*)f,(RLJumpState*)old,(float*)a,(unsigned*)mask,(int*)rc,n,now);

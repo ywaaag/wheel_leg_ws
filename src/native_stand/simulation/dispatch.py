@@ -199,7 +199,8 @@ def require_supported(job: JobConfig, operation: str) -> None:
             module = __import__(supervision, fromlist=["validate_job"])
             module.validate_job(job)
             return
-    if operation != "train" and definition.get("training_only"):
+    execution = definition.get("execution_contracts", {}).get(job.action.version, {})
+    if operation != "train" and (definition.get("training_only") or execution.get("training_only")):
         raise DispatchError(f"{job.task} 当前仅接入训练")
     if operation == "train":
         backend_for(job)

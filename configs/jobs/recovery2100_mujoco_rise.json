@@ -3,7 +3,7 @@
   "name": "recovery2100_mujoco_rise_dagger",
   "algorithm": "distillation",
   "backend": "mujoco",
-  "source_root": "/home/kellen/wheel_leg_distill_review_ws/src",
+  "source_root": "../../src",
   "model": {
     "actor_hidden_dims": [
       256,
@@ -81,23 +81,23 @@
       },
       "execution_sources": {
         "execution": {
-          "path": "/home/kellen/wheel_leg_recovery_ws/src/native_stand/simulation/recovery_isaac/execution.py",
+          "path": "/home/kellen/wheel_leg_training_data/2026_11_13__recovery2100_mujoco_rise_r2/deployment_v3_portable_c/dependencies/21_execution.py",
           "sha256": "f986a30757fc4b8c9dfb9c2a3d83d03564ff6a071b2e00616ba2bb34d1d2c25a"
         },
         "lifecycle": {
-          "path": "/home/kellen/wheel_leg_recovery_ws/src/native_stand/simulation/recovery_isaac/lifecycle.py",
+          "path": "/home/kellen/wheel_leg_training_data/2026_11_13__recovery2100_mujoco_rise_r2/deployment_v3_portable_c/dependencies/22_lifecycle.py",
           "sha256": "d3a6df814bbebda7394bdf1c8aaaeb21d0e954ca4aaa1959fdff8b197e2bfec4"
         },
         "legacy_lifecycle": {
-          "path": "/home/kellen/wheel_leg_recovery_ws/src/native_stand/simulation/recovery_isaac/legacy_lifecycle.py",
+          "path": "/home/kellen/wheel_leg_training_data/2026_11_13__recovery2100_mujoco_rise_r2/deployment_v3_portable_c/dependencies/23_legacy_lifecycle.py",
           "sha256": "24620f07e795f444ebbddffb6233e1419414b4295ca67d4458f223ad315d74ab"
         },
         "preentry_lifecycle": {
-          "path": "/home/kellen/wheel_leg_recovery_ws/src/native_stand/simulation/recovery_isaac/preentry_lifecycle.py",
+          "path": "/home/kellen/wheel_leg_training_data/2026_11_13__recovery2100_mujoco_rise_r2/deployment_v3_portable_c/dependencies/24_preentry_lifecycle.py",
           "sha256": "7e1b32d8f8c6c44074d0c09f315ec04722b65baf8e662fbe103ebcf5f7b054e8"
         },
         "settle_lifecycle": {
-          "path": "/home/kellen/wheel_leg_recovery_ws/src/native_stand/simulation/recovery_isaac/settle_lifecycle.py",
+          "path": "/home/kellen/wheel_leg_training_data/2026_11_13__recovery2100_mujoco_rise_r2/deployment_v3_portable_c/dependencies/25_settle_lifecycle.py",
           "sha256": "49a05fcf1ff75a62844e4e254be20fca9951ae54e10d6d478761a91118af2809"
         }
       },

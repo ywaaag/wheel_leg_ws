@@ -34,13 +34,24 @@ def observation_columns(job: JobConfig) -> dict[str, int]:
 
 def build_actor(job: JobConfig):
     """Actor只吃部署可得的列。"""
-    return StudentNetwork(
+    actor = StudentNetwork(
         actor=True,
         input_dim=job.model.actor_input,
         hidden_dims=job.model.actor_hidden_dims,
         output_dim=job.action.dim,
         init_std=initial_std(job),
     )
+    from native_stand.tasks.jump.relay import ACTION
+
+    if job.action.version == ACTION:
+        # Start with small random corrections around the already adopted
+        # target. A fresh network is not an instruction to fully extend.
+        import torch
+
+        with torch.no_grad():
+            actor.mlp[-1].weight.mul_(0.05)
+            actor.mlp[-1].bias.zero_()
+    return actor
 
 
 def build_critic(job: JobConfig):

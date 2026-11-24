@@ -250,6 +250,7 @@ def run_distillation(
     dataset_sha = file_sha256(dataset_path)
     teacher_sha = file_sha256(teacher_checkpoint)
     data = load_dataset(dataset_path) if prepared is None else prepared["data"]
+    fit_epochs = job.supervision.fit_epochs_per_round if job.supervision is not None else 1
     if resume_state is not None:
         # 续训沿用已保存的划分与来源身份，不重新划分。
         from .splits import EpisodeSplit
@@ -264,6 +265,8 @@ def run_distillation(
             raise DistillationError("续训数据集身份与保存记录不一致")
         if resume_state.get("teacher_sha256") != teacher_sha:
             raise DistillationError("续训Teacher身份与保存记录不一致")
+        if resume_state.get("fit_epochs_per_round", 1) != fit_epochs:
+            raise DistillationError("Supervised fit epochs changed on resume")
         start_round = int(resume_state.get("round") or 0)
     elif prepared is not None and "split" in prepared:
         split = prepared["split"]
@@ -470,6 +473,7 @@ def run_distillation(
             "objective": objective,
             "student": weights,
             "optimization_device": str(device),
+            **({"fit_epochs_per_round": fit_epochs} if fit_epochs != 1 else {}),
             "actor": weights,
             "inference_spec": prepared["student_spec"] if prepared is not None else None,
             "artifact_type": "bc_full",
@@ -502,28 +506,29 @@ def run_distillation(
         if stop_requested is not None and stop_requested():
             break  # 只在轮边界停止；未开始的轮次不计费。
         round_index = start_round + offset
-        order = (
-            torch.multinomial(
-                weights,
-                objective["updates_per_round"] * batch_size
-                if objective is not None
-                else len(train_index),
-                replacement=True,
-                generator=generator,
-            )
-            if weights is not None
-            else torch.randperm(len(train_index), generator=generator)
-        ).to(device)
         total = 0.0
         batches = 0
-        for start in range(0, len(order), batch_size):
-            index = train_index[order[start : start + batch_size]]
-            loss = loss_for(index)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            total += float(loss.detach())
-            batches += 1
+        for _ in range(fit_epochs):
+            order = (
+                torch.multinomial(
+                    weights,
+                    objective["updates_per_round"] * batch_size
+                    if objective is not None
+                    else len(train_index),
+                    replacement=True,
+                    generator=generator,
+                )
+                if weights is not None
+                else torch.randperm(len(train_index), generator=generator)
+            ).to(device)
+            for start in range(0, len(order), batch_size):
+                index = train_index[order[start : start + batch_size]]
+                loss = loss_for(index)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+                total += float(loss.detach())
+                batches += 1
         with torch.no_grad():
             validation = float(loss_for(validation_index))
         history.append(
@@ -608,6 +613,7 @@ def run_distillation(
             "batch_size": batch_size,
             "learning_rate": learning_rate,
             "rounds_budget": start_round + rounds,
+            **({"fit_epochs_per_round": fit_epochs} if fit_epochs != 1 else {}),
         },
         "completed_rounds": len(history),
         "best_round": best["round"],
