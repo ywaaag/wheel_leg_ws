@@ -156,14 +156,17 @@ def build_task(job):
     )
     if relay:
         if (
-            not prepared
-            or job.limits.formal_updates
-            or job.limits.smoke_updates
+            job.limits.smoke_updates
             or job.reward.version != firmware_relay.REWARD
             or job.assets.get(firmware_relay.ASSET) != firmware_relay.recipe()
+            or (
+                not prepared
+                and job.assets.get(firmware_relay.RUNTIME, {}).get("paired")
+                != firmware_relay.paired_recipe()
+            )
         ):
             raise ValueError(
-                "Stair firmware relay is a zero-allocation preparation until live C execution is wired"
+                "Stair firmware relay requires the declared live paired execution contract"
             )
         course, weights = firmware_relay.COURSE, firmware_relay.WEIGHTS
     new = job.reward.version in CONTINUOUS_REWARDS
@@ -190,7 +193,7 @@ def build_task(job):
     )
     init_mode = "scratch"
     if not prepared:
-        if rolling_full or job.reward.version in (TREAD_REWARD, RECENTER_REWARD):
+        if relay or rolling_full or job.reward.version in (TREAD_REWARD, RECENTER_REWARD):
             init_mode = "full"
         elif new:
             init_mode = "actor_only"

@@ -15,7 +15,9 @@ from tensordict import TensorDict
 from native_stand.artifacts.io import json_digest, read_json, write_json
 from native_stand.artifacts.model_refs import ModelReference, register_dependencies
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
+from native_stand.learning.ppo.source_anchor import KEY as RETENTION_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
+from native_stand.tasks.stair import firmware_relay as relay
 from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
@@ -38,7 +40,7 @@ from .stair_backend import (
     ATOMIC_BUDGET_KEY,
     CONTINUATION_KEY,
     tread_continuation,
-    validate_tread_source,
+    validate_training_source,
 )
 from .stair_skill import StairStepFault
 
@@ -50,7 +52,13 @@ class TrainingEnvironment:
         self.core, self.app, self.skill = core, app, skill
         self.framework, self.references = framework, references
         self.num_envs = core.num_envs
-        self.course = Course(skill.progress.course_version)
+        self.paired = getattr(skill, "paired", False)
+        self.course = Course(getattr(skill, "course_version", skill.progress.course_version))
+        if self.paired:
+            self.course.level = skill.scene_level
+            self._retention = torch.full(
+                (self.num_envs, 1), -1, device=core.device, dtype=torch.long
+            )
         self.inference_spec = None
         self.interface = INTERFACE
         self.history = None
@@ -136,10 +144,37 @@ class TrainingEnvironment:
             },
             batch_size=[self.num_envs],
         )
+        if self.paired:
+            motion, active = self.skill.motion_frame()
+            causal = self.skill.motion_value
+            # Stair's 562D tensor has already copied the prefix. Motion gets
+            # the same physical history with its actual C input in columns 0:31.
+            causal[:, : motion.shape[-1]].copy_(motion)
+            self._motion_obs = TensorDict(
+                {
+                    ACTOR_KEY: motion,
+                    CRITIC_KEY: causal,
+                    CONTROL_KEY: active[:, None],
+                    RETENTION_KEY: self._retention,
+                },
+                batch_size=[self.num_envs],
+            )
         return value
 
     def observations(self):
         return self._obs
+
+    def paired_observations(self):
+        return {"motion": self._motion_obs, "stair": self._obs}
+
+    def step_pair(self, actions):
+        self.skill.motion_raw.copy_(actions["motion"])
+        result = self.step(actions["stair"])
+        return {
+            "dones": result["dones"],
+            "stair": {"reward": result["rewards"], "adopted": self.skill.actual_sample},
+            "motion": {"reward": self.skill.motion_rewards, "adopted": self.skill.actual_motion},
+        }
 
     def step(self, actions):
         with section(getattr(self.core, "measurement", None), "stair.control_physics_reset"):
@@ -220,7 +255,8 @@ class TrainingEnvironment:
 
     def close(self):
         try:
-            self.core.close()
+            if self.core is not None:
+                self.core.close()
         finally:
             self.app.close()
 
@@ -248,7 +284,8 @@ class StairAdapter(GenericPPOAdapter):
     def build(self, context, stage, resume_from):
         mode = context.job.assets.get(CONTINUATION_KEY, {}).get("mode")
         full_execution = mode in ROLLING_FULL_CONTINUATIONS
-        if full_execution:
+        paired = mode == relay.CONTINUATION
+        if full_execution or paired:
             target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
             if target != context.run_dir.resolve():
                 raise ValueError("Stair full continuation is assigned to a different run")
@@ -270,6 +307,15 @@ class StairAdapter(GenericPPOAdapter):
             or "runtime_state" not in payload
         ):
             raise ValueError("Only a complete same-run Stair learner can resume")
+        if paired and resume_from is not None:
+            from dataclasses import replace
+            from functools import partial
+
+            level = payload["runtime_state"]["course"]["level"]
+            self.backend = replace(
+                self.backend,
+                make_measured_env=partial(self.backend.make_measured_env, relay_level=level),
+            )
         try:
             super().build(context, stage, resume_from)
         except StairStepFault as fault:
@@ -312,7 +358,7 @@ class StairAdapter(GenericPPOAdapter):
             _, previous, evidence = continuation
             if resume_from is None:
                 source = self._loaded_payload
-                validate_tread_source(continuation, source, refs)
+                validate_training_source(context.job, continuation, source, refs)
                 old_output = (
                     self.env.output_contract
                     if full_execution
@@ -324,7 +370,7 @@ class StairAdapter(GenericPPOAdapter):
                 if source["action_version"] == ACTION:
                     fields.pop("impact_solver", None)
                 source_binding = json_digest(fields)
-                if (
+                if not paired and (
                     source.get("stair_contract_sha256") != source_binding
                     or source.get("output_contract") != old_output
                 ):
@@ -347,6 +393,8 @@ class StairAdapter(GenericPPOAdapter):
                     ),
                 }
             }
+        if paired:
+            self._build_pair(resume_from=payload)
         motion = refs["motion_controller"]
         register_dependencies(
             context.refs,
@@ -367,7 +415,11 @@ class StairAdapter(GenericPPOAdapter):
                     motion["path"],
                     ("control",),
                     context.run_dir.name,
-                    reason="Frozen blind approach, never optimized by Stair",
+                    reason=(
+                        "Shared-world starting Motion Actor; separate PPO learner"
+                        if paired
+                        else "Frozen blind approach, never optimized by Stair"
+                    ),
                 )
             ]
         )
@@ -384,12 +436,20 @@ class StairAdapter(GenericPPOAdapter):
                 "physics": self.env.core.motion_stair_readback,
                 "framework": self.env.framework,
                 "prefix_is_optimizer_data": False,
+                "paired_recipe": relay.paired_recipe() if paired else None,
                 "physics_restored": False,
                 **ancestry,
             },
         )
 
     def update_once(self, context, index):
+        if self.env.paired:
+            try:
+                self.pair_update_number = context.updates_used + 1
+                return self.pair.update(self.env, stop_requested=context.stop_requested)
+            except StairStepFault as fault:
+                self.write_fault(context, fault)
+                raise
         start = time.monotonic()
         try:
             if self.env.skill.compact_execution:
@@ -417,7 +477,7 @@ class StairAdapter(GenericPPOAdapter):
 
     def after_update(self, context, index, metrics):
         env = self.env
-        rows = env.skill.progress.drain_counts()
+        rows = env.skill.lesson.drain_counts() if env.paired else env.skill.progress.drain_counts()
         env.course.record(rows)
         if not self.first_optimization_verified:
             if env.skill.progress.edge_catch:
@@ -430,8 +490,90 @@ class StairAdapter(GenericPPOAdapter):
         review = env.course.review(context.updates_used)
         if review is not None:
             metrics["stair_training_window"] = review
-        if env.skill.level != env.course.level:
+        if not env.paired and env.skill.level != env.course.level:
             env.skill.set_level(env.course.level)
+
+    @staticmethod
+    def learner_names(job):
+        return ("motion", "stair") if relay.RUNTIME in job.assets else ()
+
+    def completed_learners(self, update):
+        if update != getattr(self, "pair_update_number", None):
+            return ()
+        return tuple(self.pair.completed)
+
+    def _build_pair(self, *, resume_from):
+        from dataclasses import replace
+
+        from native_stand.artifacts.runtime_paths import execution_job
+        from native_stand.experiments.config import job_from_record
+        from native_stand.learning.ppo import assembly, supported
+        from native_stand.learning.ppo.paired import PairedRollout
+        from native_stand.students.resume import restore_rng
+
+        env = self.env
+        original = execution_job(job_from_record(env.motion_source_run["config"]))
+        self.motion_job = replace(
+            original,
+            model=replace(
+                original.model,
+                critic_input=relay.MOTION_CRITIC_DIM,
+                critic_privileged_version=relay.MOTION_CRITIC,
+            ),
+            observation=replace(original.observation, critic_dim=relay.MOTION_CRITIC_DIM),
+            runtime=self.job.runtime,
+            ppo=replace(
+                original.ppo,
+                critic_warmup_updates=0,
+                learning_rate=relay.paired_recipe()["motion_actor_lr"],
+            ),
+        )
+        prior = env.motion_source
+        fresh = resume_from is None
+        if fresh:
+            # Actor/exploration/bank remain unchanged. The replaced value
+            # contract requires a newly built Critic and Adam state.
+            source = {**prior, "critic": assembly.build_critic(self.motion_job).state_dict()}
+        else:
+            source = resume_from.get("paired_motion")
+            if (
+                not source
+                or source.get("critic_privileged_version") != relay.MOTION_CRITIC
+                or source.get("output_contract") != prior["output_contract"]
+                or source.get("counters") != resume_from["counters"]
+            ):
+                raise ValueError("Shared-world checkpoint lacks an aligned Motion learner")
+        self.motion_ppo = supported.assemble_from_full(
+            source, env.paired_observations()["motion"], self.motion_job, fresh=fresh
+        )
+        self.motion_ppo.measurement = self.ppo.measurement = self.measurement
+        self.pair = PairedRollout(
+            {"motion": self.motion_ppo, "stair": self.ppo},
+            steps=self._steps_per_env,
+            max_windows=relay.paired_recipe()["max_empty_rollouts"],
+            measurement=self.measurement,
+        )
+        if not fresh:
+            restore_rng(resume_from["training_rng"])
+
+    def after_save(self, context, reference):
+        env = self.env
+        if not getattr(env, "paired", False) or env.skill.scene_level == env.course.level:
+            return
+        from native_stand.students.resume import restore_rng, rng_state
+
+        if context.stop_requested():
+            return  # This checkpoint already records the new geometry level.
+        runtime, rng = env.runtime_state(), rng_state()
+        env.core.close()
+        env.core = None
+        # An independent AppLauncher would create another PhysX; reuse this app.
+        try:
+            new = env.open_world(env.course.level)
+            self.env = new
+            new.load_runtime_state(runtime)
+        finally:
+            restore_rng(rng)
 
     def capture(self, context, counters):
         state = super().capture(context, counters)
@@ -445,4 +587,30 @@ class StairAdapter(GenericPPOAdapter):
         )
         if self.env.inference_spec is not None:
             state["inference_spec"] = self.env.inference_spec.record()
+        if self.env.paired:
+            from native_stand.learning.ppo import assembly
+
+            motion = assembly.capture_full(self.motion_ppo, counters=counters)
+            prior = self.env.motion_source
+            anchor = getattr(self.motion_ppo, "source_anchor", None)
+            if anchor is not None:
+                motion.update(
+                    source_anchor_actor=anchor.teacher.state_dict(),
+                    source_policy_retention=prior["source_policy_retention"],
+                    source_anchor_runtime_state=anchor.state_dict(),
+                )
+            motion.update(
+                critic_privileged_version=relay.MOTION_CRITIC,
+                network_architecture={
+                    **prior["network_architecture"],
+                    "critic_input": relay.MOTION_CRITIC_DIM,
+                },
+                output_contract=prior["output_contract"],
+                interface_version=prior["interface_version"],
+                action_version=prior["action_version"],
+                std_parameterization="log_std",
+                warmup_updates_done=0,
+                execution_timing=prior["execution_timing"],
+            )
+            state["paired_motion"] = motion
         return state

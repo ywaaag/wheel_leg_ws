@@ -345,8 +345,7 @@ class StairSkill(StairGeometry):
         )
         speed = data.root_lin_vel_w.torch
         wheels = self.wheel_shapes
-        edge = env.motion_stair_edges
-        tread_height = env.scene.env_origins[:, 2] + env.motion_stair_rise
+        edge, tread_height = self.step_surface()
         forces = env.sensor.data.net_forces_w.torch
         wheel_up = forces[:, env.wheel_sensor_ids, 2].clamp_min(0)
         timing = env.motion_timing
@@ -355,6 +354,7 @@ class StairSkill(StairGeometry):
             "wheel_rear_rel_edge_m": low[:, wheels, 1] - edge[:, None],
             "wheel_front_rel_edge_m": high[:, wheels, 1] - edge[:, None],
             "whole_rear_rel_edge_m": low[..., 1].amin(-1) - edge,
+            "whole_front_rel_edge_m": high[..., 1].amax(-1) - edge,
             "leg_length_m": leg.norm(dim=-1),
             "leg_rear_m": leg[..., 2],  # Native +Z points rearward.
             "leg_up_m": leg[..., 1],  # Native +Y points up.
@@ -384,6 +384,13 @@ class StairSkill(StairGeometry):
         self.geometry_cache = (tick, epoch, result)
         return result
 
+    def step_surface(self):
+        env = self.env
+        return env.motion_stair_edges, env.scene.env_origins[:, 2] + env.motion_stair_rise
+
+    def read_step_pairs(self):
+        return self.contact_pairs.read()
+
     def sample(self):
         env = self.env
         tick = env.motion_timing.base.tick
@@ -400,7 +407,7 @@ class StairSkill(StairGeometry):
             )
         measurement = getattr(env, "measurement", None)
         with section(measurement, "stair.contact_pairs"):
-            top, wall, pair = self.contact_pairs.read()
+            top, wall, pair = self.read_step_pairs()
         self.wheel_top.copy_(top[:, env.wheel_sensor_ids])
         self.wheel_wall.copy_(wall[:, env.wheel_sensor_ids])
         invalid = (pair < 0).any(-1)
@@ -422,6 +429,7 @@ class StairSkill(StairGeometry):
             observe(
                 sample, approach=self.motion_owned & ~self.progress.impact, stair=self.stair_owned
             )
+        return sample
 
     def actor_input(self, motion_obs):
         age = self.stair_age
@@ -440,6 +448,8 @@ class StairSkill(StairGeometry):
         data = env.robot.data
         velocity = quat_apply_inverse(data.root_quat_w.torch, data.root_lin_vel_w.torch)
         causal = base511_critic(env, motion_obs, body_velocity=velocity)
+        if getattr(self, "paired", False):
+            self.motion_value = causal
         return observations.critic_input(
             causal,
             self.actor_input(motion_obs),

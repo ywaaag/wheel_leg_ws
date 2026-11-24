@@ -21,6 +21,7 @@ def _stair_pair_loads(
     origins: wp.array(dtype=wp.vec3),
     edges: wp.array(dtype=wp.float32),
     rises: wp.array(dtype=wp.float32),
+    depth: float,
     normal_min: float,
     margin: float,
     max_separation: float,
@@ -54,7 +55,7 @@ def _stair_pair_loads(
                         and n[2] > wp.abs(n[1])
                         and wp.abs(p[2] - top) <= margin
                         and p[1] >= edge - margin
-                        and p[1] <= edge + 5.0 + margin
+                        and p[1] <= edge + depth + margin
                     ):
                         up += force * n[2]
                     elif (
@@ -72,7 +73,7 @@ def _stair_pair_loads(
 class StairContactPairs:
     """Filter each sensor against exactly its own step, never the approach slab."""
 
-    def __init__(self, env, config, *, wheels_only=False):
+    def __init__(self, env, config, *, wheels_only=False, second=False):
         from isaaclab_physx.physics import PhysxManager
 
         self.env = env
@@ -91,8 +92,10 @@ class StairContactPairs:
         if set(paths.values()) != {(r, b) for r in stair_ids for b in bodies}:
             raise RuntimeError("Stair contact sensors are missing stage body identities")
 
+        part = "step_2" if second else "step"
+
         def step(row):
-            return f"/World/MotionStairs/row_{row}/step"
+            return f"/World/MotionStairs/row_{row}/{part}"
 
         views = PhysxManager.get_physics_sim_view()
         self.view = views.create_rigid_contact_view(
@@ -120,13 +123,23 @@ class StairContactPairs:
         self.destinations = index(
             [paths[path][0] * self.num_bodies + paths[path][1] for path in actual]
         )
-        self.origin = wp.from_torch(env.scene.env_origins.contiguous(), dtype=wp.vec3)
-        self.edge = wp.from_torch(env.motion_stair_edges.contiguous())
+        origin = env.scene.env_origins
+        edge = env.motion_stair_edges
+        self.depth = getattr(env, "motion_stair_first_depth", 5.0)
+        if second:
+            edge = edge + self.depth
+            origin = origin.clone()
+            origin[:, 2] += env.motion_stair_rise
+            self.depth = env.motion_stair_second_depth
+            if not self.depth:
+                raise ValueError("Second riser contact view requires a second collider")
+        self.origin = wp.from_torch(origin.contiguous(), dtype=wp.vec3)
+        self.edge = wp.from_torch(edge.contiguous())
         self.rise = wp.from_torch(env.motion_stair_rise.contiguous())
         self.result = torch.zeros((env.num_envs * self.num_bodies, 3), device=env.device)
         self.output = wp.from_torch(self.result)
         self.stream = wp.stream_from_torch(torch.cuda.current_stream(env.device))
-        env.motion_stair_readback["contact_pairs"] = dict(
+        env.motion_stair_readback["second_contact_pairs" if second else "contact_pairs"] = dict(
             sensor_count=len(paths),
             filter_count=1,
             capacity=self.view.max_contact_data_count,
@@ -156,6 +169,7 @@ class StairContactPairs:
                 self.origin,
                 self.edge,
                 self.rise,
+                self.depth,
                 cfg["normal_min"],
                 cfg["point_margin_m"],
                 cfg["separation_m"],

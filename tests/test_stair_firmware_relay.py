@@ -23,11 +23,11 @@ def test_relay_plan_resolves_through_stair_but_cannot_submit_legacy_control():
     stair_backend.validate_job(job_from_record(json.loads(json.dumps(job.as_run_record()))))
     assert build_plan(job)["stages"] == []
     assert not stair_backend.available(job)[0]
-    with pytest.raises(ValueError, match="zero-allocation preparation"):
+    with pytest.raises(ValueError, match="preparation must have zero updates"):
         stair_backend.validate_job(replace(job, limits=replace(job.limits, formal_updates=1)))
-    with pytest.raises(ValueError, match="zero-allocation preparation"):
+    with pytest.raises(ValueError, match="declared live paired execution"):
         stair_backend.validate_job(replace(job, assets={"preparation_only": True}))
-    with pytest.raises(ValueError, match="zero-allocation preparation"):
+    with pytest.raises(ValueError, match="declared live paired execution"):
         stair_backend.validate_job(
             replace(
                 job,

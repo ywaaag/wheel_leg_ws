@@ -1473,6 +1473,7 @@ def test_stair_pair_kernel_separates_riser_from_real_tread_support():
             array([(0, 0, 0)], wp.vec3),
             array([4.5], wp.float32),
             array([0.2], wp.float32),
+            5.0,
             0.7,
             0.008,
             0.005,

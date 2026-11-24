@@ -12,6 +12,11 @@ from native_stand.tasks.motion.maneuver_program import (
 from native_stand.tasks.motion.stair_learning import wide_narrow
 
 ASSET = "stair_firmware_relay"
+RUNTIME = "stair_firmware_runtime"
+PAIRED = "stair_motion_paired_v1"
+MOTION_CRITIC = "motion_stair_shared_causal511_v1"
+MOTION_CRITIC_DIM = 511
+CONTINUATION = "stair_rolling_firmware_relay_new_grant_v1"
 COURSE = "stair020_firmware_relay_v1"
 REWARD = "stair020_firmware_relay_support_v1"
 # v5's first eight progress/effort terms, then the relay finish terms.
@@ -166,6 +171,44 @@ def reward_fields():
     }
 
 
+def paired_recipe():
+    return {
+        "version": PAIRED,
+        "motion_critic": MOTION_CRITIC,
+        "motion_actor_lr": 1.0e-5,
+        "motion_source_KL": "frozen_bank_only",
+        "matched_flat_fraction": 0.10,
+        "motion_rehearsal_fraction": 0.20,
+        "motion_rehearsal_xy": [[0, 0], [3.6, 0], [-3.6, 0], [0, 2], [0, -2]],
+        "max_empty_rollouts": 24,
+        "budget_unit": "one_completed_update_of_each_learner",
+    }
+
+
+def motion_reward(*, command, height, vx, yaw, angles, tilt_speed, load, weight, legs, flat):
+    """10 ms reward density for the adopted Motion action; all inputs are actual."""
+    h = wide_narrow(height - command[:, 2], (0.065, 0.022))
+    x = wide_narrow(vx - command[:, 0], (0.85, 0.25))
+    w = wide_narrow(yaw - command[:, 1], (1.0, 0.25))
+    posture = wide_narrow(angles.abs().amax(-1), (0.20, 0.05236))
+    support = (load.amin(-1) / MAIN_WHEEL_MIN_N).clamp(0, 1)
+    support *= (load.sum(-1) / (MAIN_WEIGHT_FRACTION * weight)).clamp(0, 1)
+    symmetry = torch.where(
+        flat & (command[:, 1].abs() <= 0.02),
+        wide_narrow((legs[:, :2] - legs[:, 2:]).abs().amax(-1), (0.16, 0.06)),
+        0.0,
+    )
+    return (
+        2.6 * x
+        + 0.65 * w
+        + 2.5 * h
+        + 1.2 * posture
+        + 0.8 * support
+        + 0.40 * symmetry
+        - 0.20 * tilt_speed.clamp(0, 4)
+    )
+
+
 class RaiseGate:
     """Operator command after the first C adoption. This cannot switch owners."""
 
@@ -259,3 +302,137 @@ def support_quality(
     if first:
         quality *= wide_narrow(vx, (0.50, READY_VX_MPS))
     return enough, quality
+
+
+class RelayEpisode:
+    """Episode evidence stands apart from C ownership and receives only physical truth."""
+
+    def __init__(self, rows, device, level):
+        self.level = level
+        self.second = STAGES[level].risers == 2
+        self.depth = STAGES[level].first_tread_m
+        self.clock = torch.zeros(rows, device=device, dtype=torch.long)
+        self.hit = self.clock.new_zeros((rows, 2), dtype=torch.bool)
+        self.matched_detection = torch.zeros_like(self.hit)
+        self.adopted = torch.zeros_like(self.hit)
+        self.caught = torch.zeros_like(self.hit)
+        self.catch_dwell = torch.zeros_like(self.clock)
+        self.support_dwell = torch.zeros_like(self.clock)
+        self.ready = self.clock.bool().clone()
+        self.raised = self.ready.clone()
+        self.complete = self.ready.clone()
+        self.false_flat = self.ready.clone()
+        self.premature = self.ready.clone()
+        self.started_second = self.ready.clone()
+        self.ended = self.clock.new_zeros((len(STAGES), len(FIELDS)))
+
+    def reset(self, ids):
+        for name, value in vars(self).items():
+            if torch.is_tensor(value) and name != "ended":
+                value[ids] = 0
+
+    def contacts(self, first, second, *, active, second_obstruction):
+        self.hit[:, 0] |= active & first
+        self.hit[:, 1] |= active & second
+        self.premature |= active & second_obstruction & ~self.started_second
+
+    def c_event(self, detected, adopted, *, is_flat):
+        self.false_flat |= detected & is_flat
+        k = self.started_second.long()[:, None]
+        same_riser = k == self.clock.new_tensor([0, 1])
+        self.matched_detection |= detected[:, None] & same_riser & self.hit
+        self.adopted |= adopted[:, None] & same_riser & self.matched_detection
+
+    def sample(self, sample, *, active, stair_owns, returns):
+        second = self.started_second
+        self.clock.add_(active)
+        active_hit = (self.hit[:, 0] & ~second) | (self.hit[:, 1] & second)
+        wheel_N = sample["wheel_top_N"].clamp_min(0)
+        other_N = sample["other_up_N"].clamp_min(0)
+        height = sample["body_height_rel_tread_m"]
+        angles = sample["angles_rad"]
+        vx = sample["speed_forward_mps"]
+        centre = sample["wheel_fore_offset_m"].abs().amax(-1) <= 0.10
+        geom = (sample["wheel_rear_rel_edge_m"] >= -0.005).all(-1)
+        geom &= (sample["wheel_bottom_rel_tread_m"] >= -0.01).all(-1)
+        good_load, settle = support_quality(
+            wheel_N, other_N, sample["body_weight_N"], height - 0.25, angles, vx, first=False
+        )
+        planted = active & active_hit & good_load & geom
+        still = vx.abs() <= READY_VX_MPS
+        pose = (angles.abs() <= READY_TILT_RAD).all(-1)
+        angular = sample["angular_speed_rad_s"] <= READY_OMEGA_RAD_S
+        whole = sample["whole_rear_rel_edge_m"] >= 0.0
+        room = (sample["whole_rear_rel_edge_m"] >= MIN_TREAD_MARGIN_M) & (
+            sample["whole_front_rel_edge_m"] <= self.depth - MIN_TREAD_MARGIN_M
+        )
+        first_return = (returns >= 1) & ~second
+        self.ready.copy_(
+            planted
+            & first_return
+            & room
+            & centre
+            & pose
+            & angular
+            & still
+            & (height >= HEIGHT_040_BOUNDS_M[0])
+            & (height <= HEIGHT_040_BOUNDS_M[1])
+        )
+        final = (
+            planted
+            & second
+            & (returns >= 2)
+            & whole
+            & centre
+            & pose
+            & angular
+            & ((height - 0.25).abs() <= 0.025)
+            & (vx >= -0.10)
+            & (vx <= 2.50)
+            & ((sample["planar_speed_mps"].square() - vx.square()).clamp_min(0) <= 0.25**2)
+        )
+        self.support_dwell.copy_(torch.where(final, self.support_dwell + 1, 0))
+        self.complete |= (
+            self.raised & self.adopted[:, 1] & (returns >= 2) & (self.support_dwell >= 500)
+        )
+
+        # The first step pays for quiet centred grip before the C dwell finishes.
+        # Asymmetric one-wheel pulses and pushing into the second riser earn no stop reward.
+        local_stop = settle * wide_narrow(vx, (0.50, READY_VX_MPS))
+        buffer_loss = (
+            sample["whole_front_rel_edge_m"] - (self.depth - MIN_TREAD_MARGIN_M)
+        ).clamp_min(0)
+        self.catch_dwell.copy_(torch.where(planted & stair_owns & centre, self.catch_dwell + 1, 0))
+        caught_now = self.catch_dwell >= 60
+        catch = torch.stack((caught_now & ~second, caught_now & second), -1)
+        first_catch = (catch & ~self.caught).any(-1)
+        self.caught |= catch
+        dense = 2.0 * local_stop * planted * ~second - 0.35 * active_hit
+        dense -= 1.1 * (buffer_loss / 0.05).clamp(0, 1) * planted * ~second
+        return torch.where(active, 0.001 * dense, 0) + 0.8 * first_catch
+
+    def raised_and_released(self, release):
+        matched = release & self.ready & self.adopted[:, 0] & ~self.premature
+        self.raised |= matched
+        self.started_second |= release & self.second
+        self.catch_dwell.masked_fill_(release, 0)
+        return matched
+
+    def record(self, *, done, unsafe, flat):
+        values = (
+            done,
+            done & self.hit[:, 0],
+            done & self.matched_detection[:, 0],
+            done & self.adopted[:, 0],
+            done & self.raised,
+            done & self.complete,
+            done & unsafe,
+            done & flat,
+            done & flat & self.false_flat,
+        )
+        self.ended[self.level].add_(torch.stack(values, -1).sum(0))
+
+    def drain_counts(self):
+        rows = self.ended.cpu().tolist()
+        self.ended.zero_()
+        return rows

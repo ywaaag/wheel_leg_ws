@@ -141,11 +141,20 @@ class Budget:
 
         return self._change(change)
 
-    def charge(self, attempt_id: str, output_dir: str | Path, *, updates: int = 1) -> int:
+    def charge(
+        self, attempt_id: str, output_dir: str | Path, *, updates: int = 1, learners=()
+    ) -> int:
         """按实际完成的update计费；不因曲线稀疏而少记。"""
         output = str(Path(output_dir).resolve())
-        if updates < 1:
-            raise BudgetError("charge updates必须至少为1")
+        if (
+            type(updates) is not int
+            or updates < 0
+            or (not updates and not learners)
+            or len(learners) != len(set(learners))
+            or any(not isinstance(name, str) or not name.isidentifier() for name in learners)
+            or (learners and updates > 1)
+        ):
+            raise BudgetError("Invalid completed PPO update receipt")
 
         def change(book):
             row = book["attempts"].get(attempt_id)
@@ -156,11 +165,26 @@ class Budget:
                 raise BudgetError(f"{stage}阶段没有PPO update（BC轮次请使用charge_rounds）")
             if book["used"][stage] + updates > book["limits"][stage]:
                 raise BudgetError("阶段预算已耗尽")
+            if learners:
+                if stage != "formal":
+                    raise BudgetError("Named PPO learners require the formal ledger")
+                totals = book.setdefault("ppo_learner_updates", {})
+                if any(totals.get(name, 0) >= book["limits"][stage] for name in learners):
+                    raise BudgetError("Paired PPO learner budget exhausted")
+                attempt = row.setdefault("ppo_learner_updates", {})
+                for name in learners:
+                    totals[name] = totals.get(name, 0) + 1
+                    attempt[name] = attempt.get(name, 0) + 1
             row["updates"] += updates
             book["used"][stage] += updates
             return row["updates"]
 
         return self._change(change)
+
+    def learner_remaining(self, stage, names):
+        book = read_json(self.path)
+        counts = book.get("ppo_learner_updates", {})
+        return min(book["limits"][stage] - counts.get(name, 0) for name in names)
 
     def charge_resources(self, attempt_id, output_dir, **amounts):
         """Independent actual counters, inside the existing budget lock."""

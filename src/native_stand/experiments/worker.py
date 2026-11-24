@@ -166,8 +166,10 @@ class RunContext:
         return (self.run_dir / "stop_request.json").is_file()
 
     # ---- 计数与预算 ------------------------------------------------
-    def charge(self, updates: int = 1) -> int:
-        total = self.budget.charge(self.attempt_id, self.output, updates=updates)
+    def charge(self, updates: int = 1, *, learners=()) -> int:
+        total = self.budget.charge(self.attempt_id, self.output, updates=updates, learners=learners)
+        if not updates:
+            return total  # Partial paired optimization; no physical rollout declared complete.
         self.updates_used += updates
         self.stage_updates_done += updates
         self.samples_used += updates * self.job.runtime.samples_per_update

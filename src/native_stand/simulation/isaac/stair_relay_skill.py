@@ -1,0 +1,218 @@
+"""Formal C-owned short-tread Stair in the existing Isaac/V4 step."""
+
+import torch
+
+from native_stand.tasks.motion.encoding import LEGS
+from native_stand.tasks.stair.firmware_relay import COURSE, STAGES, RelayEpisode, motion_reward
+from native_stand.tasks.stair.spec import CONTACT_PATCH, POLICY_DT, STAND_HEIGHT
+
+from .stair_relay_probe import FirmwareStairProbe
+
+
+class FirmwareStairSkill(FirmwareStairProbe):
+    course_version = COURSE
+    paired = True
+
+    def attach(self, env):
+        self.scene_level = env.stage_spec["stair_relay_geometry"]["level"]
+        super().attach(env)
+        self.lesson = RelayEpisode(env.num_envs, env.device, self.scene_level)
+        self.returns = self.starts.new_zeros(env.num_envs)
+        self.stopped = self.raised.clone()
+        self.second_pairs = None
+        self.speed = self.wheel_top.new_full((env.num_envs,), 2.0)
+        self.flat = ~env.motion_stair_rows
+        self.rehearsal = env.motion_stair_rehearsal
+        self.rehearsal_xy = self.command_out.new_tensor(env.stage_spec["commands"])[
+            env.motion_stair_slots
+        ]
+        self.motion_raw = self.entry_target.clone()
+        self.motion_rewards = self.speed.clone().zero_()
+        self.motion_command_sample = self.command_out.clone()
+        self.motion_error = self.command_out.clone()
+        self.bad_native_status = self.stopped.clone()
+        env.motion_stair_readback["firmware_control"] = {
+            "device_library": self.binding,
+            "native_adoption": True,
+            "physical_dt_ms": 1,
+            "C_pd_ms": 5,
+            "policy_ms": 10,
+            "nominal_packet_to_pd_ms": 5,
+            "extra_v4_target_delay_ms": 0,
+            "IMU": "root_link_ideal_INS",
+            "motor_report": "delayed_V4_motor_proxy",
+        }
+
+    def set_level(self, level):
+        # Geometry is authored at scene construction: no grade may be reported
+        # for a different tread length before the checkpoint-boundary rebuild.
+        self.level = self.scene_level
+        stage = STAGES[self.scene_level]
+        self.env.stage_spec["stair_support_phase"]["spawn_edge_distance_m"] = list(
+            stage.spawn_edge_distance_m
+        )
+
+    def reset(self, env, ids):
+        super().reset(env, ids)
+        self.lesson.reset(ids)
+        self.returns[ids] = 0
+        self.stopped[ids] = False
+        self.bad_native_status[ids] = False
+        from runtime_support import noise
+
+        draw = noise(env.identified_dr.episodes[ids], ids, 1, 94817)[:, 0]
+        self.speed[ids] = (1.9 + 0.30 * draw).clamp(1.6, 2.2)
+
+    def active_firmware_rows(self):
+        return self.ordinary(self.env) & ~self.stopped
+
+    def approach_speed(self):
+        return self.speed
+
+    def initial_command(self, age):
+        forward, yaw, height = super().initial_command(age)
+        ramp = ((age - 250) / 800).clamp(0.0, 1.0)
+        return (
+            torch.where(self.rehearsal, self.rehearsal_xy[:, 0] * ramp, forward),
+            torch.where(self.rehearsal, self.rehearsal_xy[:, 1] * ramp, yaw),
+            torch.where(self.rehearsal, STAND_HEIGHT, height),
+        )
+
+    def motion_packet(self, inputs):
+        self.motion_command_sample.copy_(inputs[:, 22:25] * inputs.new_tensor([4.0, 4.0, 0.5]))
+        return self.motion_raw.clamp(-1.0, 1.0)
+
+    def handle_native_invalid(self, invalid, frame, tick):
+        # Pose/timeout/stale feedback is a failed episode. Do not let one stopped
+        # robot abort a vector rollout or continue applying a stale C target.
+        self.bad_native_status |= self.c.status < 0
+        self.stopped |= invalid
+
+    def after_v4_apply(self):
+        env = self.env
+        # Effort is motor plus wheel loss; independent passive/NET forces stay active.
+        env.effort.sub_(env.motion_timing.base.motor_actual * self.stopped[:, None])
+        env.robot.set_joint_effort_target_index(target=env.effort, joint_ids=env.ids)
+
+    def after_native_adoption(self, frame, tick, controlled):
+        self.lesson.c_event(
+            controlled & (frame["impact_tick"] == tick) & (tick > 0),
+            self.stair_owned & (frame["stair_tick"] == tick) & (tick > 0),
+            is_flat=self.flat,
+        )
+        returned, release = super().after_native_adoption(frame, tick, controlled)
+        at_entry = self.stair_owned & (frame["stair_tick"] == tick) & (tick > 0)
+        self.entry_target.copy_(torch.where(at_entry[:, None], frame["target"], self.entry_target))
+        self.returns.add_(returned)
+        self.progress.reward.add_(
+            returned & (self.returns == 1) & self.lesson.adopted[:, 0] & ~self.flat
+        )
+        second_ready = self.lesson.raised_and_released(release)
+        self.progress.reward.add_(3.0 * second_ready)
+        # A new riser starts new reward/geometry baselines, keeping body, V4,
+        # C state and pending packets continuous.
+        next_riser = release & ~self.flat & self.lesson.second
+        ids = next_riser.nonzero(as_tuple=True)[0]
+        if ids.numel():
+            earned = self.progress.reward[ids].clone()
+            self.progress.reset(ids, self.level if self.level < 3 else 2)
+            self.progress.reward[ids] = earned
+            self.geometry_cache = None
+        finished = self.returns >= 2
+        self.command_out[:, 0].masked_fill_(finished, 0.0)
+        self.command_out[:, 2].masked_fill_(finished, 0.25)
+
+    def step_surface(self):
+        edge, height = super().step_surface()
+        return (
+            edge + self.lesson.started_second * self.lesson.depth,
+            height + self.lesson.started_second * self.env.motion_stair_rise,
+        )
+
+    def read_step_pairs(self):
+        first = self.contact_pairs.read()
+        second = first
+        if self.lesson.second:
+            if self.second_pairs is None:
+                from .stair_contacts import StairContactPairs
+
+                self.second_pairs = StairContactPairs(self.env, CONTACT_PATCH, second=True)
+            second = self.second_pairs.read()
+        active = self.ordinary(self.env) & ~self.flat
+        wheel = self.env.wheel_sensor_ids
+        self.lesson.contacts(
+            (first[1][:, wheel] >= 5).any(-1),
+            (second[1][:, wheel] >= 5).any(-1) & self.lesson.second,
+            active=active,
+            second_obstruction=(second[1] >= 5).any(-1) & self.lesson.second,
+        )
+        select = self.lesson.started_second[:, None]
+        return tuple(torch.where(select, b, a) for a, b in zip(first, second, strict=True))
+
+    def sample(self):
+        sample = super().sample()
+        if sample is not None:
+            self.progress.reward.add_(
+                self.lesson.sample(
+                    sample,
+                    active=self.ordinary(self.env),
+                    stair_owns=self.stair_owned,
+                    returns=self.returns,
+                )
+            )
+            self.progress.contact_fault |= sample["invalid_pairs"] & self.ordinary(self.env)
+
+    def close_second_contact_view(self):
+        if self.second_pairs is not None:
+            self.second_pairs.close()
+            self.second_pairs = None
+
+    def _terminal_and_next_motion(self, safety_end, guards):
+        names, masks = zip(*guards, ("C device bridge error", self.bad_native_status), strict=True)
+        failed = torch.stack(masks).any(-1)
+        if bool(failed.any()):
+            self._raise_fault(masks, names, failed.tolist())
+        lesson = self.lesson
+        success = lesson.complete if lesson.second else self.raised & lesson.raised
+        # Matched flat runout is a normal control ending, never a fictitious stair.
+        unsafe = self.stopped | lesson.premature | (safety_end & ~self.flat)
+        ended = success | unsafe | safety_end | (lesson.clock >= 8500)
+        if not lesson.second:
+            ended |= self.raised
+        success &= ~unsafe
+        self.progress.reward.add_(
+            8.0 * (success & lesson.second) - 5.0 * (ended & ~success & ~self.flat)
+        )
+        self.lesson.record(done=ended & ~self.rehearsal, unsafe=unsafe, flat=self.flat)
+        self._score_motion(safety_end | unsafe, success)
+        return ended, success
+
+    def _score_motion(self, unsafe, success):
+        from ground_height import from_env
+        from isaaclab.utils.math import quat_apply_inverse
+
+        env = self.env
+        data = env.robot.data
+        sample = self._measure()
+        command = self.motion_command_sample
+        height = from_env(env)
+        vx = -quat_apply_inverse(data.root_quat_w.torch, data.root_lin_vel_w.torch)[:, 2]
+        yaw = data.root_ang_vel_w.torch[:, 2]
+        density = motion_reward(
+            command=command,
+            height=height,
+            vx=vx,
+            yaw=yaw,
+            angles=sample["angles_rad"],
+            tilt_speed=sample["tilt_speed_rad_s"],
+            load=sample["wheel_up_N"],
+            weight=sample["body_weight_N"],
+            legs=data.joint_pos.torch[:, env.ids][:, LEGS],
+            flat=self.flat,
+        )
+        self.motion_rewards.copy_(
+            (POLICY_DT * density - 2.0 * unsafe) * self.actual_motion + 0.5 * success
+        )
+        self.motion_error.copy_(
+            (torch.stack((vx, yaw, height), -1) - command).abs() * self.actual_motion[:, None]
+        )

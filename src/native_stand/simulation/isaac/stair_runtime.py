@@ -627,6 +627,9 @@ def environment_class(base):
     class StairEnvironment(base):
         def close(self):
             runtime = getattr(self, "stair_runtime", None)
+            release = getattr(runtime, "close_second_contact_view", None)
+            if release is not None:
+                release()
             if runtime is not None and runtime.contact_pairs is not None:
                 runtime.contact_pairs.close()
                 runtime.contact_pairs = None
@@ -639,9 +642,15 @@ def environment_class(base):
                 apply_control = getattr(runtime, "before_v4_apply", None)
                 if apply_control is not None:
                     apply_control()
+                after_control = getattr(runtime, "after_v4_apply", None)
                 if getattr(runtime, "fused_geometry", False):
                     with section(getattr(self, "measurement", None), "stair.v4_control_dispatch"):
-                        return super()._apply_action()
+                        result = super()._apply_action()
+                else:
+                    result = super()._apply_action()
+                if after_control is not None:
+                    after_control()
+                return result
             return super()._apply_action()
 
         def _reset_idx(self, ids):
@@ -690,8 +699,9 @@ def environment_class(base):
             )
 
             bottom = torch.stack((origin[:, 0] - 2.5, edge, origin[:, 2]), -1)
+            first_depth = getattr(self, "motion_stair_first_depth", 5.0)
             top = torch.stack(
-                (origin[:, 0] + 2.5, edge + 5, origin[:, 2] + self.motion_stair_rise), -1
+                (origin[:, 0] + 2.5, edge + first_depth, origin[:, 2] + self.motion_stair_rise), -1
             )
             runtime = self.stair_runtime
             if getattr(runtime, "fused_geometry", False):
@@ -711,6 +721,23 @@ def environment_class(base):
                 quat_apply,
                 **geometry,
             )
+            if second_depth := getattr(self, "motion_stair_second_depth", 0.0):
+                second_low = bottom.clone()
+                second_low[:, 1] = top[:, 1]
+                second_high = top.clone()
+                second_high[:, 1] += second_depth
+                second_high[:, 2] += self.motion_stair_rise
+                second = box_gaps(
+                    self.DR_geometry_support,
+                    self.robot.data.body_pos_w.torch,
+                    self.robot.data.body_quat_w.torch,
+                    second_low,
+                    second_high,
+                    quat_apply_inverse,
+                    quat_apply,
+                    **geometry,
+                )
+                box = torch.minimum(box, second)
             floor = low[..., 2] - origin[:, None, 2]
             actual = torch.minimum(floor, box)
             gaps = torch.where(self.motion_stair_rows[:, None], actual, gaps)

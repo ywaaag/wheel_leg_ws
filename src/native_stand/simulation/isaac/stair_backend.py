@@ -67,10 +67,10 @@ NEW_GRANT = "stair_training_grant_v1"
 
 
 def available(job):
-    from native_stand.tasks.stair.firmware_relay import ASSET
+    from native_stand.tasks.stair.firmware_relay import ASSET, RUNTIME
 
-    if ASSET in job.assets:
-        return False, "Stair firmware relay is prepared; Isaac live C authority is not wired"
+    if ASSET in job.assets and RUNTIME not in job.assets:
+        return False, "Prepared Stair firmware relay has no bound CUDA library or allocation"
     if job.assets.get("preparation_only") and ("runtime_template" not in job.assets):
         return False, "Stair preparation has no bound V4 plant"
     if importlib.util.find_spec("isaaclab") is None:
@@ -84,7 +84,12 @@ def validate_job(job):
     from native_stand.tasks.motion.delayed_execution import validate_configuration
     from native_stand.tasks.motion.execution_limits import validate as motor_limits
     from native_stand.tasks.stair.course import REVIEW_EVERY
-    from native_stand.tasks.stair.firmware_relay import ASSET as FIRMWARE_RELAY
+    from native_stand.tasks.stair.firmware_relay import (
+        ASSET as FIRMWARE_RELAY,
+    )
+    from native_stand.tasks.stair.firmware_relay import (
+        CONTINUATION as FIRMWARE_CONTINUATION,
+    )
 
     build_task(job)
     if not re.fullmatch(r"cuda:[0-9]+", job.runtime.device) or not job.runtime.headless:
@@ -123,14 +128,17 @@ def validate_job(job):
         raise ValueError("Stair tread reward requires an explicit terminal continuation")
     if atomic_full and (
         serial not in ROLLING_EXECUTIONS
-        or job.assets[CONTINUATION_KEY].get("mode") not in ROLLING_FULL_CONTINUATIONS
+        or job.assets[CONTINUATION_KEY].get("mode")
+        not in (*ROLLING_FULL_CONTINUATIONS, FIRMWARE_CONTINUATION)
     ):
         raise ValueError(
             "Atomic Stair full initialization requires its explicit execution continuation"
         )
     if (NEW_BUDGET_KEY in job.assets) != (runnable and job.reward.version == NEW_REWARD):
         raise ValueError("New Stair requires the previous settled allowance and its BC admission")
-    if (ATOMIC_BUDGET_KEY in job.assets) != (runnable and job.reward.version in ATOMIC_REWARDS):
+    if (ATOMIC_BUDGET_KEY in job.assets) != (
+        runnable and (job.reward.version in ATOMIC_REWARDS or relay)
+    ):
         raise ValueError(
             "Atomic Stair requires the exact unspent allowance of its settled predecessor"
         )
@@ -179,6 +187,10 @@ def validate_job(job):
     from native_stand.simulation.stair_scene import load_scene
 
     load_scene(job.assets["stair_scene"])
+    if relay and not prepared:
+        from .stair_relay_admission import validate_runtime
+
+        validate_runtime(job)
 
 
 def new_stair_dependencies(job):
@@ -418,6 +430,12 @@ def _validate_new_grant(job, paths, grant_ref, refs, target, used, remaining):
 
 def tread_continuation(job):
     """Bind the latest full save and an exact remaining or newly authorized allowance."""
+    from native_stand.tasks.stair.firmware_relay import ASSET
+
+    if ASSET in job.assets and not job.assets.get("preparation_only"):
+        from .stair_relay_admission import continuation
+
+        return continuation(job)
     if (
         job.reward.version not in (TREAD_REWARD, RECENTER_REWARD, *ROLLING_REWARDS)
         or job.initialization.mode != "full"
@@ -684,6 +702,11 @@ def _inputs(job):
         **new_stair_dependencies(job),
         **atomic_dependencies(job),
     }
+    from native_stand.tasks.stair.firmware_relay import RUNTIME
+
+    if RUNTIME in assets:
+        references["stair_cuda_firmware"] = assets[RUNTIME]["device_library"]
+        references["stair_cuda_parity"] = assets[RUNTIME]["device_parity"]
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Stair frozen dependency differs: " + key)
@@ -712,7 +735,7 @@ def preflight(job):
     if continuation is not None:
         from native_stand.simulation.engine import initialization_payload
 
-        validate_tread_source(continuation, initialization_payload(job).payload, references)
+        validate_training_source(job, continuation, initialization_payload(job).payload, references)
     if job.action.version == NEW_ACTION:
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.ppo.stair_continuous import build_actor
@@ -738,11 +761,34 @@ def preflight(job):
     return v4_resource_preflight(job)
 
 
-def plant_spec(template, job, motion_source):
+def validate_submission_target(job, runs_root, run_id):
+    from native_stand.tasks.stair.firmware_relay import RUNTIME
+
+    if RUNTIME in job.assets and (
+        not run_id
+        or (Path(runs_root) / run_id).resolve()
+        != Path(job.assets[CONTINUATION_KEY]["target_run"]).resolve()
+    ):
+        raise ValueError("Shared-world grant is bound to this exact --run-id and --runs-root")
+
+
+def validate_training_source(job, continuation, source, references):
+    from native_stand.artifacts.runtime_paths import execution_job
+    from native_stand.experiments.config import job_from_record
+    from native_stand.tasks.stair.firmware_relay import RUNTIME
+
+    if RUNTIME in job.assets:
+        old_job = execution_job(job_from_record(continuation[0]["config"]))
+        _, references = _inputs(old_job)
+    validate_tread_source(continuation, source, references)
+
+
+def plant_spec(template, job, motion_source, *, relay_level=0):
     """Only the plant survives; no Motion optimizer, counters, course or rewards are installed."""
     from native_stand.tasks.motion.legacy_spec_adapter import physical_environment_spec
     from native_stand.tasks.motion.progressive_course import stage_from_rows
     from native_stand.tasks.stair.course import COURSES
+    from native_stand.tasks.stair.firmware_relay import RUNTIME, STAGES, paired_recipe
     from native_stand.tasks.stair.spec import (
         APPROACH_SECONDS,
         APPROACH_SPEED,
@@ -750,33 +796,56 @@ def plant_spec(template, job, motion_source):
     )
 
     spec = physical_environment_spec(template, job)
-    stage = stage_from_rows(
-        0,
-        job.runtime.envs,
-        [
-            dict(
-                target=[APPROACH_SPEED, 0.0],
-                count=job.runtime.envs,
-                profile=0,
-                amplitude=0.0,
-                purpose="motion",  # V4 disables standing push injection on these rows.
-                dq_amplitude=0.0,
-                mode=-1,
-                sign=0,
-                axis="stair020",
-                endpoint=0,
-            )
-        ],
-        job.curriculum.version,
-    )
+    size = job.runtime.envs
+    relay = RUNTIME in job.assets
+    stage_lesson = STAGES[relay_level] if relay else None
+    targets = [([APPROACH_SPEED, 0.0], size, 0, 0.0, "stair020")]
+    if relay:
+        settings = paired_recipe()
+        flat = min(size - 1, max(1, round(size * settings["matched_flat_fraction"])))
+        rehearsal = round(size * settings["motion_rehearsal_fraction"]) if size >= 8 else 0
+        n_stair = size - flat - rehearsal
+        amp = stage_lesson.max_dr_strength
+        targets = [
+            ([APPROACH_SPEED, 0.0], n_stair, 0, amp, "stair020"),
+            ([APPROACH_SPEED, 0.0], flat, 0, amp, "flat_match"),
+        ]
+        xy = settings["motion_rehearsal_xy"]
+        targets += [
+            (cmd, count, -1, 0.0, "flat_rehearsal")
+            for i, cmd in enumerate(xy)
+            if (count := rehearsal // len(xy) + int(i < rehearsal % len(xy)))
+        ]
+    rows = [
+        dict(
+            target=target,
+            count=count,
+            profile=profile,
+            amplitude=amplitude,
+            purpose="motion",  # V4 disables standing push injection on these rows.
+            dq_amplitude=0.0,
+            mode=-1,
+            sign=0,
+            axis=axis,
+            endpoint=0,
+        )
+        for target, count, profile, amplitude, axis in targets
+    ]
+    stage = stage_from_rows(relay_level, size, rows, job.curriculum.version)
     stage.update(
-        terrain_families=["stair020"],
+        terrain_families=["stair020" if axis == "stair020" else "flat" for *_, axis in targets],
         stair_rise_m=0.20,
         stair_support_phase={
             "name": "contact_handoff_stand",
-            "spawn_edge_distance_m": list(COURSES[job.curriculum.version][0][0][1]),
+            "spawn_edge_distance_m": list(COURSES[job.curriculum.version][0][relay_level][1]),
         },
     )
+    if relay:
+        stage["stair_relay_geometry"] = {
+            "level": relay_level,
+            "risers": stage_lesson.risers,
+            "first_tread_m": stage_lesson.first_tread_m,
+        }
     state = {"DR_episode_counters": [0] * job.runtime.envs}
     spec["student_training"]["height_dr_state"] = state
     spec["motion_height_dr"]["state"] = state
@@ -798,10 +867,11 @@ def make_env(job, *, resume_from=None):
     return make_measured_env(job, None)
 
 
-def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None):
+def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, relay_level=0):
     import signal
 
     from native_stand.artifacts.checkpoint import load_actor_source
+    from native_stand.tasks.stair.firmware_relay import RUNTIME
 
     from .legacy_support import activate_view
 
@@ -812,7 +882,11 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None):
     if skill_factory is not None or probe_envs is not None:
         from dataclasses import replace
 
-        if skill_factory is None or type(probe_envs) is not int or not 1 <= probe_envs <= 4:
+        if (
+            (skill_factory is None and RUNTIME not in job.assets)
+            or type(probe_envs) is not int
+            or not (2 if RUNTIME in job.assets else 1) <= probe_envs <= 4
+        ):
             raise ValueError("Stair diagnostic control injection needs a bounded physical probe")
         # Resolve and validate the original continued learner before using a
         # small plant for a zero-PPO check. No checkpoint is rebased to this layout.
@@ -833,7 +907,15 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None):
             raise ValueError(
                 "Atomic Stair decoder center must match the frozen 0.25 m support center"
             )
-    spec = plant_spec(template, job, loaded.payload)
+    paired = RUNTIME in job.assets
+    if paired:
+        from .stair_relay_skill import FirmwareStairSkill
+
+        if skill_factory is not None:
+            raise ValueError("Paired training uses the formal firmware skill, not a probe override")
+        from functools import partial
+
+        skill_factory = partial(FirmwareStairSkill, binding=references["stair_cuda_firmware"])
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys
 
@@ -851,23 +933,25 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None):
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
-    core = None
-    try:
+
+    def open_world(level):
+        from native_stand.command_v6.runtime.configure import verify_asset_import
+        from native_stand.tasks.stair.spec import EDGE_CATCH_REWARD
+
         from .environment import environment
         from .stair_skill import StairSkill
         from .stair_training import TrainingEnvironment
 
-        # Independent action version; the same physical center table is
-        # intentionally reused for initial balance, and only Stair blends.
+        spec = plant_spec(template, job, loaded.payload, relay_level=level)
         skill = (StairSkill if skill_factory is None else skill_factory)(
             actor,
             decoder,
             decoder,
-            reward_version=job.reward.version,
+            reward_version=EDGE_CATCH_REWARD if paired else job.reward.version,
             action_version=job.action.version,
             solver=job.assets.get("stair_impact_solver"),
             compact_execution=job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS,
-            fused_geometry=job.assets.get(SERIAL_EXECUTION_KEY) == PIPELINED_EXECUTION,
+            fused_geometry=paired or job.assets.get(SERIAL_EXECUTION_KEY) == PIPELINED_EXECUTION,
         )
         core = environment(
             spec,
@@ -880,17 +964,27 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None):
             measurement=measurement,
             skill=skill,
         )
-        from native_stand.command_v6.runtime.configure import verify_asset_import
+        try:
+            verify_asset_import(spec)
+            env = TrainingEnvironment(
+                core, app, skill, framework, references, loaded.payload, job=job
+            )
+            if paired:
+                env.open_world = open_world
+                env.motion_source = loaded.payload
+                env.motion_source_run = motion_run
+            return env
+        except BaseException:
+            core.close()
+            raise
 
-        verify_asset_import(spec)
-        return TrainingEnvironment(core, app, skill, framework, references, loaded.payload, job=job)
+    try:
+        return open_world(relay_level)
     except BaseException as primary:
-        for resource in (core, app):
-            if resource is not None:
-                try:
-                    resource.close()
-                except BaseException as close_error:
-                    primary.add_note("Stair resource close failed: " + repr(close_error))
+        try:
+            app.close()
+        except BaseException as close_error:
+            primary.add_note("Stair app close failed: " + repr(close_error))
         raise
 
 
