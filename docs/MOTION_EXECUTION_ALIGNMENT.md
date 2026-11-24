@@ -156,7 +156,9 @@ Motion 奖励看当前指令下的实际高度、前向速度、yaw、姿态和�
 
 样本不足时记录实时与冻结接近的采用数、结束回合和缺样本的策略。24 个采样窗仍不足且没有开始优化时，保存上一成对更新的完整学习状态后报告失败。显式修复接续只消费旧授权剩额，按 SHA 绑定旧 run、故障终态、双策略账本和完整保存：保留双方权重、Adam、RNG、Motion 来源 bank 游标和达到的地形档位；新采样配方重新积累课程窗口。
 
-`stair_motion_paired_flat_projection_isolation_v3` 保留原 5 mm 几何保护。仅平地自转复习行、正常 Motion 控制期间，单个无承重的主轮净空超门槛不超过 1 mm、所有其他保护正常时，每次更新可隔离一行并走原复位。该步不给双方 Actor 或 Critic 训练样本；回报在动作前的有效价值处截止，不读取接触异常或复位后的状态。复位前证据单列在当次 attempt 的 `isolated_runtime_rows.jsonl`。其它物理故障、台阶上的异常及同更新的第二次异常仍终止训练。此处测量的是碰撞体净空，不等同 PhysX 求解器的接触分离量。
+`stair_motion_paired_native_rehearsal_plane_v4` 让纯 Motion 平地复习行保留原 Motion 的水平原生 Plane 和碰撞组，取消这些行的三角网格底板。台阶和同指令平地接近对照保留原网格，平地复习的回合边界也保持原值。构建时核对实际 Plane、材质及双向碰撞过滤。单行超过原 5 mm 几何门槛仍停训；如果故障只发生在采样且优化尚未开始，则丢弃半段采样、保全最近完成的两套学习状态。净空记录的是碰撞体投影距离，和 PhysX 接触读回分开存证。
+
+旧 `stair_motion_paired_flat_projection_isolation_v3` 只在平地自转、正常 Motion 控制时允许每次更新隔离一个特定单轮异常。其复位前记录 `isolated_runtime_rows.jsonl` 及原模型、账本供历史复核；Plane 版不启用这条隔离规则。
 
 #### Motion 快速抬升与 0.40 m 起步
 

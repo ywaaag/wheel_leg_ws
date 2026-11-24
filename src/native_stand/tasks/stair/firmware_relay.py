@@ -18,8 +18,10 @@ PAIRED_COVERAGE = "stair_motion_paired_approach_coverage_v2"
 PAIRED_REPAIR = "stair_motion_paired_full_after_coverage_v1"
 PAIRED_FLAT_GUARD = "stair_motion_paired_flat_projection_isolation_v3"
 PAIRED_FLAT_REPAIR = "stair_motion_paired_full_after_flat_projection_v1"
-PAIRED_REPAIRS = (PAIRED_REPAIR, PAIRED_FLAT_REPAIR)
-PAIRED_VERSIONS = (PAIRED, PAIRED_COVERAGE, PAIRED_FLAT_GUARD)
+PAIRED_REHEARSAL_PLANE = "stair_motion_paired_native_rehearsal_plane_v4"
+PAIRED_PLANE_REPAIR = "stair_motion_paired_full_after_rehearsal_mesh_fault_v1"
+PAIRED_REPAIRS = (PAIRED_REPAIR, PAIRED_FLAT_REPAIR, PAIRED_PLANE_REPAIR)
+PAIRED_VERSIONS = (PAIRED, PAIRED_COVERAGE, PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE)
 MOTION_CRITIC = "motion_stair_shared_causal511_v1"
 MOTION_CRITIC_DIM = 511
 CONTINUATION = "stair_rolling_firmware_relay_new_grant_v1"
@@ -205,6 +207,8 @@ def paired_recipe(version=PAIRED):
             "maximum_flagged_wheel_load_N": 2.0,
             "invalid_transition_bootstrap": "pre_action_value",
         }
+    if version == PAIRED_REHEARSAL_PLANE:
+        recipe["rehearsal_ground"] = "native_plane"
     return recipe
 
 

@@ -86,6 +86,7 @@ def validate_runtime(job):
         relay.CONTINUATION: relay.PAIRED,
         relay.PAIRED_REPAIR: relay.PAIRED_COVERAGE,
         relay.PAIRED_FLAT_REPAIR: relay.PAIRED_FLAT_GUARD,
+        relay.PAIRED_PLANE_REPAIR: relay.PAIRED_REHEARSAL_PLANE,
     }
     if recipes.get(mode) != value["paired"]["version"]:
         raise ValueError("The shared-world continuation must carry its exact recipe")
@@ -182,7 +183,7 @@ def continuation(job):
 
 def _repair_continuation(job, paths, bound):
     required = {"source_run", "source_state", "source_budget"}
-    flat_repair = bound["mode"] == relay.PAIRED_FLAT_REPAIR
+    flat_repair = bound["mode"] in (relay.PAIRED_FLAT_REPAIR, relay.PAIRED_PLANE_REPAIR)
     fault_keys = {"source_fault"} if flat_repair else set()
     if set(bound) != required | {"mode", "target_run"} | fault_keys:
         raise ValueError("Paired repair requires sealed predecessor references")
@@ -199,11 +200,11 @@ def _repair_continuation(job, paths, bound):
     prior = run["config"]
     current = job.as_run_record()
     previous_runtime = paths.view(prior["assets"][relay.RUNTIME])
-    from_version, to_version = (
-        (relay.PAIRED_COVERAGE, relay.PAIRED_FLAT_GUARD)
-        if flat_repair
-        else (relay.PAIRED, relay.PAIRED_COVERAGE)
-    )
+    from_version, to_version = {
+        relay.PAIRED_REPAIR: (relay.PAIRED, relay.PAIRED_COVERAGE),
+        relay.PAIRED_FLAT_REPAIR: (relay.PAIRED_COVERAGE, relay.PAIRED_FLAT_GUARD),
+        relay.PAIRED_PLANE_REPAIR: (relay.PAIRED_FLAT_GUARD, relay.PAIRED_REHEARSAL_PLANE),
+    }[bound["mode"]]
     expected_runtime = {**previous_runtime, "paired": relay.paired_recipe(to_version)}
     mutable_assets = {"source_release", CONTINUATION_KEY, relay.RUNTIME}
     per_policy = {"motion": used, "stair": used}

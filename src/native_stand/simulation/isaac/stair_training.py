@@ -503,6 +503,21 @@ class StairAdapter(GenericPPOAdapter):
                 }
             except StairStepFault as fault:
                 self.write_fault(context, fault)
+                if (
+                    context.job.assets[relay.RUNTIME]["paired"]["version"]
+                    == relay.PAIRED_REHEARSAL_PLANE
+                    and not self.pair.optimization_started
+                    and context.updates_used > 0
+                ):
+                    # This was a collection fault. The checkpoint holds no
+                    # live PhysX state or partial rollout, only finished learning.
+                    for learner in self.pair.learners.values():
+                        learner.storage.clear()
+                    return {
+                        "incomplete": True,
+                        "learner_state_checkpoint_safe": True,
+                        "rollout_failure": fault,
+                    }
                 raise
             finally:
                 if skill.isolated_faults:

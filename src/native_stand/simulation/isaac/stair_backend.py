@@ -857,6 +857,8 @@ def plant_spec(template, job, motion_source, *, relay_level=0):
             "risers": stage_lesson.risers,
             "first_tread_m": stage_lesson.first_tread_m,
         }
+        if job.assets[RUNTIME]["paired"].get("rehearsal_ground") == "native_plane":
+            stage["stair_relay_geometry"]["rehearsal_ground"] = "native_plane"
     state = {"DR_episode_counters": [0] * job.runtime.envs}
     spec["student_training"]["height_dr_state"] = state
     spec["motion_height_dr"]["state"] = state
@@ -893,11 +895,14 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
     if skill_factory is not None or probe_envs is not None:
         from dataclasses import replace
 
-        from native_stand.tasks.stair.firmware_relay import PAIRED_FLAT_GUARD
+        from native_stand.tasks.stair.firmware_relay import (
+            PAIRED_FLAT_GUARD,
+            PAIRED_REHEARSAL_PLANE,
+        )
 
         # The flat fault probe also needs one representative spin rehearsal row.
         paired_version = job.assets.get(RUNTIME, {}).get("paired", {}).get("version")
-        probe_limit = 32 if paired_version == PAIRED_FLAT_GUARD else 4
+        probe_limit = 32 if paired_version in (PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE) else 4
         if (
             (skill_factory is None and RUNTIME not in job.assets)
             or type(probe_envs) is not int

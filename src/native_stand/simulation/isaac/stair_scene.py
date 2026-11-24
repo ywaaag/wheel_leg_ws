@@ -110,7 +110,7 @@ def _box(stage, path, center, size):
 
 
 class StairSurface:
-    """Exact top surfaces of authored boxes; vertical riser is never a ramp."""
+    """Exact top surfaces inside the episode lanes, also when a plane is wider."""
 
     def __init__(self, base, stair, edges, rise, *, origins=None, relay=None):
         self.base, self.stair, self.edges, self.rise = base, stair, edges, rise
@@ -166,6 +166,58 @@ class StairSurface:
         return torch.where(stair, height, z), torch.where(stair[..., None], 0, gradient)
 
 
+def _rehearsal_plane_readback(env, stage, plane_groups, rows):
+    """Verify the restored Motion floor and its reciprocal PhysX group membership."""
+    from pxr import Gf, PhysxSchema, Usd, UsdGeom, UsdPhysics, UsdShade
+
+    scene = stage.GetPrimAtPath(env.sim.cfg.physics_prim_path)
+    if not PhysxSchema.PhysxSceneAPI(scene).GetInvertCollisionGroupFilterAttr().Get():
+        raise RuntimeError("Rehearsal Plane requires the existing inverted collision groups")
+    groups = {group.GetPath(): group for group in plane_groups}
+    members = {
+        path: set(group.GetFilteredGroupsRel().GetTargets()) for path, group in groups.items()
+    }
+    planes = set()
+    for row in rows:
+        actor_group = UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{row}")
+        targets = set(actor_group.GetFilteredGroupsRel().GetTargets()) - {actor_group.GetPath()}
+        if len(targets) != 1 or not targets <= groups.keys():
+            raise RuntimeError("A Motion rehearsal row must see only its native Plane")
+        (path,) = targets
+        if actor_group.GetPath() not in members[path]:
+            raise RuntimeError("Rehearsal Plane collision group is not reciprocal")
+        if stage.GetPrimAtPath(f"/World/MotionStairs/row_{row}").IsValid():
+            raise RuntimeError("A rehearsal row must not retain a second ground mesh")
+        (plane,) = (
+            Usd.CollectionAPI(groups[path].GetPrim(), "colliders").GetIncludesRel().GetTargets()
+        )
+        planes.add(plane)
+    (path,) = planes  # This version uses only the horizontal z=0 Motion floor.
+    prim = stage.GetPrimAtPath(path)
+    if (
+        not prim.IsA(UsdGeom.Plane)
+        or not UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get()
+        or UsdGeom.Plane(prim).GetAxisAttr().Get() != "Z"
+        or not Gf.IsClose(
+            UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()),
+            Gf.Matrix4d(1.0),
+            1e-7,
+        )
+        or str(UsdShade.MaterialBindingAPI(prim).GetDirectBinding("physics").GetMaterialPath())
+        != env.cfg.ground_material_path
+    ):
+        raise RuntimeError("Actual Motion rehearsal ground is not the original z=0 Plane")
+    return {
+        "kind": "native_plane",
+        "prim_path": str(path),
+        "rows": len(rows),
+        "z_m": 0.0,
+        "material_path": env.cfg.ground_material_path,
+        "collision_membership_verified": True,
+        "episode_lane_bounds_retained": True,
+    }
+
+
 def setup(env, config):
     from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
@@ -183,7 +235,12 @@ def setup(env, config):
         env.motion_stair_rehearsal = slots >= 2
     first_depth = 5.0 if relay is None else relay["first_tread_m"]
     second_depth = 5.0 if relay is not None and relay["risers"] == 2 else 0.0
+    native_rehearsal = relay is not None and relay.get("rehearsal_ground") == "native_plane"
     slab = stair if relay is None else torch.ones_like(stair)
+    if native_rehearsal:
+        # The lower floor for stair and matched-control lanes stays a triangle
+        # mesh. Only the unrelated Motion rehearsal cohort keeps its Plane.
+        slab &= ~env.motion_stair_rehearsal
     origins = env.scene.env_origins
     origins[slab, 2] = 0
     env.DR_static_ground_angle[slab] = 0
@@ -271,6 +328,12 @@ def setup(env, config):
             relay_geometry=relay,
             source_selection="same 20cm rise; explicit tread lengths and matched flat lanes",
         )
+    if native_rehearsal:
+        rows = env.motion_stair_rehearsal.nonzero(as_tuple=True)[0].cpu().tolist()
+        if rows:
+            env.motion_stair_readback["rehearsal_ground"] = _rehearsal_plane_readback(
+                env, stage, plane_groups, rows
+            )
 
 
 def reset_position(env, ids):

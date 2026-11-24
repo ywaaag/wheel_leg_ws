@@ -26,9 +26,11 @@ class PairedRollout:
         self.max_windows = max_windows
         self.timer = measurement
         self.completed = []
+        self.optimization_started = False
 
     def update(self, env, *, stop_requested):
         self.completed.clear()
+        self.optimization_started = False
         retained = set()
         stats = {}
         names = tuple(self.learners)
@@ -108,6 +110,7 @@ class PairedRollout:
                     minimum,
                 )
 
+        self.optimization_started = True
         with self.timer.section("learning"):
             for name, ppo in self.learners.items():
                 with self.timer.section(f"learning.{name}", parent="learning"):

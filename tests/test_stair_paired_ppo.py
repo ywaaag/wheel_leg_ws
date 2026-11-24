@@ -104,6 +104,7 @@ def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp
         p.update = audited
     pair = PairedRollout(ppo, steps=4, max_windows=2, measurement=Measurement(False, "cpu"))
     result = pair.update(env, stop_requested=lambda: False)
+    assert pair.optimization_started
     assert pair.completed == ["motion", "stair"]
     assert result["shared_physical_transitions"] == 32
     assert result["learners"]["motion"]["rollout_window"] == 1
@@ -133,11 +134,109 @@ def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp
     with pytest.raises(PairedCoverageError) as failed:
         pair.update(env, stop_requested=lambda: False)
     assert failed.value.detail["last_window_adopted"] == {"stair": 0}
-    assert pair.completed == []
+    assert pair.completed == [] and not pair.optimization_started
     assert all(
         p.storage.step == 0 and torch.equal(p.actor.mlp[-1].weight, before[k])
         for k, p in ppo.items()
     )
+
+
+@pytest.mark.parametrize("optimization_started", [False, True])
+def test_shared_step_fault_preserves_only_finished_paired_state(
+    tmp_path, monkeypatch, optimization_started
+):
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from native_stand.artifacts.checkpoint import load_source
+    from native_stand.artifacts.io import read_json
+    from native_stand.experiments import worker
+    from native_stand.experiments.budget import Budget
+    from native_stand.experiments.config import load_job_config
+    from native_stand.experiments.owner import create_run
+    from native_stand.experiments.state import RunStateStore
+    from native_stand.simulation.driver import run_stage
+    from native_stand.simulation.isaac.stair_skill import StairStepFault
+    from native_stand.simulation.isaac.stair_training import StairAdapter
+    from native_stand.tasks.stair import firmware_relay as relay
+
+    job = load_job_config(Path(__file__).parent / "fixtures/cpu_motion_job.json")
+    job = replace(
+        job,
+        task="stair",
+        assets={relay.RUNTIME: {"paired": relay.paired_recipe(relay.PAIRED_REHEARSAL_PLANE)}},
+        limits=replace(job.limits, smoke_updates=0, formal_updates=4),
+        storage=replace(job.storage, checkpoint_every_updates=50, milestones=()),
+    )
+    run = create_run(job, runs_root=tmp_path, run_id="paired_fault")
+    Budget.create(run / "budget.json", smoke_updates=0, formal_updates=4)
+    store = RunStateStore(run)
+    store.create(run_id=run.name, owner={"pid": 0}, stage="formal")
+    partial = {name: [] for name in ("motion", "stair")}
+
+    class Adapter(StairAdapter):
+        def build(self, context, *args):
+            self.env = NS(paired=True, skill=NS(isolated_faults=[]))
+            self.weight = torch.zeros(1)
+            self.pair = NS(
+                learners={name: NS(storage=rows) for name, rows in partial.items()},
+                completed=[],
+                update=self.fake_pair_update,
+            )
+
+        def fake_pair_update(self, env, *, stop_requested):
+            if self.pair_update_number == 3:
+                self.pair.completed = []
+                self.pair.optimization_started = optimization_started
+                for rows in partial.values():
+                    rows.append("uncommitted rollout")
+                raise StairStepFault("step safety: runtime fault", {"rows": [0]})
+            self.pair.completed = list(partial)
+            self.weight.add_(1)
+            return {"actor_steps": 2, "reward_mean": 1.0}
+
+        def after_update(self, context, index, metrics):
+            pass
+
+        def after_save(self, context, reference):
+            # A fault save cannot rebuild the failed physics scene.
+            assert reference["update"] == 1
+
+        def capture(self, context, counters):
+            assert not any(partial.values())
+            state = dict(
+                actor={"w": self.weight},
+                critic={"w": self.weight},
+                optimizer={"w": self.weight},
+                std=torch.ones(1),
+                rng=torch.get_rng_state(),
+                counters=counters,
+            )
+            return {**state, "paired_motion": state}
+
+        def close(self):
+            pass
+
+    adapter = Adapter(NS())
+    monkeypatch.setattr(worker, "build_task", lambda _: None)
+    monkeypatch.setattr(worker.dispatch, "execution_service", lambda _: {"service": "generic"})
+    monkeypatch.setattr(
+        worker, "_execute_stage", lambda ctx, stage, src: run_stage(ctx, adapter, stage=stage)
+    )
+    assert worker.main(["--run-dir", str(run)]) != 0
+    state = store.read()
+    assert state["status"] == "FAILED" and state["updates_used"] == 2, state["failure"]
+    book = read_json(run / "budget.json")
+    assert book["ppo_learner_updates"] == {"motion": 2, "stair": 2}
+    attempt = book["attempts"][state["attempt_id"]]
+    fault = read_json(Path(attempt["output_dir"]) / "runtime_fault_detail.json")
+    assert fault["rows"] == [0] and fault["update_before_fault"] == 2
+    update = 1 if optimization_started else 2
+    last = state["latest_model"]
+    assert last["update"] == update
+    saved = load_source(last["checkpoint"]).payload
+    assert saved["actor"]["w"].item() == saved["paired_motion"]["actor"]["w"].item() == update
 
 
 def test_frozen_approach_outcomes_do_not_unlock_the_live_course():
