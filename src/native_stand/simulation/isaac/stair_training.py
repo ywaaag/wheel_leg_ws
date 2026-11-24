@@ -361,7 +361,7 @@ class StairAdapter(GenericPPOAdapter):
                 validate_training_source(context.job, continuation, source, refs)
                 old_output = (
                     self.env.output_contract
-                    if full_execution
+                    if full_execution or paired
                     else output_contract(
                         self.env.output_contract["center_definition"], source["action_version"]
                     )
