@@ -8,14 +8,15 @@ FROZEN_TEST_SCOPE = "PORTABLE"
 
 
 @pytest.mark.skipif(importlib.util.find_spec("rsl_rl") is None, reason="PPO runtime not installed")
-def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions():
+def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions(tmp_path):
     import torch
     from tensordict import TensorDict
 
+    from native_stand.artifacts.metrics import MetricsWriter
     from native_stand.experiments.config import load_job_config
     from native_stand.learning.ppo import assembly
     from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
-    from native_stand.learning.ppo.paired import PairedRollout
+    from native_stand.learning.ppo.paired import PairedCoverageError, PairedRollout
     from native_stand.learning.ppo.performance import Measurement
 
     torch.manual_seed(422)
@@ -99,6 +100,70 @@ def test_one_physical_stream_updates_distinct_ppo_using_only_adopted_actions():
         assert result["learners"][key]["actor_optimizer_steps"] == 1
         assert result["learners"][key]["critic_optimizer_steps"] == 1
         assert not torch.equal(learner.actor.mlp[-1].weight, weights[key])
+    metrics = {"policies": result["learners"], "physical_transitions": 32}
+    output = tmp_path / "metrics.jsonl"
+    writer = MetricsWriter(output, every_updates=1, tensorboard=False)
+    assert writer.write({"update": 1, "stair_paired_rollout": metrics})
+    from native_stand.artifacts.io import read_jsonl
+
+    assert read_jsonl(output)[0]["stair_paired_rollout"] == metrics
+
+    # The same real storage must not keep a partial batch or change either
+    # optimizer if the next paired rollout has no eligible Stair transitions.
+    command = env.step_pair
+    env.step_pair = lambda actions: {
+        **(result := command(actions)),
+        "stair": {**result["stair"], "adopted": torch.zeros(4, dtype=torch.bool)},
+    }
+    before = {k: p.actor.mlp[-1].weight.detach().clone() for k, p in ppo.items()}
+    with pytest.raises(PairedCoverageError) as failed:
+        pair.update(env, stop_requested=lambda: False)
+    assert failed.value.detail["last_window_adopted"] == {"stair": 0}
+    assert pair.completed == []
+    assert all(
+        p.storage.step == 0 and torch.equal(p.actor.mlp[-1].weight, before[k])
+        for k, p in ppo.items()
+    )
+
+
+def test_frozen_approach_outcomes_do_not_unlock_the_live_course():
+    import torch
+
+    from native_stand.tasks.stair.firmware_relay import FIELDS, RelayEpisode, motion_reward
+
+    score = RelayEpisode(2, "cpu", 0)
+    score.hit[:, 0] = True
+    score.matched_detection[:, 0] = True
+    score.adopted[:, 0] = True
+    score.raised[1] = True
+    score.record(
+        done=torch.ones(2, dtype=torch.bool),
+        unsafe=torch.zeros(2, dtype=torch.bool),
+        flat=torch.zeros(2, dtype=torch.bool),
+        frozen=torch.tensor([False, True]),
+    )
+    live, frozen = (
+        dict(zip(FIELDS, fn()[0], strict=True))
+        for fn in (score.drain_counts, score.drain_frozen_counts)
+    )
+    assert (live["impact"], live["motion_return_and_raise"]) == (1, 0)
+    assert (frozen["impact"], frozen["motion_return_and_raise"]) == (1, 1)
+    command = torch.tensor([[2.0, 0.0, 0.40], [2.0, 0.0, 0.40]])
+    density = motion_reward(
+        command=command,
+        height=command[:, 2],
+        vx=torch.tensor([2.0, 1.0]),
+        yaw=command[:, 1],
+        angles=torch.zeros(2, 2),
+        tilt_speed=torch.zeros(2),
+        load=torch.full((2, 2), 90.0),
+        weight=torch.full((2,), 190.0),
+        legs=torch.zeros(2, 4),
+        flat=torch.tensor([False, False]),
+        tracking_cost=True,
+    )
+    assert density[0].item() == pytest.approx(0.0, abs=1e-6)
+    assert density[1] < density[0]
 
 
 def test_paired_budget_preserves_completed_peer_after_interrupted_pair(tmp_path):

@@ -13,6 +13,10 @@ class FirmwareStairSkill(FirmwareStairProbe):
     course_version = COURSE
     paired = True
 
+    def __init__(self, *args, paired_settings=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fixed_every = (paired_settings or {}).get("frozen_first_approach_every")
+
     def attach(self, env):
         self.scene_level = env.stage_spec["stair_relay_geometry"]["level"]
         super().attach(env)
@@ -31,6 +35,17 @@ class FirmwareStairSkill(FirmwareStairProbe):
         self.motion_command_sample = self.command_out.clone()
         self.motion_error = self.command_out.clone()
         self.bad_native_status = self.stopped.clone()
+        self.frozen_approach = (
+            (torch.arange(env.num_envs, device=env.device) % self.fixed_every == 0)
+            & ~self.rehearsal
+            if self.fixed_every
+            else torch.zeros_like(self.rehearsal)
+        )
+        self.frozen_rows = self.frozen_approach.nonzero(as_tuple=True)[0]
+        self.frozen_sample = self.stopped.clone()
+        self.motion_segment_done = self.stopped.clone()
+        self.motion_handoff_credit = self.motion_rewards.clone()
+        self.relay_sample_counts = self.starts.new_zeros(4)
         env.motion_stair_readback["firmware_control"] = {
             "device_library": self.binding,
             "native_adoption": True,
@@ -42,6 +57,8 @@ class FirmwareStairSkill(FirmwareStairProbe):
             "IMU": "root_link_ideal_INS",
             "motor_report": "delayed_V4_motor_proxy",
         }
+        if self.fixed_every:
+            env.motion_stair_readback["frozen_approach_rows"] = self.frozen_rows.numel()
 
     def set_level(self, level):
         # Geometry is authored at scene construction: no grade may be reported
@@ -78,9 +95,27 @@ class FirmwareStairSkill(FirmwareStairProbe):
             torch.where(self.rehearsal, STAND_HEIGHT, height),
         )
 
+    def _fixed_approach_active(self):
+        return self.frozen_approach & (self.gate.return_ms < 0)
+
+    def motion_frame(self):
+        obs, active = super().motion_frame()
+        return obs, active & ~self._fixed_approach_active() if self.fixed_every else active
+
+    def actions(self, env, raw):
+        self.motion_segment_done.zero_()
+        self.motion_handoff_credit.zero_()
+        return super().actions(env, raw)
+
     def motion_packet(self, inputs):
         self.motion_command_sample.copy_(inputs[:, 22:25] * inputs.new_tensor([4.0, 4.0, 0.5]))
-        return self.motion_raw.clamp(-1.0, 1.0)
+        packet = self.motion_raw.clamp(-1.0, 1.0)
+        if self.fixed_every:
+            self.frozen_sample.copy_(self._fixed_approach_active())
+            ids = self.frozen_rows
+            fixed = self.motion_actor.mean(inputs.index_select(0, ids))
+            packet[ids] = torch.where(self.frozen_sample[ids, None], fixed, packet[ids])
+        return packet
 
     def handle_native_invalid(self, invalid, frame, tick):
         # Pose/timeout/stale feedback is a failed episode. Do not let one stopped
@@ -95,13 +130,24 @@ class FirmwareStairSkill(FirmwareStairProbe):
         env.robot.set_joint_effort_target_index(target=env.effort, joint_ids=env.ids)
 
     def after_native_adoption(self, frame, tick, controlled):
+        at_entry = self.stair_owned & (frame["stair_tick"] == tick) & (tick > 0)
         self.lesson.c_event(
             controlled & (frame["impact_tick"] == tick) & (tick > 0),
-            self.stair_owned & (frame["stair_tick"] == tick) & (tick > 0),
+            at_entry,
             is_flat=self.flat,
         )
+        if self.fixed_every:
+            live_entry = at_entry & ~self._fixed_approach_active()
+            self.motion_segment_done |= live_entry
+            # This is credit to the preceding approach, including when the
+            # first adopted Stair packet arrived on its own transition.
+            matched = torch.where(
+                self.lesson.started_second, self.lesson.adopted[:, 1], self.lesson.adopted[:, 0]
+            )
+            self.motion_handoff_credit.add_(
+                0.5 * (live_entry & matched) - 0.5 * (live_entry & self.flat)
+            )
         returned, release = super().after_native_adoption(frame, tick, controlled)
-        at_entry = self.stair_owned & (frame["stair_tick"] == tick) & (tick > 0)
         self.entry_target.copy_(torch.where(at_entry[:, None], frame["target"], self.entry_target))
         self.returns.add_(returned)
         self.progress.reward.add_(
@@ -183,7 +229,23 @@ class FirmwareStairSkill(FirmwareStairProbe):
         self.progress.reward.add_(
             8.0 * (success & lesson.second) - 5.0 * (ended & ~success & ~self.flat)
         )
-        self.lesson.record(done=ended & ~self.rehearsal, unsafe=unsafe, flat=self.flat)
+        self.lesson.record(
+            done=ended & ~self.rehearsal,
+            unsafe=unsafe,
+            flat=self.flat,
+            frozen=self.frozen_approach if self.fixed_every else None,
+        )
+        if self.fixed_every:
+            self.relay_sample_counts.add_(
+                torch.stack(
+                    (
+                        (self.actual_motion & ~self.frozen_sample).sum(),
+                        (self.actual_motion & self.frozen_sample).sum(),
+                        (self.actual_sample & ~self.frozen_approach).sum(),
+                        (self.actual_sample & self.frozen_approach).sum(),
+                    )
+                )
+            )
         self._score_motion(safety_end | unsafe, success)
         return ended, success
 
@@ -209,10 +271,19 @@ class FirmwareStairSkill(FirmwareStairProbe):
             weight=sample["body_weight_N"],
             legs=data.joint_pos.torch[:, env.ids][:, LEGS],
             flat=self.flat,
+            tracking_cost=self.fixed_every is not None,
         )
-        self.motion_rewards.copy_(
-            (POLICY_DT * density - 2.0 * unsafe) * self.actual_motion + 0.5 * success
-        )
+        if self.fixed_every:
+            active = self.actual_motion & ~self.frozen_sample
+            self.motion_rewards.copy_(
+                (POLICY_DT * density - 2.0 * unsafe) * active
+                + self.motion_handoff_credit
+                + 0.5 * (success & ~self.frozen_sample)
+            )
+        else:
+            self.motion_rewards.copy_(
+                (POLICY_DT * density - 2.0 * unsafe) * self.actual_motion + 0.5 * success
+            )
         self.motion_error.copy_(
             (torch.stack((vx, yaw, height), -1) - command).abs() * self.actual_motion[:, None]
         )

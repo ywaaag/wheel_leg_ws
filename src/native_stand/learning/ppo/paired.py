@@ -8,6 +8,17 @@ import torch
 from .assembly import CONTROL_KEY
 
 
+class PairedCoverageError(RuntimeError):
+    def __init__(self, windows, retained, recent, minimum):
+        self.detail = {
+            "rollout_windows": windows,
+            "learners_with_batch": sorted(retained),
+            "last_window_adopted": recent,
+            "minimum_adopted": minimum,
+        }
+        super().__init__(f"Shared world found insufficient C-adopted rows after {windows} windows")
+
+
 class PairedRollout:
     def __init__(self, learners, *, steps, max_windows, measurement):
         self.learners = learners
@@ -50,7 +61,9 @@ class PairedRollout:
                             totals[i] += reward.sum()
                             # A peer can control an interval; its consequences stay
                             # on the physical GAE time line, never in this Actor loss.
-                            ppo.process_env_step(obs[name], reward, step["dones"], {})
+                            ppo.process_env_step(
+                                obs[name], reward, step[name].get("dones", step["dones"]), {}
+                            )
                 readback = torch.stack((counts.float(), totals)).cpu().tolist()
                 for i, name in enumerate(pending):
                     ppo = self.learners[name]
@@ -74,9 +87,13 @@ class PairedRollout:
                         ppo.storage.clear()
                     return {"incomplete": True, "learner_state_checkpoint_safe": True}
             else:
-                raise RuntimeError(
-                    f"Shared world found insufficient C-adopted rows after {window} windows: "
-                    f"retained={sorted(retained)}, recent={readback[0]}, minimum={minimum}"
+                for ppo in self.learners.values():
+                    ppo.storage.clear()
+                raise PairedCoverageError(
+                    window,
+                    retained,
+                    dict(zip(pending, map(int, readback[0]), strict=True)),
+                    minimum,
                 )
 
         with self.timer.section("learning"):

@@ -14,6 +14,8 @@ from native_stand.tasks.motion.stair_learning import wide_narrow
 ASSET = "stair_firmware_relay"
 RUNTIME = "stair_firmware_runtime"
 PAIRED = "stair_motion_paired_v1"
+PAIRED_COVERAGE = "stair_motion_paired_approach_coverage_v2"
+PAIRED_REPAIR = "stair_motion_paired_full_after_coverage_v1"
 MOTION_CRITIC = "motion_stair_shared_causal511_v1"
 MOTION_CRITIC_DIM = 511
 CONTINUATION = "stair_rolling_firmware_relay_new_grant_v1"
@@ -171,9 +173,11 @@ def reward_fields():
     }
 
 
-def paired_recipe():
-    return {
-        "version": PAIRED,
+def paired_recipe(version=PAIRED):
+    if version not in (PAIRED, PAIRED_COVERAGE):
+        raise ValueError("Unknown paired Stair contract")
+    recipe = {
+        "version": version,
         "motion_critic": MOTION_CRITIC,
         "motion_actor_lr": 1.0e-5,
         "motion_source_KL": "frozen_bank_only",
@@ -183,9 +187,19 @@ def paired_recipe():
         "max_empty_rollouts": 24,
         "budget_unit": "one_completed_update_of_each_learner",
     }
+    if version == PAIRED_COVERAGE:
+        recipe.update(
+            frozen_first_approach_every=4,
+            frozen_approach_excluded_from_promotion=True,
+            motion_reward_reference="tracking_cost_with_matched_handoff_bonus",
+            motion_gae_boundary="first_actual_stair_adoption_on_each_riser",
+        )
+    return recipe
 
 
-def motion_reward(*, command, height, vx, yaw, angles, tilt_speed, load, weight, legs, flat):
+def motion_reward(
+    *, command, height, vx, yaw, angles, tilt_speed, load, weight, legs, flat, tracking_cost=False
+):
     """10 ms reward density for the adopted Motion action; all inputs are actual."""
     h = wide_narrow(height - command[:, 2], (0.065, 0.022))
     x = wide_narrow(vx - command[:, 0], (0.85, 0.25))
@@ -193,12 +207,13 @@ def motion_reward(*, command, height, vx, yaw, angles, tilt_speed, load, weight,
     posture = wide_narrow(angles.abs().amax(-1), (0.20, 0.05236))
     support = (load.amin(-1) / MAIN_WHEEL_MIN_N).clamp(0, 1)
     support *= (load.sum(-1) / (MAIN_WEIGHT_FRACTION * weight)).clamp(0, 1)
+    symmetric = flat & (command[:, 1].abs() <= 0.02)
     symmetry = torch.where(
-        flat & (command[:, 1].abs() <= 0.02),
+        symmetric,
         wide_narrow((legs[:, :2] - legs[:, 2:]).abs().amax(-1), (0.16, 0.06)),
         0.0,
     )
-    return (
+    density = (
         2.6 * x
         + 0.65 * w
         + 2.5 * h
@@ -207,6 +222,11 @@ def motion_reward(*, command, height, vx, yaw, angles, tilt_speed, load, weight,
         + 0.40 * symmetry
         - 0.20 * tilt_speed.clamp(0, 4)
     )
+    if tracking_cost:
+        # End of the approach is a real task boundary. A positive living
+        # reward would favor getting more steps by arriving late or not at all.
+        density = density - (7.75 + 0.40 * symmetric)
+    return density
 
 
 class RaiseGate:
@@ -325,10 +345,11 @@ class RelayEpisode:
         self.premature = self.ready.clone()
         self.started_second = self.ready.clone()
         self.ended = self.clock.new_zeros((len(STAGES), len(FIELDS)))
+        self.frozen_ended = torch.zeros_like(self.ended)
 
     def reset(self, ids):
         for name, value in vars(self).items():
-            if torch.is_tensor(value) and name != "ended":
+            if torch.is_tensor(value) and name not in ("ended", "frozen_ended"):
                 value[ids] = 0
 
     def contacts(self, first, second, *, active, second_obstruction):
@@ -418,7 +439,7 @@ class RelayEpisode:
         self.catch_dwell.masked_fill_(release, 0)
         return matched
 
-    def record(self, *, done, unsafe, flat):
+    def record(self, *, done, unsafe, flat, frozen=None):
         values = (
             done,
             done & self.hit[:, 0],
@@ -430,9 +451,18 @@ class RelayEpisode:
             done & flat,
             done & flat & self.false_flat,
         )
-        self.ended[self.level].add_(torch.stack(values, -1).sum(0))
+        values = torch.stack(values, -1)
+        if frozen is not None:
+            self.frozen_ended[self.level].add_((values & frozen[:, None]).sum(0))
+            values = values & ~frozen[:, None]
+        self.ended[self.level].add_(values.sum(0))
 
     def drain_counts(self):
         rows = self.ended.cpu().tolist()
         self.ended.zero_()
+        return rows
+
+    def drain_frozen_counts(self):
+        rows = self.frozen_ended.cpu().tolist()
+        self.frozen_ended.zero_()
         return rows

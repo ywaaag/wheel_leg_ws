@@ -66,6 +66,7 @@ class TrainingEnvironment:
         self.steps_to_observation_check = None
         mode = None if job is None else job.assets.get(CONTINUATION_KEY, {}).get("mode")
         self.full_execution_continuation = mode in ROLLING_FULL_CONTINUATIONS
+        self.paired_repair = mode == relay.PAIRED_REPAIR
         transition = ROLLING_REWARD_TRANSITIONS.get(mode)
         self.reward_change_continuation = transition is not None
         self.source_course_version = (
@@ -170,10 +171,19 @@ class TrainingEnvironment:
     def step_pair(self, actions):
         self.skill.motion_raw.copy_(actions["motion"])
         result = self.step(actions["stair"])
+        motion = {
+            "reward": self.skill.motion_rewards,
+            "adopted": self.skill.actual_motion,
+        }
+        if self.skill.fixed_every:
+            motion.update(
+                adopted=self.skill.actual_motion & ~self.skill.frozen_sample,
+                dones=result["dones"] | self.skill.motion_segment_done,
+            )
         return {
             "dones": result["dones"],
             "stair": {"reward": result["rewards"], "adopted": self.skill.actual_sample},
-            "motion": {"reward": self.skill.motion_rewards, "adopted": self.skill.actual_motion},
+            "motion": motion,
         }
 
     def step(self, actions):
@@ -231,6 +241,16 @@ class TrainingEnvironment:
         self.reset()
 
     def initialize_from_training_state(self, state):
+        if self.paired_repair:
+            source = Course(relay.COURSE)
+            source.restore(state["course"])
+            if source.level != self.skill.scene_level:
+                raise ValueError("Paired repair scene does not match the saved curriculum geometry")
+            # Keep the earned geometry and reset stream. The new live/frozen
+            # cohorts must earn their own promotion windows.
+            self.course.level = source.level
+            self.load_runtime_state({**state, "course": self.course.state_dict()})
+            return
         if self.full_execution_continuation:
             # The completed course decisions and reset stream survive; do not
             # put any of the old run's incomplete window into a fresh cohort.
@@ -284,7 +304,8 @@ class StairAdapter(GenericPPOAdapter):
     def build(self, context, stage, resume_from):
         mode = context.job.assets.get(CONTINUATION_KEY, {}).get("mode")
         full_execution = mode in ROLLING_FULL_CONTINUATIONS
-        paired = mode == relay.CONTINUATION
+        paired_repair = mode == relay.PAIRED_REPAIR
+        paired = mode in (relay.CONTINUATION, relay.PAIRED_REPAIR)
         if full_execution or paired:
             target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
             if target != context.run_dir.resolve():
@@ -307,11 +328,16 @@ class StairAdapter(GenericPPOAdapter):
             or "runtime_state" not in payload
         ):
             raise ValueError("Only a complete same-run Stair learner can resume")
-        if paired and resume_from is not None:
+        if paired and (payload is not None or paired_repair):
             from dataclasses import replace
             from functools import partial
 
-            level = payload["runtime_state"]["course"]["level"]
+            from native_stand.simulation.engine import initialization_payload
+
+            world_source = (
+                payload if payload is not None else initialization_payload(context.job).payload
+            )
+            level = world_source["runtime_state"]["course"]["level"]
             self.backend = replace(
                 self.backend,
                 make_measured_env=partial(self.backend.make_measured_env, relay_level=level),
@@ -384,17 +410,23 @@ class StairAdapter(GenericPPOAdapter):
                     "charged_without_checkpoint": previous["updates_used"]
                     - previous["latest_model"]["update"],
                     "allocated_updates": context.job.limits.formal_updates,
-                    "source_course_restored": full_execution,
-                    **({"source_partial_window_carried": False} if full_execution else {}),
+                    "source_course_restored": full_execution or paired_repair,
+                    **(
+                        {"source_partial_window_carried": False}
+                        if full_execution or paired_repair
+                        else {}
+                    ),
                     **(
                         {"source_course_confirmation_carried": False}
-                        if mode in ROLLING_REWARD_TRANSITIONS
+                        if paired_repair or mode in ROLLING_REWARD_TRANSITIONS
                         else {}
                     ),
                 }
             }
         if paired:
-            self._build_pair(resume_from=payload)
+            self._build_pair(
+                resume_from=self._loaded_payload if paired_repair and payload is None else payload
+            )
         motion = refs["motion_controller"]
         register_dependencies(
             context.refs,
@@ -436,7 +468,7 @@ class StairAdapter(GenericPPOAdapter):
                 "physics": self.env.core.motion_stair_readback,
                 "framework": self.env.framework,
                 "prefix_is_optimizer_data": False,
-                "paired_recipe": relay.paired_recipe() if paired else None,
+                "paired_recipe": context.job.assets[relay.RUNTIME]["paired"] if paired else None,
                 "physics_restored": False,
                 **ancestry,
             },
@@ -444,9 +476,24 @@ class StairAdapter(GenericPPOAdapter):
 
     def update_once(self, context, index):
         if self.env.paired:
+            from native_stand.learning.ppo.paired import PairedCoverageError
+
             try:
                 self.pair_update_number = context.updates_used + 1
                 return self.pair.update(self.env, stop_requested=context.stop_requested)
+            except PairedCoverageError as fault:
+                lesson = self.env.skill.lesson
+                fault.detail.update(
+                    live_episode_counts=lesson.ended.cpu().tolist(),
+                    frozen_approach_episode_counts=lesson.frozen_ended.cpu().tolist(),
+                    adopted_by_cohort=self._read_coverage(),
+                )
+                self.write_fault(context, fault)
+                return {
+                    "incomplete": True,
+                    "learner_state_checkpoint_safe": True,
+                    "rollout_failure": fault,
+                }
             except StairStepFault as fault:
                 self.write_fault(context, fault)
                 raise
@@ -487,11 +534,38 @@ class StairAdapter(GenericPPOAdapter):
         metrics["stair_ended_episodes"] = [
             dict(zip(env.course.fields, row, strict=True)) for row in rows
         ]
+        if env.paired:
+            metrics["stair_paired_rollout"] = {
+                "policies": metrics["learners"],
+                "shared_rollout_windows": metrics["shared_rollout_windows"],
+                "physical_transitions": metrics["shared_physical_transitions"],
+                "minimum_adopted_per_policy": metrics["minimum_adopted_samples"],
+                "adopted_by_cohort": self._read_coverage(),
+            }
+            if env.skill.fixed_every:
+                metrics["stair_frozen_approach_episodes"] = [
+                    dict(zip(env.course.fields, row, strict=True))
+                    for row in env.skill.lesson.drain_frozen_counts()
+                ]
         review = env.course.review(context.updates_used)
         if review is not None:
             metrics["stair_training_window"] = review
         if not env.paired and env.skill.level != env.course.level:
             env.skill.set_level(env.course.level)
+
+    def _read_coverage(self):
+        if not self.env.skill.fixed_every:
+            return None
+        counts = self.env.skill.relay_sample_counts
+        result = dict(
+            zip(
+                ("live_motion", "frozen_motion", "stair_live_approach", "stair_frozen_approach"),
+                counts.cpu().tolist(),
+                strict=True,
+            )
+        )
+        counts.zero_()
+        return result
 
     @staticmethod
     def learner_names(job):
@@ -511,7 +585,10 @@ class StairAdapter(GenericPPOAdapter):
         from native_stand.learning.ppo.paired import PairedRollout
         from native_stand.students.resume import restore_rng
 
+        from .stair_relay_admission import validate_paired_learner
+
         env = self.env
+        pair_recipe = self.job.assets[relay.RUNTIME]["paired"]
         original = execution_job(job_from_record(env.motion_source_run["config"]))
         self.motion_job = replace(
             original,
@@ -525,7 +602,7 @@ class StairAdapter(GenericPPOAdapter):
             ppo=replace(
                 original.ppo,
                 critic_warmup_updates=0,
-                learning_rate=relay.paired_recipe()["motion_actor_lr"],
+                learning_rate=pair_recipe["motion_actor_lr"],
             ),
         )
         prior = env.motion_source
@@ -535,14 +612,7 @@ class StairAdapter(GenericPPOAdapter):
             # contract requires a newly built Critic and Adam state.
             source = {**prior, "critic": assembly.build_critic(self.motion_job).state_dict()}
         else:
-            source = resume_from.get("paired_motion")
-            if (
-                not source
-                or source.get("critic_privileged_version") != relay.MOTION_CRITIC
-                or source.get("output_contract") != prior["output_contract"]
-                or source.get("counters") != resume_from["counters"]
-            ):
-                raise ValueError("Shared-world checkpoint lacks an aligned Motion learner")
+            source = validate_paired_learner(resume_from, prior, self.job)
         self.motion_ppo = supported.assemble_from_full(
             source, env.paired_observations()["motion"], self.motion_job, fresh=fresh
         )
@@ -550,7 +620,7 @@ class StairAdapter(GenericPPOAdapter):
         self.pair = PairedRollout(
             {"motion": self.motion_ppo, "stair": self.ppo},
             steps=self._steps_per_env,
-            max_windows=relay.paired_recipe()["max_empty_rollouts"],
+            max_windows=pair_recipe["max_empty_rollouts"],
             measurement=self.measurement,
         )
         if not fresh:

@@ -135,7 +135,7 @@ def run_stage(
             context.checkpoint_error(update, exc)
             raise SaveFailed(f"后台checkpoint失败: update={update} stage={stage}") from exc
 
-    def save_now(update: int, actor_steps: int, *, defer=False) -> None:
+    def save_now(update: int, actor_steps: int, *, defer=False, after_save=True) -> None:
         nonlocal last_saved_update, save_failed, writer, pending
         counters = {
             "stage_updates": completed,
@@ -175,7 +175,7 @@ def run_stage(
             raise SaveFailed(f"必需checkpoint保存失败: update={update} stage={stage}")
         last_saved_update = update
         published = getattr(adapter, "after_save", None)
-        if callable(published):
+        if after_save and callable(published):
             with timer.section("after_save_total"):
                 published(context, reference)
         prune = getattr(context, "prune_checkpoints", None)
@@ -216,12 +216,19 @@ def run_stage(
                 # may already contain partial rollout state and is not certified.
                 # Completed updates remain charged, even if that point is older.
                 finish_checkpoint(wait=True)
+                failure = outcome.get("rollout_failure")
                 if (
                     learners
                     and outcome.get("learner_state_checkpoint_safe") is True
                     and (completed or context.latest_reference() is None)
                 ):
-                    _final(adapter, context, save_now, last_saved_update)
+                    if failure is not None:
+                        if last_saved_update != context.updates_used:
+                            save_now(context.updates_used, 0, after_save=False)
+                    else:
+                        _final(adapter, context, save_now, last_saved_update)
+                if failure is not None:
+                    raise failure
                 return _result(
                     context,
                     completed,

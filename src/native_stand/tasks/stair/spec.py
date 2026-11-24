@@ -162,7 +162,10 @@ def build_task(job):
             or (
                 not prepared
                 and job.assets.get(firmware_relay.RUNTIME, {}).get("paired")
-                != firmware_relay.paired_recipe()
+                not in (
+                    firmware_relay.paired_recipe(),
+                    firmware_relay.paired_recipe(firmware_relay.PAIRED_COVERAGE),
+                )
             )
         ):
             raise ValueError(

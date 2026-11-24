@@ -16,7 +16,7 @@ def _read_ref(ref):
     return read_json(ref["path"])
 
 
-def _settled(refs, task, paths):
+def _settled(refs, task, paths, *, coverage_failure=False):
     if set(refs) != {"source_run", "source_state", "source_budget"}:
         raise ValueError("Shared-world source needs its run, state and budget")
     parent = Path(refs["source_run"]["path"]).resolve().parent
@@ -28,18 +28,29 @@ def _settled(refs, task, paths):
     save = Path(paths.resolve(latest.get("checkpoint", ""))).resolve()
     used = budget["used"]["formal"]
     limit = budget["limits"]["formal"]
+    terminal = (
+        state["status"] in ("COMPLETED", "STOPPED_BOUNDED") and state["failure"] is None
+        if not coverage_failure
+        else state["status"] == "FAILED"
+        and (state["failure"] or "").startswith(
+            (
+                'RuntimeError("Shared world found insufficient C-adopted rows',
+                "PairedCoverageError('Shared world found insufficient C-adopted rows",
+            )
+        )
+        and budget["attempts"][state["attempt_id"]]["status"] == "FAILED"
+    )
     if (
         run["run_id"] != state["run_id"]
         or run["config"]["task"] != task
-        or state["status"] not in ("COMPLETED", "STOPPED_BOUNDED")
+        or not terminal
         or state["stage"] != "formal"
-        or state["failure"] is not None
         or not budget["authorized"]
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
         or sum(a["updates"] for a in budget["attempts"].values() if a["stage"] == "formal") != used
         or state["updates_used"] != used
         or not 0 < latest.get("update", 0) <= used <= limit
-        or (task == "stair" and latest["update"] != used)
+        or (task == "stair" and not coverage_failure and latest["update"] != used)
         or latest["stage"] != "formal"
         or save.parent != parent / "checkpoints"
         or not save.is_file()
@@ -54,7 +65,7 @@ def validate_runtime(job):
     value = job.assets.get(relay.RUNTIME, {})
     if (
         set(value) != {"device_library", "device_parity", "paired"}
-        or value["paired"] != relay.paired_recipe()
+        or value["paired"] != relay.paired_recipe(value["paired"].get("version"))
         or job.storage.background_checkpoints
         or job.storage.checkpoint_every_updates != relay.REVIEW_UPDATES
         or job.runtime.envs < 2
@@ -64,6 +75,9 @@ def validate_runtime(job):
         or job.limits.sample_limit is not None
     ):
         raise ValueError("Shared-world recipe needs a synchronous save at every course review")
+    mode = job.assets[CONTINUATION_KEY]["mode"]
+    if (mode == relay.PAIRED_REPAIR) != (value["paired"]["version"] == relay.PAIRED_COVERAGE):
+        raise ValueError("The coverage repair must carry its exact frozen-approach recipe")
     ref = value["device_library"]
     parity = _read_ref(value["device_parity"])
     if (
@@ -81,6 +95,8 @@ def continuation(job):
 
     paths = RuntimePaths.from_assets(job.assets)
     bound = paths.view(job.assets[CONTINUATION_KEY])
+    if bound.get("mode") == relay.PAIRED_REPAIR:
+        return _repair_continuation(job, paths, bound)
     required = {"source_run", "source_state", "source_budget"}
     if (
         set(bound) != required | {"mode", "target_run", "new_authorization", "motion"}
@@ -151,3 +167,96 @@ def continuation(job):
             "new_authorization": bound["new_authorization"],
         },
     )
+
+
+def _repair_continuation(job, paths, bound):
+    required = {"source_run", "source_state", "source_budget"}
+    if set(bound) != required | {"mode", "target_run"}:
+        raise ValueError("Paired coverage repair requires sealed predecessor references")
+    target = Path(bound["target_run"])
+    if (
+        not target.is_absolute()
+        or target.name != job.name
+        or target.resolve() == Path(bound["source_run"]["path"]).resolve().parent
+    ):
+        raise ValueError("Paired coverage repair is assigned to one new run")
+    refs = {k: bound[k] for k in sorted(required)}
+    run, state, save, used, left = _settled(refs, "stair", paths, coverage_failure=True)
+    budget = _read_ref(refs["source_budget"])
+    prior = run["config"]
+    current = job.as_run_record()
+    previous_runtime = paths.view(prior["assets"][relay.RUNTIME])
+    expected_runtime = {**previous_runtime, "paired": relay.paired_recipe(relay.PAIRED_COVERAGE)}
+    mutable_assets = {"source_release", CONTINUATION_KEY, relay.RUNTIME}
+    per_policy = {"motion": used, "stair": used}
+    if (
+        job.limits.formal_updates != left
+        or budget.get("ppo_learner_updates") != per_policy
+        or {
+            name: sum(
+                a.get("ppo_learner_updates", {}).get(name, 0) for a in budget["attempts"].values()
+            )
+            for name in per_policy
+        }
+        != per_policy
+        or budget["used"]["smoke"] != 0
+        or save
+        != {
+            "path": str(job.initialization.checkpoint.resolve()),
+            "sha256": job.initialization.sha256,
+        }
+        or job.assets[relay.RUNTIME] != expected_runtime
+        or any(
+            paths.view(prior[key]) != current[key]
+            for key in (
+                "task",
+                "algorithm",
+                "backend",
+                "model",
+                "observation",
+                "action",
+                "control",
+                "ppo",
+                "runtime",
+                "curriculum",
+                "reward",
+                "evaluation",
+                "notifications",
+                "storage",
+            )
+        )
+        or {k: paths.view(v) for k, v in prior["assets"].items() if k not in mutable_assets}
+        != {k: v for k, v in job.assets.items() if k not in mutable_assets}
+    ):
+        raise ValueError(
+            "Paired coverage repair must preserve both learners and the exact remaining grant"
+        )
+    return run, state, refs
+
+
+def validate_paired_learner(payload, prior, job):
+    from native_stand.learning.ppo.dual_adam import DualAdam
+
+    motion = payload.get("paired_motion", {})
+    optimizer = motion.get("optimizer", {})
+    if (
+        motion.get("counters") != payload["counters"]
+        or motion.get("critic_privileged_version") != relay.MOTION_CRITIC
+        or motion.get("output_contract") != prior.get("output_contract")
+        or motion.get("action_version") != prior.get("action_version")
+        or motion.get("interface_version") != prior.get("interface_version")
+        or motion.get("execution_timing") != prior.get("execution_timing")
+        or motion.get("network_architecture")
+        != {**prior["network_architecture"], "critic_input": relay.MOTION_CRITIC_DIM}
+        or motion.get("warmup_updates_done") != 0
+        or motion.get("source_policy_retention") != prior.get("source_policy_retention")
+        or any(
+            key not in motion for key in ("actor", "critic", "std", "source_anchor_runtime_state")
+        )
+        or optimizer.get("version") != DualAdam.VERSION
+        or any(not optimizer.get(name, {}).get("state") for name in ("actor", "critic"))
+        or optimizer["actor"]["param_groups"][0]["lr"]
+        != job.assets[relay.RUNTIME]["paired"]["motion_actor_lr"]
+    ):
+        raise ValueError("Paired checkpoint lacks the aligned Motion learner and Adam states")
+    return motion

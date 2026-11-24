@@ -90,6 +90,7 @@ def validate_job(job):
     from native_stand.tasks.stair.firmware_relay import (
         CONTINUATION as FIRMWARE_CONTINUATION,
     )
+    from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIR
 
     build_task(job)
     if not re.fullmatch(r"cuda:[0-9]+", job.runtime.device) or not job.runtime.headless:
@@ -129,7 +130,7 @@ def validate_job(job):
     if atomic_full and (
         serial not in ROLLING_EXECUTIONS
         or job.assets[CONTINUATION_KEY].get("mode")
-        not in (*ROLLING_FULL_CONTINUATIONS, FIRMWARE_CONTINUATION)
+        not in (*ROLLING_FULL_CONTINUATIONS, FIRMWARE_CONTINUATION, PAIRED_REPAIR)
     ):
         raise ValueError(
             "Atomic Stair full initialization requires its explicit execution continuation"
@@ -775,12 +776,22 @@ def validate_submission_target(job, runs_root, run_id):
 def validate_training_source(job, continuation, source, references):
     from native_stand.artifacts.runtime_paths import execution_job
     from native_stand.experiments.config import job_from_record
-    from native_stand.tasks.stair.firmware_relay import RUNTIME
+    from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIR, RUNTIME
 
-    if RUNTIME in job.assets:
+    paired = RUNTIME in job.assets
+    if paired:
         old_job = execution_job(job_from_record(continuation[0]["config"]))
         _, references = _inputs(old_job)
     validate_tread_source(continuation, source, references)
+    if paired and job.assets[CONTINUATION_KEY]["mode"] == PAIRED_REPAIR:
+        from native_stand.artifacts.checkpoint import load_source
+
+        from .stair_relay_admission import validate_paired_learner
+
+        prior = load_source(references["motion_controller"]["path"])
+        if prior.sha256 != references["motion_controller"]["sha256"]:
+            raise ValueError("Frozen approach source SHA differs")
+        validate_paired_learner(source, prior.payload, job)
 
 
 def plant_spec(template, job, motion_source, *, relay_level=0):
@@ -915,7 +926,11 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
             raise ValueError("Paired training uses the formal firmware skill, not a probe override")
         from functools import partial
 
-        skill_factory = partial(FirmwareStairSkill, binding=references["stair_cuda_firmware"])
+        skill_factory = partial(
+            FirmwareStairSkill,
+            binding=references["stair_cuda_firmware"],
+            paired_settings=job.assets[RUNTIME]["paired"],
+        )
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys
 
