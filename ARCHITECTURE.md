@@ -311,6 +311,8 @@ Stair与Recovery的合并补教复用`wheel-leg distill`、原owner/worker、`su
 
 短踏面预备合同由 `tasks.stair.firmware_relay` 声明几何档位、计分和外部抬升放行，复用 `tasks.stair.course.Course` 的结束回合窗口。`simulation.stair_firmware` 按固定提交取固件 C 及适配源生成主机和设备构建；每环境隔离 C 控制、IMU/轮速估算及因果包状态，接口不接受接触力、世界速度或台阶距离。其 CUDA 版本服务同一 C 逻辑，不提供另一个控制器或训练器。`stair_backend` 目前只接受该合同的零额度计划；真实 C 和两级碰撞接入原 Isaac/V4 路径之前，不走旧接触真值切换。见[固件交接与短踏面课程](docs/MOTION_EXECUTION_ALIGNMENT.md#固件交接与短踏面课程)。
 
+`simulation.stair_cuda_control` 提供同一 C ABI 的设备张量视图；`simulation.isaac.stair_relay_feedback` 将现有 V4 编码器、理想安装位置 IMU 和电机报告代理转换为该 ABI。`FirmwareStairProbe` 只用于最多四环境的零 PPO 工程验证，仍经原环境和物理时钟。独立 Motion 的抬升和起步档位沿 `SplitCourse`、`maneuver_program`、原 Motion 装配和普通 PPO 窗口消费，不建立第二个生命周期。两条任务使用同一指令斜坡定义，Motion 的独立平地课程没有 Stair 接管。
+
 ### 历史Motion单Actor台阶
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。

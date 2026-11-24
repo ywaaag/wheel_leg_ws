@@ -83,7 +83,9 @@ def readback(env, obs):
     if getattr(env, "maneuver_command_program_version", None) is not None:
         from native_stand.tasks.motion.maneuver_program import (
             EXTENDED_VERSION,
+            RELAY_RAISE_VERSION,
             extended_tensor_program,
+            relay_tensor_program,
             tensor_program,
         )
         from native_stand.tasks.motion.maneuver_program import VERSION as PROGRAM
@@ -95,9 +97,20 @@ def readback(env, obs):
             else tensor_program
         )
         expected, rate = fn(age, env.target_xy, env.maneuver_goal_height)
+        if env.maneuver_command_program_version == RELAY_RAISE_VERSION:
+            expected, rate = relay_tensor_program(
+                age,
+                env.target_xy,
+                env.maneuver_goal_height,
+                env.maneuver_relay_cohort[env.command_index],
+            )
         if getattr(env, "stair_runtime", None) is not None:
             expected, rate = env.stair_runtime.commands(age, env.target_xy)
-        if env.maneuver_command_program_version not in (PROGRAM, EXTENDED_VERSION):
+        if env.maneuver_command_program_version not in (
+            PROGRAM,
+            EXTENDED_VERSION,
+            RELAY_RAISE_VERSION,
+        ):
             raise RuntimeError("Shared command schedule did not reach actual environment")
         finite = bool(torch.isfinite(expected).all() and torch.isfinite(rate).all())
         actual = bool(torch.allclose(env.motion_observation_command, expected, atol=1e-7, rtol=0))

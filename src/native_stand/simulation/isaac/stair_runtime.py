@@ -636,6 +636,9 @@ def environment_class(base):
             runtime = getattr(self, "stair_runtime", None)
             if runtime is not None:
                 runtime.sample()
+                apply_control = getattr(runtime, "before_v4_apply", None)
+                if apply_control is not None:
+                    apply_control()
                 if getattr(runtime, "fused_geometry", False):
                     with section(getattr(self, "measurement", None), "stair.v4_control_dispatch"):
                         return super()._apply_action()

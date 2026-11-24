@@ -116,6 +116,10 @@ class TrainingEnvironment:
             if self.atomic_task is None:
                 self.atomic_task = atomic.task_vector(raw)
             actor = atomic.actor_input(raw, self.atomic_task)
+            c_actor_frame = getattr(self.skill, "c_actor_frame", None)
+            if c_actor_frame is not None:
+                actor = c_actor_frame(raw, actor)
+                owned = self.core.actor_valid_pre()
         else:
             actor = self.skill.actor_input(raw)
         if self.skill.action_version == NEW_ACTION:

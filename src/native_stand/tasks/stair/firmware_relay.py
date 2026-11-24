@@ -4,6 +4,11 @@ from dataclasses import asdict, dataclass
 
 import torch
 
+from native_stand.tasks.motion.maneuver_program import (
+    RELAY_HEIGHT_RAMP_MS,
+    RELAY_SPEED_RAMP_MS,
+    RELAY_SUPPORT_READY_MS,
+)
 from native_stand.tasks.motion.stair_learning import wide_narrow
 
 ASSET = "stair_firmware_relay"
@@ -25,9 +30,9 @@ MAIN_SUPPORT_SHARE = 0.70
 READY_TILT_RAD = 0.0872664626
 READY_OMEGA_RAD_S = 0.35
 READY_VX_MPS = 0.15
-RAISE_RAMP_MS = 250
-RAISE_READY_MS = 60
-APPROACH_SPEED_RAMP_MS = 300
+RAISE_RAMP_MS = RELAY_HEIGHT_RAMP_MS
+RAISE_READY_MS = RELAY_SUPPORT_READY_MS
+APPROACH_SPEED_RAMP_MS = RELAY_SPEED_RAMP_MS
 HEIGHT_040_BOUNDS_M = (0.385, 0.415)
 MIN_TREAD_MARGIN_M = 0.02
 

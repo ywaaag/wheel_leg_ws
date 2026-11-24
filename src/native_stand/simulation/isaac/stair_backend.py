@@ -798,7 +798,7 @@ def make_env(job, *, resume_from=None):
     return make_measured_env(job, None)
 
 
-def make_measured_env(job, measurement):
+def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None):
     import signal
 
     from native_stand.artifacts.checkpoint import load_actor_source
@@ -809,6 +809,14 @@ def make_measured_env(job, measurement):
     if job.assets.get("preparation_only"):
         raise ValueError("Prepared Stair config cannot open PhysX")
     template, references = _inputs(job)
+    if skill_factory is not None or probe_envs is not None:
+        from dataclasses import replace
+
+        if skill_factory is None or type(probe_envs) is not int or not 1 <= probe_envs <= 4:
+            raise ValueError("Stair diagnostic control injection needs a bounded physical probe")
+        # Resolve and validate the original continued learner before using a
+        # small plant for a zero-PPO check. No checkpoint is rebased to this layout.
+        job = replace(job, runtime=replace(job.runtime, envs=probe_envs))
     motion = references["motion_controller"]
     loaded = load_actor_source(motion["path"])
     if loaded.sha256 != motion["sha256"]:
@@ -851,7 +859,7 @@ def make_measured_env(job, measurement):
 
         # Independent action version; the same physical center table is
         # intentionally reused for initial balance, and only Stair blends.
-        skill = StairSkill(
+        skill = (StairSkill if skill_factory is None else skill_factory)(
             actor,
             decoder,
             decoder,

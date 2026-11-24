@@ -146,6 +146,12 @@ v4 切到 v5 使用 `stair_rolling_edge_catch_full_v1`，从正常停存的最�
 
 当前有固件主机桥、CUDA 构建和课程窗口，不开放训练。下一步须在正式 Isaac factory 里接入两级碰撞和逐台面接触读回，把 C 实际采用的目标接到 V4，并核对设备端与主机参考的事件、目标和样本掩码。现行单级 v5 的结果是回归基准；0.50 m 的完整通过仍须单独验证。若原 C 时序下第一台面余量不足，独立比较“同一 Stair 连过两阶，末阶再交回”，不以改短名义交接门槛或真值切换计作本合同通过。
 
+#### Motion 快速抬升与 0.40 m 起步
+
+`configs/jobs/motion040_relay_approach_overrides.json` 为独立 Motion 配方的课程覆盖项，沿用 31D Actor、881D Critic、原 050 解码和 V4。70% 的采样用于平地快速响应，其中一半从闭环建立的 0.25 m 低姿态抬升，其余分别从 0.34 m 抬升、在 0.40 m 已站稳时起步。快抬升和加速共用 Stair 的 250 ms／300 ms 斜坡；独立的平地练习按命令时钟开始，实际多阶交接仍由 C 的反馈门决定。前向指令分 1.6、2.0、2.2 m/s 档；其余 30% 保留 0.34 m 站立、直线高速、自转与 DR 复习。Actor 不获得当前是哪一档的隐藏标签。
+
+正常 PPO 窗口单列抬升高度 MAE、加速段速度 MAE 和加速起点的真实双轮支撑与姿态。越到更快档需同时满足快速段资格和原稳态资格，单凭后来跟上指令不能晋级。平地模型练好后先冻结权重并用真实 C 核对接近、交回和再起步；Stair 的一个采样块只使用一个冻结 Motion 版本。两项训练可以共享 GPU，模型、预算和恢复状态各自结算。
+
 动中接稳的短训结束后，若回到原来通过固定权重验证的 Actor，需要用原 Actor SHA 和前一 run 的终态、账本、完整保存点建立 `stair_atomic_budget_transfer`。新 run 固定同一物理和执行合同，允许减小 Actor 学习率；Critic 与 Adam 重新初始化。只承接前一 run 未用额度，前一 run 作为已结算记录保留。使用前一 run 最新完整点时走原 run 的 `resume`，保留原学习状态。
 
 滚动 Stair 的执行优化使用 `assets.stair_execution_optimization=stair_serial_compact_v1`。在同一物理循环内筛选仍由 Motion 接近及可能直接复位回 Motion 的行，行索引和张量留在设备端，行数与终止检查一起读回。动作下发前合并校验当前观测和目标，rollout 最后一个观测在回报计算前单独检查。1 ms 台阶评分融合执行，原接触、时钟、门槛、奖励及请求目标不变。指标 `motion_controller_rows` 与 `motion_controller_dense_baseline_rows` 统计实际与全批 Motion 推理行数，包含合法接近段。
