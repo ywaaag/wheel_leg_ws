@@ -359,7 +359,12 @@ def reset_position(env, ids):
             local = torch.where(ids < n_stair, ids, ids - n_stair)
             depth = torch.where(local % 2 == 0, near[0] + (near[1] - near[0]) * draw, depth)
             if (far := env.stage_spec.get("stair_calibration_far")) is not None:
-                depth = torch.where(local % 4 == 3, far[0] + (far[1] - far[0]) * draw, depth)
+                long_depth = far[0] + (far[1] - far[0]) * draw
+                depth = (
+                    long_depth
+                    if env.stage_spec.get("stair_calibration_far_only")
+                    else torch.where(local % 4 == 3, long_depth, depth)
+                )
         pose[:, 1] = env.motion_stair_edges[ids] - depth
     else:
         pose[:, 1] = (

@@ -155,7 +155,7 @@ def load_pair(root, job, tag, reference):
 class CalibrationSkill(FirmwareStairSkill):
     """Keep both original C and V4 safety; isolate rows and record pre-reset events."""
 
-    def __init__(self, *args, suite, near, far, off_rows, hold, **kwargs):
+    def __init__(self, *args, suite, near, far, off_rows, hold, fast, **kwargs):
         # No frozen approach override and no training-only flat/early-return termination.
         super().__init__(*args, paired_settings=None, **kwargs)
         self.suite = suite
@@ -164,6 +164,7 @@ class CalibrationSkill(FirmwareStairSkill):
         self.pilot = suite == "pilot20"
         self.off_rows = off_rows
         self.hold = hold
+        self.fast = fast
         self.rec = None
 
     def attach(self, env):
@@ -184,6 +185,8 @@ class CalibrationSkill(FirmwareStairSkill):
             env.stage_spec["stair_calibration_near"] = list(self.near)
         if self.pilot:
             env.stage_spec["stair_calibration_far"] = list(self.far)
+        if self.fast:
+            env.stage_spec["stair_calibration_far_only"] = True
         n_stair = int(env.stage_spec["slot_counts"][0])
         # Preassigned operator sequences. They never depend on the simulated
         # wheel contact, stair phase, attitude, height or observed success.
@@ -192,6 +195,11 @@ class CalibrationSkill(FirmwareStairSkill):
         self.change_l = 2 * (local < size - self.off_rows).int()
         stick_release = [1675, 2525, 1780, 4100] if self.hold else [2225, 3350, 2600, 3700]
         self.pilot_off_ms = self.starts.new_tensor(stick_release)[local % 4]
+        if self.fast:
+            self.pilot_off_ms.fill_(4100)
+            self.pilot_tow = self.speed.new_tensor([0.0, 28.0, 48.0, 68.0])[local % 4]
+            self.tow_force = self.speed.new_zeros(env.num_envs, 1, 3)
+            self.tow_body = self.row.new_tensor([env.robot.body_names.index("robot")]).int()
         if self.suite in ("stress", "single20", "pilot20"):
             robot = env.robot
             self.slip_views = []
@@ -222,6 +230,8 @@ class CalibrationSkill(FirmwareStairSkill):
         self.pre_yaw[ids] = (pattern - 1) * 0.16
         if self.pilot:
             self.speed[ids] = torch.where(local % 4 >= 2, 2.20, self.speed[ids])
+        if self.fast:
+            self.speed[ids] = 2.20
         if self.suite in ("stress", "single20", "pilot20"):
             pattern = local if self.suite == "stress" else local + counter % len(PROFILES)
             self.profile[ids] = torch.where(self.flat[ids], pattern % len(PROFILES), 0)
@@ -301,6 +311,15 @@ class CalibrationSkill(FirmwareStairSkill):
     def before_v4_apply(self):
         env = self.env
         tick = env.motion_timing.base.tick
+        if self.fast and tick >= 2100:
+            # A preset external forward pull on the raised robot, never an
+            # edit to encoders, root state, packet or controller input.
+            age = tick - self.reset_tick
+            scale = ((age - 2100) / 100).clamp(0, 1) * ((2700 - age) / 100).clamp(0, 1)
+            self.tow_force[:, 0, 1].copy_(scale * self.pilot_tow)
+            env.robot.instantaneous_wrench_composer.set_forces_and_torques_index(
+                forces=self.tow_force, body_ids=self.tow_body, is_global=True
+            )
         if self.suite in ("stress", "single20", "pilot20") and tick % 10 == 0:
             # A fixed impulse schedule, with no reaction to scored contact or controller state.
             ids = ((self.profile == 5) & (tick - self.reset_tick == 1700)).nonzero(as_tuple=True)[0]
@@ -409,6 +428,8 @@ class Trace:
             "stage_readback": skill.env.motion_stair_readback,
             "command_style": "pilot_clock_only" if skill.pilot else "raise_gate_research",
             "pilot_repush": not skill.hold if skill.pilot else None,
+            "pilot_forward_force_N_by_row": skill.pilot_tow.tolist() if skill.fast else None,
+            "pilot_forward_force_schedule_ms": [2100, 2200, 2600, 2700] if skill.fast else None,
             "change_l_by_row": skill.change_l.tolist() if skill.pilot else None,
             "pilot_stick_release_ms_by_row": skill.pilot_off_ms.tolist() if skill.pilot else None,
         }
@@ -569,6 +590,7 @@ def run(args):
         "near_distance_m": args.near if args.suite in ("single20", "pilot20") else None,
         "far_distance_m": args.far if args.suite == "pilot20" else None,
         "off_rows_per_terrain": args.off_rows,
+        "fast_coverage_only": args.pilot_fast_coverage,
         "diagnostic_script_sha256": file_sha256(Path(__file__)),
         "split_counter_base": SPLITS[args.split],
     }
@@ -594,6 +616,7 @@ def run(args):
             far=args.far,
             off_rows=args.off_rows,
             hold=args.pilot_hold,
+            fast=args.pilot_fast_coverage,
         ),
     )
     try:
@@ -663,6 +686,7 @@ def main():
     parser.add_argument("--near", nargs=2, type=float, default=(0.50, 1.12))
     parser.add_argument("--far", nargs=2, type=float, default=(2.85, 3.55))
     parser.add_argument("--pilot-hold", action="store_true")
+    parser.add_argument("--pilot-fast-coverage", action="store_true")
     args = parser.parse_args()
     if args.flat_rows is None:
         args.flat_rows = args.envs // 2
@@ -680,6 +704,10 @@ def main():
         parser.error("single20 and pilot20 use only the deployed Actors at level zero")
     if (args.off_rows or args.pilot_hold) and args.suite != "pilot20":
         parser.error("off-rows and pilot-hold require the manual pilot20 operator")
+    if args.pilot_fast_coverage and (
+        args.suite != "pilot20" or not args.pilot_hold or args.off_rows
+    ):
+        parser.error("pilot-fast-coverage is a labeled push test with the switch on and pilot hold")
     run(args)
 
 
