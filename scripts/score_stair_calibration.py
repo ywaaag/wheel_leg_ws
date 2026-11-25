@@ -198,6 +198,7 @@ def step_contact(
         "raise_from_return": gap(true_pos(rise), ret),
         "release_from_return": gap(raised_release, ret) if number == 1 else None,
         "restart_from_return": gap(true_pos(restarts), ret),
+        "restart_15_from_return": gap(true_pos(progress), ret),
     }
     side = (
         None if hit is None else "+".join(bodies[wheels[j]] for j in range(2) if w[hit, j, 1] >= 5)
@@ -450,6 +451,7 @@ def stats(rows):
         "raise_from_return",
         "release_from_return",
         "restart_from_return",
+        "restart_15_from_return",
     )
     return {
         "total_full": len(full),
