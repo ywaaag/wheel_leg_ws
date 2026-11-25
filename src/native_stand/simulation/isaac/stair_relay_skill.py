@@ -18,6 +18,9 @@ class FirmwareStairSkill(FirmwareStairProbe):
         super().__init__(*args, **kwargs)
         self.fixed_every = (paired_settings or {}).get("frozen_first_approach_every")
         self.flat_fault_rule = (paired_settings or {}).get("flat_spin_projection_isolation")
+        self.end_flat_at_detection = (paired_settings or {}).get(
+            "matched_flat_false_detection"
+        ) == "terminal_on_c_detection"
 
     def attach(self, env):
         self.scene_level = env.stage_spec["stair_relay_geometry"]["level"]
@@ -79,6 +82,12 @@ class FirmwareStairSkill(FirmwareStairProbe):
             env.motion_stair_readback["frozen_approach_rows"] = self.frozen_rows.numel()
         if self.flat_fault_rule:
             env.motion_stair_readback["flat_spin_projection_isolation"] = self.flat_fault_rule
+        if self.end_flat_at_detection:
+            env.motion_stair_readback["matched_flat_false_detection"] = {
+                "end": "first_real_c_detection_at_next_policy_boundary",
+                "control_uses_simulator_terrain_label": False,
+                "motion_reward": -0.5,
+            }
 
     def set_level(self, level):
         # Geometry is authored at scene construction: no grade may be reported
@@ -151,22 +160,8 @@ class FirmwareStairSkill(FirmwareStairProbe):
 
     def after_native_adoption(self, frame, tick, controlled):
         at_entry = self.stair_owned & (frame["stair_tick"] == tick) & (tick > 0)
-        self.lesson.c_event(
-            controlled & (frame["impact_tick"] == tick) & (tick > 0),
-            at_entry,
-            is_flat=self.flat,
-        )
-        if self.fixed_every:
-            live_entry = at_entry & ~self._fixed_approach_active()
-            self.motion_segment_done |= live_entry
-            # This is credit to the preceding approach, including when the
-            # first adopted Stair packet arrived on its own transition.
-            matched = torch.where(
-                self.lesson.started_second, self.lesson.adopted[:, 1], self.lesson.adopted[:, 0]
-            )
-            self.motion_handoff_credit.add_(
-                0.5 * (live_entry & matched) - 0.5 * (live_entry & self.flat)
-            )
+        detected = controlled & (frame["impact_tick"] == tick) & (tick > 0)
+        self._record_c_action(detected, at_entry)
         returned, release = super().after_native_adoption(frame, tick, controlled)
         self.entry_target.copy_(torch.where(at_entry[:, None], frame["target"], self.entry_target))
         self.returns.add_(returned)
@@ -187,6 +182,26 @@ class FirmwareStairSkill(FirmwareStairProbe):
         finished = self.returns >= 2
         self.command_out[:, 0].masked_fill_(finished, 0.0)
         self.command_out[:, 2].masked_fill_(finished, 0.25)
+
+    def _record_c_action(self, detected, at_entry):
+        self.lesson.c_event(detected, at_entry, is_flat=self.flat)
+        if self.fixed_every:
+            live = ~self._fixed_approach_active()
+            live_entry = at_entry & live
+            self.motion_segment_done |= live_entry
+            # This is credit to the preceding approach, including when the
+            # first adopted Stair packet arrived on its own transition.
+            matched = torch.where(
+                self.lesson.started_second, self.lesson.adopted[:, 1], self.lesson.adopted[:, 0]
+            )
+            # Attribute a failed negative control to the approach at the
+            # actual C event even when no Motion packet is adopted that tick.
+            false_detection = (
+                detected & live & ~self.rehearsal if self.end_flat_at_detection else live_entry
+            )
+            self.motion_handoff_credit.add_(
+                0.5 * (live_entry & matched) - 0.5 * (false_detection & self.flat)
+            )
 
     def step_surface(self):
         edge, height = super().step_surface()
@@ -248,6 +263,11 @@ class FirmwareStairSkill(FirmwareStairProbe):
         ended = success | unsafe | safety_end | (lesson.clock >= 8500)
         if not lesson.second:
             ended |= self.raised
+        if self.end_flat_at_detection:
+            # A negative control has already failed. Keep the C event in the
+            # score, but do not roll out a climbing policy on the bare floor.
+            # This is an ordinary terminal, after every hard safety guard.
+            ended |= lesson.false_flat & self.flat & ~self.rehearsal
         ended |= self.invalid_step
         success &= ~(unsafe | self.invalid_step)
         self.progress.reward.add_(
@@ -275,6 +295,21 @@ class FirmwareStairSkill(FirmwareStairProbe):
             self.motion_rewards.masked_fill_(self.invalid_step, 0.0)
             self.progress.reward.masked_fill_(self.invalid_step, 0.0)
         return ended, success
+
+    def fault_detail(self, invalid):
+        detail = super().fault_detail(invalid)
+        rows = detail["rows"]
+        detail["paired_firmware"] = {
+            "slot": self.env.motion_stair_slots[rows].tolist(),
+            "rehearsal": self.rehearsal[rows].tolist(),
+            "false_flat": self.lesson.false_flat[rows].tolist(),
+            "command": self.command_out[rows].tolist(),
+            **{
+                key: self.c.frame[key][rows].tolist()
+                for key in ("phase", "owner", "impact_tick", "stair_tick", "return_tick")
+            },
+        }
+        return detail
 
     def _isolate_or_raise(self, names, masks):
         env = self.env

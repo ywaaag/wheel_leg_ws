@@ -160,6 +160,8 @@ Motion 奖励看当前指令下的实际高度、前向速度、yaw、姿态和�
 
 旧 `stair_motion_paired_flat_projection_isolation_v3` 只在平地自转、正常 Motion 控制时允许每次更新隔离一个特定单轮异常。其复位前记录 `isolated_runtime_rows.jsonl` 及原模型、账本供历史复核；Plane 版不启用这条隔离规则。
 
+`stair_motion_paired_terminal_flat_detection_v5` 保留上述场景与 5 mm 保护。平地对照的目标是全程不触发 Stair。真实 C 首次报出触阶后，本回合记为平地误检，在下一策略边界结束并正常复位；原有的 Motion −0.5 惩罚从首次采用 Stair 动作移到首次误检时，避免在平地继续训练爬阶。台阶场景原接管与评分照常；地形真值只定义训练终止和评分，不进入 C 或 Actor。该规则不会压低误检计数，也不会掩盖同一步的物理故障。
+
 #### Motion 快速抬升与 0.40 m 起步
 
 `configs/jobs/motion040_relay_approach_overrides.json` 为独立 Motion 配方的课程覆盖项，沿用 31D Actor、881D Critic、原 050 解码和 V4。70% 的采样用于平地快速响应，其中一半从闭环建立的 0.25 m 低姿态抬升，其余分别从 0.34 m 抬升、在 0.40 m 已站稳时起步。快抬升和加速共用 Stair 的 250 ms／300 ms 斜坡；独立的平地练习按命令时钟开始，实际多阶交接仍由 C 的反馈门决定。前向指令分 1.6、2.0、2.2 m/s 档；其余 30% 保留 0.34 m 站立、直线高速、自转与 DR 复习。Actor 不获得当前是哪一档的隐藏标签。

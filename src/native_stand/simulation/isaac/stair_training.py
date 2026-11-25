@@ -505,7 +505,7 @@ class StairAdapter(GenericPPOAdapter):
                 self.write_fault(context, fault)
                 if (
                     context.job.assets[relay.RUNTIME]["paired"]["version"]
-                    == relay.PAIRED_REHEARSAL_PLANE
+                    in (relay.PAIRED_REHEARSAL_PLANE, relay.PAIRED_FLAT_DETECTION)
                     and not self.pair.optimization_started
                     and context.updates_used > 0
                 ):

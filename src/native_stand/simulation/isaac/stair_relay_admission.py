@@ -87,6 +87,7 @@ def validate_runtime(job):
         relay.PAIRED_REPAIR: relay.PAIRED_COVERAGE,
         relay.PAIRED_FLAT_REPAIR: relay.PAIRED_FLAT_GUARD,
         relay.PAIRED_PLANE_REPAIR: relay.PAIRED_REHEARSAL_PLANE,
+        relay.PAIRED_DETECTION_REPAIR: relay.PAIRED_FLAT_DETECTION,
     }
     if recipes.get(mode) != value["paired"]["version"]:
         raise ValueError("The shared-world continuation must carry its exact recipe")
@@ -183,7 +184,8 @@ def continuation(job):
 
 def _repair_continuation(job, paths, bound):
     required = {"source_run", "source_state", "source_budget"}
-    flat_repair = bound["mode"] in (relay.PAIRED_FLAT_REPAIR, relay.PAIRED_PLANE_REPAIR)
+    mode = bound["mode"]
+    flat_repair = mode != relay.PAIRED_REPAIR
     fault_keys = {"source_fault"} if flat_repair else set()
     if set(bound) != required | {"mode", "target_run"} | fault_keys:
         raise ValueError("Paired repair requires sealed predecessor references")
@@ -195,7 +197,7 @@ def _repair_continuation(job, paths, bound):
     ):
         raise ValueError("Paired repair is assigned to one new run")
     refs = {k: bound[k] for k in sorted(required)}
-    run, state, save, used, left = _settled(refs, "stair", paths, repair_mode=bound["mode"])
+    run, state, save, used, left = _settled(refs, "stair", paths, repair_mode=mode)
     budget = _read_ref(refs["source_budget"])
     prior = run["config"]
     current = job.as_run_record()
@@ -204,7 +206,8 @@ def _repair_continuation(job, paths, bound):
         relay.PAIRED_REPAIR: (relay.PAIRED, relay.PAIRED_COVERAGE),
         relay.PAIRED_FLAT_REPAIR: (relay.PAIRED_COVERAGE, relay.PAIRED_FLAT_GUARD),
         relay.PAIRED_PLANE_REPAIR: (relay.PAIRED_FLAT_GUARD, relay.PAIRED_REHEARSAL_PLANE),
-    }[bound["mode"]]
+        relay.PAIRED_DETECTION_REPAIR: (relay.PAIRED_REHEARSAL_PLANE, relay.PAIRED_FLAT_DETECTION),
+    }[mode]
     expected_runtime = {**previous_runtime, "paired": relay.paired_recipe(to_version)}
     mutable_assets = {"source_release", CONTINUATION_KEY, relay.RUNTIME}
     per_policy = {"motion": used, "stair": used}
@@ -259,7 +262,12 @@ def _repair_continuation(job, paths, bound):
             raise ValueError(
                 "Paired projection repair needs the failed attempt's pre-reset receipt"
             )
-        _validate_projection_receipt(_read_ref(fault_path), used)
+        fault = _read_ref(fault_path)
+        _validate_projection_receipt(fault, used)
+        if mode == relay.PAIRED_DETECTION_REPAIR:
+            _validate_matched_flat_guide_receipt(fault, prior["runtime"]["envs"], previous_runtime)
+            if state["latest_model"]["update"] != used:
+                raise ValueError("Matched-flat repair requires the incident's final paired save")
         refs["source_fault"] = fault_path
     return run, state, refs
 
@@ -281,6 +289,30 @@ def _validate_projection_receipt(fault, used):
         or any(v != [False] for k, v in fault["causes"].items() if k != "closure")
     ):
         raise ValueError("Paired repair only accepts a single flat projection fault receipt")
+
+
+def _validate_matched_flat_guide_receipt(fault, num_envs, runtime):
+    from math import isfinite
+
+    stairs, matched, _ = relay.paired_cohort_counts(num_envs, runtime["paired"])
+    (row,) = fault["rows"]
+    (age,) = fault["stair_age_s"]
+    (gaps,) = fault["geometry"]["gaps_m"]
+    limit = fault["severe_penetration_m"]
+    if not (
+        type(row) is int
+        and stairs <= row < stairs + matched
+        and isfinite(age)
+        and age > 0
+        and limit == 0.005
+        and all(isfinite(g) for g in gaps)
+    ):
+        raise ValueError("Expected a matched-flat guard fault after actual Stair control")
+    affected = [shape for g, shape in zip(gaps, fault["colliders"], strict=True) if g < -limit]
+    if not affected or any(
+        s["type"] != "Cylinder" or not s["body"].startswith("guide_wheel_") for s in affected
+    ):
+        raise ValueError("Expected only guide-wheel projection violations on the flat control")
 
 
 def validate_paired_learner(payload, prior, job):

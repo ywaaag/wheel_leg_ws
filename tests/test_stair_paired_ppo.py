@@ -165,7 +165,7 @@ def test_shared_step_fault_preserves_only_finished_paired_state(
     job = replace(
         job,
         task="stair",
-        assets={relay.RUNTIME: {"paired": relay.paired_recipe(relay.PAIRED_REHEARSAL_PLANE)}},
+        assets={relay.RUNTIME: {"paired": relay.paired_recipe(relay.PAIRED_FLAT_DETECTION)}},
         limits=replace(job.limits, smoke_updates=0, formal_updates=4),
         storage=replace(job.storage, checkpoint_every_updates=50, milestones=()),
     )
@@ -277,6 +277,86 @@ def test_frozen_approach_outcomes_do_not_unlock_the_live_course():
     )
     assert density[0].item() == pytest.approx(0.0, abs=1e-6)
     assert density[1] < density[0]
+
+
+def test_c_detection_ends_only_the_failed_matched_flat_control():
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from native_stand.simulation.isaac.stair_relay_skill import FirmwareStairSkill
+    from native_stand.simulation.isaac.stair_skill import StairStepFault
+    from native_stand.tasks.stair.firmware_relay import FIELDS, RelayEpisode
+
+    # Live flat, frozen flat, clean flat, true riser, rehearsal.
+    skill = FirmwareStairSkill.__new__(FirmwareStairSkill)
+    skill.lesson = RelayEpisode(5, "cpu", 0)
+    zeros = torch.zeros(5, dtype=torch.bool)
+    skill.flat = torch.tensor([True, True, True, False, True])
+    skill.rehearsal = torch.tensor([False, False, False, False, True])
+    skill.frozen_approach = torch.tensor([False, True, False, False, False])
+    skill.gate = NS(return_ms=torch.full((5,), -1))
+    skill.fixed_every = 4
+    skill.end_flat_at_detection = True
+    skill.flat_fault_rule = None
+    skill.invalid_step = zeros.clone()
+    skill.bad_native_status = zeros.clone()
+    skill.raised = zeros.clone()
+    skill.stopped = zeros.clone()
+    skill.actual_motion = zeros.clone()
+    skill.actual_sample = zeros.clone()
+    skill.frozen_sample = skill.frozen_approach.clone()
+    skill.relay_sample_counts = torch.zeros(4, dtype=torch.long)
+    skill.motion_segment_done = zeros.clone()
+    skill.motion_handoff_credit = zeros.float()
+    skill.progress = NS(reward=zeros.float())
+    skill._score_motion = lambda unsafe, success: None
+
+    skill.lesson.hit[3, 0] = True
+    skill._record_c_action(torch.tensor([True, True, False, True, True]), zeros)
+    assert skill.motion_handoff_credit.tolist() == [-0.5, 0.0, 0.0, 0.0, 0.0]
+    skill._record_c_action(zeros, torch.tensor([False, False, False, True, False]))
+    assert skill.motion_handoff_credit.tolist() == [-0.5, 0.0, 0.0, 0.5, 0.0]
+
+    ended, passed = skill._terminal_and_next_motion(zeros, (("runtime fault", zeros),))
+    assert ended.tolist() == [True, True, False, False, False]
+    assert not passed.any() and not skill.invalid_step.any()
+    live = dict(zip(FIELDS, skill.lesson.drain_counts()[0], strict=True))
+    frozen = dict(zip(FIELDS, skill.lesson.drain_frozen_counts()[0], strict=True))
+    for report in (live, frozen):
+        assert report["ended"] == report["flat_false_detection"] == report["flat_ended"] == 1
+        assert report["impact"] == report["motion_return_and_raise"] == 0
+    # A simultaneous 5 mm violation must still fail before any normal reset.
+    with pytest.raises(StairStepFault, match="runtime fault"):
+        skill._terminal_and_next_motion(zeros, (("runtime fault", ended),))
+
+
+def test_matched_flat_repair_receipt_rejects_other_housekeeping_faults():
+    from native_stand.simulation.isaac.stair_relay_admission import (
+        _validate_matched_flat_guide_receipt,
+    )
+    from native_stand.tasks.stair import firmware_relay as relay
+
+    runtime = {"paired": relay.paired_recipe(relay.PAIRED_REHEARSAL_PLANE)}
+    receipt = {
+        "rows": [1561],
+        "stair_age_s": [0.195],
+        "severe_penetration_m": 0.005,
+        "geometry": {"gaps_m": [[-0.00625, -0.00526, -0.000002]]},
+        "colliders": [
+            {"body": "guide_wheel_lower_left_01", "type": "Cylinder"},
+            {"body": "guide_wheel_lower_left_02", "type": "Cylinder"},
+            {"body": "left_wheel", "type": "Cylinder"},
+        ],
+    }
+    _validate_matched_flat_guide_receipt(receipt, 2048, runtime)
+    with pytest.raises(ValueError, match="matched-flat"):
+        _validate_matched_flat_guide_receipt({**receipt, "rows": [2016]}, 2048, runtime)
+    with pytest.raises(ValueError, match="actual Stair control"):
+        _validate_matched_flat_guide_receipt({**receipt, "stair_age_s": [0]}, 2048, runtime)
+    receipt["geometry"]["gaps_m"][0][2] = -0.0051
+    with pytest.raises(ValueError, match="guide-wheel"):
+        _validate_matched_flat_guide_receipt(receipt, 2048, runtime)
 
 
 def test_flat_spin_isolation_keeps_geometry_and_other_safety_limits():

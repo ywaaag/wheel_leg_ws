@@ -20,8 +20,16 @@ PAIRED_FLAT_GUARD = "stair_motion_paired_flat_projection_isolation_v3"
 PAIRED_FLAT_REPAIR = "stair_motion_paired_full_after_flat_projection_v1"
 PAIRED_REHEARSAL_PLANE = "stair_motion_paired_native_rehearsal_plane_v4"
 PAIRED_PLANE_REPAIR = "stair_motion_paired_full_after_rehearsal_mesh_fault_v1"
-PAIRED_REPAIRS = (PAIRED_REPAIR, PAIRED_FLAT_REPAIR, PAIRED_PLANE_REPAIR)
-PAIRED_VERSIONS = (PAIRED, PAIRED_COVERAGE, PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE)
+PAIRED_FLAT_DETECTION = "stair_motion_paired_terminal_flat_detection_v5"
+PAIRED_DETECTION_REPAIR = "stair_motion_paired_full_after_flat_false_adoption_v1"
+PAIRED_REPAIRS = (PAIRED_REPAIR, PAIRED_FLAT_REPAIR, PAIRED_PLANE_REPAIR, PAIRED_DETECTION_REPAIR)
+PAIRED_VERSIONS = (
+    PAIRED,
+    PAIRED_COVERAGE,
+    PAIRED_FLAT_GUARD,
+    PAIRED_REHEARSAL_PLANE,
+    PAIRED_FLAT_DETECTION,
+)
 MOTION_CRITIC = "motion_stair_shared_causal511_v1"
 MOTION_CRITIC_DIM = 511
 CONTINUATION = "stair_rolling_firmware_relay_new_grant_v1"
@@ -207,9 +215,17 @@ def paired_recipe(version=PAIRED):
             "maximum_flagged_wheel_load_N": 2.0,
             "invalid_transition_bootstrap": "pre_action_value",
         }
-    if version == PAIRED_REHEARSAL_PLANE:
+    if version in (PAIRED_REHEARSAL_PLANE, PAIRED_FLAT_DETECTION):
         recipe["rehearsal_ground"] = "native_plane"
+    if version == PAIRED_FLAT_DETECTION:
+        recipe["matched_flat_false_detection"] = "terminal_on_c_detection"
     return recipe
+
+
+def paired_cohort_counts(size, recipe):
+    matched = min(size - 1, max(1, round(size * recipe["matched_flat_fraction"])))
+    rehearsal = round(size * recipe["motion_rehearsal_fraction"]) if size >= 8 else 0
+    return size - matched - rehearsal, matched, rehearsal
 
 
 def motion_reward(
