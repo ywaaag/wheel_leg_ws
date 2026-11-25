@@ -57,6 +57,10 @@ from native_stand.tasks.stair.spec import (
     RECENTER_COURSE,
     RECENTER_REWARD,
     SERIAL_CONTINUATION,
+    SHORT_TREAD_GRANT_KEY,
+    SHORT_TREAD_GRANT_VERSION,
+    SHORT_TREAD_STOP_COURSE,
+    SHORT_TREAD_STOP_REWARD,
     STAND_HEIGHT,
     STAND_TICKS,
     TREAD_COURSE,
@@ -73,6 +77,7 @@ NEW_RECIPE = RECIPE.with_name("new_stair_ppo_prepared.json")
 ATOMIC_RECIPE = RECIPE.with_name("stair_atomic025_prepared.json")
 POST_CLEAR_RECIPE = RECIPE.with_name("stair_atomic025_recenter_prepared.json")
 EDGE_CATCH_RECIPE = RECIPE.with_name("stair_atomic025_edge_catch_prepared.json")
+SHORT_TREAD_STOP_RECIPE = RECIPE.with_name("stair_atomic025_short_tread_stop_prepared.json")
 
 
 def physical(n=2):
@@ -114,6 +119,7 @@ def physical(n=2):
         ATOMIC_RECIPE,
         POST_CLEAR_RECIPE,
         EDGE_CATCH_RECIPE,
+        SHORT_TREAD_STOP_RECIPE,
     ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
@@ -124,6 +130,7 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
         ATOMIC_RECIPE: 31,
         POST_CLEAR_RECIPE: 31,
         EDGE_CATCH_RECIPE: 31,
+        SHORT_TREAD_STOP_RECIPE: 31,
     }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
@@ -808,7 +815,7 @@ class Core:
         self.motion_timing = NS(base=NS(adopted=torch.zeros(n, 6), tick=0))
         self.wheel_sensor_ids = [0, 1]
         self.sensor = NS(body_names=["left_wheel", "right_wheel", "robot"])
-        if skill.reward_version == EDGE_CATCH_REWARD:
+        if skill.reward_version in (EDGE_CATCH_REWARD, SHORT_TREAD_STOP_REWARD):
             self.wheel_sensor_ids = [3, 1]
             self.sensor.body_names = [
                 "guide_wheel_lower_right_01",
@@ -835,6 +842,8 @@ class Core:
         if skill.progress.atomic:
             self.sample["body_weight_N"] = skill.body_weight_N
             self.sample["tilt_speed_rad_s"] = torch.zeros(n)
+        if skill.progress.short_tread_stop:
+            self.sample["whole_front_rel_edge_m"] = torch.full((n,), 0.12)
         self.skill._measure = lambda: self.sample
         self.skill.contact_pairs = NS(read=self.pairs)
         self.turn = 0
@@ -2028,3 +2037,343 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
         stair_backend.tread_continuation(
             replace(pipeline, reward=replace(pipeline.reward, version=ATOMIC_ROLLING_REWARD))
         )
+
+
+def test_short_tread_stop_delay_braking_drift_pitch_guard_and_buckets():
+    # Row 0: 1.40 m/s, 20 ms delay, stops cleanly inside 0.50 m -> stood & in_050m.
+    # Row 1: 1.75 m/s, 35 ms delay, stops cleanly but overshoots to 0.72 m -> stood, not in_050m, lower reward.
+    # Row 2: 2.05 m/s, 25 ms delay, keeps rolling at 0.80 m/s -> fails low-speed stop window.
+    # Row 3: 1.50 m/s, 15 ms delay, hits pitch guard 0.90 rad -> attitude_guard_triggered + penalty.
+    n = 4
+    p = Progress(n, "cpu", reward_version=SHORT_TREAD_STOP_REWARD)
+    p.handoff_delay_ticks[:] = torch.tensor([20, 35, 25, 15])
+    x = physical(n)
+    x["body_weight_N"] = torch.full((n,), 200.0)
+    x["whole_front_rel_edge_m"] = torch.full((n,), 0.12)
+    x["speed_forward_mps"] = torch.tensor([1.40, 1.75, 2.05, 1.50])
+    x["planar_speed_mps"] = x["speed_forward_mps"].clone()
+
+    # Pre-impact tick sets last_speed; impact tick latches impact_speed.
+    everyone = torch.ones(n, dtype=torch.bool)
+    p.observe(x, approach=everyone, stair=~everyone)
+    x["wheel_riser_N"].fill_(8.0)
+    p.observe(x, approach=everyone, stair=~everyone)
+    assert p.impact.all() and not p.stair_ready.any()
+    assert p.impact_speed.tolist() == pytest.approx([1.40, 1.75, 2.05, 1.50])
+
+    # Advance 1 ms ticks: stair_ready must stay False until each row's delay elapses.
+    x["wheel_riser_N"].zero_()
+    for tick in range(1, 41):
+        stair_now = p.stair_ready.clone()
+        p.observe(x, approach=~p.impact, stair=stair_now)
+        if tick == 14:
+            assert not p.stair_ready.any()
+        elif tick == 15:
+            assert p.stair_ready.tolist() == [False, False, False, True]
+        elif tick == 20:
+            assert p.stair_ready.tolist() == [True, False, False, True]
+        elif tick == 35:
+            assert p.stair_ready.all()
+    assert p.continuous.short_tread_stop.handoff_ticks.tolist() == [21, 36, 26, 16]
+
+    # Row 3 triggers attitude guard during crossing.
+    p.begin_policy_step()
+    x["angles_rad"][3, 0] = 0.90
+    p.observe(x, approach=torch.zeros_like(everyone), stair=everyone)
+    assert p.continuous.short_tread_stop.attitude_guard_hit.tolist() == [False, False, False, True]
+    assert p.reward[3] < -2.0
+    x["angles_rad"][3, 0] = 0.0
+
+    # All rows cross edge and take full dual-wheel support under the body.
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.06)
+    x["whole_rear_rel_edge_m"].fill_(0.04)
+    x["whole_front_rel_edge_m"] = torch.tensor([0.38, 0.38, 0.38, 0.38])
+    x["wheel_fore_offset_m"].fill_(0.03)
+    x["wheel_top_N"].fill_(100.0)
+    x["other_up_N"].zero_()
+    x["body_height_rel_tread_m"].fill_(0.25)
+    x["angular_speed_rad_s"].zero_()
+    p.begin_policy_step()
+    p.observe(x, approach=torch.zeros_like(everyone), stair=everyone)
+
+    # Row 0 brakes smoothly within 0.44 m; Row 1 slides to 0.72 m before stopping;
+    # Row 2 keeps rolling at 0.80 m/s; Row 3 stays moving too fast to confirm.
+    x["whole_front_rel_edge_m"] = torch.tensor([0.44, 0.72, 0.60, 0.45])
+    x["speed_forward_mps"] = torch.tensor([0.05, 0.05, 0.80, 0.60])
+    x["planar_speed_mps"] = x["speed_forward_mps"].clone()
+    total_reward = torch.zeros(n)
+    for _ in range(STAND_TICKS):
+        p.begin_policy_step()
+        p.observe(x, approach=torch.zeros_like(everyone), stair=everyone)
+        total_reward += p.reward
+    p.begin_policy_step()
+    done, stood = p.finish(torch.tensor([False, False, True, True]), controlled=everyone)
+    total_reward += p.reward
+    assert done.all() and stood.tolist() == [True, True, False, False]
+    assert total_reward[0] > total_reward[1] > total_reward[2]
+
+    c = Course(SHORT_TREAD_STOP_COURSE)
+    c.record(p.drain_counts())
+    row = dict(zip(c.fields, c.window[0], strict=True))
+    assert row["stood"] == 2 and row["stood_in_050m"] == 1
+    assert row["attitude_guard_triggered"] == 1
+    assert row["speed_12_16_impact"] == 2 and row["speed_12_16_in_050m"] == 1
+    assert row["speed_16_19_impact"] == 1 and row["speed_16_19_stood"] == 1
+    assert row["speed_16_19_in_050m"] == 0
+    assert row["speed_19_22_impact"] == 1 and row["speed_19_22_stood"] == 0
+    c.restore(c.state_dict())
+    review = c.review(REVIEW_EVERY)
+    assert review is not None and "short_tread_summary" in review
+    summary = review["short_tread_summary"]
+    assert summary["stood_in_050m_rate"] == pytest.approx(0.25)
+    assert summary["attitude_guard_rate"] == pytest.approx(0.25)
+    assert summary["stand_whole_front_rel_edge_mean_m"] == pytest.approx(0.58)
+    assert summary["handoff_delay_mean_s"] == pytest.approx((21 + 36 + 26 + 16) / 4000.0)
+
+
+def test_short_tread_stop_actor_only_from_full_checkpoint_rebuilds_critic_and_warmup(tmp_path):
+    from native_stand.learning.inference import InferenceSpec, build_actor
+    from native_stand.learning.ppo.stair_atomic import build_actor as build_atomic_actor
+    from native_stand.simulation.isaac import stair_backend
+    from native_stand.tasks.stair import atomic
+
+    recipe = load_job_config(SHORT_TREAD_STOP_RECIPE)
+    spec = InferenceSpec(
+        atomic.KIND, 31, (16,), 6, atomic.input_contract(), atomic.output_contract([0.0] * 4)
+    )
+    full_save = tmp_path / "old_v5" / "checkpoints" / "model_update_5901.pt"
+    actor_state = build_actor(spec).state_dict()
+    save_full(
+        full_save,
+        {
+            "actor": actor_state,
+            "critic": {"dummy": torch.ones(1)},
+            "optimizer": {"state": {0: {"step": 99}}, "param_groups": [{}, {}]},
+            "std": torch.full((6,), -1.0),
+            "rng": torch.get_rng_state(),
+            "counters": {"updates": 5901, "samples": 5901 * 8},
+            "inference_spec": spec.record(),
+            "output_contract": spec.output_contract,
+            "warmup_updates_done": 2,
+        },
+    )
+    loaded_full = load_actor_source(full_save)
+    job = replace(
+        recipe,
+        name="stair_stop_new_grant",
+        model=replace(recipe.model, actor_hidden_dims=(16,), critic_hidden_dims=(16,)),
+        initialization=InitializationConfig("actor_only", full_save, loaded_full.sha256),
+        limits=replace(recipe.limits, formal_updates=10_000),
+        assets={**recipe.assets, "preparation_only": False, "stair_atomic_policy": spec.record()},
+    )
+    built = build_atomic_actor(job, loaded_full)
+    assert torch.equal(built.mlp[0].weight, actor_state["mlp.0.weight"])
+    assert built.log_std[0].exp().item() == pytest.approx(job.ppo.exploration_leg_rad)
+    assert built.log_std[2].exp().item() == pytest.approx(job.ppo.exploration_wheel_rad_s)
+
+    # Verify grant validation rejects tampered formal_updates or wrong target_run.
+    old_root = full_save.parent.parent
+    old_run = write_json(
+        old_root / "run.json",
+        {
+            "run_id": old_root.name,
+            "logical_run_id": "v5-logical",
+            "limits": {"formal_updates": 9621},
+            "config": {
+                "action": {"version": ATOMIC_ACTION},
+                "assets": {k: None for k in stair_backend.BINDINGS},
+            },
+        },
+    )
+    old_state = write_json(
+        old_root / "state.json",
+        {
+            "run_id": old_root.name,
+            "stage": "formal",
+            "status": "STOPPED_BOUNDED",
+            "failure": None,
+            "updates_used": 5901,
+            "latest_model": {
+                "checkpoint": str(full_save),
+                "sha256": loaded_full.sha256,
+                "bytes": full_save.stat().st_size,
+                "update": 5901,
+                "stage": "formal",
+            },
+        },
+    )
+    old_budget = write_json(
+        old_root / "budget.json",
+        {
+            "authorized": True,
+            "limits": {"smoke": 0, "formal": 9621},
+            "used": {"smoke": 0, "formal": 5901},
+            "attempts": {"a1": {"status": "STOPPED_BOUNDED", "updates": 5901}},
+        },
+    )
+    target_run = tmp_path / "hdd" / job.name
+    grant_path = write_json(
+        tmp_path / "grant.json",
+        {
+            "version": SHORT_TREAD_GRANT_VERSION,
+            "status": "APPROVED",
+            "target_run": str(target_run),
+            "source_run": {"path": str(old_run), "sha256": file_sha256(old_run)},
+            "source_state": {"path": str(old_state), "sha256": file_sha256(old_state)},
+            "source_budget": {"path": str(old_budget), "sha256": file_sha256(old_budget)},
+            "source_checkpoint_sha256": loaded_full.sha256,
+            "source_updates_charged": 5901,
+            "retired_remaining_updates": 3720,
+            "formal_updates": 10_000,
+            "wall_clock_s": None,
+            "initialization_mode": "actor_only",
+        },
+    )
+    grant_job = replace(
+        job,
+        assets={
+            **job.assets,
+            **{k: None for k in stair_backend.BINDINGS},
+            "stair_impact_solver": None,
+            SHORT_TREAD_GRANT_KEY: {"path": str(grant_path), "sha256": file_sha256(grant_path)},
+        },
+    )
+    deps = stair_backend.atomic_dependencies(grant_job)
+    assert deps["atomic_stair_seed"]["sha256"] == loaded_full.sha256
+    stair_backend.validate_submission_target(grant_job, target_run.parent, job.name)
+    with pytest.raises(ValueError, match="exact --run-id"):
+        stair_backend.validate_submission_target(grant_job, target_run.parent, "wrong_run")
+    with pytest.raises(ValueError, match="differs from the settled predecessor"):
+        stair_backend.atomic_dependencies(
+            replace(grant_job, limits=replace(grant_job.limits, formal_updates=10_001))
+        )
+
+
+def test_short_tread_stop_compact_skill_end_to_end_warmup_and_resume(tmp_path):
+    from native_stand.learning.inference import InferenceSpec, build_actor
+    from native_stand.simulation.driver import Backend
+    from native_stand.tasks.stair import atomic
+
+    recipe = load_job_config(SHORT_TREAD_STOP_RECIPE)
+    d = decoder()
+    center = d.center.centers(torch.tensor([ATOMIC_STAND_HEIGHT]))[0].tolist()
+    spec = InferenceSpec(
+        atomic.KIND, 31, (16,), 6, atomic.input_contract(), atomic.output_contract(center)
+    )
+    full_save = tmp_path / "old_v5" / "checkpoints" / "model_update_5901.pt"
+    actor_state = build_actor(spec).state_dict()
+    save_full(
+        full_save,
+        {
+            "actor": actor_state,
+            "critic": {"dummy": torch.ones(1)},
+            "optimizer": {"state": {0: {"step": 99}}, "param_groups": [{}, {}]},
+            "std": torch.full((6,), -1.0),
+            "rng": torch.get_rng_state(),
+            "counters": {"updates": 5901, "samples": 5901 * 8},
+            "inference_spec": spec.record(),
+            "output_contract": spec.output_contract,
+            "warmup_updates_done": 2,
+        },
+    )
+    loaded_full = load_actor_source(full_save)
+    target_run = tmp_path / "short_stop_run"
+    grant_path = write_json(tmp_path / "grant.json", {"target_run": str(target_run)})
+    job = replace(
+        recipe,
+        name=target_run.name,
+        model=replace(recipe.model, actor_hidden_dims=(16,), critic_hidden_dims=(16,)),
+        initialization=InitializationConfig("actor_only", full_save, loaded_full.sha256),
+        runtime=replace(recipe.runtime, device="cpu", envs=2, steps_per_env=4),
+        limits=replace(recipe.limits, formal_updates=4),
+        ppo=replace(recipe.ppo, epochs=1, minibatches=1, critic_warmup_updates=2),
+        storage=replace(recipe.storage, background_checkpoints=False),
+        assets={
+            **recipe.assets,
+            "preparation_only": False,
+            "stair_atomic_policy": spec.record(),
+            SHORT_TREAD_GRANT_KEY: {"path": str(grant_path), "sha256": file_sha256(grant_path)},
+        },
+    )
+    motion_ref = {"path": str(full_save), "sha256": loaded_full.sha256}
+
+    def make_env(cfg):
+        skill = StairSkill(
+            FrozenActor(),
+            d,
+            d,
+            reward_version=SHORT_TREAD_STOP_REWARD,
+            action_version=ATOMIC_ACTION,
+            compact_execution=True,
+        )
+        core = skill.environment_class(Core)(skill, n=cfg.runtime.envs)
+        refs = {"motion_controller": motion_ref, "atomic_stair_seed": motion_ref}
+        return TrainingEnvironment(core, NS(close=lambda: None), skill, {}, refs, {}, job=cfg)
+
+    backend = Backend(name="stair", make_env=make_env, stage_adapter_factory=StairAdapter)
+    adapter = StairAdapter(backend)
+    target_run.mkdir(parents=True)
+    ctx = NS(
+        job=job,
+        run_dir=target_run,
+        output=target_run / "out",
+        updates_used=0,
+        refs=ModelIndex(tmp_path / "models.json"),
+        source_identity={"modules_sha256": "0" * 64},
+        curriculum_state=lambda: {},
+        total_updates_before=lambda _s: 0,
+        verify_first_update=lambda: None,
+        restore_runtime_state=lambda _r: None,
+    )
+    adapter.build(ctx, "formal", None)
+    try:
+        # Verify delayed handoff waits at least 15 ms (2 policy steps) before Stair takes over.
+        skill = adapter.env.skill
+        assert (skill.progress.handoff_delay_ticks >= 15).all()
+        assert (skill.progress.handoff_delay_ticks <= 40).all()
+        assert (skill.approach_target[:, 0] >= 1.10).all()
+        assert (skill.approach_target[:, 0] <= 2.05).all()
+        # Update 1 & 2: Critic warmup only (actor_optimizer_steps == 0).
+        m1 = adapter.update_once(ctx, 1)
+        assert m1["critic_warmup"] and m1["actor_optimizer_steps"] == 0
+        assert m1["frozen_motion_catchup_steps"] >= 2
+        ctx.updates_used = 1
+        m2 = adapter.update_once(ctx, 2)
+        assert m2["critic_warmup"] and m2["actor_optimizer_steps"] == 0
+        ctx.updates_used = 2
+        # Update 3: Actor + Critic both optimize.
+        m3 = adapter.update_once(ctx, 3)
+        assert not m3["critic_warmup"] and m3["actor_optimizer_steps"] > 0
+        ctx.updates_used = 3
+        captured = adapter.capture(ctx, {"updates": 3, "samples": 24})
+        assert captured["warmup_updates_done"] == 2
+        saved_path = save_full(target_run / "checkpoints/model_update_3.pt", captured)
+        write_json(target_run / "run.json", {"logical_run_id": "new-run"})
+        saved_payload = load_source(saved_path)
+    finally:
+        adapter.close()
+
+    # Resume from the newly saved full checkpoint: warmup is done, actor optimizes immediately.
+    saved_payload.payload["run_identity"] = str(target_run.resolve())
+    saved_payload.payload["logical_run_id"] = "new-run"
+    saved_payload.payload["config_contract_sha256"] = json_digest(
+        {
+            k: job.as_run_record()[k]
+            for k in ("model", "observation", "action", "control", "reward", "curriculum", "ppo")
+        }
+    )
+    saved_payload.payload["update"] = 3
+    saved_payload.payload["stage"] = "formal"
+    saved_payload.payload["source_identity"] = ctx.source_identity
+    resumed_file = save_full(
+        target_run / "checkpoints/model_update_3_resumable.pt", saved_payload.payload
+    )
+    resumed_source = load_source(resumed_file)
+    adapter2 = StairAdapter(backend)
+    adapter2.build(ctx, "formal", resumed_source)
+    try:
+        m4 = adapter2.update_once(ctx, 4)
+        assert not m4["critic_warmup"] and m4["actor_optimizer_steps"] > 0
+    finally:
+        adapter2.close()

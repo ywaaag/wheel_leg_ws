@@ -134,6 +134,8 @@ v5 在同一 1 ms 时刻用 PhysX 的实际刚体与本环境台阶配对，分�
 
 v4 切到 v5 使用 `stair_rolling_edge_catch_full_v1`，从正常停存的最新完整检查点接续原学习状态和未用额度。场景、课程难度与晋级门槛沿用；新版统计窗与课程确认重新累计，旧 checkpoint 的统计字段保留原格式。预备配置零额度；开训前仍要核验实际 PhysX 配对、载荷、更新耗时和保存恢复。对照看主轮先接重比例、底盘与导轮承重、稳定支撑入窗时刻、1 秒确认率及带速站稳率。
 
+预备配方 `stair_atomic025_short_tread_stop_prepared.json` 的 `stair020_short_tread_stop025_v6` 面向 0.50 m 窄踏面逐级上阶：沿用 31D MCU 输入（`stair_mcu31_goal025_v1`）、0.25 m 三次解码（`stair_atomic_physical025_v1`）、V4 执行链、`stair_pipelined_geometry_v2`、`motion_physx_property_reset_v1` 与冻结接近 Motion，不把固件 C 检测放进 PPO 循环；在真实主轮立面接触（≥5 N）锁存后施加 15～40 ms 随机延迟再切给 Stair，保留 30 ms 平滑过渡与实际采用 `previous`。接近速度和起步距离随机覆盖 1.2～2.2 m/s 实速撞阶与左右轮先后触阶。奖励去掉 v5 的 0.80 m/s 带速前进激励，改为 0.50 s 确认窗低速刹停（前向 `[-0.15, +0.25] m/s`、横向 `≤0.20 m/s`）、仅在双主轮真实承重时支付主动刹停激励、越棱后整车前缘高水位前冲代价与虚拟 0.50 m 边界超限代价、0.50 m 内落位奖励，以及针对俯仰/横滚保护（0.85/0.50 rad 训练警戒）的强化姿态约束；所有几何、接触与虚拟边界仅进奖励、Critic 与统计，不进 31D Actor。正式新授独立额度经 SHA 绑定 `stair_short_tread_stop_grant_v1` 从已停存 `u5901` 做 Actor-only 初始化（新建 Critic/Adam 与短 Critic warmup）；课程 `stair020_impact_to_short_tread_stop025_v5` 先确认 1.2～2.2 m/s 宽速度安全刹停，再逐档收紧 0.50 m 内停稳与 DR，窗口单列撞阶实速分桶、姿态保护率、越棱到真接重耗时、接稳前缘距离、0.50 m 内停稳率与 1 秒确认率。
+
 #### 固件交接与短踏面课程
 
 `wheel-leg train --config configs/jobs/stair020_firmware_relay_prepared.json --dry-run` 查看零额度预备配方。目标是两级各高 20 cm、第一层踏面长 0.50 m，在原 C 检测和交接下完成 `Motion → Stair → Motion 抬高并起步 → Stair → Motion`。五档依次为 5 m 单阶交回并抬升，随后两阶首踏面 5.00、1.50、0.90、0.50 m，末踏面保留 5 m，后两档才扩展到 0.25 DR 强度。距离在下层 reset 时随机；平地对照与首阶使用同一升高及接近命令。目标速度指令为 1.60～2.20 m/s；撞击实速单列。固件的 `>1.50 m/s` 是进入检测的指令门槛。

@@ -33,6 +33,7 @@ from native_stand.tasks.stair.spec import (
     REWARD_CONTRACTS,
     ROLLING_FULL_CONTINUATIONS,
     ROLLING_REWARD_TRANSITIONS,
+    SHORT_TREAD_GRANT_KEY,
 )
 
 from .observability import section
@@ -315,6 +316,10 @@ class StairAdapter(GenericPPOAdapter):
             target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
             if target != context.run_dir.resolve():
                 raise ValueError("Stair full continuation is assigned to a different run")
+        elif SHORT_TREAD_GRANT_KEY in context.job.assets:
+            grant = read_json(context.job.assets[SHORT_TREAD_GRANT_KEY]["path"])
+            if Path(grant["target_run"]).resolve() != context.run_dir.resolve():
+                raise ValueError("Short-tread stop grant is assigned to a different run")
         elif context.job.action.version == ATOMIC_ACTION:
             allocation = read_json(context.job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"])
             if allocation["new_run"] != str(context.run_dir.resolve()):
@@ -374,7 +379,11 @@ class StairAdapter(GenericPPOAdapter):
         if self.env.skill.action_version == ATOMIC_ACTION:
             ancestry = {
                 "actor_initialization": refs["atomic_stair_seed"],
-                "old_budget_transfer": context.job.assets[ATOMIC_BUDGET_KEY],
+                **(
+                    {"new_grant": context.job.assets[SHORT_TREAD_GRANT_KEY]}
+                    if SHORT_TREAD_GRANT_KEY in context.job.assets
+                    else {"old_budget_transfer": context.job.assets[ATOMIC_BUDGET_KEY]}
+                ),
                 "stand_height_command_m": context.job.control.height_command_m,
                 "actor_phase_or_clock_input": False,
             }

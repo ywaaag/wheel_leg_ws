@@ -124,7 +124,8 @@ class GenericPPOAdapter:
         self.ppo.measurement = self.measurement
         self._policy_handle = handle if "capture" in handle else None
         restored_payload = getattr(payload, "payload", payload)
-        if restored_payload and "optimizer" in restored_payload:
+        full_restore = resume_from is not None or job.initialization.mode == "full"
+        if full_restore and restored_payload and "optimizer" in restored_payload:
             if self._policy_handle is not None:
                 self._policy_handle["restore"](restored_payload)
                 if resume_from is not None:
@@ -133,8 +134,8 @@ class GenericPPOAdapter:
                 restored = assembly.restore_full(self.ppo, restored_payload)
                 if resume_from is not None:
                     context.restore_runtime_state(restored)
-        payload = restored_payload
-        if isinstance(payload, dict):
+        payload = restored_payload if full_restore else {}
+        if isinstance(payload, dict) and full_restore:
             # checkpoint里的runtime_state必须交给环境恢复；actor_only来源不携带。
             runtime = payload.get("runtime_state", payload.get("execution_state"))
             if resume_from is not None and runtime and hasattr(self.env, "load_runtime_state"):

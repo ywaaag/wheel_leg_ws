@@ -10,15 +10,16 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from native_stand.artifacts.checkpoint import load_full
+from native_stand.artifacts.checkpoint import load_full, load_source
 from native_stand.artifacts.io import file_sha256, identified_digest, read_json, write_json_new
 from native_stand.experiments.config import job_from_record
+from native_stand.learning.inference import from_source
 from native_stand.learning.ppo.assembly import ACTOR_KEY
 from native_stand.learning.ppo.networks import StudentNetwork
 from native_stand.learning.ppo.stair_atomic import StairAtomicActor, inference_spec
 from native_stand.simulation.isaac.stair_backend import make_measured_env
 from native_stand.simulation.isaac.stair_relay_skill import FirmwareStairSkill
-from native_stand.simulation.stair_firmware import Feedback, Input, Readback
+from native_stand.simulation.stair_firmware import MOTION_ACTOR, Feedback, Input, Readback
 from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.encoding import GEOMETRIC_CHANNELS, INPUT_VERSION
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
@@ -94,14 +95,63 @@ def load_pair(root, job, tag, reference):
     return net.eval().requires_grad_(False), stair.eval().requires_grad_(False), receipt
 
 
+def load_comparison_sources(plan, job):
+    """Validate the fixed receiver and each Stair Actor before opening a plant."""
+    if plan["approach"] != job.assets["motion_controller"]:
+        raise ValueError("Approach checkpoint differs from the Isaac plant binding")
+
+    def checkpoint(ref):
+        source = load_source(ref["path"])
+        if source.sha256 != ref["sha256"]:
+            raise ValueError("Fixed calibration source SHA differs")
+        return source
+
+    approach = checkpoint(plan["approach"]).payload
+    receiver = checkpoint(plan["receive"]).payload["paired_motion"]
+    layout = receiver["network_architecture"]
+    for key in ("interface_version", "action_version", "output_contract", "execution_timing"):
+        if identified_digest(receiver[key]) != identified_digest(approach[key]):
+            raise ValueError(f"Fixed Motion receiver and approach differ in {key}")
+    if (
+        layout["actor_input"] != 31
+        or layout["hidden_activation"] != "ELU(alpha=1)"
+        or layout["mean_output"] != "Tanh"
+    ):
+        raise ValueError("Fixed Motion receiver network contract differs")
+    motion = StudentNetwork(
+        actor=True,
+        input_dim=31,
+        hidden_dims=layout["actor_hidden_dims"],
+        output_dim=6,
+        init_std=torch.ones(6),
+    )
+    motion.load_state_dict(receiver["actor"], strict=True)
+    spec = inference_spec(job)
+    stairs = {}
+    for tag, ref in plan["stairs"].items():
+        if not tag or Path(tag).name != tag or tag in (".", ".."):
+            raise ValueError("Invalid fixed Stair label")
+        stairs[tag] = from_source(checkpoint(ref), spec).actor
+    if not 1 <= len(stairs) <= 8:
+        raise ValueError("Expected 1–8 fixed Stair candidates")
+    return motion.eval().requires_grad_(False), stairs
+
+
 class CalibrationSkill(FirmwareStairSkill):
     """Keep both original C and V4 safety; isolate rows and record pre-reset events."""
 
-    def __init__(self, *args, suite, **kwargs):
+    def __init__(self, *args, suite, separate_motion=False, **kwargs):
         # No frozen approach override and no training-only flat/early-return termination.
         super().__init__(*args, paired_settings=None, **kwargs)
         self.suite = suite
+        self.separate_motion = separate_motion
         self.rec = None
+
+    def motion_packet(self, inputs):
+        receiver = super().motion_packet(inputs)
+        if not self.separate_motion:
+            return receiver
+        return torch.where(self.motion_receiver[:, None], receiver, self.motion_actor.mean(inputs))
 
     def attach(self, env):
         super().attach(env)
@@ -304,6 +354,9 @@ class Trace:
             "stage_readback": skill.env.motion_stair_readback,
         }
         self.arrays["pos_first"] = allocate(steps * 10 + 1, (2,))
+        if skill.separate_motion:
+            self.arrays["support_geometry"] = allocate(steps * 10 + 1, (3,))
+            self.arrays["motion_packet_source"] = allocate(steps + 1, (), integer=True)
 
     def physics(self, skill):
         env = skill.env
@@ -336,6 +389,10 @@ class Trace:
             )
         )
         a["pos_first"][idx].copy_(data.root_pos_w.torch[:, :2])
+        if skill.separate_motion:
+            a["support_geometry"][idx].copy_(
+                torch.column_stack((sample["wheel_fore_offset_m"], sample["other_up_N"]))
+            )
 
     def pd(self, skill, tick, controlled):
         i = (tick - self.zero) // 5
@@ -380,6 +437,9 @@ class Trace:
         a["policy_input"][i].copy_(skill.c.input.words)
         a["aged_feedback"][i].copy_(skill.feedback.aged.words)
         a["packet"][i].copy_(skill.c.packet)
+        if skill.separate_motion:
+            motion = skill.enabled & (skill.c.input["actor"] == MOTION_ACTOR)
+            a["motion_packet_source"][i].copy_(motion * (1 + skill.motion_receiver.int()))
 
     def terminal(self, skill, faults, safety_end, timeout):
         i = (skill.env.motion_timing.base.tick - self.zero) // 10
@@ -416,6 +476,14 @@ class Trace:
                 "returns",
             ],
             "policy_meta_fields": ["episode", "enabled", "status"],
+            **(
+                {
+                    "motion_packet_sources": {"1": "approach", "2": "receive"},
+                    "support_geometry_fields": ["wheel_0_fore_m", "wheel_1_fore_m", "other_up_N"],
+                }
+                if "motion_packet_source" in self.arrays
+                else {}
+            ),
             "terminal_flags": [
                 "runtime fault",
                 "initialization rejected",
@@ -439,6 +507,12 @@ def run(args):
     root = args.inputs
     source = read_json(root / "u200.run.json")
     job = job_from_record(source["config"])
+    policy_set = read_json(args.policy_set) if args.policy_set else None
+    if policy_set is not None:
+        receiver, candidates = load_comparison_sources(policy_set, job)
+    tags = args.pairs or (list(candidates) if policy_set is not None else list(WEIGHTS))
+    if set(tags) - (candidates.keys() if policy_set is not None else WEIGHTS.keys()):
+        raise ValueError("Unknown fixed calibration policy label")
     seed = SPLITS[args.split] + args.batch * 4096
     binding = {"path": str(args.device), "sha256": file_sha256(args.device)}
     receipt = read_json(args.device.with_name("receipt.json"))
@@ -458,10 +532,17 @@ def run(args):
         "diagnostic_script_sha256": file_sha256(Path(__file__)),
         "split_counter_base": SPLITS[args.split],
     }
+    if policy_set is not None:
+        meta.update(
+            model_selection="fixed approach and receiver; deterministic Stair candidate means",
+            policy_set_sha256=file_sha256(args.policy_set),
+            motion_approach=policy_set["approach"],
+            motion_receive={**policy_set["receive"], "component": "paired_motion.actor"},
+        )
     args.output.mkdir(parents=True, exist_ok=False)
     write_json_new(
         args.output / "plan.json",
-        {**meta, "input": str(root), "envs": args.envs, "steps": args.steps, "pairs": args.pairs},
+        {**meta, "input": str(root), "envs": args.envs, "steps": args.steps, "pairs": tags},
     )
     torch.manual_seed(seed)
     torch.set_float32_matmul_precision("highest")
@@ -472,14 +553,27 @@ def run(args):
         relay_level=args.level,
         probe_flat_rows=args.envs // 2,
         probe_seed=seed,
-        skill_factory=partial(CalibrationSkill, binding=binding, suite=args.suite),
+        skill_factory=partial(
+            CalibrationSkill,
+            binding=binding,
+            suite=args.suite,
+            separate_motion=policy_set is not None,
+        ),
     )
     try:
         baseline_dr = env.core.identified_dr.episodes.clone()
-        for tag in args.pairs:
+        for tag in tags:
             print("PAIR", tag, "seed", seed, "stage", args.level, flush=True)
             ref = env.motion_source["output_contract"]
-            motion, stair, contract = load_pair(root, job, tag, ref)
+            if policy_set is None:
+                motion, stair, contract = load_pair(root, job, tag, ref)
+            else:
+                motion, stair = receiver, candidates[tag]
+                contract = {
+                    "stair_checkpoint": policy_set["stairs"][tag],
+                    "stair_inference": inference_spec(job).record(),
+                    "motion_output": ref,
+                }
             motion.to(env.core.device)
             stair.to(env.core.device)
             started = time.monotonic()
@@ -527,7 +621,10 @@ def main():
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--device", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--pairs", nargs="+", choices=WEIGHTS, default=list(WEIGHTS))
+    parser.add_argument("--pairs", nargs="+")
+    parser.add_argument(
+        "--policy-set", type=Path, help="SHA-bound approach, receiver and Stair sources"
+    )
     parser.add_argument("--split", choices=SPLITS, required=True)
     parser.add_argument("--batch", type=int, default=0)
     parser.add_argument("--level", type=int, choices=range(5), default=0)

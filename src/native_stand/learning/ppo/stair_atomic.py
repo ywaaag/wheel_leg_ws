@@ -59,17 +59,21 @@ def build_actor(job, source):
     with torch.no_grad():
         actor.log_std.copy_(std.log())
     payload = source.payload
-    if "optimizer" in payload:
-        if (
-            (source.sha256 == job.initialization.sha256 and job.initialization.mode != "full")
-            or identified_digest(payload.get("output_contract"))
-            != identified_digest(spec.output_contract)
-            or not torch.equal(payload["std"].cpu(), std.log())
-        ):
+    is_full_restore = "optimizer" in payload and (
+        source.sha256 != job.initialization.sha256 or job.initialization.mode == "full"
+    )
+    if is_full_restore:
+        if identified_digest(payload.get("output_contract")) != identified_digest(
+            spec.output_contract
+        ) or not torch.equal(payload["std"].cpu(), std.log()):
             raise ValueError("Atomic Stair full resume action or exploration differs")
     elif source.sha256 != job.initialization.sha256:
         raise ValueError("Atomic Stair Actor-only source SHA differs")
     else:
+        if payload.get("output_contract") is not None and identified_digest(
+            payload.get("output_contract")
+        ) != identified_digest(spec.output_contract):
+            raise ValueError("Atomic Stair Actor-only output contract differs")
         actor.load_state_dict({**payload["actor"], "log_std": std.log()}, strict=True)
     return actor
 

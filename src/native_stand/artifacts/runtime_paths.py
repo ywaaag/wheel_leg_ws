@@ -172,3 +172,16 @@ def resolve_runs_root(explicit=None):
     if not path.is_absolute():
         raise ValueError("输出根必须为绝对路径（已确认的本地数据根或远端持久盘）")
     return path.resolve()
+
+
+def resolve_model_index(runs_root: str | Path) -> Path:
+    """Resolve the single ModelIndex path; honor WHEEL_LEG_MODEL_INDEX when set."""
+    import os
+
+    override = os.environ.get("WHEEL_LEG_MODEL_INDEX")
+    if override and str(override).strip():
+        path = Path(override).expanduser()
+        if not path.is_absolute():
+            raise ValueError("WHEEL_LEG_MODEL_INDEX必须为绝对路径")
+        return path.resolve()
+    return (Path(runs_root) / "models.json").resolve()

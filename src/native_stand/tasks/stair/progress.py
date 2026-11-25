@@ -14,7 +14,7 @@ from .spec import (
     ATOMIC_TIMED_REWARDS,
     CONTACT_MIN_N,
     CONTINUOUS_REWARDS,
-    EDGE_CATCH_REWARD,
+    EDGE_CATCH_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
     POST_CLEAR_REWARD,
@@ -24,9 +24,12 @@ from .spec import (
     ROLLING_FORWARD_BOUNDS_MPS,
     ROLLING_LATERAL_MAX_MPS,
     ROLLING_REWARDS,
+    SHORT_TREAD_STOP_REWARD,
     STAIR_SECONDS,
     STAND_HEIGHT,
     STAND_TICKS,
+    STOP_FORWARD_BOUNDS_MPS,
+    STOP_LATERAL_MAX_MPS,
     TREAD_REWARD,
     TREAD_TICKS,
 )
@@ -216,13 +219,15 @@ class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
         self.atomic = reward_version in ATOMIC_REWARDS
         self.rolling = reward_version in ROLLING_REWARDS
-        self.edge_catch = reward_version == EDGE_CATCH_REWARD
+        self.edge_catch = reward_version in EDGE_CATCH_REWARDS
+        self.short_tread_stop = reward_version == SHORT_TREAD_STOP_REWARD
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
         f = torch.zeros(n, device=device)
         self.approach_ticks = torch.zeros_like(f, dtype=torch.long)
         self.stair_ticks = self.approach_ticks.clone()
+        self.handoff_delay_ticks = self.approach_ticks.clone()
         self.hold = self.approach_ticks.clone()
         self.course_level = self.approach_ticks.clone()
         self.impact = torch.zeros_like(f, dtype=torch.bool)
@@ -256,15 +261,23 @@ class Progress:
                 rolling_finish=self.rolling,
                 post_clear_timing=reward_version == POST_CLEAR_REWARD,
                 edge_catch=self.edge_catch,
+                short_tread_stop=self.short_tread_stop,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
         )
 
+    @property
+    def stair_ready(self):
+        if self.short_tread_stop:
+            return self.impact & (self.continuous.impact_ticks >= self.handoff_delay_ticks)
+        return self.impact
+
     def reset(self, ids, level):
         for value in (
             self.approach_ticks,
             self.stair_ticks,
+            self.handoff_delay_ticks,
             self.hold,
             self.impact,
             self.tuck_lift,
@@ -387,6 +400,12 @@ class Progress:
             overshoot = torch.maximum(low - forward, forward - high).clamp_min(0)
             speed_ok = (forward >= low) & (forward <= high) & (lateral <= ROLLING_LATERAL_MAX_MPS)
             speed_score = wide_narrow(overshoot, 0.80, 0.25) * wide_narrow(lateral, 0.35, 0.12)
+        elif self.short_tread_stop:
+            forward = sample["speed_forward_mps"]
+            lateral = (speed.square() - forward.square()).clamp_min(0).sqrt()
+            low, high = STOP_FORWARD_BOUNDS_MPS
+            speed_ok = (forward >= low) & (forward <= high) & (lateral <= STOP_LATERAL_MAX_MPS)
+            speed_score = wide_narrow(forward.abs(), 0.55, 0.15) * wide_narrow(lateral, 0.30, 0.10)
         else:
             speed_score = wide_narrow(speed, 0.45, 0.15)
         standing = (

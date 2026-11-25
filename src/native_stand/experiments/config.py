@@ -989,7 +989,10 @@ def _validate_cross_section(job: JobConfig) -> None:
                 or (
                     job.action.version == "stair_atomic_physical025_v1"
                     and job.assets.get("stair_atomic_policy")
-                    and job.assets.get("stair_atomic_budget_transfer")
+                    and (
+                        job.assets.get("stair_atomic_budget_transfer")
+                        or job.assets.get("stair_short_tread_grant")
+                    )
                 )
             )
         )

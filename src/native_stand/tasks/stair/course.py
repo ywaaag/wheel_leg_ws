@@ -6,6 +6,7 @@ from .continuous_support import (
     EDGE_CATCH_FIELDS,
     IMPACT_TIMING_FIELDS,
     ROLLING_FINISH_FIELDS,
+    SHORT_TREAD_STOP_FIELDS,
 )
 from .continuous_support import FIELDS as CONTINUOUS_FIELDS
 from .spec import (
@@ -17,6 +18,8 @@ from .spec import (
     NEW_COURSE,
     RECENTER_COURSE,
     ROLLING_FORWARD_BOUNDS_MPS,
+    SHORT_TREAD_STOP_COURSE,
+    STOP_FORWARD_BOUNDS_MPS,
     TREAD_COURSE,
 )
 
@@ -61,11 +64,18 @@ NEW_LEVELS = (
     ("quick_stood", (1.65, 2.45), 0.0, 0.70),
     ("quick_stood", (1.65, 2.85), 0.25, 0.70),
 )
+SHORT_TREAD_STOP_LEVELS = (
+    ("stood", (0.70, 2.55), 0.0, 0.75),
+    ("stood_in_050m", (0.70, 2.55), 0.10, 0.70),
+    ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
+)
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, *ROLLING_COURSES)
+EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE)
+IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, *ROLLING_COURSES, SHORT_TREAD_STOP_COURSE)
 ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
 ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
 ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
+SHORT_TREAD_STOP_ALL_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *SHORT_TREAD_STOP_FIELDS)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
@@ -75,6 +85,7 @@ COURSES = {
     ATOMIC_FAST_COURSE: (NEW_LEVELS, ATOMIC_TIMED_FIELDS),
     ATOMIC_ROLLING_COURSE: (NEW_LEVELS, ROLLING_FIELDS),
     EDGE_CATCH_COURSE: (NEW_LEVELS, (*ROLLING_FIELDS, *EDGE_CATCH_FIELDS)),
+    SHORT_TREAD_STOP_COURSE: (SHORT_TREAD_STOP_LEVELS, SHORT_TREAD_STOP_ALL_FIELDS),
     firmware_relay.COURSE: (
         tuple(
             (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
@@ -158,9 +169,50 @@ class Course:
             "target_confirmed_in_training": self.confirmed,
             "rows": results,
         }
+        if self.version == SHORT_TREAD_STOP_COURSE:
+            review["short_tread_summary"] = self._short_tread_summary(row)
         self.window_start = update + 1
         self.window = [[0] * len(self.fields) for _ in self.levels]
         return review
+
+    @staticmethod
+    def _short_tread_summary(row):
+        def ratio(num, den):
+            return num / den if den else None
+
+        impacts = row["impact"]
+        stands = row["stood"]
+        buckets = {}
+        for label, prefix in (
+            ("1.2-1.6", "speed_12_16"),
+            ("1.6-1.9", "speed_16_19"),
+            ("1.9-2.2", "speed_19_22"),
+        ):
+            n = row[f"{prefix}_impact"]
+            buckets[label] = {
+                "impacts": n,
+                "crossed_rate": ratio(row[f"{prefix}_crossed"], n),
+                "stood_rate": ratio(row[f"{prefix}_stood"], n),
+                "in_050m_rate": ratio(row[f"{prefix}_in_050m"], n),
+            }
+        return {
+            "impact_speed_mean_mps": ratio(row["impact_speed_sum_mps"], impacts),
+            "impact_speed_buckets_mps": buckets,
+            "attitude_guard_rate": ratio(row["attitude_guard_triggered"], impacts),
+            "wheel_clear_to_main_load_mean_s": ratio(
+                row["wheel_clear_to_main_load_sum_s"], row["wheel_clear_to_main_load_count"]
+            ),
+            "stand_whole_front_rel_edge_mean_m": ratio(
+                row["stand_whole_front_rel_edge_sum_m"], stands
+            ),
+            "post_clear_front_advance_mean_m": ratio(
+                row["post_clear_front_advance_sum_m"], row["post_clear_front_advance_count"]
+            ),
+            "stood_in_050m_rate": ratio(row["stood_in_050m"], impacts),
+            "impact_to_stand_within_1s_rate": ratio(row["impact_to_stand_within_1s"], impacts),
+            "stand_forward_speed_mean_mps": ratio(row["stand_forward_speed_sum_mps"], stands),
+            "handoff_delay_mean_s": ratio(row["handoff_delay_sum_s"], row["handoff_delay_count"]),
+        }
 
     @staticmethod
     def _validate_firmware_row(row, *, level=0):
@@ -297,7 +349,7 @@ class Course:
                         <= (high + 1e-5) * stands
                     ):
                         raise ValueError("Stair rolling stance statistic differs")
-                if self.version == EDGE_CATCH_COURSE:
+                if self.version in EDGE_CATCH_COURSES:
                     for key in EDGE_CATCH_FIELDS:
                         n = parsed[key]
                         if n < 0 or (not key.endswith(("_s", "_Ns")) and n != int(n)):
@@ -316,6 +368,40 @@ class Course:
                         and max(main, aux) <= first_m + first_a + ties <= parsed["impact"]
                     ):
                         raise ValueError("Stair tread load count hierarchy differs")
+                if self.version == SHORT_TREAD_STOP_COURSE:
+                    stands = parsed["stood"]
+                    low, high = STOP_FORWARD_BOUNDS_MPS
+                    for key in SHORT_TREAD_STOP_FIELDS:
+                        n = parsed[key]
+                        if key in (
+                            "stand_forward_speed_sum_mps",
+                            "stand_whole_front_rel_edge_sum_m",
+                        ):
+                            continue
+                        if n < 0 or (not key.endswith(("_s", "_m")) and n != int(n)):
+                            raise ValueError("Invalid Stair short-tread stop statistic: " + key)
+                    if not (
+                        0 <= parsed["stood_in_050m"] <= stands
+                        and 0 <= parsed["attitude_guard_triggered"] <= parsed["impact"]
+                        and 0
+                        <= parsed["wheel_clear_to_main_load_count"]
+                        <= parsed["main_tread_load_held"]
+                        and 0 <= parsed["handoff_delay_count"] <= parsed["impact"]
+                        and (low - 1e-5) * stands
+                        <= parsed["stand_forward_speed_sum_mps"]
+                        <= (high + 1e-5) * stands
+                    ):
+                        raise ValueError("Stair short-tread stop count hierarchy differs")
+                    for prefix in ("speed_12_16", "speed_16_19", "speed_19_22"):
+                        if not (
+                            0
+                            <= parsed[f"{prefix}_in_050m"]
+                            <= parsed[f"{prefix}_stood"]
+                            <= parsed[f"{prefix}_crossed"]
+                            <= parsed[f"{prefix}_impact"]
+                            <= parsed["impact"]
+                        ):
+                            raise ValueError("Stair speed-bucket count hierarchy differs")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

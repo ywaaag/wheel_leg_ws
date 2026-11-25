@@ -31,7 +31,7 @@ from native_stand.artifacts.io import (
     write_json_new,
 )
 from native_stand.artifacts.retention import read_inventory, write_inventory
-from native_stand.artifacts.runtime_paths import resolve_runs_root
+from native_stand.artifacts.runtime_paths import resolve_model_index, resolve_runs_root
 
 from .budget import Budget
 from .config import JobConfig
@@ -177,6 +177,7 @@ def create_run(
 ) -> Path:
     """创建新run目录与run.json；不创建预算、不启动worker。"""
     runs_root = resolve_runs_root(runs_root)
+    model_index_path = resolve_model_index(runs_root)
     identifier = run_id or experiment_run_id(purpose or job.name)
     directory = Path(runs_root) / identifier
     if job.assets.get("path_mapping"):
@@ -184,7 +185,7 @@ def create_run(
         from native_stand.artifacts.runtime_paths import RuntimePaths
 
         initialize_fixed(
-            ModelIndex(Path(runs_root) / "models.json"),
+            ModelIndex(model_index_path),
             PROJECT_ROOT / "configs/model_refs.json",
             paths=RuntimePaths.from_assets(job.assets),
         )
@@ -198,7 +199,7 @@ def create_run(
         "schema_version": 1,
         "run_id": identifier,
         "logical_run_id": __import__("uuid").uuid4().hex,
-        "model_index": str((Path(runs_root) / "models.json").resolve()),
+        "model_index": str(model_index_path),
         "created_unix_s": time.time(),
         "config": job.as_run_record(),
         "plan": build_plan(job),

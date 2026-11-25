@@ -24,6 +24,7 @@ from native_stand.tasks.stair.spec import (
     NEW_REWARD,
     NEW_STAIR_SECONDS,
     PIPELINED_EXECUTION,
+    PIPELINED_REWARDS,
     POST_CLEAR_CONTINUATION,
     RECENTER_REWARD,
     REWARD,
@@ -35,6 +36,9 @@ from native_stand.tasks.stair.spec import (
     SERIAL_CONTINUATION,
     SERIAL_EXECUTION,
     SERIAL_EXECUTION_KEY,
+    SHORT_TREAD_GRANT_KEY,
+    SHORT_TREAD_GRANT_VERSION,
+    SHORT_TREAD_STOP_REWARD,
     STAIR_IMPACT_SOLVER,
     TREAD_REWARD,
     build_task,
@@ -68,7 +72,10 @@ NEW_GRANT = "stair_training_grant_v1"
 
 def available(job):
     from native_stand.tasks.stair.firmware_relay import ASSET, RUNTIME
+    from native_stand.tasks.stair.short_tread import ASSET as SHORT_TREAD
 
+    if SHORT_TREAD in job.assets:
+        return False, "Independent short-tread Stair is zero-update preparation only"
     if ASSET in job.assets and RUNTIME not in job.assets:
         return False, "Prepared Stair firmware relay has no bound CUDA library or allocation"
     if job.assets.get("preparation_only") and ("runtime_template" not in job.assets):
@@ -91,6 +98,7 @@ def validate_job(job):
         CONTINUATION as FIRMWARE_CONTINUATION,
     )
     from native_stand.tasks.stair.firmware_relay import PAIRED_REPAIRS
+    from native_stand.tasks.stair.short_tread import ASSET as SHORT_TREAD
 
     build_task(job)
     if not re.fullmatch(r"cuda:[0-9]+", job.runtime.device) or not job.runtime.headless:
@@ -106,10 +114,11 @@ def validate_job(job):
             "Stair preparation must have zero updates; execution needs positive limits"
         )
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
-    relay = FIRMWARE_RELAY in job.assets
+    relay = FIRMWARE_RELAY in job.assets or SHORT_TREAD in job.assets
+    short_stop = job.reward.version == SHORT_TREAD_STOP_REWARD
     if serial is not None and (
         serial not in ROLLING_EXECUTIONS
-        or (job.reward.version not in ROLLING_REWARDS and not relay)
+        or (job.reward.version not in PIPELINED_REWARDS and not relay)
     ):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
     if job.storage.background_checkpoints != (serial == PIPELINED_EXECUTION):
@@ -137,8 +146,10 @@ def validate_job(job):
         )
     if (NEW_BUDGET_KEY in job.assets) != (runnable and job.reward.version == NEW_REWARD):
         raise ValueError("New Stair requires the previous settled allowance and its BC admission")
+    if (SHORT_TREAD_GRANT_KEY in job.assets) != (runnable and short_stop):
+        raise ValueError("Short-tread stop Stair requires an explicit SHA-bound new grant record")
     if (ATOMIC_BUDGET_KEY in job.assets) != (
-        runnable and (job.reward.version in ATOMIC_REWARDS or relay)
+        runnable and ((job.reward.version in ATOMIC_REWARDS and not short_stop) or relay)
     ):
         raise ValueError(
             "Atomic Stair requires the exact unspent allowance of its settled predecessor"
@@ -156,6 +167,7 @@ def validate_job(job):
         SERIAL_EXECUTION_KEY,
         PROPERTY_RESET_KEY,
         FIRMWARE_RELAY,
+        SHORT_TREAD,
     }:
         return
     missing = set(BINDINGS) - job.assets.keys()
@@ -283,10 +295,100 @@ def new_stair_dependencies(job):
     }
 
 
+def _short_tread_grant_dependencies(job):
+    """Validate a fresh independent short-tread stop grant seeded Actor-only from a settled save."""
+    paths = RuntimePaths.from_assets(job.assets)
+    grant_ref = job.assets[SHORT_TREAD_GRANT_KEY]
+    if (
+        not isinstance(grant_ref, dict)
+        or set(grant_ref) != {"path", "sha256"}
+        or file_sha256(grant_ref["path"]) != grant_ref["sha256"]
+    ):
+        raise ValueError("Short-tread stop Stair grant requires a SHA-bound JSON record")
+    grant = paths.read(grant_ref["path"])
+    source_keys = ("source_run", "source_state", "source_budget")
+    if not isinstance(grant, dict) or not set(source_keys).issubset(grant):
+        raise ValueError("Short-tread stop Stair grant is missing settled predecessor references")
+    root = Path(grant["source_run"]["path"]).resolve().parent
+    values = {}
+    for label, name in (("run", "run.json"), ("state", "state.json"), ("budget", "budget.json")):
+        ref = grant[f"source_{label}"]
+        if (
+            not isinstance(ref, dict)
+            or set(ref) != {"path", "sha256"}
+            or Path(ref["path"]).resolve() != root / name
+            or file_sha256(ref["path"]) != ref["sha256"]
+        ):
+            raise ValueError("Short-tread stop grant source identity differs: " + label)
+        values[label] = read_json(ref["path"])
+    run, state, budget = values["run"], values["state"], values["budget"]
+    used, limit = budget["used"]["formal"], budget["limits"]["formal"]
+    latest = state.get("latest_model") or {}
+    save_path = Path(paths.resolve(latest.get("checkpoint", ""))).resolve()
+    target = grant.get("target_run")
+    if (
+        grant
+        != {
+            "version": SHORT_TREAD_GRANT_VERSION,
+            "status": "APPROVED",
+            "target_run": target,
+            **{k: grant[k] for k in source_keys},
+            "source_checkpoint_sha256": job.initialization.sha256,
+            "source_updates_charged": used,
+            "retired_remaining_updates": limit - used,
+            "formal_updates": job.limits.formal_updates,
+            "wall_clock_s": job.limits.chain_wall_s,
+            "initialization_mode": "actor_only",
+        }
+        or not isinstance(target, str)
+        or not Path(target).is_absolute()
+        or Path(target).resolve().name != job.name
+        or Path(target).resolve() == root
+        or job.initialization.mode != "actor_only"
+        or type(job.limits.formal_updates) is not int
+        or job.limits.formal_updates <= 0
+        or not run.get("logical_run_id")
+        or run["config"]["action"]["version"] != ATOMIC_ACTION
+        or state["run_id"] != run["run_id"]
+        or state["stage"] != "formal"
+        or state["status"] not in ("STOPPED_BOUNDED", "COMPLETED")
+        or state["failure"] is not None
+        or budget["authorized"] is not True
+        or budget["used"]["smoke"] != 0
+        or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or not 0 < used <= limit
+        or state["updates_used"] != used
+        or latest.get("update") != used
+        or latest.get("stage") != "formal"
+        or save_path != job.initialization.checkpoint.resolve()
+        or save_path.parent != root / "checkpoints"
+        or save_path.stat().st_size != latest.get("bytes")
+        or file_sha256(save_path) != job.initialization.sha256
+    ):
+        raise ValueError(
+            "Short-tread stop grant differs from the settled predecessor or Actor-only seed"
+        )
+    old_assets = paths.view(run["config"]["assets"])
+    for name in (*BINDINGS, "motion_execution_optimization", "stair_impact_solver"):
+        if old_assets.get(name) != job.assets.get(name):
+            raise ValueError("Short-tread stop plant or frozen controller source differs: " + name)
+    return {
+        "short_tread_grant": grant_ref,
+        **{f"short_tread_{k}": grant[k] for k in source_keys},
+        "atomic_stair_seed": {
+            "path": str(job.initialization.checkpoint.resolve()),
+            "sha256": job.initialization.sha256,
+        },
+    }
+
+
 def atomic_dependencies(job):
     """Adopt the settled predecessor's balance for a new 31D Actor-only attempt."""
     if job.action.version != ATOMIC_ACTION:
         return {}
+    if SHORT_TREAD_GRANT_KEY in job.assets:
+        return _short_tread_grant_dependencies(job)
     if job.initialization.mode == "full":
         # Keep the original actor admission and its physical dependencies. The
         # immediate predecessor's settled budget is separately bound below.
@@ -771,6 +873,15 @@ def validate_submission_target(job, runs_root, run_id):
         != Path(job.assets[CONTINUATION_KEY]["target_run"]).resolve()
     ):
         raise ValueError("Shared-world grant is bound to this exact --run-id and --runs-root")
+    if SHORT_TREAD_GRANT_KEY in job.assets:
+        grant = RuntimePaths.from_assets(job.assets).read(job.assets[SHORT_TREAD_GRANT_KEY]["path"])
+        if (
+            not run_id
+            or (Path(runs_root) / run_id).resolve() != Path(grant["target_run"]).resolve()
+        ):
+            raise ValueError(
+                "Short-tread stop grant is bound to this exact --run-id and --runs-root"
+            )
 
 
 def validate_training_source(job, continuation, source, references):
