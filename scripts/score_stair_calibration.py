@@ -323,6 +323,28 @@ def score(folder):
                 "firmware_commit": meta["firmware_commit"],
                 "initial_cohort": ep == meta["first_episode"][row],
             }
+            if meta.get("command_style") == "pilot_clock_only":
+                result["change_l"] = meta["change_l_by_row"][row]
+                result["pilot_stick_release_from_control_start_ms"] = (
+                    meta["pilot_stick_release_ms_by_row"][row] if not flat else None
+                )
+                result["pilot_high_speed_feedback_ms"] = (
+                    int(np.count_nonzero(enabled & (f["command"][:, 0] > 1.5))) * 5
+                )
+                if result["unsafe"]:
+                    if terminal[0] & 0x1F:
+                        cause = "V4_or_feedback_guard"
+                    elif flat and det is not None:
+                        cause = "after_false_Stair_request"
+                    elif (r["fault"] == 2).any():
+                        cause = "Stair_pose_guard"
+                    elif returned is not None:
+                        cause = "after_return_to_Motion"
+                    elif adopted is None:
+                        cause = "Motion_only_before_adoption"
+                    else:
+                        cause = "other_with_Stair"
+                    result["termination_context"] = cause
             for label, adopted_tick in (("Stair", adopted), ("Motion", returned)):
                 if adopted_tick is None:
                     continue
@@ -340,6 +362,12 @@ def score(folder):
                     else int(obs[policy_i, row]["tick"]),
                     "publication_policy_tick": None if policy_i is None else zero + policy_i * 10,
                     "output_tick": None if policy_i is None else zero + policy_i * 10 + 5,
+                    "command": None
+                    if policy_i is None
+                    else (
+                        obs[policy_i, row]["observation"][22:25]
+                        * np.array([4.0, 4.0, 0.5], dtype=np.float32)
+                    ).tolist(),
                 }
             if a.get("plant_adopted") is not None and np.any(r["adopted_now"]):
                 measured = a["plant_adopted"][begin // 5 : end // 5, row][r["adopted_now"] != 0]
@@ -432,16 +460,20 @@ def stats(rows):
     for profile in sorted({r["profile"] for r in flats}):
         cohort = [r for r in flats if r["profile"] == profile]
         profiles[profile] = fraction(sum(r["C_detect_ms"] is not None for r in cohort), len(cohort))
-    by_speed = {}
-    for lo, hi in ((-math.inf, 0.8), (0.8, 1.2), (1.2, 1.6), (1.6, math.inf)):
-        selected = [
-            r
-            for r in impacts
-            if (s := r["first_step"]["preimpact_vy_mps"]) is not None and lo <= s < hi
-        ]
-        by_speed[f"{lo}..{hi}"] = fraction(
-            sum(r["classification"] == "matched_adoption" for r in selected), len(selected)
-        )
+
+    def impact_bins(bounds):
+        out = {}
+        for lo, hi in zip(bounds[:-1], bounds[1:], strict=True):
+            selected = [
+                r
+                for r in impacts
+                if (v := r["first_step"]["preimpact_vy_mps"]) is not None and lo <= v < hi
+            ]
+            out[f"{lo}..{hi}"] = fraction(
+                sum(r["classification"] == "matched_adoption" for r in selected), len(selected)
+            )
+        return out
+
     delay_keys = (
         "detect_from_contact",
         "adopt_from_contact",
@@ -473,7 +505,20 @@ def stats(rows):
             Counter(r["first_step"]["first_side_model"] for r in impacts)
         ),
         "adoption_after_true_impact": fraction(len(adopted), len(impacts)),
-        "adoption_by_actual_impact_speed_mps": by_speed,
+        "adoption_by_actual_impact_speed_mps": impact_bins((-math.inf, 0.8, 1.2, 1.6, math.inf)),
+        "pilot20_impact_speed_bins_mps": impact_bins((-math.inf, 1.2, 1.6, 1.9, 2.201, math.inf)),
+        "pilot20_hold_and_return": fraction(
+            sum(
+                r["first_step"]["true_040_ms"] is not None
+                and not r["first_step"]["post_return_unstable"]
+                and not r["first_step"]["early_return"]
+                for r in adopted
+            ),
+            len(impacts),
+        ),
+        "pilot20_protection_contexts": dict(
+            Counter(r["termination_context"] for r in full if "termination_context" in r)
+        ),
         "unmatched_contact_audit": fraction(
             sum(r["first_step"]["possible_contact_match_miss"] for r in stairs), len(stairs)
         ),
@@ -522,6 +567,8 @@ def main():
     groups = {}
     for r in rows:
         key = f'{r["firmware_commit"][:10]}/{r["split"]}/{r["pair"]}/level{r["level"]}'
+        if "change_l" in r:
+            key += "/on" if r["change_l"] == 2 else "/off"
         groups.setdefault(key, []).append(r)
     write_json_new(
         args.output,

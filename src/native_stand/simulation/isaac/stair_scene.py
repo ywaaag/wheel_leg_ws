@@ -352,7 +352,15 @@ def reset_position(env, ids):
     phase = env.stage_spec.get("stair_support_phase", {})
     if (distance := phase.get("spawn_edge_distance_m")) is not None:
         low, high = distance
-        pose[:, 1] = env.motion_stair_edges[ids] - (low + (high - low) / 2 * (jitter[:, 1] + 1))
+        depth = low + (high - low) / 2 * (jitter[:, 1] + 1)
+        if (near := env.stage_spec.get("stair_calibration_near")) is not None:
+            draw = (jitter[:, 1] + 1) / 2
+            n_stair = env.stage_spec["slot_counts"][0]
+            local = torch.where(ids < n_stair, ids, ids - n_stair)
+            depth = torch.where(local % 2 == 0, near[0] + (near[1] - near[0]) * draw, depth)
+            if (far := env.stage_spec.get("stair_calibration_far")) is not None:
+                depth = torch.where(local % 4 == 3, far[0] + (far[1] - far[0]) * draw, depth)
+        pose[:, 1] = env.motion_stair_edges[ids] - depth
     else:
         pose[:, 1] = (
             env.scene.env_origins[ids, 1]

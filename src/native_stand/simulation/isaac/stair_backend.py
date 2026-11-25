@@ -925,7 +925,9 @@ def make_measured_env(
         # The flat fault probe also needs one representative spin rehearsal row.
         paired_version = job.assets.get(RUNTIME, {}).get("paired", {}).get("version")
         probe_limit = (
-            32
+            96
+            if probe_flat_rows is not None
+            else 32
             if paired_version in (PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE, PAIRED_FLAT_DETECTION)
             else 4
         )

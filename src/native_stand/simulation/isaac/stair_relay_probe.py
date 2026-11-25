@@ -99,6 +99,18 @@ class FirmwareStairProbe(StairSkill):
             0.34 + 0.06 * (age / 250).clamp(0, 1),
         )
 
+    def update_operator_feedback(self, tick, normal, age):
+        approaching = self.gate.return_ms < 0
+        command = self.command_out
+        x, yaw, height = self.initial_command(age)
+        command[:, 0] = torch.where(approaching, x, command[:, 0])
+        command[:, 1] = torch.where(approaching, yaw, 0.0)
+        command[:, 2] = torch.where(approaching, height, command[:, 2])
+        engaged = (self.c.frame["phase"] == 1) | (self.c.frame["phase"] == 2)
+        command[:, 0].masked_fill_(engaged | ~normal, 0.0)
+        command[:, 2].masked_fill_(~normal, 0.34)
+        self.feedback.sample(tick, command)
+
     def before_v4_apply(self):
         env = self.env
         t = env.motion_timing
@@ -112,16 +124,7 @@ class FirmwareStairProbe(StairSkill):
             self.c.reset(ids, tick=tick, height=0.34, adopted=t.base.adopted[ids])
         self.starts.masked_fill_(fresh, tick)
         age = (tick - self.starts).clamp_min(0)
-        approaching = self.gate.return_ms < 0
-        command = self.command_out
-        x, yaw, height = self.initial_command(age)
-        command[:, 0] = torch.where(approaching, x, command[:, 0])
-        command[:, 1] = torch.where(approaching, yaw, 0.0)
-        command[:, 2] = torch.where(approaching, height, command[:, 2])
-        engaged = (self.c.frame["phase"] == 1) | (self.c.frame["phase"] == 2)
-        command[:, 0].masked_fill_(engaged | ~normal, 0.0)
-        command[:, 2].masked_fill_(~normal, 0.34)
-        self.feedback.sample(tick, command)
+        self.update_operator_feedback(tick, normal, age)
         frame = self.c.pd(normal)
         controlled = normal & ((frame["owner"] == MOTION_OWNER) | (frame["owner"] == STAIR_OWNER))
         invalid = normal & (~controlled | (self.c.status != 0) | (frame["control_fault"] != 0))

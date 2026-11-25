@@ -146,6 +146,8 @@ v4 切到 v5 使用 `stair_rolling_edge_catch_full_v1`，从正常停存的最�
 
 固定权重的固件标定用 `scripts/calibrate_stair_firmware.py --help`。它读取完整 paired checkpoint 的两套 Actor，使用匹配的台阶／平地批次；固件候选以基线后的独立 Git SHA 构建到新目录，训练仍使用原绑定。真实接触与越棱只进记录和评分；原 V4 和 C 保护继续终止故障行。用 `scripts/score_stair_calibration.py` 分开检查实际撞阶、检测、请求与包采用；用 `scripts/replay_stair_calibration.py` 筛查反馈并核对 host/CUDA。1 ms 接触、5 ms C 反馈和 10 ms 快照／动作分别保留，留出按完整回合的种子固定。该入口不签发实机资格。
 
+`--pairs deploy --suite pilot20 --level 0` 使用编入 021139c8 的 Motion050 与 Stair r63 两份独立 31→256→128→64→6 权重。此诊断的操杆、初始距离、松杆和可选再次推杆预先给定；不调用 RaiseGate，也不因真实接触、估计站稳或 C 回切而改命令。候选的 C 用实际 `changeL=+2` 条件；`--off-rows` 保留未使能的碰撞与平地对照。第一组回切目标仍用 0.25 m 高度，下一帧恢复飞手的高度和方向指令。它与上面使用 RaiseGate 的训练课程和历史大模型校准分别计分。
+
 #### 单世界 Motion 与 Stair 双策略训练
 
 `stair_motion_paired_v1` 在同一个 PhysX 场景里采样。约 70% 台阶、10% 同指令平地对照，余下复习 0.34 m 站立、直线 ±3.6 m/s 和原地 ±2 rad/s。两套 Actor 都用各自的 31D 与原输出合同。C 的实际动作包序号和控制权决定哪套 PPO 可采用此样本；上一动作来自 C 实际采用目标。两套 PPO 分别保存原始动作、log-prob、价值和奖励；GAE 仍穿过对方控车的时段，Actor 和 Critic 损失只使用本策略实际被采用的行。

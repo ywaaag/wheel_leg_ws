@@ -10,9 +10,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from native_stand.artifacts.checkpoint import load_full
+from native_stand.artifacts.checkpoint import load_actor_source, load_full
 from native_stand.artifacts.io import file_sha256, identified_digest, read_json, write_json_new
 from native_stand.experiments.config import job_from_record
+from native_stand.learning.inference import InferenceSpec, from_source
 from native_stand.learning.ppo.assembly import ACTOR_KEY
 from native_stand.learning.ppo.networks import StudentNetwork
 from native_stand.learning.ppo.stair_atomic import StairAtomicActor, inference_spec
@@ -28,8 +29,19 @@ WEIGHTS = {
     "u493": "ae512948d1a65a9f1f245e1785558dd093ee4e5a750d591f473fa0413a38bd30",
     "u200": "8545f4b965167c9cb8d22cb745b26dc9b5ed78a8a5648683d761954184aad7b9",
 }
+DEPLOYED = {
+    "motion050": "7fd4d391803638279840ee2fd614c234e45977913eae804419c93844f9173687",
+    "stair63": "a997d3620b9aec50f4b7870e306ed1098af93c5145838404e859af2f7eb6005c",
+    "stair63_export": "b9c192886de5feb802b04fa1f58cdae08dd91f0f10065c9a13c406a3765af239",
+}
 # Whole episode counter ranges, disjoint even under asynchronous reset.
-SPLITS = {"smoke": 101, "dev": 641031, "holdout": 831071}
+SPLITS = {
+    "smoke": 101,
+    "dev": 641031,
+    "holdout": 831071,
+    "deployed_dev": 1732977,
+    "deployed_holdout": 2931077,
+}
 PROFILES = ("matched", "height", "speed", "yaw", "slip", "impulse")
 TRUTH = (
     "vx_w",
@@ -52,7 +64,53 @@ TRUTH = (
 PAIR_FIELDS = ("top_N", "wall_N", "paired_N", "raw_pair_N", "raw_front_N", "raw_up_N", "count")
 
 
+def load_deployed(root, reference):
+    sources = {k: load_actor_source(root / (k + ".pt")) for k in DEPLOYED}
+    if {k: source.sha256 for k, source in sources.items()} != DEPLOYED:
+        raise ValueError("Deployment Actor file SHAs differ")
+    motion, stair, export = (sources[k] for k in DEPLOYED)
+    m, s = [InferenceSpec.from_record(x.payload["inference_spec"]) for x in (motion, stair)]
+    a = ActionDecoder.from_contract(m.output_contract)
+    expected = ActionDecoder.from_contract(reference)
+    heights = torch.tensor([0.25, 0.34, 0.40])
+    centers = a.center.centers(heights)
+    if (
+        any((x.input_dim, x.hidden_dims, x.output_dim) != (31, (256, 128, 64), 6) for x in (m, s))
+        or m.kind != "tanh"
+        or m.input_contract["version"] != INPUT_VERSION
+        or (a.leg_scale, a.wheel_scale) != (0.5, 80.0)
+        or m.output_contract["action_version"] != WIDE_OUTPUT_VERSION
+        or m.output_contract["output_order_geometric"] != list(GEOMETRIC_CHANNELS)
+        or m.output_contract["center_formula"] != reference["center_formula"]
+        or m.output_contract["support_offset_table"] != reference["support_offset_table"]
+        or not torch.equal(centers, expected.center.centers(heights))
+        or s.kind != "stair_atomic_physical"
+        or s.output_contract["center_rad"] != centers[0].tolist()
+        or export.payload["source_sha256"] != stair.sha256
+        or s != InferenceSpec.from_record(export.payload["inference_spec"])
+        or any(
+            not torch.equal(t, export.payload["actor"][k])
+            for k, t in stair.payload["actor"].items()
+        )
+    ):
+        raise ValueError("Deployment Actor semantics or exported Stair tensors differ")
+    return (
+        from_source(motion, m).actor,
+        from_source(stair, s).actor,
+        {
+            "actor_files_sha256": DEPLOYED,
+            "motion_inference": m.record(),
+            "stair_inference": s.record(),
+            "motion_centers_model_rad": dict(
+                zip(("0.25", "0.34", "0.40"), centers.tolist(), strict=True)
+            ),
+        },
+    )
+
+
 def load_pair(root, job, tag, reference):
+    if tag == "deploy":
+        return load_deployed(root, reference)
     path = root / (tag + ".pt")
     if file_sha256(path) != WEIGHTS[tag]:
         raise ValueError(f"{tag} checkpoint SHA differs")
@@ -97,10 +155,15 @@ def load_pair(root, job, tag, reference):
 class CalibrationSkill(FirmwareStairSkill):
     """Keep both original C and V4 safety; isolate rows and record pre-reset events."""
 
-    def __init__(self, *args, suite, **kwargs):
+    def __init__(self, *args, suite, near, far, off_rows, hold, **kwargs):
         # No frozen approach override and no training-only flat/early-return termination.
         super().__init__(*args, paired_settings=None, **kwargs)
         self.suite = suite
+        self.near = near
+        self.far = far
+        self.pilot = suite == "pilot20"
+        self.off_rows = off_rows
+        self.hold = hold
         self.rec = None
 
     def attach(self, env):
@@ -117,7 +180,19 @@ class CalibrationSkill(FirmwareStairSkill):
         self.distance = self.speed.clone().zero_()
         self.pd_enabled = self.flat.clone().zero_()
         self.capture_plant = False
-        if self.suite == "stress":
+        if self.suite in ("single20", "pilot20"):
+            env.stage_spec["stair_calibration_near"] = list(self.near)
+        if self.pilot:
+            env.stage_spec["stair_calibration_far"] = list(self.far)
+        n_stair = int(env.stage_spec["slot_counts"][0])
+        # Preassigned operator sequences. They never depend on the simulated
+        # wheel contact, stair phase, attitude, height or observed success.
+        local = torch.where(self.flat, self.row - n_stair, self.row)
+        size = torch.where(self.flat, env.num_envs - n_stair, n_stair)
+        self.change_l = 2 * (local < size - self.off_rows).int()
+        stick_release = [1675, 2525, 1780, 4100] if self.hold else [2225, 3350, 2600, 3700]
+        self.pilot_off_ms = self.starts.new_tensor(stick_release)[local % 4]
+        if self.suite in ("stress", "single20", "pilot20"):
             robot = env.robot
             self.slip_views = []
             for side in ("left_wheel", "right_wheel"):
@@ -140,12 +215,16 @@ class CalibrationSkill(FirmwareStairSkill):
 
         self.distance[ids] = env.motion_stair_edges[ids] - env.robot.data.root_pos_w.torch[ids, 1]
         # Same heading experiment on corresponding stair and matched-flat lanes.
-        local = self.row[ids] % (env.num_envs // 2)
+        n_stair = int(env.stage_spec["slot_counts"][0])
+        local = self.row[ids] % n_stair
         self.speed[ids] = (1.9 + 0.30 * noise(counter, local, 1, 94817)[:, 0]).clamp(1.6, 2.2)
         pattern = (local + counter) % 3
         self.pre_yaw[ids] = (pattern - 1) * 0.16
-        if self.suite == "stress":
-            self.profile[ids] = torch.where(self.flat[ids], local % len(PROFILES), 0)
+        if self.pilot:
+            self.speed[ids] = torch.where(local % 4 >= 2, 2.20, self.speed[ids])
+        if self.suite in ("stress", "single20", "pilot20"):
+            pattern = local if self.suite == "stress" else local + counter % len(PROFILES)
+            self.profile[ids] = torch.where(self.flat[ids], pattern % len(PROFILES), 0)
             self.set_slip_material(ids[self.profile[ids] == 4])
         self.impulse[ids] = torch.where(counter % 2 == 0, 1.0, -1.0)
 
@@ -171,11 +250,30 @@ class CalibrationSkill(FirmwareStairSkill):
         vx, _, h = super().initial_command(age)
         yaw = torch.where((age >= 600) & (age < 2000), self.pre_yaw, 0.0)
         plateau = ((age - 1400) / 150).clamp(0, 1) * ((2250 - age) / 200).clamp(0, 1)
-        if self.suite == "stress":
+        if self.suite in ("stress", "single20", "pilot20"):
             h = h - 0.04 * plateau * (self.profile == 1)
             vx = torch.where(self.profile == 2, vx + (1.6 - vx) * plateau, vx)
             yaw = torch.where(self.profile == 3, self.impulse * 0.48 * plateau, yaw)
         return vx, yaw, h
+
+    def update_operator_feedback(self, tick, normal, age):
+        if not self.pilot:
+            return super().update_operator_feedback(tick, normal, age)
+        vx, yaw, height = self.initial_command(age)
+        # Scripted stick release, wait, then push, based on the operator's
+        # chosen lane/time only. There is no actual return event in this law.
+        stop = ((self.pilot_off_ms + 100 - age) / 100).clamp(0, 1)
+        push = ((age - self.pilot_off_ms - 1400) / 300).clamp(0, 1)
+        travel = ((4900 - age) / 100).clamp(0, 1)
+        vx_stair = vx * stop
+        if not self.hold:
+            vx_stair += 1.15 * push * travel
+        command = self.command_out
+        command[:, 0] = torch.where(normal, torch.where(self.flat, vx, vx_stair), 0.0)
+        command[:, 1] = torch.where(normal, yaw, 0.0)
+        command[:, 2] = torch.where(normal, height, 0.34)
+        self.feedback.sample(tick, command)
+        self.c.feedback["driving"].copy_(3 | (self.change_l << 8))
 
     def sample(self):
         tick = self.env.motion_timing.base.tick
@@ -203,7 +301,7 @@ class CalibrationSkill(FirmwareStairSkill):
     def before_v4_apply(self):
         env = self.env
         tick = env.motion_timing.base.tick
-        if self.suite == "stress" and tick % 10 == 0:
+        if self.suite in ("stress", "single20", "pilot20") and tick % 10 == 0:
             # A fixed impulse schedule, with no reaction to scored contact or controller state.
             ids = ((self.profile == 5) & (tick - self.reset_tick == 1700)).nonzero(as_tuple=True)[0]
             if len(ids):
@@ -231,7 +329,14 @@ class CalibrationSkill(FirmwareStairSkill):
         return result
 
     def after_native_adoption(self, frame, tick, controlled):
-        super().after_native_adoption(frame, tick, controlled)
+        if self.pilot:
+            # On return the C snapshot still requests 0.25 m. On the next
+            # PD/policy frame, the original operator command resumes directly.
+            returned = self.motion_owned & (frame["return_tick"] == tick) & (tick > 0)
+            self.first_motion_returns |= returned
+            self.returns.add_(returned)
+        else:
+            super().after_native_adoption(frame, tick, controlled)
         if self.rec is not None:
             fresh = self.pd_enabled & (self.starts == tick)
             self.initial_adopted.copy_(
@@ -302,6 +407,10 @@ class Trace:
             "yaw_cmd_rad_s": skill.pre_yaw.tolist(),
             "edges_w": skill.env.motion_stair_edges.tolist(),
             "stage_readback": skill.env.motion_stair_readback,
+            "command_style": "pilot_clock_only" if skill.pilot else "raise_gate_research",
+            "pilot_repush": not skill.hold if skill.pilot else None,
+            "change_l_by_row": skill.change_l.tolist() if skill.pilot else None,
+            "pilot_stick_release_ms_by_row": skill.pilot_off_ms.tolist() if skill.pilot else None,
         }
         self.arrays["pos_first"] = allocate(steps * 10 + 1, (2,))
 
@@ -454,7 +563,12 @@ def run(args):
         "firmware_commit": receipt["firmware_commit"],
         "device_receipt_sha256": file_sha256(args.device.with_name("receipt.json")),
         "PPO_updates": 0,
-        "model_selection": "both full checkpoint deterministic means",
+        "model_selection": "deterministic means from separately bound 31D deployment Actors"
+        if args.pairs == ["deploy"]
+        else "both full checkpoint deterministic means",
+        "near_distance_m": args.near if args.suite in ("single20", "pilot20") else None,
+        "far_distance_m": args.far if args.suite == "pilot20" else None,
+        "off_rows_per_terrain": args.off_rows,
         "diagnostic_script_sha256": file_sha256(Path(__file__)),
         "split_counter_base": SPLITS[args.split],
     }
@@ -470,9 +584,17 @@ def run(args):
         None,
         probe_envs=args.envs,
         relay_level=args.level,
-        probe_flat_rows=args.envs // 2,
+        probe_flat_rows=args.flat_rows,
         probe_seed=seed,
-        skill_factory=partial(CalibrationSkill, binding=binding, suite=args.suite),
+        skill_factory=partial(
+            CalibrationSkill,
+            binding=binding,
+            suite=args.suite,
+            near=args.near,
+            far=args.far,
+            off_rows=args.off_rows,
+            hold=args.pilot_hold,
+        ),
     )
     try:
         baseline_dr = env.core.identified_dr.episodes.clone()
@@ -527,20 +649,37 @@ def main():
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--device", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--pairs", nargs="+", choices=WEIGHTS, default=list(WEIGHTS))
+    parser.add_argument("--pairs", nargs="+", choices=(*WEIGHTS, "deploy"), default=list(WEIGHTS))
     parser.add_argument("--split", choices=SPLITS, required=True)
     parser.add_argument("--batch", type=int, default=0)
     parser.add_argument("--level", type=int, choices=range(5), default=0)
     parser.add_argument("--envs", type=int, default=16)
+    parser.add_argument("--flat-rows", type=int)
+    parser.add_argument("--off-rows", type=int, default=0)
     parser.add_argument("--steps", type=int, default=570)
-    parser.add_argument("--suite", choices=("matched", "stress"), default="matched")
+    parser.add_argument(
+        "--suite", choices=("matched", "stress", "single20", "pilot20"), default="matched"
+    )
+    parser.add_argument("--near", nargs=2, type=float, default=(0.50, 1.12))
+    parser.add_argument("--far", nargs=2, type=float, default=(2.85, 3.55))
+    parser.add_argument("--pilot-hold", action="store_true")
     args = parser.parse_args()
+    if args.flat_rows is None:
+        args.flat_rows = args.envs // 2
     if (
-        args.envs not in (4, 8, 16, 24, 32)
+        not 4 <= args.envs <= 96
+        or not 1 <= args.flat_rows < args.envs
         or not 1 <= args.steps <= 3500
         or not 0 <= args.batch <= 19
+        or not 0.40 <= args.near[0] < args.near[1] <= 1.65
+        or not 2.85 <= args.far[0] < args.far[1] <= 5.25
+        or not 0 <= args.off_rows < min(args.flat_rows, args.envs - args.flat_rows)
     ):
-        parser.error("Out of bounds: use 4/8/16/24/32 rows, 1–3500 steps, and batch 0–19")
+        parser.error("Out of bounds: use 4–96 rows, 1–3500 steps, and batch 0–19")
+    if args.suite in ("single20", "pilot20") and (args.level != 0 or args.pairs != ["deploy"]):
+        parser.error("single20 and pilot20 use only the deployed Actors at level zero")
+    if (args.off_rows or args.pilot_hold) and args.suite != "pilot20":
+        parser.error("off-rows and pilot-hold require the manual pilot20 operator")
     run(args)
 
 

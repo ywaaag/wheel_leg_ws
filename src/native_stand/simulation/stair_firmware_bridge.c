@@ -102,13 +102,20 @@ static int feedback(Row *r, const Feedback *f, RLStairSample *s)
     if (RLControlSetCommandHeight(c, o->motion.command_height_m) != 0) return -1;
     RLControlFillPrevious(c, o);
 
+    /* No struct ABI change: bit 0 is the original driving flag. Bit 1
+       marks a manual operator capture; the second byte carries raw changeL. */
+    int driving = (f->driving & 1u) != 0u;
+#ifdef RL_STAIR_CAN_ENABLE
+    if (f->driving & 2u)
+        driving = driving && RLStairModeEnabled((int)((f->driving >> 8) & 255u));
+#endif
     /* Same axis/sign and estimator calls as CurrentRLSnapshot. The driver
      * report is an input, not collector truth and not a second plant force. */
     *s = (RLStairSample){
         .tick_ms = f->tick, .imu_sequence = f->imu_sequence, .link_fresh = f->link_fresh != 0,
         .feedback_fresh = f->feedback_ready && RLControlFeedbackFresh(o, f->tick) &&
                          RLMotion31ValidateSnapshot(&o->motion) == 0,
-        .can_enter = f->link_fresh && f->driving && r->stair.phase == RL_STAIR_IDLE &&
+        .can_enter = f->link_fresh && driving && r->stair.phase == RL_STAIR_IDLE &&
                      RLControlOwner(c) == RL_OWNER_RL &&
                      fabsf(c->adopted_height_m - RL_STAIR_APPROACH_M) <= RL_STAIR_APPROACH_TOL_M &&
                      isfinite(f->command[0]) && f->command[0] > RL_STAIR_APPROACH_MIN_VX_MPS &&
