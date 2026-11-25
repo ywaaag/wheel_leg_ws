@@ -144,7 +144,7 @@ def _simulation_sources(locked):
     }
 
 
-def build(repo, output, *, compiler="cc"):
+def build(repo, output, *, compiler="cc", firmware_commit=FIRMWARE):
     """Read the exact Git blobs; the firmware checkout and sources stay unchanged."""
     repo, out = Path(repo).resolve(strict=True), Path(output).resolve()
     if out.is_relative_to(repo):
@@ -152,8 +152,28 @@ def build(repo, output, *, compiler="cc"):
     cc = shutil.which(compiler)
     if cc is None:
         raise RuntimeError("No host compiler for the Stair firmware")
+    if not re.fullmatch(r"[0-9a-f]{40}", firmware_commit):
+        raise ValueError("Stair firmware requires a full Git commit SHA")
+    if firmware_commit != FIRMWARE:
+        subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", FIRMWARE, firmware_commit],
+            check=True,
+            timeout=10,
+        )
+        changed = (
+            subprocess.check_output(
+                ["git", "-C", str(repo), "diff", "--name-only", "-z", FIRMWARE, firmware_commit],
+                timeout=10,
+            )
+            .decode()
+            .split("\0")
+        )
+        if set(filter(None, changed)) - set(ROOT_FILES[:2]):
+            raise ValueError("Calibration commit changes more than Stair handoff C/H")
     locked = {
-        path: subprocess.check_output(["git", "-C", str(repo), "show", f"{FIRMWARE}:{path}"])
+        path: subprocess.check_output(
+            ["git", "-C", str(repo), "show", f"{firmware_commit}:{path}"], timeout=10
+        )
         for path in ROOT_FILES
     }
     out.mkdir(parents=True, exist_ok=False)
@@ -197,12 +217,13 @@ def build(repo, output, *, compiler="cc"):
     if result.returncode:
         raise RuntimeError("Stair firmware host compile failed: " + result.stderr[-2500:])
     receipt = {
-        "firmware_commit": FIRMWARE,
+        "firmware_commit": firmware_commit,
         "files": {p: file_sha256(out / p) for p in locked},
         "generated": {p: file_sha256(out / p) for p in generated},
         "bridge_sha256": file_sha256(BRIDGE),
         "library_sha256": file_sha256(library),
         "compiler": cc,
+        "compiler_sha256": file_sha256(cc),
         "flags": command[1:],
         "reference_only": True,
         "feedback": "caller_supplied_IMU_encoder_and_driver_telemetry_or_explicit_V4_motor_proxy",
@@ -212,13 +233,15 @@ def build(repo, output, *, compiler="cc"):
     return library
 
 
-def build_cuda(repo, output, *, arch, compiler="nvcc", host_compiler=None):
+def build_cuda(
+    repo, output, *, arch, compiler="nvcc", host_compiler=None, firmware_commit=FIRMWARE
+):
     """Compile the same C bodies as device functions; no CUDA launch or probe."""
     nvcc = shutil.which(compiler)
     if nvcc is None or not re.fullmatch(r"sm_[0-9]+", arch):
         raise ValueError("Stair device build requires nvcc and an explicit CUDA architecture")
     out = Path(output).resolve()
-    host = build(repo, out / "host")
+    host = build(repo, out / "host", firmware_commit=firmware_commit)
     receipt = read_json(host.with_name("receipt.json"))
     device = out / "device"
     device.mkdir(exist_ok=False)
@@ -270,12 +293,13 @@ def build_cuda(repo, output, *, arch, compiler="nvcc", host_compiler=None):
     write_json_new(
         device / "receipt.json",
         {
-            "firmware_commit": FIRMWARE,
+            "firmware_commit": firmware_commit,
             "host_receipt_sha256": file_sha256(host.with_name("receipt.json")),
             "bridge_sha256": file_sha256(BRIDGE),
             "kernel_sha256": file_sha256(DEVICE),
             "generated": {name: file_sha256(device / name) for name in generated},
             "compiler_sha256": file_sha256(nvcc),
+            "host_compiler_sha256": file_sha256(host_compiler) if host_compiler else None,
             "flags": command[1:],
             "abi_sizes": sizes,
             "library_sha256": file_sha256(library),

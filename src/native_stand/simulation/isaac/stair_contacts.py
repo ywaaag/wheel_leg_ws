@@ -38,6 +38,10 @@ def _stair_pair_loads(
     up = wp.float32(0.0)
     wall = wp.float32(0.0)
     total = wp.float32(0.0)
+    audit = result.shape[1] > 3
+    raw_total = wp.float32(0.0)
+    raw_wall = wp.float32(0.0)
+    raw_up = wp.float32(0.0)
     if count > 0 and (start < 0 or count > forces.shape[0] - start):
         total = -1.0  # Invalid buffer range; never give positive contact credit for it.
     else:
@@ -45,6 +49,13 @@ def _stair_pair_loads(
             k = start + j
             force = forces[k, 0]
             gap = separation[k, 0]
+            if audit and force > 0.0:
+                raw_total += force
+                n = normals[k]
+                if n[1] <= -normal_min:
+                    raw_wall -= force * n[1]
+                if n[2] >= normal_min:
+                    raw_up += force * n[2]
             if force > 0.0 and wp.abs(gap) <= max_separation:
                 p = points[k]
                 n = normals[k]
@@ -68,12 +79,17 @@ def _stair_pair_loads(
     result[dst, 0] = up
     result[dst, 1] = wall
     result[dst, 2] = total
+    if audit:
+        result[dst, 3] = raw_total
+        result[dst, 4] = raw_wall
+        result[dst, 5] = raw_up
+        result[dst, 6] = wp.float32(count)
 
 
 class StairContactPairs:
     """Filter each sensor against exactly its own step, never the approach slab."""
 
-    def __init__(self, env, config, *, wheels_only=False, second=False):
+    def __init__(self, env, config, *, wheels_only=False, second=False, audit=False):
         from isaaclab_physx.physics import PhysxManager
 
         self.env = env
@@ -136,7 +152,9 @@ class StairContactPairs:
         self.origin = wp.from_torch(origin.contiguous(), dtype=wp.vec3)
         self.edge = wp.from_torch(edge.contiguous())
         self.rise = wp.from_torch(env.motion_stair_rise.contiguous())
-        self.result = torch.zeros((env.num_envs * self.num_bodies, 3), device=env.device)
+        columns = 7 if audit else 3
+        self.result = torch.zeros((env.num_envs * self.num_bodies, columns), device=env.device)
+        self.pairs = self.result.view(env.num_envs, self.num_bodies, columns)
         self.output = wp.from_torch(self.result)
         self.stream = wp.stream_from_torch(torch.cuda.current_stream(env.device))
         env.motion_stair_readback["second_contact_pairs" if second else "contact_pairs"] = dict(
@@ -178,7 +196,7 @@ class StairContactPairs:
             device=self.output.device,
             stream=self.stream,
         )
-        return self.result.view(self.env.num_envs, self.num_bodies, 3).unbind(-1)
+        return self.pairs[..., :3].unbind(-1)
 
     def close(self):
         wp.synchronize_stream(self.stream)

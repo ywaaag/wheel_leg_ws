@@ -141,6 +141,8 @@ PPO 后台保存沿用同一 `simulation/driver` 和 `experiments/worker`。周�
 
 `check_architecture.py`为纯标准库静态检查，不执行目标脚本：无参数维持全量正式源码依赖/入口/全局替换检查；`--base refactor-migration-v1`额外审查tag之后的Python/shell脚本（含已提交、暂存、工作树和未忽略新增文件）。Git使用NUL列表，删除跳过、重命名检查目标。无效/缺失基点退出2；确定违规退出1；动态命令/进程target及未支持脚本语言输出REVIEW供人工核对，不声称理解任意动态行为、跨文件间接调用或所有代码重复。编译器、pytest和打包subprocess不是一律违规。公开入口/声明变化输出PUBLIC-REVIEW，不因任意文档被修改就自动认证内容正确。
 
+`calibrate_stair_firmware.py` 是固定配对权重的有界 Isaac 测量工具，调用已有 Stair 环境和 C 执行链，仅为诊断注入配对场景、固定策略和原始记录；不调用训练入口或更新账本。`score_stair_calibration.py` 从 PhysX 接触对和 C/包序号重建事件，`replay_stair_calibration.py` 复用同一 Git blob 构建的 host/CUDA C 检查反馈、包与采用；控制权分叉后的反馈不用于预测闭环成绩。
+
 ## 已提交源码发布边界
 
 正式新run路径：CLI解析与只读plan → owner原任务preflight → `artifacts.source_release.prepare` → 内容寻址发布 → create_run与唯一ModelIndex登记 → worker。PPO与BC复用同一次准备，不增加launcher。`RuntimeConfig`的发布根、挂载点和可选UUID属于执行配置；缺失或设备不符拒绝实际写入，plan只报告状态。

@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Bounded fixed-weight Isaac evidence for the shared firmware Stair controller."""
+
+import argparse
+import time
+import traceback
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from native_stand.artifacts.checkpoint import load_full
+from native_stand.artifacts.io import file_sha256, identified_digest, read_json, write_json_new
+from native_stand.experiments.config import job_from_record
+from native_stand.learning.ppo.assembly import ACTOR_KEY
+from native_stand.learning.ppo.networks import StudentNetwork
+from native_stand.learning.ppo.stair_atomic import StairAtomicActor, inference_spec
+from native_stand.simulation.isaac.stair_backend import make_measured_env
+from native_stand.simulation.isaac.stair_relay_skill import FirmwareStairSkill
+from native_stand.simulation.stair_firmware import Feedback, Input, Readback
+from native_stand.tasks.motion.action_contract import ActionDecoder
+from native_stand.tasks.motion.encoding import GEOMETRIC_CHANNELS, INPUT_VERSION
+from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
+from native_stand.tasks.stair.spec import CONTACT_PATCH
+
+WEIGHTS = {
+    "u493": "ae512948d1a65a9f1f245e1785558dd093ee4e5a750d591f473fa0413a38bd30",
+    "u200": "8545f4b965167c9cb8d22cb745b26dc9b5ed78a8a5648683d761954184aad7b9",
+}
+# Whole episode counter ranges, disjoint even under asynchronous reset.
+SPLITS = {"smoke": 101, "dev": 641031, "holdout": 831071}
+PROFILES = ("matched", "height", "speed", "yaw", "slip", "impulse")
+TRUTH = (
+    "vx_w",
+    "vy_w",
+    "vz_w",
+    "root_z",
+    "first_top_z",
+    "main_0_clear",
+    "main_1_clear",
+    "whole_rear_rel_first_edge",
+    "whole_front_rel_first_edge",
+    "pitch_rad",
+    "roll_rad",
+    "omega_rad_s",
+    "active",
+    "weight_N",
+    "left_wheel_up_N",
+    "right_wheel_up_N",
+)
+PAIR_FIELDS = ("top_N", "wall_N", "paired_N", "raw_pair_N", "raw_front_N", "raw_up_N", "count")
+
+
+def load_pair(root, job, tag, reference):
+    path = root / (tag + ".pt")
+    if file_sha256(path) != WEIGHTS[tag]:
+        raise ValueError(f"{tag} checkpoint SHA differs")
+    state = load_full(path)
+    motion = state["paired_motion"]
+    spec = inference_spec(job)
+    if (
+        identified_digest(state["inference_spec"]) != identified_digest(spec.record())
+        or identified_digest(state["output_contract"]) != identified_digest(spec.output_contract)
+        or motion["interface_version"] != INPUT_VERSION
+        or motion["action_version"] != WIDE_OUTPUT_VERSION
+        or identified_digest(motion["output_contract"]) != identified_digest(reference)
+        or motion["execution_timing"] != job.assets["delayed_execution"]
+        or motion["output_contract"]["output_order_geometric"] != list(GEOMETRIC_CHANNELS)
+    ):
+        raise ValueError(f"{tag} pair inference identity differs from the frozen V4 reference")
+    decoder = ActionDecoder.from_contract(motion["output_contract"])
+    centers = decoder.center.centers(torch.tensor([0.25, 0.34, 0.40])).tolist()
+    if centers[0] != spec.output_contract["center_rad"]:
+        raise ValueError("Stair center differs from frozen control contract")
+    net = StudentNetwork(
+        actor=True,
+        input_dim=31,
+        hidden_dims=motion["network_architecture"]["actor_hidden_dims"],
+        output_dim=6,
+        init_std=torch.ones(6),
+    )
+    stair = StairAtomicActor(spec)
+    net.load_state_dict(motion["actor"], strict=True)
+    stair.load_state_dict(state["actor"], strict=True)
+    receipt = {
+        "pair_sha256": WEIGHTS[tag],
+        "run_record_sha256": file_sha256(root / (tag + ".run.json")),
+        "stair_inference": spec.record(),
+        "motion_network": motion["network_architecture"],
+        "motion_output": motion["output_contract"],
+        "motion_centers_model_rad": dict(zip(("0.25", "0.34", "0.40"), centers, strict=True)),
+    }
+    return net.eval().requires_grad_(False), stair.eval().requires_grad_(False), receipt
+
+
+class CalibrationSkill(FirmwareStairSkill):
+    """Keep both original C and V4 safety; isolate rows and record pre-reset events."""
+
+    def __init__(self, *args, suite, **kwargs):
+        # No frozen approach override and no training-only flat/early-return termination.
+        super().__init__(*args, paired_settings=None, **kwargs)
+        self.suite = suite
+        self.rec = None
+
+    def attach(self, env):
+        super().attach(env)
+        self.episode = torch.full_like(self.starts, -1)
+        self.reset_tick = self.episode.clone()
+        self.row = torch.arange(env.num_envs, device=env.device)
+        self.profile = self.row.clone().zero_()
+        self.pre_yaw = self.speed.clone().zero_()
+        self.initial_adopted = self.entry_target.clone()
+        self.horizon = 5500 if self.scene_level == 0 else 8500
+        self.step_n = 2 if self.scene_level else 1
+        self.impulse = self.speed.clone().zero_()
+        self.distance = self.speed.clone().zero_()
+        self.pd_enabled = self.flat.clone().zero_()
+        self.capture_plant = False
+        if self.suite == "stress":
+            robot = env.robot
+            self.slip_views = []
+            for side in ("left_wheel", "right_wheel"):
+                (path,) = [p for p in robot.root_view.link_paths[0] if p.endswith("/" + side)]
+                view = robot._physics_sim_view.create_rigid_body_view(
+                    path.replace("/env_0/", "/env_*/")
+                )
+                if view.count != env.num_envs or view.max_shapes != 1:
+                    raise RuntimeError("Flat slip wheel view row/shape mapping differs")
+                self.slip_views.append(view)
+
+    def reset(self, env, ids):
+        super().reset(env, ids)
+        self.episode[ids] += 1
+        tick = env.motion_timing.base.tick
+        self.reset_tick[ids] = tick
+        self.initial_adopted[ids] = env.motion_timing.base.adopted[ids]
+        counter = env.identified_dr.episodes[ids]
+        from runtime_support import noise
+
+        self.distance[ids] = env.motion_stair_edges[ids] - env.robot.data.root_pos_w.torch[ids, 1]
+        # Same heading experiment on corresponding stair and matched-flat lanes.
+        local = self.row[ids] % (env.num_envs // 2)
+        self.speed[ids] = (1.9 + 0.30 * noise(counter, local, 1, 94817)[:, 0]).clamp(1.6, 2.2)
+        pattern = (local + counter) % 3
+        self.pre_yaw[ids] = (pattern - 1) * 0.16
+        if self.suite == "stress":
+            self.profile[ids] = torch.where(self.flat[ids], local % len(PROFILES), 0)
+            self.set_slip_material(ids[self.profile[ids] == 4])
+        self.impulse[ids] = torch.where(counter % 2 == 0, 1.0, -1.0)
+
+    def set_slip_material(self, ids):
+        if not len(ids):
+            return
+        from native_stand.simulation.isaac.contact_materials import (
+            physics_tensor,
+            read_native,
+            write_native,
+        )
+
+        host = ids.cpu().int()
+        for view in self.slip_views:
+            src = read_native(view, "get_material_properties")
+            props = physics_tensor(src).cpu().clone()
+            props[host.long(), :, :2] = 0.07
+            write_native(view, "set_material_properties", (props, host), material_source=src)
+            after = physics_tensor(read_native(view, "get_material_properties")).cpu()
+            torch.testing.assert_close(after[host.long(), :, :2], props[host.long(), :, :2])
+
+    def initial_command(self, age):
+        vx, _, h = super().initial_command(age)
+        yaw = torch.where((age >= 600) & (age < 2000), self.pre_yaw, 0.0)
+        plateau = ((age - 1400) / 150).clamp(0, 1) * ((2250 - age) / 200).clamp(0, 1)
+        if self.suite == "stress":
+            h = h - 0.04 * plateau * (self.profile == 1)
+            vx = torch.where(self.profile == 2, vx + (1.6 - vx) * plateau, vx)
+            yaw = torch.where(self.profile == 3, self.impulse * 0.48 * plateau, yaw)
+        return vx, yaw, h
+
+    def sample(self):
+        tick = self.env.motion_timing.base.tick
+        if tick == self.last_tick:
+            return
+        self.last_tick = tick
+        if self.contact_pairs is None:
+            from native_stand.simulation.isaac.stair_contacts import StairContactPairs
+
+            self.contact_pairs = StairContactPairs(self.env, CONTACT_PATCH, audit=True)
+            if self.lesson.second:
+                self.second_pairs = StairContactPairs(
+                    self.env, CONTACT_PATCH, second=True, audit=True
+                )
+        top, wall, paired = self.read_step_pairs()
+        self.wheel_top.copy_(top[:, self.env.wheel_sensor_ids])
+        self.wheel_wall.copy_(wall[:, self.env.wheel_sensor_ids])
+        # Preserve invalid-contact protection. PPO progress and rewards are
+        # unused; independent traces carry scoring instead.
+        invalid = ((paired < 0) | ~torch.isfinite(paired) | ~torch.isfinite(top)).any(-1)
+        self.progress.contact_fault |= invalid & self.ordinary(self.env)
+        if self.rec is not None:
+            self.rec.physics(self)
+
+    def before_v4_apply(self):
+        env = self.env
+        tick = env.motion_timing.base.tick
+        if self.suite == "stress" and tick % 10 == 0:
+            # A fixed impulse schedule, with no reaction to scored contact or controller state.
+            ids = ((self.profile == 5) & (tick - self.reset_tick == 1700)).nonzero(as_tuple=True)[0]
+            if len(ids):
+                vel = env.robot.data.root_com_vel_w.torch[ids].clone()
+                vel[:, 0] += self.impulse[ids] * 0.23
+                vel[:, 1] -= 0.32
+                env.robot.write_root_com_velocity_to_sim_index(
+                    root_velocity=vel, env_ids=ids.to(torch.int32)
+                )
+        self.capture_plant = tick % 5 == 0 and self.rec is not None
+        if self.capture_plant:
+            self.pd_enabled.copy_(self.active_firmware_rows())
+        return super().before_v4_apply()
+
+    def after_v4_apply(self):
+        super().after_v4_apply()
+        if self.capture_plant:
+            base = self.env.motion_timing.base
+            self.rec.applied(base.tick - 1, base.adopted)
+
+    def actions(self, env, raw):
+        result = super().actions(env, raw)
+        if self.rec is not None:
+            self.rec.policy(self)
+        return result
+
+    def after_native_adoption(self, frame, tick, controlled):
+        super().after_native_adoption(frame, tick, controlled)
+        if self.rec is not None:
+            fresh = self.pd_enabled & (self.starts == tick)
+            self.initial_adopted.copy_(
+                torch.where(
+                    fresh[:, None], self.env.motion_timing.base.adopted, self.initial_adopted
+                )
+            )
+            self.rec.pd(self, tick, controlled)
+
+    def _terminal_and_next_motion(self, safety_end, guards):
+        # The same safety inputs end the episode. Preserve the offending row before
+        # reset, and never stop a flat test merely because it detected Stair.
+        guards = (
+            *guards,
+            ("C bridge status", self.bad_native_status),
+            ("inhibited owner", self.stopped),
+        )
+        faults = sum(mask.to(torch.int32) << i for i, (_, mask) in enumerate(guards))
+        age = self.env.motion_timing.base.tick - self.reset_tick
+        timeout = age >= self.horizon
+        done = safety_end | (faults != 0) | timeout
+        if self.rec is not None:
+            self.rec.terminal(self, faults, safety_end, timeout)
+        return done, torch.zeros_like(done)
+
+
+class Trace:
+    def __init__(self, skill, steps):
+        self.zero = skill.env.motion_timing.base.tick
+        self.steps = steps
+        self.rows = n = skill.env.num_envs
+        self.bodies = names = list(skill.env.sensor.body_names)
+        self.groups = skill.env.motion_stair_readback["tread_contact_body_groups"]
+        self.wheels = skill.env.wheel_sensor_ids
+        device = skill.env.device
+
+        def allocate(frames, cols, *, integer=False):
+            dtype = torch.int32 if integer else torch.float32
+            return torch.zeros((frames, n, *cols), dtype=dtype, device=device)
+
+        self.arrays = {
+            "truth": allocate(steps * 10 + 1, (len(TRUTH),)),
+            "contact_1": allocate(steps * 10 + 1, (len(names), len(PAIR_FIELDS))),
+            "terminal": allocate(steps + 1, (3,), integer=True),
+            "feedback": allocate(steps * 2 + 1, (len(skill.c.feedback.words[0]),), integer=True),
+            "readback": allocate(steps * 2 + 1, (len(skill.c.frame.words[0]),), integer=True),
+            "pd_meta": allocate(steps * 2 + 1, (7,), integer=True),
+            "gate": allocate(steps * 2 + 1, (7,)),
+            "policy_meta": allocate(steps + 1, (3,), integer=True),
+            "policy_input": allocate(steps + 1, (len(skill.c.input.words[0]),), integer=True),
+            "aged_feedback": allocate(
+                steps + 1, (len(skill.feedback.aged.words[0]),), integer=True
+            ),
+            "packet": allocate(steps + 1, (12,)),
+            "reset_target": allocate(steps * 2 + 1, (6,)),
+            "plant_adopted": allocate(steps * 2 + 1, (6,)),
+        }
+        if skill.lesson.second:
+            self.arrays["contact_2"] = torch.zeros_like(self.arrays["contact_1"])
+        self.begin = {
+            "first_episode": skill.episode.tolist(),
+            "first_reset_tick": skill.reset_tick.tolist(),
+            "is_flat": skill.flat.tolist(),
+            "profile": skill.profile.tolist(),
+            "speed_cmd_mps": skill.speed.tolist(),
+            "reset_distance_proxy_m": skill.distance.tolist(),
+            "lateral_sign": skill.impulse.tolist(),
+            "yaw_cmd_rad_s": skill.pre_yaw.tolist(),
+            "edges_w": skill.env.motion_stair_edges.tolist(),
+            "stage_readback": skill.env.motion_stair_readback,
+        }
+        self.arrays["pos_first"] = allocate(steps * 10 + 1, (2,))
+
+    def physics(self, skill):
+        env = skill.env
+        idx = env.motion_timing.base.tick - self.zero
+        a = self.arrays
+        a["contact_1"][idx].copy_(skill.contact_pairs.pairs)
+        if skill.second_pairs is not None:
+            a["contact_2"][idx].copy_(skill.second_pairs.pairs)
+        data = env.robot.data
+        # Use first riser's fixed reference on every 1 ms sample. Retain the
+        # two true wheel AABB tails; a later lesson cannot move this edge.
+        low, high = skill.bounds()
+        edge = env.motion_stair_edges
+        sample = skill._measure()
+        a["truth"][idx].copy_(
+            torch.column_stack(
+                (
+                    data.root_lin_vel_w.torch,
+                    data.root_pos_w.torch[:, 2],
+                    env.scene.env_origins[:, 2] + env.motion_stair_rise,
+                    low[:, skill.wheel_shapes, 1] - edge[:, None],
+                    low[..., 1].amin(-1) - edge,
+                    high[..., 1].amax(-1) - edge,
+                    sample["angles_rad"],
+                    sample["angular_speed_rad_s"],
+                    skill.ordinary(env),
+                    skill.body_weight_N,
+                    sample["wheel_up_N"],
+                )
+            )
+        )
+        a["pos_first"][idx].copy_(data.root_pos_w.torch[:, :2])
+
+    def pd(self, skill, tick, controlled):
+        i = (tick - self.zero) // 5
+        a = self.arrays
+        a["feedback"][i].copy_(skill.c.feedback.words)
+        a["readback"][i].copy_(skill.c.frame.words)
+        a["pd_meta"][i].copy_(
+            torch.column_stack(
+                (
+                    skill.episode,
+                    skill.starts,
+                    controlled,
+                    skill.c.status,
+                    skill.stopped,
+                    skill.reset_tick,
+                    skill.pd_enabled,
+                )
+            )
+        )
+        a["gate"][i].copy_(
+            torch.column_stack(
+                (
+                    skill.gate.return_ms,
+                    skill.gate.ready_since,
+                    skill.gate.release_ms,
+                    skill.command_out,
+                    skill.returns,
+                )
+            )
+        )
+        a["reset_target"][i].copy_(skill.initial_adopted)
+
+    def applied(self, tick, target):
+        self.arrays["plant_adopted"][(tick - self.zero) // 5].copy_(target)
+
+    def policy(self, skill):
+        i = (skill.env.motion_timing.base.tick - self.zero) // 10
+        a = self.arrays
+        a["policy_meta"][i].copy_(
+            torch.column_stack((skill.episode, skill.enabled, skill.c.status))
+        )
+        a["policy_input"][i].copy_(skill.c.input.words)
+        a["aged_feedback"][i].copy_(skill.feedback.aged.words)
+        a["packet"][i].copy_(skill.c.packet)
+
+    def terminal(self, skill, faults, safety_end, timeout):
+        i = (skill.env.motion_timing.base.tick - self.zero) // 10
+        self.arrays["terminal"][i].copy_(torch.column_stack((faults, safety_end, timeout)))
+
+    def save(self, folder, metadata):
+        meta = {
+            **metadata,
+            **self.begin,
+            "tick_origin_ms": self.zero,
+            "simulated_ms": self.steps * 10,
+            "truth_fields": TRUTH,
+            "sensor_bodies": self.bodies,
+            "main_wheels": [int(i) for i in self.wheels],
+            "body_groups": self.groups,
+            "pair_fields": PAIR_FIELDS,
+            "profiles": PROFILES,
+            "pd_meta_fields": [
+                "episode",
+                "starts",
+                "controlled",
+                "status",
+                "stopped",
+                "reset_tick",
+                "enabled",
+            ],
+            "gate_fields": [
+                "return_ms",
+                "ready_since_ms",
+                "release_ms",
+                "cmd_vx",
+                "cmd_yaw",
+                "cmd_h",
+                "returns",
+            ],
+            "policy_meta_fields": ["episode", "enabled", "status"],
+            "terminal_flags": [
+                "runtime fault",
+                "initialization rejected",
+                "contact buffer",
+                "owner mismatch",
+                "nonfinite score",
+                "C bridge",
+                "C inhibited",
+            ],
+            "raw_abi": {
+                s.__name__: [name for name, _ in s._fields_] for s in (Feedback, Input, Readback)
+            },
+        }
+        folder.mkdir(exist_ok=False)
+        path = folder / "signals.npz"
+        np.savez_compressed(path, **{k: x.cpu().numpy() for k, x in self.arrays.items()})
+        write_json_new(folder / "trace.json", {**meta, "signals_sha256": file_sha256(path)})
+
+
+def run(args):
+    root = args.inputs
+    source = read_json(root / "u200.run.json")
+    job = job_from_record(source["config"])
+    seed = SPLITS[args.split] + args.batch * 4096
+    binding = {"path": str(args.device), "sha256": file_sha256(args.device)}
+    receipt = read_json(args.device.with_name("receipt.json"))
+    if binding["sha256"] != receipt["library_sha256"]:
+        raise ValueError("CUDA C library SHA does not match its build receipt")
+    meta = {
+        "seed": seed,
+        "split": args.split,
+        "batch": args.batch,
+        "suite": args.suite,
+        "level": args.level,
+        "device_binding": binding,
+        "firmware_commit": receipt["firmware_commit"],
+        "device_receipt_sha256": file_sha256(args.device.with_name("receipt.json")),
+        "PPO_updates": 0,
+        "model_selection": "both full checkpoint deterministic means",
+        "diagnostic_script_sha256": file_sha256(Path(__file__)),
+        "split_counter_base": SPLITS[args.split],
+    }
+    args.output.mkdir(parents=True, exist_ok=False)
+    write_json_new(
+        args.output / "plan.json",
+        {**meta, "input": str(root), "envs": args.envs, "steps": args.steps, "pairs": args.pairs},
+    )
+    torch.manual_seed(seed)
+    torch.set_float32_matmul_precision("highest")
+    env = make_measured_env(
+        job,
+        None,
+        probe_envs=args.envs,
+        relay_level=args.level,
+        probe_flat_rows=args.envs // 2,
+        probe_seed=seed,
+        skill_factory=partial(CalibrationSkill, binding=binding, suite=args.suite),
+    )
+    try:
+        baseline_dr = env.core.identified_dr.episodes.clone()
+        for tag in args.pairs:
+            print("PAIR", tag, "seed", seed, "stage", args.level, flush=True)
+            ref = env.motion_source["output_contract"]
+            motion, stair, contract = load_pair(root, job, tag, ref)
+            motion.to(env.core.device)
+            stair.to(env.core.device)
+            started = time.monotonic()
+            skill = env.skill
+            with torch.inference_mode():
+                env.core.identified_dr.episodes.copy_(baseline_dr + seed)
+                torch.manual_seed(seed)
+                env.reset()
+                skill.rec = Trace(skill, args.steps)
+                for i in range(args.steps):
+                    obs = env.paired_observations()
+                    env.step_pair(
+                        {
+                            "motion": motion.mean(obs["motion"][ACTOR_KEY]),
+                            "stair": stair.mean(obs["stair"][ACTOR_KEY]),
+                        }
+                    )
+                    if (i + 1) % 100 == 0:
+                        print(
+                            tag,
+                            (i + 1) * 10,
+                            "ms",
+                            round(time.monotonic() - started, 1),
+                            "wall s",
+                            flush=True,
+                        )
+            skill.rec.save(
+                args.output / tag,
+                {**meta, "pair": tag, "contract": contract, "wall_s": time.monotonic() - started},
+            )
+            skill.rec = None
+    except BaseException:
+        traceback.print_exc()
+        with torch.inference_mode():
+            env.core.close()
+        env.app.close(exit_code=1)
+        raise
+    else:
+        with torch.inference_mode():
+            env.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--device", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--pairs", nargs="+", choices=WEIGHTS, default=list(WEIGHTS))
+    parser.add_argument("--split", choices=SPLITS, required=True)
+    parser.add_argument("--batch", type=int, default=0)
+    parser.add_argument("--level", type=int, choices=range(5), default=0)
+    parser.add_argument("--envs", type=int, default=16)
+    parser.add_argument("--steps", type=int, default=570)
+    parser.add_argument("--suite", choices=("matched", "stress"), default="matched")
+    args = parser.parse_args()
+    if (
+        args.envs not in (4, 8, 16, 24, 32)
+        or not 1 <= args.steps <= 3500
+        or not 0 <= args.batch <= 19
+    ):
+        parser.error("Out of bounds: use 4/8/16/24/32 rows, 1–3500 steps, and batch 0–19")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -144,6 +144,8 @@ v4 切到 v5 使用 `stair_rolling_edge_catch_full_v1`，从正常停存的最�
 
 每 50 更新消费正常结束回合。每窗至少 64 个真实首阶碰撞、台阶组覆盖率 ≥50%，并至少 32 个平地同命令对照；连续两窗满足首档完整交回抬升率 ≥75% 或后续全链路通过率 ≥70%、安全终止 ≤5%、平地误检 ≤1% 才晋级。单列实测碰撞、匹配的 C 检测、实际采用、交回抬升、两级通过、安全终止和误检。晋级先完整保存，再在同一个 Isaac 应用内重建碰撞场景。现行单级 v5 是回归基准，0.50 m 的完整通过须单独验证。
 
+固定权重的固件标定用 `scripts/calibrate_stair_firmware.py --help`。它读取完整 paired checkpoint 的两套 Actor，使用匹配的台阶／平地批次；固件候选以基线后的独立 Git SHA 构建到新目录，训练仍使用原绑定。真实接触与越棱只进记录和评分；原 V4 和 C 保护继续终止故障行。用 `scripts/score_stair_calibration.py` 分开检查实际撞阶、检测、请求与包采用；用 `scripts/replay_stair_calibration.py` 筛查反馈并核对 host/CUDA。1 ms 接触、5 ms C 反馈和 10 ms 快照／动作分别保留，留出按完整回合的种子固定。该入口不签发实机资格。
+
 #### 单世界 Motion 与 Stair 双策略训练
 
 `stair_motion_paired_v1` 在同一个 PhysX 场景里采样。约 70% 台阶、10% 同指令平地对照，余下复习 0.34 m 站立、直线 ±3.6 m/s 和原地 ±2 rad/s。两套 Actor 都用各自的 31D 与原输出合同。C 的实际动作包序号和控制权决定哪套 PPO 可采用此样本；上一动作来自 C 实际采用目标。两套 PPO 分别保存原始动作、log-prob、价值和奖励；GAE 仍穿过对方控车的时段，Actor 和 Critic 损失只使用本策略实际被采用的行。

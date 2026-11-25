@@ -794,7 +794,7 @@ def validate_training_source(job, continuation, source, references):
         validate_paired_learner(source, prior.payload, job)
 
 
-def plant_spec(template, job, motion_source, *, relay_level=0):
+def plant_spec(template, job, motion_source, *, relay_level=0, probe_flat_rows=None):
     """Only the plant survives; no Motion optimizer, counters, course or rewards are installed."""
     from native_stand.tasks.motion.legacy_spec_adapter import physical_environment_spec
     from native_stand.tasks.motion.progressive_course import stage_from_rows
@@ -813,7 +813,11 @@ def plant_spec(template, job, motion_source, *, relay_level=0):
     targets = [([APPROACH_SPEED, 0.0], size, 0, 0.0, "stair020")]
     if relay:
         settings = job.assets[RUNTIME]["paired"]
-        n_stair, flat, rehearsal = paired_cohort_counts(size, settings)
+        n_stair, flat, rehearsal = (
+            paired_cohort_counts(size, settings)
+            if probe_flat_rows is None
+            else (size - probe_flat_rows, probe_flat_rows, 0)
+        )
         amp = stage_lesson.max_dr_strength
         targets = [
             ([APPROACH_SPEED, 0.0], n_stair, 0, amp, "stair020"),
@@ -878,7 +882,16 @@ def make_env(job, *, resume_from=None):
     return make_measured_env(job, None)
 
 
-def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, relay_level=0):
+def make_measured_env(
+    job,
+    measurement,
+    *,
+    skill_factory=None,
+    probe_envs=None,
+    relay_level=0,
+    probe_flat_rows=None,
+    probe_seed=None,
+):
     import signal
 
     from native_stand.artifacts.checkpoint import load_actor_source
@@ -889,6 +902,16 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
     validate_job(job)
     if job.assets.get("preparation_only"):
         raise ValueError("Prepared Stair config cannot open PhysX")
+    if probe_flat_rows is not None and (
+        RUNTIME not in job.assets
+        or skill_factory is None
+        or type(probe_envs) is not int
+        or type(probe_flat_rows) is not int
+        or not 0 < probe_flat_rows < probe_envs
+    ):
+        raise ValueError("A matched Stair calibration needs a bounded paired diagnostic")
+    if probe_seed is not None and (probe_flat_rows is None or type(probe_seed) is not int):
+        raise ValueError("A Stair calibration seed is only valid in a matched probe")
     template, references = _inputs(job)
     if skill_factory is not None or probe_envs is not None:
         from dataclasses import replace
@@ -914,7 +937,14 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
             raise ValueError("Stair diagnostic control injection needs a bounded physical probe")
         # Resolve and validate the original continued learner before using a
         # small plant for a zero-PPO check. No checkpoint is rebased to this layout.
-        job = replace(job, runtime=replace(job.runtime, envs=probe_envs))
+        job = replace(
+            job,
+            runtime=replace(
+                job.runtime,
+                envs=probe_envs,
+                seed=job.runtime.seed if probe_seed is None else probe_seed,
+            ),
+        )
     motion = references["motion_controller"]
     loaded = load_actor_source(motion["path"])
     if loaded.sha256 != motion["sha256"]:
@@ -935,15 +965,16 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
     if paired:
         from .stair_relay_skill import FirmwareStairSkill
 
-        if skill_factory is not None:
+        if skill_factory is not None and probe_flat_rows is None:
             raise ValueError("Paired training uses the formal firmware skill, not a probe override")
         from functools import partial
 
-        skill_factory = partial(
-            FirmwareStairSkill,
-            binding=references["stair_cuda_firmware"],
-            paired_settings=job.assets[RUNTIME]["paired"],
-        )
+        if skill_factory is None:
+            skill_factory = partial(
+                FirmwareStairSkill,
+                binding=references["stair_cuda_firmware"],
+                paired_settings=job.assets[RUNTIME]["paired"],
+            )
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys
 
@@ -956,7 +987,12 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         app = AppLauncher(
-            dict(headless=True, device=job.runtime.device, multi_gpu=False, fast_shutdown=False)
+            dict(
+                headless=True,
+                device=job.runtime.device,
+                multi_gpu=False,
+                fast_shutdown=probe_flat_rows is not None,
+            )
         ).app
     finally:
         for sig, handler in handlers.items():
@@ -970,7 +1006,9 @@ def make_measured_env(job, measurement, *, skill_factory=None, probe_envs=None, 
         from .stair_skill import StairSkill
         from .stair_training import TrainingEnvironment
 
-        spec = plant_spec(template, job, loaded.payload, relay_level=level)
+        spec = plant_spec(
+            template, job, loaded.payload, relay_level=level, probe_flat_rows=probe_flat_rows
+        )
         skill = (StairSkill if skill_factory is None else skill_factory)(
             actor,
             decoder,
