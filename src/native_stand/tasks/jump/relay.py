@@ -148,13 +148,44 @@ def approach_reuses(job):
     if (
         not tuck_course(job)
         or not isinstance(start, dict)
-        or set(start) != {"version", "max_reuses"}
-        or start["version"] != "measured_motion_frame_v1"
+        or set(start) - {"version", "max_reuses", "high_speed_approach_ms"}
+        or start.get("version") != "measured_motion_frame_v1"
+        or "max_reuses" not in start
         or type(start["max_reuses"]) is not int
-        or not 1 <= start["max_reuses"] <= 3
+        or not 1 <= start["max_reuses"] <= 7
     ):
-        raise ValueError("Jump relay frame start requires the tuck course and 1 to 3 reuses")
+        raise ValueError("Jump relay accelerated start requires the tuck course and 1 to 7 reuses")
+    fast_window = start.get("high_speed_approach_ms")
+    if (
+        (fast_window is None and "high_speed_approach_ms" in start)
+        or (start["max_reuses"] > 3 and fast_window is None)
+        or (
+            fast_window is not None
+            and (
+                not isinstance(fast_window, list | tuple)
+                or len(fast_window) != 2
+                or any(type(x) is not int or x % POLICY_MS for x in fast_window)
+                or not 1600 <= fast_window[0] <= fast_window[1] <= 1800
+            )
+        )
+    ):
+        raise ValueError("Jump relay needs a 1.6–1.8 s full-speed approach window")
     return start["max_reuses"]
+
+
+def fast_tick_options(job):
+    options = job.assets.get("jump_relay_fast_tick")
+    if options is None and "jump_relay_fast_tick" not in job.assets:
+        return None
+    if (
+        not tuck_course(job)
+        or not isinstance(options, dict)
+        or set(options) != {"version", "compile_response"}
+        or options["version"] != "batched_relay_tick_v1"
+        or type(options["compile_response"]) is not bool
+    ):
+        raise ValueError("Jump relay fast tick requires its explicit tuck execution profile")
+    return options
 
 
 def critic_fields(job):
@@ -220,6 +251,7 @@ class RelayTask:
 
 def build_task(job):
     approach_reuses(job)
+    fast_tick_options(job)
     rule = job.assets.get("jump_relay", {})
     jump, catch = rule.get("jump_ms"), rule.get("catch_ms")
     approach_min, approach_max = rule.get("approach_min_ms"), rule.get("approach_max_ms")

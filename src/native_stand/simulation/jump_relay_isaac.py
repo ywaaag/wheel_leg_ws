@@ -13,7 +13,7 @@ from tensordict import TensorDict
 from native_stand.artifacts.io import read_json
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.jump_isaac import _on_tensor_stream, open_process_app
-from native_stand.simulation.jump_isaac_scene import tensor
+from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT, tensor
 from native_stand.tasks.jump import relay
 from native_stand.tasks.jump.geometry import ClosedChain
 from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
@@ -49,6 +49,8 @@ class IsaacRelay:
         self.tuck_enabled = relay.tuck_course(job)
         self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
         self.max_approach_reuses = relay.approach_reuses(job)
+        self.start_rule = job.assets.get("jump_relay_start", {})
+        self.fast_tick = relay.fast_tick_options(job)
         self._start_frame = None
         self._start_frame_uses = 0
         self.approach_replayed = False
@@ -104,6 +106,7 @@ class IsaacRelay:
             self.pose,
             measure_guides=True,
             relay_readback=self.tuck_enabled,
+            relay_fast_tick=self.fast_tick is not None,
         )
         self.form_joint_cols = torch.tensor(
             [self.scene.all_ids.index(self.scene.ids[k]) for k in LEGS],
@@ -120,6 +123,7 @@ class IsaacRelay:
             self.device,
             self.job.control.effort_limits_nm,
             track_hp10=not self.tuck_enabled,
+            compile_response=self.fast_tick is not None and self.fast_tick["compile_response"],
         )
         v = self.drive
         self.motion = self.motion.to(self.device).eval().requires_grad_(False)
@@ -146,6 +150,7 @@ class IsaacRelay:
         self.last = {}
         self.substeps = 0
         self._begin(nominal=True)
+        v.prewarm_held_response()
         self._app_exit_code = 0
         write_json(
             self.output / "construction.json",
@@ -162,11 +167,17 @@ class IsaacRelay:
                 critic_width=self.job.model.critic_input,
                 state_restore="fresh physical cohort",
                 training_start=self.job.assets.get("jump_relay_start", "fresh_motion"),
+                fast_tick=self.fast_tick,
             ),
         )
 
     def _binding_packet(self):
         r = self.scene.robot.data
+        if self.fast_tick is not None:
+            ids = self.scene.device_joint_ids
+            return tensor(r.joint_pos).index_select(1, ids), tensor(r.joint_vel).index_select(
+                1, ids
+            )
         q = tensor(r.joint_pos)[:, self.scene.ids]
         dq = tensor(r.joint_vel)[:, self.scene.ids]
         return q, dq
@@ -299,7 +310,10 @@ class IsaacRelay:
     def _approach_motion(self):
         self._begin()
         lo, hi = self.approach_range
-        if getattr(self, "tuck_enabled", False) and self.sample_level:
+        high_window = self.start_rule.get("high_speed_approach_ms")
+        if high_window is not None:
+            lo, hi = high_window
+        elif getattr(self, "tuck_enabled", False) and self.sample_level:
             lo += self.course.approach_extra_ms
             hi += self.course.approach_extra_ms
         slots = self.rng.integers(lo // relay.POLICY_MS, hi // relay.POLICY_MS + 1)
@@ -361,11 +375,18 @@ class IsaacRelay:
                     torch.where(valid_actuation, net + equivalent, 0.0),
                 )
             with self.measurement.section("jump_relay_device_readback", synchronize=False):
-                m = self.sample = scene.measured()
+                if self.fast_tick is not None and not jumping:
+                    m = scene.measured(
+                        motion_phase="catch" if catching else "approach", pd_length=v.tick % 5 == 0
+                    )
+                else:
+                    m = scene.measured()
+                self.sample = m
         self.substeps += 1
         self.measurement.count("jump_actual_engine_ticks", self.num_envs)
-        motion = m["COMv"][:, 1]
-        numeric = (m["closure"].amax(-1) > 0.002) | (m["clearance"].amin(-1) < -0.001)
+        numeric = (m["closure"].amax(-1) > PHYSICAL_CONTRACT["maximum_closure_residual_m"]) | (
+            m["clearance"].amin(-1) < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]
+        )
         numeric |= ((m["spring"] < 0.15499) | (m["spring"] > 0.21501)).any(-1)
         numeric |= ~v.pd_ok | v.fault
         self.control_fault |= ~torch.isfinite(m["root"]).all(-1) | ~torch.isfinite(q).all(-1)
@@ -381,14 +402,14 @@ class IsaacRelay:
                 elapsed_ms,
                 self.jump_ms,
                 observed & ~self.failed,
-                motion,
+                m["COMv"][:, 1],
                 self.command_v,
                 leg_q=m["joint"][:, 0].index_select(1, self.form_joint_cols),
                 observed=observed,
             )
         elif catching:
             self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
-            self.catch.tick(m, elapsed_ms, self.catch_ms, motion, self.command_v)
+            self.catch.tick(m, elapsed_ms, self.catch_ms, m["COMv"][:, 1], self.command_v)
         return reward
 
     def _interval(self, target, ms, *, jumping=False, catching=False):
@@ -423,6 +444,8 @@ class IsaacRelay:
             self._replay_motion_frame(frame)
         else:
             self._approach_motion()
+        if self.fast_tick is not None:
+            self.sample = self.scene.measured()
         self.command[:, 0].copy_(self.command_v)
         self.sensor = None
         self.eligible &= ~self.failed
@@ -460,6 +483,9 @@ class IsaacRelay:
                 self._interval(target, ms, catching=True)
                 self.catch_executed_ms = ms + 10
         valid = self.eligible & ~self.failed & (self.catch_executed_ms == self.catch_ms)
+        if self.fast_tick is not None:
+            # Terminal Critic observations still use the full schema.
+            self.sample = self.scene.measured()
         return at_switch, self.catch.success(self.air, valid)
 
     def _record_outcomes(self, handoff, success):

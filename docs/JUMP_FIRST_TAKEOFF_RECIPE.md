@@ -28,9 +28,11 @@ BC 使用独立的监督轮额度，保存可恢复状态与 Actor 候选。数�
 
 Isaac 上保持 1/5/10 ms。固定高度下 Motion 目标中心、轮几何与锚点常驻设备，批量核对闭链和弹簧行程，不生成 33D Relay 不消费的加速度和滑移派生量。非有限目标按行隔离，仍在策略边界报错；碰撞和限矩规则未变。按公共 driver 首次完整保存，然后每 100 次更新后台保存。运行速度应按真实逼近、跳跃、接稳及保存分段核实。
 
-默认每批重新走完整 Motion 逼近。收腿配方可显式设置 `assets.jump_relay_start={"version":"measured_motion_frame_v1","max_reuses":3}`（上限 3）。每批新逼近在接管前 10 ms 缓存根连杆世界位姿、根质心速度、全部关节位置与速度、V4 执行历史以及真实采用目标。之后同一批环境用这帧重新设姿态和速度，保持原命令、DR、队列和控制相位，跑一帧真实 Motion 控制以重建接触，再立即交给 Jump。PhysX 接触流形和求解器内部状态不在缓存中，复位是近似起点；闭链、轮地、限矩保护和完整 1.2 s 接稳判据均照常执行。
+默认每批重新走完整 Motion 逼近。收腿配方可显式设置 `assets.jump_relay_start={"version":"measured_motion_frame_v1","max_reuses":3}`。每批新逼近在接管前 10 ms 缓存根连杆世界位姿、根质心速度、全部关节位置与速度、V4 执行历史以及真实采用目标。之后同一批环境用这帧重新设姿态和速度，保持原命令、DR、队列和控制相位，跑一帧真实 Motion 控制以重建接触，再立即交给 Jump。PhysX 接触流形和求解器内部状态不在缓存中，复位是近似起点；闭链、轮地、限矩保护和完整 1.2 s 接稳判据均照常执行。最多可复用 7 次；超过 3 次需用 `high_speed_approach_ms` 显式设置 1600–1800 ms 的完整逼近窗口。
 
 重放回合用于 PPO，只有新逼近回合进入课程晋级；切档、重启以及超出复用次数时重新采样逼近。JSONL 记录 `approach_source`、实际 `approach_ms` 和 `course_consumed`。缓存仅在本进程 GPU 内，checkpoint 不保存缓存；正式启用前用固定 Actor 对比重放和连续逼近的接管速度、物理保护、离地和接稳。
+
+`assets.jump_relay_fast_tick={"version":"batched_relay_tick_v1","compile_response":false}` 启用设备常驻关节索引和按通道批量求外力矩。Motion 控制时仅省略当前 tick 不消费的奖励与 Critic 几何；每毫秒仍检查闭链、主轮净空及机械行程，落稳仍使用实测状态。置 `compile_response=true` 只编译非 PD tick 的 V4 Tensor 路径，5 ms 的 C 驱动调用和两种力矩语义不变。独立求解器候选 `native_plane_tgs64_6_v1` 显式使用 TGS 64 位置／6 速度迭代；旧 128/8 默认和硬门禁不变。
 
 若故障时已计费的更新比最后的完整保存点更新，不能在原 run 直接 `resume`。修复源码后，新 run 用 `initialization.mode=full`，绑定前序 run、终态、账本及其最新完整 checkpoint 的 SHA。前序分配需分别记录 `checkpoint_update`、`used_PPO_updates` 和 `uncheckpointed_updates`；差额不退款。Actor、Critic、优化器、RNG 和课程从实际保存点恢复，PhysX 从新一批真实 reset 开始。
 

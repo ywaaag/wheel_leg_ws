@@ -40,7 +40,7 @@ def validate_job(job):
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Jump relay dependency SHA differs: " + name)
     from .jump_backend import validate_execution_sources
-    from .jump_isaac_scene import ORDERED_TENSOR_IO
+    from .jump_isaac_scene import IMPACT_SOLVER, ORDERED_TENSOR_IO, RELAY_SOLVER_64_6
     from .jump_mechanical_stops import verify_geometry
 
     validate_execution_sources(job)
@@ -59,7 +59,10 @@ def validate_job(job):
         job.assets.get("jump_ground") != "native_plane_v1"
         or job.assets.get("jump_wheel_collision") is not None
         or r.get("tensor_io") != ORDERED_TENSOR_IO
-        or r.get("solver_profile") != "native_plane_tgs128_v2"
+        or (
+            r.get("solver_profile") != IMPACT_SOLVER
+            and (not relay.tuck_course(job) or r.get("solver_profile") != RELAY_SOLVER_64_6)
+        )
         or not job.assets.get("jump_mechanical_stops")
         or job.evaluation.conditions
     ):
@@ -374,6 +377,7 @@ class RelayAdapter(GenericPPOAdapter):
                 physics=read_json(self.env.output / "construction.json"),
                 physical_resume=False,
                 training_start=job.assets.get("jump_relay_start", "fresh_motion"),
+                fast_tick=relay.fast_tick_options(job),
                 only_jump_optimizer_samples=True,
                 all_physics_ticks_counted=True,
                 source_release=job.assets.get("source_release"),

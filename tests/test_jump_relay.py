@@ -268,6 +268,8 @@ def test_next_cohort_can_reset_derivatives_created_by_inference_rollout():
     env = IsaacRelay.__new__(IsaacRelay)
     env._start_frame = None
     env.max_approach_reuses = 0
+    env.fast_tick = None
+    env.start_rule = {}
     env.scene = scene
     env.scene_requests = [{"drop_m": 0.0}]
     env.pose = SimpleNamespace(q={}, root_support_height_m=0.34)
@@ -435,6 +437,7 @@ def test_catch_rejects_six_degree_tilt_and_keeps_the_new_upright_gate():
 )
 def test_return_skips_only_an_impossible_catch(takeoff, fall_at, expected_ms):
     env = IsaacRelay.__new__(IsaacRelay)
+    env.fast_tick = None
     env.drive = SimpleNamespace(jump_owned=True, adopted=torch.full((2, 6), 0.25))
     env.anchor = torch.zeros_like(env.drive.adopted)
     env.eligible = torch.tensor([True, True])

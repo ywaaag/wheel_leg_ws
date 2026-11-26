@@ -14,7 +14,8 @@ from .jump_collision_readback import convex_clearance, guarded_clearance
 ORDERED_TENSOR_IO = "ordered_torch_warp_reset_v1"
 CLOSURE_SOLVER = "native_plane_tgs64_v1"
 IMPACT_SOLVER = "native_plane_tgs128_v2"
-_SOLVER_POSITION_ITERATIONS = {CLOSURE_SOLVER: 64, IMPACT_SOLVER: 128}
+RELAY_SOLVER_64_6 = "native_plane_tgs64_6_v1"
+_SOLVER_ITERATIONS = {CLOSURE_SOLVER: (64, 8), IMPACT_SOLVER: (128, 8), RELAY_SOLVER_64_6: (64, 6)}
 
 PHYSICAL_CONTRACT = {
     "version": "jump_PhysX_tiled_flat_ground_grid_coverage_v4",
@@ -30,10 +31,11 @@ PHYSICAL_CONTRACT = {
 
 
 def _solver_contract(profile):
+    position, velocity = _SOLVER_ITERATIONS[profile]
     return dict(
         version=profile,
-        position_iterations=_SOLVER_POSITION_ITERATIONS[profile],
-        velocity_iterations=8,
+        position_iterations=position,
+        velocity_iterations=velocity,
     )
 
 
@@ -94,7 +96,7 @@ def physical_contract(
         result["mechanical_stops"] = mechanical_stops
     if solver_profile is not None:
         if (
-            solver_profile not in _SOLVER_POSITION_ITERATIONS
+            solver_profile not in _SOLVER_ITERATIONS
             or ground != "native_plane_v1"
             or mechanical_stops is None
         ):
@@ -171,6 +173,16 @@ def tensor(value):
     if torch.is_tensor(value):
         return value
     return value.torch
+
+
+def batched_joint_wrench(rotate, body_quat, parents, axes, anchors, effort, torques):
+    """Rotate all six axes together; preserve source-order sums for the shared root."""
+    vectors = rotate(body_quat.index_select(1, parents), axes.expand(len(effort), -1, -1))
+    moments = vectors * effort.unsqueeze(-1)
+    torques.zero_()
+    for i, (parent, child, _) in enumerate(anchors):
+        torques[:, parent].sub_(moments[:, i])
+        torques[:, child].add_(moments[:, i])
 
 
 def cylinder_bottom(center_z, axis_z, radius, half_height):
@@ -336,6 +348,7 @@ class IsaacScene:
         physical_parameters_factory=None,
         measure_guides=False,
         relay_readback=False,
+        relay_fast_tick=False,
     ):
         import isaaclab.sim as sim_utils
         from isaaclab.actuators import IdealPDActuatorCfg
@@ -351,6 +364,7 @@ class IsaacScene:
         self.apply, self.inverse = quat_apply, quat_apply_inverse
         self.device, self.num_envs = job.runtime.device, job.runtime.envs
         self.relay_readback = relay_readback
+        self.relay_fast_tick = relay_fast_tick
         self._ordered_reset = job.assets.get("jump_isaac", {}).get("tensor_io") == ORDERED_TENSOR_IO
         self.job_asset = dict(job.assets["jump_bindings"]["asset"])
         stops = stop_record(job.assets)
@@ -563,6 +577,10 @@ class IsaacScene:
                     torch.tensor(axis, dtype=torch.float32, device=self.device),
                 )
             )
+        if relay_fast_tick:
+            self.device_joint_ids = torch.tensor(self.ids, device=self.device, dtype=torch.int32)
+            self.effort_parents = torch.tensor([p for p, _, _ in self.anchors], device=self.device)
+            self.effort_axes = torch.stack([x for _, _, x in self.anchors])
         self.leg_anchors = [
             (
                 self.body_ids[by_name[side + "_hip_pitch"]["parent"]],
@@ -704,8 +722,10 @@ class IsaacScene:
             tensor(data.joint_vel).clone(),
         )
 
-    def reset_to_relay_frame(self, rows, frame):
-        self._write_reset_state(rows, *frame)
+    def reset_to_relay_frame(self, rows, frame, *, partial=False):
+        self._write_reset_state(
+            rows, *(tuple(value.index_select(0, rows) for value in frame) if partial else frame)
+        )
 
     def _write_reset_state(self, rows, pose, com_velocity, joint_pos, joint_vel):
         self.reset_epoch += 1
@@ -739,6 +759,32 @@ class IsaacScene:
         )
 
     def apply_effort(self, motor, NET):
+        if self.relay_fast_tick:
+            ids = self.device_joint_ids
+            q = tensor(self.robot.data.joint_vel).index_select(1, ids)
+            passive = -self.physics.damping.index_select(1, ids) * q
+            passive -= self.physics.coulomb.index_select(1, ids) * q.sign()
+            self.robot.set_joint_effort_target_index(target=motor, joint_ids=ids)
+            self.forces.zero_()
+            batched_joint_wrench(
+                self.apply,
+                tensor(self.robot.data.body_quat_w),
+                self.effort_parents,
+                self.effort_axes,
+                self.anchors,
+                NET + passive,
+                self.torques,
+            )
+        else:
+            passive = self._apply_effort_reference(motor, NET)
+        self.robot.set_external_force_and_torque(self.forces, self.torques, is_global=True)
+        self.scene.write_data_to_sim()
+        self.sim.step(render=False)
+        self.scene.update(self.dt)
+        self.actual_ticks += 1
+        return passive
+
+    def _apply_effort_reference(self, motor, NET):
         q = tensor(self.robot.data.joint_vel)[:, self.ids]
         passive = -self.physics.damping[:, self.ids] * q - self.physics.coulomb[
             :, self.ids
@@ -753,15 +799,13 @@ class IsaacScene:
             torque = axis * (NET[:, channel : channel + 1] + passive[:, channel : channel + 1])
             self.torques[:, parent] -= torque
             self.torques[:, child] += torque
-        self.robot.set_external_force_and_torque(self.forces, self.torques, is_global=True)
-        self.scene.write_data_to_sim()
-        self.sim.step(render=False)
-        self.scene.update(self.dt)
-        self.actual_ticks += 1
         return passive
 
-    def measured(self):
-        key = (self.actual_ticks, self.reset_epoch)
+    def measured(self, *, motion_phase=None, pd_length=True):
+        # In Motion phases the geometric guards are still measured at 1 kHz.
+        # Only reward/critic columns with no consumer at this tick are deferred.
+        full = motion_phase is None
+        key = (self.actual_ticks, self.reset_epoch, motion_phase, pd_length)
         if self._cached is not None and self._cached[0] == key:
             return self._cached[1]
         d = self.robot.data
@@ -774,10 +818,12 @@ class IsaacScene:
             ),
             -1,
         )
-        q = tensor(d.joint_pos)[:, self.all_ids]
-        v = tensor(d.joint_vel)[:, self.all_ids]
+        if full:
+            q = tensor(d.joint_pos)[:, self.all_ids]
+            v = tensor(d.joint_vel)[:, self.all_ids]
         if self.relay_readback:
-            joint = torch.stack((q, v), 1)
+            if full:
+                joint = torch.stack((q, v), 1)
         else:
             derivatives = self.derivatives.sample(
                 self.actual_ticks, torch.cat((root[:, 7:13], v), -1)
@@ -785,13 +831,15 @@ class IsaacScene:
             joint = torch.stack((q, v, derivatives[:, 6:]), 1)
         lengths = []
         swings = []
-        for k, (parent, local) in enumerate(self.leg_anchors):
-            offset = self.inverse(
-                root[:, 3:7],
-                tensor(d.body_pos_w)[:, self.wheel_ids[k]] - self.anchor(parent, local),
-            )
-            lengths.append(offset[:, 1:3].norm(dim=-1))
-            swings.append(torch.atan2(-offset[:, 2], -offset[:, 1]))
+        if full or pd_length:
+            for k, (parent, local) in enumerate(self.leg_anchors):
+                offset = self.inverse(
+                    root[:, 3:7],
+                    tensor(d.body_pos_w)[:, self.wheel_ids[k]] - self.anchor(parent, local),
+                )
+                lengths.append(offset[:, 1:3].norm(dim=-1))
+                if full:
+                    swings.append(torch.atan2(-offset[:, 2], -offset[:, 1]))
         if self.relay_readback:
             spring, closure = self._relay_anchor_distances(
                 tensor(d.body_pos_w), tensor(d.body_quat_w)
@@ -818,11 +866,13 @@ class IsaacScene:
         normal = ground[:, self.wheel_sensor_ids, 2].clamp_min(0)
         contact = normal > 1.0
         restricted = ground[:, self.restricted_ids].norm(dim=-1).amax(-1) > 1.0
-        com_pos = tensor(d.body_com_pos_w)
-        com_vel = tensor(d.body_com_lin_vel_w)
         mass = self.physics.mass
-        COM = (mass[..., None] * com_pos).sum(1) / mass.sum(1, keepdim=True)
-        COMv = (mass[..., None] * com_vel).sum(1) / mass.sum(1, keepdim=True)
+        if full:
+            com_pos = tensor(d.body_com_pos_w)
+            COM = (mass[..., None] * com_pos).sum(1) / mass.sum(1, keepdim=True)
+        if full or motion_phase == "catch":
+            com_vel = tensor(d.body_com_lin_vel_w)
+            COMv = (mass[..., None] * com_vel).sum(1) / mass.sum(1, keepdim=True)
         gravity = self.inverse(root[:, 3:7], self.world_down.expand(self.num_envs, -1))
         tilt = torch.stack(
             (
@@ -863,12 +913,7 @@ class IsaacScene:
                 slip.append(velocity_at[:, :2].norm(dim=-1))
         result = dict(
             root=root,
-            joint=joint,
             **({} if self.relay_readback else {"acceleration": derivatives[:, :6]}),
-            COM=COM,
-            COMv=COMv,
-            length=torch.stack(lengths, -1),
-            swing=torch.stack(swings, -1),
             spring=spring,
             closure=closure,
             normal=normal,
@@ -879,17 +924,24 @@ class IsaacScene:
             clearance=torch.stack(clearance, -1),
             **({"gravity": gravity} if self.relay_readback else {"slip": torch.stack(slip, -1)}),
         )
+        if lengths:
+            result["length"] = torch.stack(lengths, -1)
+        if full or motion_phase == "catch":
+            result["COMv"] = COMv
+        if full:
+            result.update(joint=joint, COM=COM, swing=torch.stack(swings, -1))
         if self.guide_cylinders is not None:
-            bodies, local_center, local_axis, radii, half_heights = self.guide_cylinders
-            quat = tensor(d.body_link_quat_w)[:, bodies]
-            center_z = (
-                tensor(d.body_link_pos_w)[:, bodies, 2]
-                + self.apply(quat, local_center.expand(self.num_envs, -1, -1))[..., 2]
-            )
-            axis_z = self.apply(quat, local_axis.expand(self.num_envs, -1, -1))[..., 2]
-            result["guide_clearance"] = cylinder_bottom(center_z, axis_z, radii, half_heights).amin(
-                -1
-            )
+            if full:
+                bodies, local_center, local_axis, radii, half_heights = self.guide_cylinders
+                quat = tensor(d.body_link_quat_w)[:, bodies]
+                center_z = (
+                    tensor(d.body_link_pos_w)[:, bodies, 2]
+                    + self.apply(quat, local_center.expand(self.num_envs, -1, -1))[..., 2]
+                )
+                axis_z = self.apply(quat, local_axis.expand(self.num_envs, -1, -1))[..., 2]
+                result["guide_clearance"] = cylinder_bottom(
+                    center_z, axis_z, radii, half_heights
+                ).amin(-1)
             result["guide_contact"] = (ground[:, self.guide_sensor_ids, 2] > 1.0).any(-1)
         if self.cooked_wheel_vertices:
             result["collision_clearance"] = convex_clearance(

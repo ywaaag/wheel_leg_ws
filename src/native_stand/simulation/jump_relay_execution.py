@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from .isaac.response_acceleration import response_tick
 from .jump_cuda_control import CudaControl
 from .jump_device_c import abi_field
 from .jump_response import Response, modal, physical
@@ -33,10 +34,82 @@ def equivalent_request(motor, compensation, scale, *, jump_owned):
     return motor + (1.0 - scale) * compensation
 
 
+class CompiledHeldResponse(Response):
+    """Share the Motion tensor kernel between PD samples, leaving ABI4 PD intact."""
+
+    def __init__(self, parameters, profiles):
+        super().__init__(parameters, profiles)
+        self.slots = torch.arange(128, device=parameters.device)
+        self.white = parameters.new_zeros((self.n, 4))
+        self.held_tick = torch.compile(
+            response_tick, fullgraph=True, dynamic=False, options={"triton.cudagraphs": False}
+        )
+
+    def step(self, q, v, target, quantized=True):
+        if self.tick % 5 == 0 or self.sample_color is not None:
+            return super().step(q, v, target, quantized)
+        slot = self.tick % 128
+        result = self.held_tick(
+            q,
+            v,
+            target,
+            self.slots[slot : slot + 1],
+            self.ids,
+            self.qhist,
+            self.vhist,
+            self.queue,
+            self.filtered,
+            self.heldq,
+            self.heldv,
+            self.des,
+            self.des_unclipped,
+            self.actual,
+            self.av,
+            self.alpha,
+            self.qage,
+            self.vage,
+            self.delay,
+            self.qbias,
+            self.vbias,
+            self.vgain,
+            self.color,
+            self.qnoise,
+            self.vnoise,
+            self.white,
+            self.strength,
+            self.kp,
+            self.kd,
+            self.cap,
+            self.ref,
+            self.x,
+            self.load_scale,
+            pd=False,
+            quantized=quantized,
+        )
+        self.tick += 1
+        return result
+
+
 class RelayDrive(Execution):
-    def __init__(self, response, binding, out, count, device, caps, *, track_hp10=True):
+    def __init__(
+        self,
+        response,
+        binding,
+        out,
+        count,
+        device,
+        caps,
+        *,
+        track_hp10=True,
+        compile_response=False,
+    ):
         super().__init__(
-            response, Response, count, device=device, effort_caps=caps, track_hp10=track_hp10
+            response,
+            CompiledHeldResponse if compile_response else Response,
+            count,
+            device=device,
+            effort_caps=caps,
+            track_hp10=track_hp10,
         )
         host = UnifiedJump(binding["path"], count, library_sha=binding["sha256"])
         self.c = CudaControl(host, out, self.device)
@@ -73,6 +146,16 @@ class RelayDrive(Execution):
         for name in ("q", "dq", "command"):
             frame["tensors"].pop(name, None)
         return frame
+
+    def prewarm_held_response(self):
+        if not isinstance(self.leg, CompiledHeldResponse):
+            return
+        # Prime compilation before sampling without changing V4 or RNG state.
+        with torch.inference_mode(), torch.random.fork_rng(devices=[self.device]):
+            frame = self.capture_approach_frame()
+            self.leg.tick = 1
+            self.leg.step(self.pair(self.last_q), self.pair(self.last_dq), self.pair(self.adopted))
+            self.load_state_dict(frame)
 
     def _pd(self, held_q, held_dq, _):
         s = self.sample

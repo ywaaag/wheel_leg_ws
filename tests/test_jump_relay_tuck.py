@@ -17,7 +17,12 @@ from native_stand.learning.inference import build_actor
 from native_stand.learning.policies.factory import build_policy
 from native_stand.learning.ppo.networks import initial_std
 from native_stand.learning.ppo.performance import Measurement
-from native_stand.simulation.jump_isaac_scene import IsaacScene
+from native_stand.simulation.jump_isaac_scene import (
+    RELAY_SOLVER_64_6,
+    IsaacScene,
+    batched_joint_wrench,
+    physical_contract,
+)
 from native_stand.simulation.jump_relay_execution import RelayDrive
 from native_stand.simulation.jump_relay_isaac import IsaacRelay
 from native_stand.simulation.recovery_isaac.execution import Execution
@@ -39,10 +44,17 @@ def test_frame_start_is_bounded_and_does_not_change_the_policy_contract():
     assert relay.approach_reuses(job_from_record(job.as_run_record())) == 3
     assert relay.build_task(job).contract == relay.build_task(base).contract
     assert relay.approach_reuses(base) == 0
-    for limit in (True, 0, 4):
+    for limit in (True, 0, 8):
         j = replace(job, assets={**job.assets, "jump_relay_start": {**valid, "max_reuses": limit}})
-        with pytest.raises(ValueError, match="1 to 3 reuses"):
+        with pytest.raises(ValueError, match="1 to 7 reuses"):
             relay.build_task(j)
+    seven = {**valid, "max_reuses": 7}
+    with pytest.raises(ValueError, match="1.6–1.8 s"):
+        relay.build_task(replace(job, assets={**job.assets, "jump_relay_start": seven}))
+    seven["high_speed_approach_ms"] = [1600, 1800]
+    assert (
+        relay.approach_reuses(replace(job, assets={**job.assets, "jump_relay_start": seven})) == 7
+    )
     old = prepared()
     with pytest.raises(ValueError, match="tuck course"):
         relay.build_task(replace(old, assets={**old.assets, "jump_relay_start": valid}))
@@ -52,6 +64,8 @@ def test_frame_start_restores_measured_state_and_runs_exactly_one_motion_step():
     env = IsaacRelay.__new__(IsaacRelay)
     env.tuck_enabled = True
     env.approach_range = (800, 800)
+    env.start_rule = {}
+    env.fast_tick = None
     env.max_approach_reuses = 1
     env._start_frame = None
     env._start_frame_uses = 0
@@ -148,6 +162,39 @@ def test_frame_start_restores_measured_state_and_runs_exactly_one_motion_step():
     env.course.level = 1
     env.prepare_rollout()
     assert len(fresh_starts) == 3 and env.approach_ms == 1400
+
+
+def test_fast_solver_and_batched_wrench_preserve_the_jump_guards_and_channel_sums():
+    plant = physical_contract(
+        2048, ground="native_plane_v1", mechanical_stops={}, solver_profile=RELAY_SOLVER_64_6
+    )
+    assert plant["solver"]["position_iterations"] == 64
+    assert plant["solver"]["velocity_iterations"] == 6
+    assert (plant["maximum_closure_residual_m"], plant["maximum_wheel_penetration_m"]) == (
+        0.002,
+        0.001,
+    )
+    gen = torch.Generator().manual_seed(41)
+    q = torch.nn.functional.normalize(torch.randn(32, 11, 4, generator=gen), dim=-1)
+    tau = torch.randn(32, 6, generator=gen)
+    axes = torch.randn(6, 3, generator=gen)
+    parents = torch.tensor([0, 0, 1, 0, 0, 6])
+    children = [2, 3, 4, 5, 7, 8]
+    anchors = list(zip(parents.tolist(), children, axes, strict=True))
+
+    def rotate(quat, vec):
+        xyz = quat[..., :3]
+        v = xyz.cross(vec, dim=-1) * 2
+        return vec + quat[..., 3:4] * v + xyz.cross(v, dim=-1)
+
+    expected = q.new_zeros((32, 11, 3))
+    for k, (parent, child, axis) in enumerate(anchors):
+        x = rotate(q[:, parent], axis.expand(32, -1)) * tau[:, k : k + 1]
+        expected[:, parent] -= x
+        expected[:, child] += x
+    actual = torch.empty_like(expected)
+    batched_joint_wrench(rotate, q, parents, axes, anchors, tau, actual)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_bc_actor_bootstrap_uses_declared_policy_and_fresh_learner(tmp_path):
