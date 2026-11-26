@@ -47,6 +47,7 @@ class IsaacRelay:
         self.jump_ms, self.catch_ms = rule["jump_ms"], rule["catch_ms"]
         self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
         self.tuck_enabled = relay.tuck_course(job)
+        self.extended_tuck = relay.extended_tuck(job)
         self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
         self.max_approach_reuses = relay.approach_reuses(job)
         self.start_rule = job.assets.get("jump_relay_start", {})
@@ -263,7 +264,9 @@ class IsaacRelay:
         self.phase_ms = 0
         self.mode = "approach"
         self.air = relay.AirProgress(
-            self.command_v, tuck_course=getattr(self, "tuck_enabled", False)
+            self.command_v,
+            tuck_course=getattr(self, "tuck_enabled", False),
+            extended_tuck=getattr(self, "extended_tuck", False),
         )
         self.catch = relay.Catch(self.command_v)
         self.episode_return = torch.zeros_like(self.command_v)
@@ -593,11 +596,26 @@ class IsaacRelay:
             )
             stats.update(
                 tuck_score=(air.tuck, took_off),
-                ascent_min_main_to_guide_gap_m=(air.guide_gap_min, took_off & air.tuck_measured),
-                ascent_min_longer_leg_m=(air.longer_leg_min, took_off & air.tuck_measured),
-                caught_ascent_main_to_guide_gap_m=(air.guide_gap_min, success & air.tuck_measured),
                 caught_clearance_span_m=(air.span, success),
             )
+            window = "tuck_window" if air.extended_tuck else "ascent"
+            stats[f"{window}_min_main_to_guide_gap_m"] = (air.guide_gap_min, air.tuck_measured)
+            stats[f"{window}_min_longer_leg_m"] = (air.longer_leg_min, air.tuck_measured)
+            stats[f"caught_{window}_main_to_guide_gap_m"] = (
+                air.guide_gap_min,
+                success & air.tuck_measured,
+            )
+            if air.extended_tuck:
+                in_band = entered & (self.trigger_speed >= 1.8) & (self.trigger_speed <= 2.0)
+                stats.update(
+                    aligned_clearance_m=(air.aligned_clearance, took_off),
+                    caught_aligned_clearance_m=(air.aligned_clearance, success),
+                    high_speed_entry_in_1p8_to_2p0=(in_band.to(self.trigger_speed.dtype), high_cmd),
+                    high_speed_entry_shortfall_m_s=(
+                        (1.8 - self.trigger_speed).clamp_min(0),
+                        high_speed,
+                    ),
+                )
         scope, summary = relay.summarise_outcomes(self.speed_band, marks, stats, tuck_course=tuck)
         self.last = dict(
             **summary,
@@ -743,6 +761,8 @@ class IsaacRelay:
         )
         if self.tuck_enabled:
             vals = (*vals, self.air.tuck_memory())
+        if self.extended_tuck:
+            vals = (*vals, self.air.aligned_clearance[:, None])
         if not getattr(self, "_critic_verified", False):
             for (name, width), v in zip(self.critic_fields, vals, strict=True):
                 if v.shape != (n, width):

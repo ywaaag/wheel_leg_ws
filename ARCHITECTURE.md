@@ -381,7 +381,7 @@ Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump
 
 Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1` 资料合同。`tasks.jump.relay_supervision` 校验 Actor、计时路由、目标包络、轨迹划分和示范来源；`experiments.supervision` 从任务注册表解析校验器，提交和实际拟合分别验证。仍用公共 `distill`、owner/worker、BC 预算、模型引用与保存，不在 Isaac 环境内训练 BC，也不把落地或接触状态编码进 Actor。
 
-接力收腿配方沿用 33D Actor 动作与定时控制。`learning.ppo.jump_relay` 通过已有策略工厂校验并只复制 BC 均值网络；585D 特权 Critic 与奖励、课程按新版本绑定。`tasks.jump.relay` 计算真实性能和晋级，`simulation.jump_relay_isaac` 收集 1 ms 设备读回与 GPU 结果统计。`IsaacScene` 的接力读回在设备合并锚点变换，保留所有物理门禁；`recovery_isaac.Execution` 默认保留原诊断和同步校验，接力显式选择设备故障行掩码。保存与异步写盘继续由公共 driver 管理。
+接力收腿配方沿用 33D Actor 动作与定时控制。`learning.ppo.jump_relay` 通过已有策略工厂校验并只复制同合同的均值网络。585D 与 586D 特权 Critic 各自绑定奖励版本；后者多一列飞行时实际采集的对齐净空纪录，原课程合同继续复用。`tasks.jump.relay` 计算真实性能和晋级，`simulation.jump_relay_isaac` 收集 1 ms 设备读回与 GPU 结果统计。`IsaacScene` 的接力读回在设备合并锚点变换，保留所有物理门禁；`recovery_isaac.Execution` 默认保留原诊断和同步校验，接力显式选择设备故障行掩码。保存与异步写盘继续由公共 driver 管理。
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
 

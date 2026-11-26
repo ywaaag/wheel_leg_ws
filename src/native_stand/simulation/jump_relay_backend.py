@@ -49,7 +49,7 @@ def validate_job(job):
     grant = allocation(job)
     validate_repaired_source(job, grant)
     if relay.tuck_course(job) and job.initialization.mode == "scratch":
-        raise ValueError("Jump tuck training requires its BC Actor or a complete learner")
+        raise ValueError("Jump tuck training requires a same-contract Actor or a complete learner")
     if job.initialization.mode == "actor_only":
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.ppo.jump_relay import bootstrap_actor
@@ -140,7 +140,7 @@ def allocation(job):
         "prior_allocation" not in record
         or record.get("actor_initialization") != _bootstrap_ref(job)
     ):
-        raise ValueError("Jump relay BC Actor and predecessor must share one allocation")
+        raise ValueError("Jump relay Actor and predecessor must share one allocation")
     return record
 
 
@@ -354,7 +354,7 @@ class RelayAdapter(GenericPPOAdapter):
                         src["path"],
                         ("initialization",),
                         context.run_dir.name,
-                        reason="Only the Jump BC mean initializes the new PPO learner",
+                        reason="Only the Jump Actor mean initializes the new PPO learner",
                     )
                 )
             context.refs.register_many(refs_to_register)

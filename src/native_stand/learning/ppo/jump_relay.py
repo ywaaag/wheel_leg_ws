@@ -1,4 +1,4 @@
-"""Load the measured BC mean into a fresh PPO learner for the timed relay."""
+"""Load a same-contract Actor mean into a fresh PPO learner for the timed relay."""
 
 from pathlib import Path
 
@@ -16,7 +16,7 @@ def bootstrap_actor(job, source):
         or source.sha256 != init.sha256
         or Path(source.path).resolve() != init.checkpoint.resolve()
     ):
-        raise ValueError("Jump relay needs its declared BC Actor source")
+        raise ValueError("Jump relay needs its declared Actor source")
     payload = source.payload
     if {
         "critic",
@@ -49,7 +49,7 @@ def build_policy(job, observations, *, device="cpu", source=None):
     actor = assembly.build_actor(job)
     if job.initialization.mode == "actor_only":
         if source is None:
-            raise ValueError("Missing declared Jump relay BC Actor")
+            raise ValueError("Missing declared Jump relay Actor")
         if (
             "optimizer" not in source.payload
             or source.path == job.initialization.checkpoint.resolve()

@@ -513,6 +513,8 @@ def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_
         marks,
         dict(
             COM_rise_m=(torch.tensor([0.25, 999.0, 0.15]), takeoff),
+            caught_aligned_clearance_m=(torch.tensor([0.20, 999.0, 0.10]), caught),
+            high_speed_entry_in_1p8_to_2p0=(torch.tensor([0.0, 0.0, 1.0]), ones),
             max_jump_roll_rad=(torch.tensor([0.10, 0.20, 0.05]), ones),
             impact_N=(torch.tensor([0.0, 1.0, 999.0]), zero),
         ),
@@ -534,6 +536,8 @@ def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_
     assert logged["jump_relay/rates/catch_rate"] == (1 / 3, 7)
     assert logged["jump_relay/course_level"] == (0.0, 7)
     assert logged["jump_relay/maxima/max_jump_roll_rad"] == (pytest.approx(0.20), 7)
+    assert logged["jump_relay/means/caught_aligned_clearance_m"] == (pytest.approx(0.10), 7)
+    assert logged["jump_relay/means/high_speed_entry_in_1p8_to_2p0"] == (1 / 3, 7)
     assert logged["jump_relay/counts/failed_positive_return"] == (0.0, 7)
     assert logged["valid_actor_samples"] == (123.0, 7)
 

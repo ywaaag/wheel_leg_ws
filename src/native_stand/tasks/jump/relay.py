@@ -17,6 +17,8 @@ REWARD = "jump_relay_catch_form_v3"
 TUCK_CRITIC = "jump_relay_v4_causal585_v4"
 TUCK_COURSE = "jump_relay_tuck_speed_dr_v4"
 TUCK_REWARD = "jump_relay_tuck_clearance_catch_v4"
+EXTENDED_TUCK_CRITIC = "jump_relay_v4_causal586_v5"
+EXTENDED_TUCK_REWARD = "jump_relay_extended_tuck_catch_v5"
 PROTOCOL = "jump_relay_training_only_v3"
 EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
@@ -72,12 +74,17 @@ FIELDS = (
 CRITIC_DIM = sum(n for _, n in FIELDS)
 TUCK_FIELDS = (*FIELDS, ("tuck_progress_memory", 5))
 TUCK_CRITIC_DIM = sum(n for _, n in TUCK_FIELDS)
+EXTENDED_TUCK_FIELDS = (*TUCK_FIELDS, ("aligned_clearance_record", 1))
+EXTENDED_TUCK_CRITIC_DIM = sum(n for _, n in EXTENDED_TUCK_FIELDS)
 TUCK_DWELL_MS = 20
 TUCK_WHEEL_M = 0.04
 TUCK_GUIDE_GAP_M = 0.12
 TUCK_LEG_M = 0.27
 TUCK_CATCH_BONUS = 5.0
 SPAN_CATCH_BONUS = 3.0
+EXTENDED_TUCK_MIN_VZ = -0.45
+ALIGNED_CLEARANCE_BONUS = 8.0
+EXTENDED_TUCK_CATCH_BONUS = 12.0
 
 (
     PUSH,
@@ -97,6 +104,7 @@ SPAN_CATCH_BONUS = 3.0
     TILT_RATE,
 ) = WEIGHTS = (0.5, 0.8, 0.8, 0.8, 0.4, -1.2, -4.5, -4.5, 20.0, -20.0, -0.8, 20.0, 16.0, -0.9, -1.0)
 TUCK_WEIGHTS = (*WEIGHTS[:2], 0.60, 0.65, 0.75, *WEIGHTS[5:])
+EXTENDED_TUCK_WEIGHTS = (*TUCK_WEIGHTS, ALIGNED_CLEARANCE_BONUS, EXTENDED_TUCK_CATCH_BONUS)
 PUSH_SPEED_CAP = 2.4
 POSITIVE_SHAPING_BOUND = PUSH_SPEED_CAP * PUSH + LIFT + AIR_RISE + AIR_WHEEL + AIR_TUCK
 PROCESS_COST_RATE_BOUND = -(
@@ -138,6 +146,10 @@ TUCK_OUTCOME_FIELDS = (
 
 def tuck_course(job):
     return job.curriculum.version == TUCK_COURSE
+
+
+def extended_tuck(job):
+    return tuck_course(job) and job.reward.version == EXTENDED_TUCK_REWARD
 
 
 def approach_reuses(job):
@@ -187,6 +199,8 @@ def fast_tick_options(job):
 
 
 def critic_fields(job):
+    if extended_tuck(job):
+        return EXTENDED_TUCK_FIELDS
     return TUCK_FIELDS if tuck_course(job) else FIELDS
 
 
@@ -256,6 +270,9 @@ def build_task(job):
     tuck = tuck_course(job)
     critic, critic_dim = (TUCK_CRITIC, TUCK_CRITIC_DIM) if tuck else (CRITIC, CRITIC_DIM)
     reward, weights = (TUCK_REWARD, TUCK_WEIGHTS) if tuck else (REWARD, WEIGHTS)
+    if extended_tuck(job):
+        critic, critic_dim = EXTENDED_TUCK_CRITIC, EXTENDED_TUCK_CRITIC_DIM
+        reward, weights = EXTENDED_TUCK_REWARD, EXTENDED_TUCK_WEIGHTS
     if (
         (job.task, job.algorithm, job.backend) != ("jump", "ppo", "isaac")
         or vars(job.observation)
@@ -379,8 +396,9 @@ def landing_pose_error(sample):
 class AirProgress:
     """Each episode credits one genuine takeoff and one first flight."""
 
-    def __init__(self, reference, *, tuck_course=False):
+    def __init__(self, reference, *, tuck_course=False, extended_tuck=False):
         self.tuck_course = tuck_course
+        self.extended_tuck = extended_tuck
         n = len(reference)
         marks = dict(device=reference.device, dtype=torch.bool)
         for name in ("supported", "taken", "landed"):
@@ -408,6 +426,8 @@ class AirProgress:
         self.level_squares = reference.new_zeros((n, 2))
         self.form_limits = reference.new_tensor((*SYMMETRY_LIMITS, *LEVEL_LIMITS_RAD))
         self.process_cost = reference.new_zeros(n)
+        if extended_tuck:
+            self.aligned_clearance = reference.new_zeros(n)
         if tuck_course:
             self.guide_gap_min = reference.new_ones(n)
             self.longer_leg_min = reference.new_ones(n)
@@ -487,6 +507,11 @@ class AirProgress:
         )
         self.tuck_ready |= self.tuck_streak >= TUCK_DWELL_MS
         clearance = wheel.clamp_min(0.0)
+        if self.extended_tuck:
+            # Use the wheel height and guide gap from the same physical tick.
+            alignment = ((0.16 - gap) / (0.16 - TUCK_GUIDE_GAP_M)).clamp(0.0, 1.0)
+            score = torch.where(lifted, clearance * alignment, 0.0)
+            self.aligned_clearance.copy_(torch.maximum(self.aligned_clearance, score))
         # Smooth from the measured ~16 cm gap. Independent shortening and rear
         # swing terms do not wait for either leg to qualify at the same tick.
         aligned_score = 0.10 / (0.10 + gap)
@@ -562,7 +587,8 @@ class AirProgress:
         omega = sample["omega"]
         rate = (omega[:, 0].square() + omega[:, 2].square()) / TILT_RATE_SCALE_RAD_S**2
         near_handoff = elapsed_ms > jump_ms - PREPARE_LANDING_MS
-        tuck_open = first_flight & (vz >= 0) & (not near_handoff)
+        tuck_min_vz = EXTENDED_TUCK_MIN_VZ if self.extended_tuck else 0.0
+        tuck_open = first_flight & (vz >= tuck_min_vz) & (not near_handoff)
         if self.tuck_course:
             tucked = self._tuck_progress(wheel, guide, sample, tuck_open)
             weights = TUCK_WEIGHTS
@@ -572,7 +598,7 @@ class AirProgress:
             rear = ((-sample["swing"].amax(-1) + 0.12) / 0.60).clamp(0, 1)
             tucked = wheel.clamp_min(0) * close_guide * (0.25 + 0.40 * short + 0.35 * rear)
             weights = WEIGHTS
-        preparing = self.taken & ((~self.landed & (vz < 0)) | near_handoff)
+        preparing = self.taken & ((~self.landed & (vz < tuck_min_vz)) | near_handoff)
         process = 0.001 * torch.where(
             observed,
             FORWARD * forward_error.clamp_max(FORWARD_ERROR_CAP_M_S)
@@ -603,11 +629,14 @@ class AirProgress:
         quality = self.form_quality()[2]
         bonus = CAUGHT_RISE * self.rise + CAUGHT_WHEEL * self.wheel
         if self.tuck_course:
+            tuck_weight = EXTENDED_TUCK_CATCH_BONUS if self.extended_tuck else TUCK_CATCH_BONUS
             bonus = (
                 bonus
-                + TUCK_CATCH_BONUS * self.tuck
+                + tuck_weight * self.tuck
                 + SPAN_CATCH_BONUS * (self.span / 0.20).clamp_max(1.0)
             )
+            if self.extended_tuck:
+                bonus = bonus + ALIGNED_CLEARANCE_BONUS * self.aligned_clearance
         achievement = CATCH + quality * bonus
         impact = ((self.land_peak / (9.81 * mass) - 8.0) / 12.0).clamp(0, 3)
         return torch.where(success, achievement, FAILURE) + IMPACT * impact
