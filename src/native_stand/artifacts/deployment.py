@@ -58,6 +58,11 @@ def export_package(
                     dict(path=str(source.path), sha256=source.sha256),
                     *dependencies,
                     *([golden] if golden is not None else []),
+                    *(
+                        [golden["relay_sequence"]]
+                        if golden is not None and "relay_sequence" in golden
+                        else []
+                    ),
                 ]
             ]
         )
@@ -147,11 +152,13 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         path = Path(ref["path"])
         if file_sha256(path) != ref["sha256"]:
             raise ValueError("Deployment dependency SHA differs: " + str(path))
-        dest = (
-            output / "control_core_source" / path.name
-            if ref.get("role") in ("C_manifest", "C_source")
-            else output / "dependencies" / f"{number}_{path.name}"
-        )
+        role = ref.get("role")
+        if role in ("C_manifest", "C_source"):
+            dest = output / "control_core_source" / path.name
+        elif role == "relay_C_source":
+            dest = output / "relay_source" / path.name
+        else:
+            dest = output / "dependencies" / f"{number}_{path.name}"
         dest.parent.mkdir(exist_ok=True)
         shutil.copyfile(path, dest)
         copied.append(dict(**ref, package_path=str(dest.relative_to(output))))
@@ -187,8 +194,15 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             None, {"observation": x.numpy()}
         )[0]
         ONNX_error = check_output_golden(actual, y.numpy(), spec.kind)
-    c_build = None
-    if execution.get("C_core"):
+    c_build, relay_check = None, None
+    if execution.get("C_core") == "jump_relay_history5_host_v1":
+        from native_stand.simulation.jump_relay_deployment import build_host, sequence_reference
+
+        sequence = sequence_reference(golden)
+        c_build, relay_check = build_host(
+            output, model, execution["jump_relay"], copied, x.numpy(), y.numpy(), sequence
+        )
+    elif execution.get("C_core"):
         if execution["C_core"] == "jump_ABI4":
             from native_stand.simulation.jump_build import build
         elif execution["C_core"] == "rl_policy_core_v1":
@@ -255,6 +269,7 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             torch_golden=True,
             C_decoder_max_abs_error=C_decoder_error,
             C_actor=C_actor,
+            **({"C_jump_relay": relay_check} if relay_check is not None else {}),
             ONNX_reference=True if onnx else "NOT_RUN",
             ONNX_error=ONNX_error,
             ORT="NOT_RUN",

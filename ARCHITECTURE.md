@@ -385,6 +385,8 @@ Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1`
 
 五帧接力通过 registry 的独立 Actor 合同复用同一 `RelayAdapter`、`IsaacRelay`、V4 和公共 PPO。`tasks.jump.relay_history` 保存 10 ms 的部署可读帧，与 `relay_supervision` 的完整轨迹重叠校验共用编码；`MotionFrameBank` 恢复同一批物理随机化和 V4 历史，课程仍只消费完全新逼近。115D Actor 和 675D Critic 不与 33D 旧接力做全状态恢复。`jump_cuda_build` 读取选中设备能力和编译器目标列表，拒绝隐式跨架构回退。监督热启及轻量 Student 复用同一 `distill`，部署前仍需独立验收。
 
+同一五帧合同的主机预验通过 `wheel-leg export` 和 `artifacts.deployment` 发布。`simulation.jump_relay_deployment` 绑定 Motion050、验证以 SHA 指定的时序 golden，复用 `control_core` 编码、Motion 解码与 C 构建，以及共享 ELU／Tanh 网络生成器。专用 `rl_jump_relay` 维护历史、按键上升沿和两次定时插值，只返回采用前的请求，不进入旧 37D C/FSM 或板端发送链。接口和时序证据限度见 [Jump 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#五帧-teacher-与小模型部署路线)。
+
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
 
 `scripts/build_jump_mechanical_stops.py`仅离线生成绑定原USD与实测弹簧锚点的派生USD及同一关节范围的FK描述；不改源资产，不启动引擎。有限步长的止挡响应须另经`jump_isaac_scene`实际位姿、接触及硬限位读回验收。

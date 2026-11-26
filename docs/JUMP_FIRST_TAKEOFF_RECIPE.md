@@ -42,6 +42,17 @@ v5 组合批量力矩、精简读回及实测帧最多 7 次复用，每次刷�
 
 训练帧池先填四批独立逼近，再轮转复用七更，每次只换最旧的一批。复位时恢复该批的质量、质心、摩擦、命令、传感和 V4 目标及力矩历史，重跑一帧 Motion 以建立接触。切档或恢复运行会清空帧池。每两段各四批**完整新逼近**才允许晋级，复用批不重复计入。观测噪声、PD／电机强度变化及小偏航按档增大；保留额定限矩，转弯时按实际朝向评分。当前配方最高 2.0 m/s，超过此值须先验证冻结 Motion 的实速逼近与接稳范围。探索在 rollout 边界按档设定，Actor 学习率按有效样本实测 KL 调整，下一更学习率随 Adam 保存。默认物理是 128/8，Motion 精简读回仍逐毫秒守闭链、主轮和机械行程。各 GPU 由可见设备的 compute capability 选择固件编译目标，编译成功不代表该卡 PhysX 通过验收。
 
+五帧 Actor 可用原入口做主机导出和两次交棒回放：
+
+```bash
+wheel-leg export --run RUN --checkpoint ACTOR_OR_FULL_PT \
+  --output HOST_PACKAGE --onnx --golden GOLDEN.json
+```
+
+在原 `path`、`sha256`、`indices` 的网络 golden JSON 中增加 `relay_sequence`：填写 `version: "jump_relay_history5_sequence_v1"`、时序 NPZ 的 `path`、`sha256` 和显式 `episodes` 行号。NPZ 的 `observations` 为 `[Jump策略步数, 回合数, 115]`，首帧包含真实入跳前四帧；`return_adopted` 为 `[回合数, 6]`，必须取自切回发生时的当地实际采用目标。两份证据均按 SHA 绑定，资产只读。已有轨迹未录到回切后的传感器时，主机回放用最后一帧感知加实际回切锚点核对插值，不将它记成落稳证据。
+
+主机包 `jump_relay_history5_host_v1` 冻结 Motion050、Jump、固定时窗及动作解码，包含 C／PT 和可选 ONNX。正常运行每 10 ms 送一次经上游检查的本体数据和六通道实际采用目标；Motion 阶段持续写历史，五个真实帧齐备后按键上升沿可在同一策略帧触发 Jump；到固定时窗交回 Motion。两次都从实际采用目标开始，按 1/3、2/3、1 插值。开机按住、历史未齐、接管中和回切插值中的按键不排队。无效或不连续采样不生成请求，出现时钟断档时由调用方重新初始化。只输出采用前的目标请求；实际采用、延迟队列、PD、Candidate C 电机补偿及保护都由外部执行层负责。旧 33D 定时接力和 37D ABI4 不可混用。这条入口只认证主机数值合同；MuJoCo 同世界接力、板端时延和实机落稳还需另验。
+
 默认每批重新走完整 Motion 逼近。收腿配方可显式设置 `assets.jump_relay_start={"version":"measured_motion_frame_v1","max_reuses":3}`。每批新逼近在接管前 10 ms 缓存根连杆世界位姿、根质心速度、全部关节位置与速度、V4 执行历史以及真实采用目标。之后同一批环境用这帧重新设姿态和速度，保持原命令、DR、队列和控制相位，跑一帧真实 Motion 控制以重建接触，再立即交给 Jump。PhysX 接触流形和求解器内部状态不在缓存中，复位是近似起点；闭链、轮地、限矩保护和完整 1.2 s 接稳判据均照常执行。最多可复用 7 次；超过 3 次需用 `high_speed_approach_ms` 显式设置 1600–1800 ms 的完整逼近窗口。
 
 重放回合用于 PPO，只有新逼近回合进入课程晋级；切档、重启以及超出复用次数时重新采样逼近。JSONL 记录 `approach_source`、实际 `approach_ms` 和 `course_consumed`。缓存仅在本进程 GPU 内，checkpoint 不保存缓存；正式启用前用固定 Actor 对比重放和连续逼近的接管速度、物理保护、离地和接稳。

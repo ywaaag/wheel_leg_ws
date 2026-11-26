@@ -370,6 +370,14 @@ def cmd_export(args) -> int:
         raise CommandError("Stair 当前仅接入训练，未实现双策略部署", EXIT_INVALID)
     if cfg.get("task") == "jump" and (cfg.get("assets") or {}).get("jump_contact_feedback"):
         raise CommandError("该Jump控制合同依赖Isaac轮接触反馈，不能导出为实机部署包", EXIT_INVALID)
+    action_version = (cfg.get("action") or {}).get("version")
+    relay_host = (
+        cfg.get("task") == "jump" and action_version == "jump_relay_history5_centered_150_80_v1"
+    )
+    if cfg.get("task") == "jump" and action_version == "jump_relay_centered_150_80_v2":
+        raise CommandError("旧33D定时接力未实现部署导出，不可复用37D ABI4", EXIT_INVALID)
+    if relay_host and not getattr(args, "golden", None):
+        raise CommandError("五帧Jump主机导出需要带时序回放来源的 --golden", EXIT_INVALID)
     if args.checkpoint:
         checkpoint = Path(args.checkpoint)
     else:
@@ -401,6 +409,7 @@ def cmd_export(args) -> int:
                 "output": str(output),
                 "writes": False,
                 "loads_model": False,
+                **({"host_only": True, "relay_sequence_required": True} if relay_host else {}),
             },
             text="部署包计划；未加载模型或写入",
         )
@@ -412,6 +421,10 @@ def cmd_export(args) -> int:
     from native_stand.learning.inference import InferenceSpec, spec_for_job
 
     job = job_from_record(record["config"])
+    if relay_host:
+        from native_stand.artifacts.runtime_paths import execution_job
+
+        job = execution_job(job)
     source = load_actor_source(checkpoint)
     if job.supervision is not None:
         # BC saves its explicit inference contract, including the input column
@@ -442,19 +455,29 @@ def cmd_export(args) -> int:
 
         if enabled(job):
             jump_controller = controller_record(job)
+    execution = {
+        "control": job.as_run_record()["control"],
+        "observation": job.as_run_record()["observation"],
+        "timing": timing,
+        "hardware_output": "OFF",
+        "C_core": "jump_ABI4" if job.task == "jump" else "rl_policy_core_v1",
+        "jump_controller": jump_controller,
+    }
+    if relay_host:
+        from native_stand.simulation import jump_relay_deployment
+
+        jump_relay_deployment.sequence_reference(golden)
+        execution["C_core"] = jump_relay_deployment.PROFILE
+        execution["jump_relay"] = jump_relay_deployment.export_execution(job, spec)
+        dependencies = jump_relay_deployment.dependencies(job)
+    else:
+        dependencies = job_dependencies(job)
     result = export_package(
         source,
         spec,
         output,
-        execution={
-            "control": job.as_run_record()["control"],
-            "observation": job.as_run_record()["observation"],
-            "timing": timing,
-            "hardware_output": "OFF",
-            "C_core": "jump_ABI4" if job.task == "jump" else "rl_policy_core_v1",
-            "jump_controller": jump_controller,
-        },
-        dependencies=job_dependencies(job),
+        execution=execution,
+        dependencies=dependencies,
         onnx=args.onnx,
         index=index,
         golden=golden,
@@ -951,7 +974,8 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--dry-run", action="store_true")
     export.add_argument("--onnx", action="store_true", help="同时导出ONNX；不授予ORT或ARM验证")
     export.add_argument(
-        "--golden", help="真实观测golden JSON：path、sha256、indices；导出前验证来源"
+        "--golden",
+        help="真实观测golden JSON：path、sha256、indices；五帧Jump另需relay_sequence时序来源",
     )
     export.set_defaults(func=cmd_export)
 
