@@ -44,7 +44,7 @@ def stair_packet_tick(impact_tick, target_delay_ms, draw):
     # packet transport once, before choosing the eligible policy boundary.
     transport = ((target_delay_ms + 4) // 5) * 5
     lo, hi = HANDOFF_DELAY_MS_BOUNDS
-    first = torch.maximum((impact_tick + lo - transport + 9) // 10, (impact_tick + 9) // 10)
+    first = ((impact_tick + lo - transport + 9) // 10).clamp_min((impact_tick + 9) // 10)
     last = (impact_tick + hi - transport) // 10
     slots = last - first + 1
     return 10 * (first + (draw * slots).long().minimum(slots - 1))

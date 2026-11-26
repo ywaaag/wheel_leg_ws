@@ -2297,6 +2297,12 @@ def test_motion_receive_native_packet_deadline_and_actual_adoption():
     actual = request + ((transport + 4) // 5) * 5
     assert (request % 10 == 0).all() and (request >= tick).all()
     assert set((actual - tick).tolist()) == set(range(15, 41))
+    # Isaac supplies its global physics clock as a host integer.
+    for t in range(100, 110):
+        cohort = tick == t
+        assert torch.equal(
+            stair_packet_tick(t, transport[cohort], draw[cohort] / 3), request[cohort]
+        )
 
     p = Progress(2, "cpu", reward_version=MOTION_RECEIVE_REWARD)
     p.impact[:] = True
