@@ -50,10 +50,13 @@ class IsaacRelay:
         self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
         self.max_approach_reuses = relay.approach_reuses(job)
         self.start_rule = job.assets.get("jump_relay_start", {})
+        self.rolling_start = self.start_rule.get("version") == "rolling_motion_v1"
         self.fast_tick = relay.fast_tick_options(job)
         self._start_frame = None
         self._start_frame_uses = 0
         self.approach_replayed = False
+        self._catch_success = None
+        self._rolling_reset_rows = 0
         self.critic_fields = relay.critic_fields(job)
         self.rng = np.random.default_rng(job.runtime.seed)
         self.app = self.scene = None
@@ -307,6 +310,26 @@ class IsaacRelay:
         self.approach_ms = relay.POLICY_MS
         self._start_frame_uses += 1
 
+    def _continue_motion(self, frame):
+        v = self.drive
+        rows = (~self._catch_success).nonzero(as_tuple=True)[0]
+        self._rolling_reset_rows = len(rows)
+        self._reset_rollout()
+        if len(rows):
+            with self.measurement.section("jump_relay_rolling_partial_reset"):
+                self.scene.reset_to_relay_frame(rows, frame.plant, partial=True)
+                v.restore_approach_rows(frame.drive, rows)
+                self.failed.index_copy_(0, rows, frame.failed.index_select(0, rows))
+                self.plant_fault.index_copy_(0, rows, frame.plant_fault.index_select(0, rows))
+                self.sample = self.scene.measured()
+        self.command[:, 0].copy_(self.command_v)
+        v.jump_owned = False
+        v.command = self.command
+        with self.measurement.section("jump_relay_motion_approach"):
+            self._interval(self._motion_target(), 0)
+        self.approach_ms = relay.POLICY_MS
+        self._start_frame_uses += 1
+
     def _approach_motion(self):
         self._begin()
         lo, hi = self.approach_range
@@ -441,7 +464,14 @@ class IsaacRelay:
             and self._start_frame_uses < self.max_approach_reuses
         )
         if self.approach_replayed:
-            self._replay_motion_frame(frame)
+            if self.rolling_start:
+                if self._catch_success is None:
+                    raise RuntimeError(
+                        "Jump relay rolling start needs the previous terminal result"
+                    )
+                self._continue_motion(frame)
+            else:
+                self._replay_motion_frame(frame)
         else:
             self._approach_motion()
         if self.fast_tick is not None:
@@ -583,13 +613,15 @@ class IsaacRelay:
         )
         if tuck:
             self.last["stage_name"] = self.course.levels[self.sample_level]
-        self.last["approach_source"] = (
-            "measured_motion_frame" if self.approach_replayed else "fresh"
-        )
+        self.last["approach_source"] = "fresh"
         self.last["course_consumed"] = not self.approach_replayed
         if self.approach_replayed:
+            self.last["approach_source"] = self.start_rule["version"]
             self.last["source_approach_ms"] = self._start_frame.approach_ms
             self.last["approach_reuse_index"] = self._start_frame_uses
+            if self.rolling_start:
+                self.last["rolling_reset_rows"] = self._rolling_reset_rows
+                self.last["rolling_retained_rows"] = len(success) - self._rolling_reset_rows
         else:
             self.course.record(scope)
 
@@ -612,6 +644,8 @@ class IsaacRelay:
         )
         if self.phase_ms == self.jump_ms:
             handoff, success = self._motion_return()
+            if getattr(self, "rolling_start", False):
+                self._catch_success = success
             credit = self.air.terminal_reward(success, self.scene.physics.mass.sum(-1))
             # Frozen rollout is part of this terminal outcome, not additional
             # Jump decision steps. Apply gamma only on the actual PPO sequence.
@@ -748,6 +782,7 @@ class IsaacRelay:
         # PhysX and the frame bank are process-local, not part of a learner restore.
         self._start_frame = None
         self._start_frame_uses = 0
+        self._catch_success = None
 
     def initialize_from_training_state(self, state):
         # Source repair: a fresh PhysX cohort with the same learning course and RNG.

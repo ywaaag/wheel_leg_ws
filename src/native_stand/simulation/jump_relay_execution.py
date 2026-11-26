@@ -4,6 +4,8 @@ import math
 
 import torch
 
+from native_stand.tasks.jump.relay import POLICY_MS
+
 from .isaac.response_acceleration import response_tick
 from .jump_cuda_control import CudaControl
 from .jump_device_c import abi_field
@@ -146,6 +148,67 @@ class RelayDrive(Execution):
         for name in ("q", "dq", "command"):
             frame["tensors"].pop(name, None)
         return frame
+
+    def restore_approach_rows(self, frame, rows):
+        """Restore just failed rows, rebasing their history to the live world clock."""
+        delta = self.tick - frame["tick"]
+        if delta < 0 or delta % POLICY_MS or frame["n"] != self.n:
+            raise ValueError("Jump relay frame must align to the live policy clock")
+        original = frame["tensors"]
+        for name in (
+            "raw",
+            "range_request",
+            "requested",
+            "adopted",
+            "motor",
+            "NET",
+            "wheel_PD",
+            "wheel_raw",
+            "last_q",
+            "last_dq",
+            "effective_packet_age",
+            "hp_low",
+            "hp_power",
+            "hp_count",
+            "scale",
+            "c_motor",
+            "native",
+            "extra",
+            "pd_ok",
+            "fault",
+        ):
+            getattr(self, name).index_copy_(0, rows, original[name].index_select(0, rows))
+        for name in ("request_tick", "adopted_origin", "birth", "observed_tick"):
+            values = original[name].index_select(0, rows)
+            rebase = torch.where(values >= 0, values + delta, values)
+            getattr(self, name).index_copy_(0, rows, rebase)
+        for name in (
+            "targets",
+            "origins",
+            "wheel_queue",
+            "motors",
+            "NETs",
+            "motor_queue",
+            "packet",
+            "qhistory",
+            "dqhistory",
+            "target_policy_history",
+            "motor_policy_history",
+        ):
+            buffer = getattr(self, name)
+            offsets = delta if len(buffer) == 128 else delta // POLICY_MS
+            values = original[name].index_select(1, rows)
+            if name == "origins":
+                values.add_(delta)
+            buffer.index_copy_(1, rows, values.roll(offsets, dims=0))
+        pairs = (rows[:, None] * 2 + self.columns.new_tensor([0, 1])).flatten()
+        for name in ("theta", "omega", "motor_actual"):
+            getattr(self, name).index_copy_(0, pairs, original[name].index_select(0, pairs))
+        for name in ("filtered", "heldq", "heldv", "des", "des_unclipped", "actual", "color"):
+            getattr(self.leg, name).index_copy_(0, pairs, frame["leg"][name].index_select(0, pairs))
+        for name in ("qhist", "vhist", "queue"):
+            values = frame["leg"][name].index_select(1, pairs)
+            getattr(self.leg, name).index_copy_(1, pairs, values.roll(delta, dims=0))
 
     def prewarm_held_response(self):
         if not isinstance(self.leg, CompiledHeldResponse):

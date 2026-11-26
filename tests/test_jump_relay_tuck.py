@@ -17,14 +17,16 @@ from native_stand.learning.inference import build_actor
 from native_stand.learning.policies.factory import build_policy
 from native_stand.learning.ppo.networks import initial_std
 from native_stand.learning.ppo.performance import Measurement
+from native_stand.simulation.isaac.response_acceleration import response_tick
 from native_stand.simulation.jump_isaac_scene import (
     RELAY_SOLVER_64_6,
     IsaacScene,
     batched_joint_wrench,
     physical_contract,
 )
-from native_stand.simulation.jump_relay_execution import RelayDrive
+from native_stand.simulation.jump_relay_execution import CompiledHeldResponse, RelayDrive
 from native_stand.simulation.jump_relay_isaac import IsaacRelay
+from native_stand.simulation.jump_response import Response
 from native_stand.simulation.recovery_isaac.execution import Execution
 from native_stand.tasks.jump import relay, relay_supervision
 
@@ -65,6 +67,7 @@ def test_frame_start_restores_measured_state_and_runs_exactly_one_motion_step():
     env.tuck_enabled = True
     env.approach_range = (800, 800)
     env.start_rule = {}
+    env.rolling_start = False
     env.fast_tick = None
     env.max_approach_reuses = 1
     env._start_frame = None
@@ -195,6 +198,87 @@ def test_fast_solver_and_batched_wrench_preserve_the_jump_guards_and_channel_sum
     actual = torch.empty_like(expected)
     batched_joint_wrench(rotate, q, parents, axes, anchors, tau, actual)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _response_fit():
+    names = tuple(f"p{i}" for i in range(13))
+    values = [1.0, 0.1, 0.2, 4.0, 6.0, 1.0, -1.0, 2.0, 3.0, 0.4, 0.0, 0.0, 0.0]
+    observer = dict(
+        transport_ms=8, q_age_ms=2, v_age_ms=4, q_reference=[0.0, 0.0], velocity_tau_ms=3.0
+    )
+    side = dict(parameters=dict(zip(names, values, strict=True)), effective_observer=observer)
+    return dict(parameter_names=names, sides={"L": side, "R": side}), observer, values
+
+
+def test_rolling_rebases_only_a_failed_rows_sensor_and_torque_history():
+    fit, _, _ = _response_fit()
+    d = RelayDrive.__new__(RelayDrive)
+    Execution.__init__(d, fit, Response, 2, effort_caps=[40, 40, 4.8, 40, 40, 4.8])
+    d.scale = torch.ones(2, 1)
+    d.c_motor = d.native = d.extra = torch.zeros(2, 6)
+    d.pd_ok = torch.ones(2, dtype=torch.bool)
+    d.fault = torch.zeros_like(d.pd_ok)
+    d.motor_queue = d.leg.queue.clone()
+    d.motor_actual = d.leg.actual.clone()
+    q = torch.tensor([[0.1, -0.2, 0.0, 0.3, 0.4, 0.0], [0.2, 0.3, 0.0, -0.5, 0.1, 0.0]])
+    dq = q * 0.4
+    d.fresh_episode(q, dq, d.scale.clone())
+    for moment in range(190):
+        if moment % 10 == 0:
+            d.submit(q * (moment / 100.0))
+            d.report(q.new_full((2, 16), float(moment)), q, dq)
+        d.step(q, dq, fault_mask=d.fault)
+        if moment == 129:
+            captured = d.capture_approach_frame()
+    before = d.capture_approach_frame()
+    d.restore_approach_rows(captured, torch.tensor([1]))
+    assert d.tick == d.leg.tick == 190
+    assert d.observed_tick.tolist() == [
+        int(before["tensors"]["observed_tick"][0]),
+        int(captured["tensors"]["observed_tick"][1]) + 60,
+    ]
+    for key in ("targets", "wheel_queue", "packet", "motor_queue"):
+        buf = getattr(d, key)
+        shift = 60 if len(buf) == 128 else 6
+        old = captured["tensors"][key]
+        torch.testing.assert_close(buf[:, 0], before["tensors"][key][:, 0], rtol=0, atol=0)
+        torch.testing.assert_close(buf[:, 1], old[:, 1].roll(shift, 0), rtol=0, atol=0)
+    for key in ("qhist", "vhist", "queue"):
+        buf = getattr(d.leg, key)
+        torch.testing.assert_close(buf[:, :2], before["leg"][key][:, :2], rtol=0, atol=0)
+        torch.testing.assert_close(
+            buf[:, 2:], captured["leg"][key][:, 2:].roll(60, 0), rtol=0, atol=0
+        )
+    torch.testing.assert_close(d.adopted[0], before["tensors"]["adopted"][0], rtol=0, atol=0)
+    torch.testing.assert_close(d.adopted[1], captured["tensors"]["adopted"][1], rtol=0, atol=0)
+
+
+def test_shared_held_response_kernel_keeps_custom_pd_and_wrapped_history():
+    _, profile, values = _response_fit()
+    x = torch.tensor(values).repeat(2, 1)
+    baseline = Response(x, [profile] * 2)
+    trial = CompiledHeldResponse.__new__(CompiledHeldResponse)
+    Response.__init__(trial, x.clone(), [profile] * 2)
+    trial.slots = torch.arange(128)
+    trial.white = torch.zeros(2, 4)
+    trial.held_tick = response_tick  # Exercise the production consumer without a compiler/GPU.
+    seen = [[], []]
+    for d, calls in zip((baseline, trial), seen, strict=True):
+        d.reset(torch.zeros(2, 2), torch.zeros(2, 2), torch.zeros(2, 2))
+
+        def custom_pd(q, v, target, *, calls=calls, d=d):
+            calls.append(d.tick)
+            return q * 11.0 - v + target * 0.7
+
+        d.external_pd = custom_pd
+    gen = torch.Generator().manual_seed(43)
+    for _ in range(170):
+        q, dq, target = torch.randn(3, 2, 2, generator=gen)
+        torch.testing.assert_close(
+            baseline.step(q, dq, target), trial.step(q, dq, target), rtol=0, atol=0
+        )
+    assert seen[0] == seen[1] == list(range(0, 170, 5))
+    torch.testing.assert_close(baseline.queue, trial.queue, rtol=0, atol=0)
 
 
 def test_bc_actor_bootstrap_uses_declared_policy_and_fresh_learner(tmp_path):
@@ -378,6 +462,8 @@ def test_completed_relay_publishes_tuck_counts_in_their_real_bands(replayed):
     e.sample_level = 0
     e.approach_ms, e.jump_ms, e.catch_ms, e.catch_executed_ms = 1000, 700, 1200, 1200
     e.approach_replayed = replayed
+    e.start_rule = {"version": "measured_motion_frame_v1"}
+    e.rolling_start = False
     e._start_frame = SimpleNamespace(approach_ms=1000)
     e._start_frame_uses = int(replayed)
     e.course = relay.TuckCourseWindow()

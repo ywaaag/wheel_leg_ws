@@ -149,7 +149,7 @@ def approach_reuses(job):
         not tuck_course(job)
         or not isinstance(start, dict)
         or set(start) - {"version", "max_reuses", "high_speed_approach_ms"}
-        or start.get("version") != "measured_motion_frame_v1"
+        or start.get("version") not in ("measured_motion_frame_v1", "rolling_motion_v1")
         or "max_reuses" not in start
         or type(start["max_reuses"]) is not int
         or not 1 <= start["max_reuses"] <= 7

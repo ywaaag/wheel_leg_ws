@@ -270,6 +270,7 @@ def test_next_cohort_can_reset_derivatives_created_by_inference_rollout():
     env.max_approach_reuses = 0
     env.fast_tick = None
     env.start_rule = {}
+    env.rolling_start = False
     env.scene = scene
     env.scene_requests = [{"drop_m": 0.0}]
     env.pose = SimpleNamespace(q={}, root_support_height_m=0.34)
