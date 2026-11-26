@@ -136,6 +136,12 @@ v4 切到 v5 使用 `stair_rolling_edge_catch_full_v1`，从正常停存的最�
 
 预备配方 `stair_atomic025_short_tread_stop_prepared.json` 的 `stair020_short_tread_stop025_v6` 面向 0.50 m 窄踏面逐级上阶：沿用 31D MCU 输入（`stair_mcu31_goal025_v1`）、0.25 m 三次解码（`stair_atomic_physical025_v1`）、V4 执行链、`stair_pipelined_geometry_v2`、`motion_physx_property_reset_v1` 与冻结接近 Motion，不把固件 C 检测放进 PPO 循环；在真实主轮立面接触（≥5 N）锁存后施加 15～40 ms 随机延迟再切给 Stair，保留 30 ms 平滑过渡与实际采用 `previous`。接近速度和起步距离随机覆盖 1.2～2.2 m/s 实速撞阶与左右轮先后触阶。奖励去掉 v5 的 0.80 m/s 带速前进激励，改为 0.50 s 确认窗低速刹停（前向 `[-0.15, +0.25] m/s`、横向 `≤0.20 m/s`）、仅在双主轮真实承重时支付主动刹停激励、越棱后整车前缘高水位前冲代价与虚拟 0.50 m 边界超限代价、0.50 m 内落位奖励，以及针对俯仰/横滚保护（0.85/0.50 rad 训练警戒）的强化姿态约束；所有几何、接触与虚拟边界仅进奖励、Critic 与统计，不进 31D Actor。正式新授独立额度经 SHA 绑定 `stair_short_tread_stop_grant_v1` 从已停存 `u5901` 做 Actor-only 初始化（新建 Critic/Adam 与短 Critic warmup）；课程 `stair020_impact_to_short_tread_stop025_v5` 先确认 1.2～2.2 m/s 宽速度安全刹停，再逐档收紧 0.50 m 内停稳与 DR，窗口单列撞阶实速分桶、姿态保护率、越棱到真接重耗时、接稳前缘距离、0.50 m 内停稳率与 1 秒确认率。
 
+`stair_atomic025_motion_receive_prepared.json` 的 v7 将 Stair 目标改为给低姿 Motion 提供可接收的支撑。沿用 v6 的单级真实物理和 31D/562D 合同。从 ≥5 N 主轮立面接触起，按 10 ms 策略钟和 5 ms PD 钟选取首个 Stair 包，其实际采用落在 15～40 ms；采用读回与 30 ms 融合保留原 V4。PPO 内只有冻结 Motion 接近与独立 Stair，不运行 C，也不训练接回的 Motion。
+
+连续 150 ms 双轮越棱、各≥2 N、合计≥60%车重且占实际向上支撑≥70%，同时轮心前后≤12 cm、主轮后缘留≥2 cm、实际台面高度 0.25±0.035 m、俯仰和横滚各≤8°、横速≤0.25 m/s，才确认可接回。首档前速为 −0.15～+0.55 m/s，角速度≤0.80 rad/s；后两档上限分别收紧到 0.35/0.25 m/s 和 0.65/0.50 rad/s，并增加复位 DR。保留过棱与承重塑造；越棱后持续前速和正速度增量有无封顶代价，及早接重、低角速、前缘接近 0.50 m 获平滑奖励，前缘位置不是失败门。强俯仰代价从 0.60 rad 开始，0.85/0.50 rad 俯仰/横滚保护仍生效。所有几何和力只给评分及现有特权 Critic。实际固定权重验收分开测 Motion 用 `[0,0,0.25]` 刹稳后以 500 ms 斜坡抬至 0.40 m；单阶训练通过不证明 0.50 m 实体两级或固件通过。
+
+训练窗分实速桶统计越棱、姿态保护和接回，通过率和覆盖须连续两窗达标才晋级。固定宽度的直方图合并统计越棱前速、确认的前速/前缘/角速、真实承重及 150 ms 确认时刻，未完成窗随完整 checkpoint 保存。源 v6 用 `stair_motion_receive_balance_v1` 绑定已结算终态、账本、最新源权重和唯一目标 run；仅承接源余额，新建 Critic/Adam，前 40 次只优化 Critic。后续完整保存和恢复留在同一 run。
+
 #### 固件交接与短踏面课程
 
 `wheel-leg train --config configs/jobs/stair020_firmware_relay_prepared.json --dry-run` 查看零额度预备配方。目标是两级各高 20 cm、第一层踏面长 0.50 m，在原 C 检测和交接下完成 `Motion → Stair → Motion 抬高并起步 → Stair → Motion`。五档依次为 5 m 单阶交回并抬升，随后两阶首踏面 5.00、1.50、0.90、0.50 m，末踏面保留 5 m，后两档才扩展到 0.25 DR 强度。距离在下层 reset 时随机；平地对照与首阶使用同一升高及接近命令。目标速度指令为 1.60～2.20 m/s；撞击实速单列。固件的 `>1.50 m/s` 是进入检测的指令门槛。

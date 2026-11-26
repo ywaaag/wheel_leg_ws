@@ -31,6 +31,9 @@ EDGE_CATCH_REWARD = "stair020_rolling_edge_catch025_v5"
 EDGE_CATCH_COURSE = "stair020_impact_to_rolling_catch025_v4"
 SHORT_TREAD_STOP_REWARD = "stair020_short_tread_stop025_v6"
 SHORT_TREAD_STOP_COURSE = "stair020_impact_to_short_tread_stop025_v5"
+MOTION_RECEIVE_REWARD = "stair020_motion_receive025_v7"
+MOTION_RECEIVE_COURSE = "stair020_impact_to_motion_receive025_v6"
+MOTION_RECEIVE_TRANSFER = "stair_motion_receive_balance_v1"
 SHORT_TREAD_GRANT_KEY = "stair_short_tread_grant"
 SHORT_TREAD_GRANT_VERSION = "stair_short_tread_stop_grant_v1"
 CONTINUATION_KEY = "stair_tread_continuation"
@@ -54,9 +57,10 @@ SERIAL_EXECUTION = "stair_serial_compact_v1"
 PIPELINED_EXECUTION = "stair_pipelined_geometry_v2"
 ROLLING_EXECUTIONS = (SERIAL_EXECUTION, PIPELINED_EXECUTION)
 ROLLING_REWARDS = (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD, EDGE_CATCH_REWARD)
-EDGE_CATCH_REWARDS = (EDGE_CATCH_REWARD, SHORT_TREAD_STOP_REWARD)
-PIPELINED_REWARDS = (*ROLLING_REWARDS, SHORT_TREAD_STOP_REWARD)
-ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, *ROLLING_REWARDS, SHORT_TREAD_STOP_REWARD)
+DELAYED_HANDOFF_REWARDS = (SHORT_TREAD_STOP_REWARD, MOTION_RECEIVE_REWARD)
+EDGE_CATCH_REWARDS = (EDGE_CATCH_REWARD, *DELAYED_HANDOFF_REWARDS)
+PIPELINED_REWARDS = (*ROLLING_REWARDS, *DELAYED_HANDOFF_REWARDS)
+ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, *PIPELINED_REWARDS)
 ATOMIC_REWARDS = (ATOMIC_REWARD, *ATOMIC_TIMED_REWARDS)
 CONTINUOUS_REWARDS = (NEW_REWARD, *ATOMIC_REWARDS)
 STAIR_IMPACT_SOLVER = {
@@ -117,6 +121,7 @@ REWARD_CONTRACTS = {
     POST_CLEAR_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
     EDGE_CATCH_REWARD: (EDGE_CATCH_COURSE, ATOMIC_WEIGHTS),
     SHORT_TREAD_STOP_REWARD: (SHORT_TREAD_STOP_COURSE, ATOMIC_WEIGHTS),
+    MOTION_RECEIVE_REWARD: (MOTION_RECEIVE_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -162,7 +167,7 @@ def build_task(job):
         )
         contract.validate_job(job)
         return StairTask(job)
-    from . import firmware_relay, short_tread
+    from . import firmware_relay, motion_receive, short_tread
 
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
@@ -202,6 +207,9 @@ def build_task(job):
             )
         course, weights = firmware_relay.COURSE, firmware_relay.WEIGHTS
         fields, stages = firmware_relay.reward_fields(), firmware_relay.stages()
+    receive = job.reward.version == MOTION_RECEIVE_REWARD
+    if receive:
+        fields, stages = motion_receive.reward_fields(), motion_receive.stages()
     new = job.reward.version in CONTINUOUS_REWARDS
     atomic = job.reward.version in ATOMIC_REWARDS
     new, atomic = new or relay or independent, atomic or relay or independent
@@ -284,7 +292,16 @@ def build_task(job):
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
         or tuple(job.curriculum.stages) != stages
         or job.initialization.mode != init_mode
-        or job.ppo.critic_warmup_updates != (2 if new else 0)
+        or job.ppo.critic_warmup_updates != (40 if receive else 2 if new else 0)
+        or (
+            receive
+            and (
+                job.ppo.learning_rate,
+                job.ppo.exploration_leg_rad,
+                job.ppo.exploration_wheel_rad_s,
+            )
+            != (7.5e-6, 0.012, 1.5)
+        )
         or job.ppo.dq_gain_coefficient != 0
         or job.ppo.boundary_coefficient != 0
         or job.evaluation.protocol_version != "stair_training_only_v1"

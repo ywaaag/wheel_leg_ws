@@ -270,8 +270,11 @@ def test_owner_ppo_release_bounded_save_resume_without_developer_source(
     )
     moved = tmp_path / "unavailable-checkout"
     real_repo.rename(moved)
-    resumed = resume_run(run, max_updates=1, wait_s=30)
+    resumed = resume_run(run, max_updates=1, wait_s=30, wait_first_update=True)
     assert resumed["resumed"]
+    assert resumed["first_update_verified"]
+    first_update = next(m for m in resumed["worker_messages"] if m["first_update_verified"])
+    assert first_update["actual_updates"] == 2
     second = wait_worker(run)
     assert second["status"] == "STOPPED_BOUNDED", second
     assert read_json(run / "budget.json")["used"]["formal"] == 2

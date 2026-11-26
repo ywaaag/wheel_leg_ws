@@ -1,6 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from . import firmware_relay
+from . import firmware_relay, motion_receive
 from .continuous_support import (
     BODY_LOAD_FIELDS,
     EDGE_CATCH_FIELDS,
@@ -15,6 +15,7 @@ from .spec import (
     ATOMIC_ROLLING_COURSE,
     COURSE,
     EDGE_CATCH_COURSE,
+    MOTION_RECEIVE_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
     ROLLING_FORWARD_BOUNDS_MPS,
@@ -70,8 +71,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE)
-IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, *ROLLING_COURSES, SHORT_TREAD_STOP_COURSE)
+EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, MOTION_RECEIVE_COURSE)
+IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE, *EDGE_CATCH_COURSES)
 ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
 ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
 ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
@@ -86,6 +87,10 @@ COURSES = {
     ATOMIC_ROLLING_COURSE: (NEW_LEVELS, ROLLING_FIELDS),
     EDGE_CATCH_COURSE: (NEW_LEVELS, (*ROLLING_FIELDS, *EDGE_CATCH_FIELDS)),
     SHORT_TREAD_STOP_COURSE: (SHORT_TREAD_STOP_LEVELS, SHORT_TREAD_STOP_ALL_FIELDS),
+    MOTION_RECEIVE_COURSE: (
+        motion_receive.LEVELS,
+        (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS),
+    ),
     firmware_relay.COURSE: (
         tuple(
             (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
@@ -108,8 +113,14 @@ class Course:
         self.streak = 0
         self.window = [[0] * len(self.fields) for _ in self.levels]
         self.window_start = 1
+        self.receive_histograms = self._new_receive_histograms()
 
-    def record(self, rows):
+    def _new_receive_histograms(self):
+        if self.version == MOTION_RECEIVE_COURSE:
+            return [motion_receive.empty_histograms() for _ in self.levels]
+        return None
+
+    def record(self, rows, *, histograms=None):
         if self.version == firmware_relay.COURSE:
             rows = tuple(rows)
             for row in rows:
@@ -117,6 +128,11 @@ class Course:
         for target, row in zip(self.window, rows, strict=True):
             for i, value in enumerate(row):
                 target[i] += value
+        if self.receive_histograms is not None:
+            for target, bins in zip(self.receive_histograms, histograms, strict=True):
+                for counts, latest in zip(target, bins, strict=True):
+                    for i, value in enumerate(latest):
+                        counts[i] += value
 
     def review(self, update):
         if update % REVIEW_EVERY or (
@@ -133,7 +149,28 @@ class Course:
         fraction = row[gate] / touches if touches else None
         coverage = touches / row["ended"] if row["ended"] else None
         enough = touches >= MINIMUM_IMPACTS and coverage is not None and coverage >= 0.50
-        if self.version == firmware_relay.COURSE:
+        receive_summary = None
+        if self.version == MOTION_RECEIVE_COURSE:
+            histograms = self.receive_histograms[level]
+            motion_receive.validate_histograms(row, histograms)
+            receive_summary = motion_receive.window_summary(row, histograms)
+            buckets = receive_summary["impact_buckets_mps"].values()
+            enough &= all(b["impacts"] >= motion_receive.MIN_IMPACTS_PER_BUCKET for b in buckets)
+            safe = all(
+                b["impacts"]
+                and b["crossed_rate"] >= motion_receive.MIN_CLEARED
+                and b["attitude_guard_rate"] <= motion_receive.MAX_PROTECTED
+                and b["ready_rate"] >= threshold
+                for b in buckets
+            )
+            decision = (
+                "PASSED"
+                if enough and safe and fraction >= threshold
+                else "FAILED"
+                if enough
+                else "UNKNOWN"
+            )
+        elif self.version == firmware_relay.COURSE:
             decision = self._validate_firmware_row(row, level=level)
             coverage = (
                 touches / (row["ended"] - row["flat_ended"])
@@ -171,8 +208,12 @@ class Course:
         }
         if self.version == SHORT_TREAD_STOP_COURSE:
             review["short_tread_summary"] = self._short_tread_summary(row)
+        if receive_summary is not None:
+            review["motion_receive_summary"] = receive_summary
+            review["motion_receive_histograms"] = self.receive_histograms
         self.window_start = update + 1
         self.window = [[0] * len(self.fields) for _ in self.levels]
+        self.receive_histograms = self._new_receive_histograms()
         return review
 
     @staticmethod
@@ -243,6 +284,15 @@ class Course:
             "streak": self.streak,
             "window": [row.copy() for row in self.window],
             "window_start": self.window_start,
+            **(
+                {
+                    "receive_histograms": [
+                        [bins.copy() for bins in h] for h in self.receive_histograms
+                    ]
+                }
+                if self.receive_histograms is not None
+                else {}
+            ),
         }
 
     def restore(self, state):
@@ -331,8 +381,12 @@ class Course:
                         parsed["impact_to_stand_within_1s"]
                         <= parsed["impact_to_stand_count"]
                         == parsed["stood"]
-                        <= parsed["whole_clear_count"]
-                        <= parsed["crossed"]
+                        <= (
+                            parsed["crossed"]
+                            if self.version == MOTION_RECEIVE_COURSE
+                            else parsed["whole_clear_count"]
+                        )
+                        and parsed["whole_clear_count"] <= parsed["crossed"]
                         and parsed["supported_clear_count"] <= parsed["whole_clear_count"]
                         and parsed["impact_to_stance_entry_sum_s"]
                         <= parsed["impact_to_stand_sum_s"]
@@ -402,6 +456,31 @@ class Course:
                             <= parsed["impact"]
                         ):
                             raise ValueError("Stair speed-bucket count hierarchy differs")
+        if self.receive_histograms is not None:
+            distributions = state["receive_histograms"]
+            for row, histograms in zip(rows, distributions, strict=True):
+                parsed = dict(zip(self.fields, row, strict=True))
+                motion_receive.validate_histograms(parsed, histograms)
+                if not (
+                    0 <= parsed["attitude_guard_triggered"] <= parsed["safety_ended"]
+                    and parsed["stood"] <= parsed["underbody_load_60ms"] <= parsed["crossed"]
+                    and parsed["crossed"] <= parsed["first_adoption_count"] <= parsed["impact"]
+                    and 0 <= parsed["first_adoption_out_of_range"] <= parsed["first_adoption_count"]
+                    and all(parsed[key] >= 0 for key in motion_receive.FIELDS)
+                ):
+                    raise ValueError("Stair receive phase counts differ")
+                for _, _, key in motion_receive.SPEED_BUCKETS:
+                    hit, clear, guard, ready = (
+                        parsed[f"speed_{key}_{name}"] for name in motion_receive.BUCKET_FIELDS
+                    )
+                    if not (
+                        all(n == int(n) for n in (hit, clear, guard, ready))
+                        and 0 <= ready <= clear <= hit <= parsed["impact"]
+                        and 0 <= guard <= min(hit, parsed["attitude_guard_triggered"])
+                        and ready + guard <= hit
+                    ):
+                        raise ValueError("Stair receive speed-bucket counts differ")
+            self.receive_histograms = [[bins.copy() for bins in h] for h in distributions]
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

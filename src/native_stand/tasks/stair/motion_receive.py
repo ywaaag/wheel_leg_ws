@@ -1,0 +1,351 @@
+"""V7: score the first state that a low-posture Motion can receive."""
+
+import math
+
+import torch
+
+from .spec import (
+    ATOMIC_STAND_HEIGHT,
+    ATTITUDE_GUARD_PITCH_RAD,
+    ATTITUDE_GUARD_ROLL_RAD,
+    HANDOFF_DELAY_MS_BOUNDS,
+    PHYSICS_DT,
+    SHORT_TREAD_REAR_MARGIN_M,
+)
+
+DWELL_MS = 150
+LOAD_MS = 60
+MIN_FORWARD_MPS = -0.15
+MAX_LATERAL_MPS = 0.25
+ATTITUDE_RAD = math.radians(8)
+HEIGHT_TOLERANCE_M = 0.035
+CENTER_LIMIT_M = 0.12
+FRONT_TARGET_M = 0.50
+MIN_CLEARED = 0.98
+MAX_PROTECTED = 0.02
+MIN_IMPACTS_PER_BUCKET = 32
+LEVELS = (
+    ("stood", (0.70, 2.55), 0.0, 0.75),
+    ("stood", (0.70, 2.55), 0.10, 0.70),
+    ("stood", (0.70, 2.65), 0.25, 0.70),
+)
+SPEED_LIMITS = ((0.55, 0.80), (0.35, 0.65), (0.25, 0.50))
+SPEED_BUCKETS = ((1.2, 1.6, "12_16"), (1.6, 1.9, "16_19"), (1.9, 2.2, "19_22"))
+BUCKET_FIELDS = ("impact", "crossed", "protected", "ready")
+FIELDS = (
+    "attitude_guard_triggered",
+    "underbody_load_60ms",
+    "first_adoption_count",
+    "first_adoption_out_of_range",
+    "post_clear_forward_cost_sum",
+    "post_clear_acceleration_cost_sum",
+    *(f"speed_{key}_{name}" for _, _, key in SPEED_BUCKETS for name in BUCKET_FIELDS),
+)
+
+# Fixed bins make window medians mergeable and checkpointable. First/last bins
+# are underflow/overflow so outliers cannot silently appear at an endpoint.
+HISTOGRAM_BINS = 256
+HISTOGRAMS = (
+    ("clear_forward_mps", -2.0, 0.02, "crossed"),
+    ("ready_forward_mps", -0.20, 0.005, "stood"),
+    ("ready_front_m", -0.50, 0.02, "stood"),
+    ("ready_omega_rad_s", 0.0, 0.005, "stood"),
+    ("impact_to_ready_s", 0.0, 0.025, "stood"),
+    ("impact_to_underbody_load_s", 0.0, 0.025, "underbody_load_60ms"),
+    ("longest_ready_dwell_ms", -0.5, 1.0, "impact"),
+    ("first_adoption_ms", -0.5, 1.0, "first_adoption_count"),
+)
+
+
+def stages():
+    return tuple(
+        {
+            "max_forward_mps": forward,
+            "max_angular_rad_s": omega,
+            "spawn_edge_distance_m": list(row[1]),
+            "max_dr_strength": row[2],
+            "minimum_ready_fraction": row[3],
+        }
+        for row, (forward, omega) in zip(LEVELS, SPEED_LIMITS, strict=True)
+    )
+
+
+def reward_fields():
+    return {
+        "receiver": "motion_hold_025",
+        "dwell_ms": DWELL_MS,
+        "min_each_wheel_N": 2.0,
+        "min_main_weight_fraction": 0.60,
+        "min_main_support_share": 0.70,
+        "wheel_fore_offset_max_m": CENTER_LIMIT_M,
+        "wheel_rear_margin_m": SHORT_TREAD_REAR_MARGIN_M,
+        "height_tolerance_m": HEIGHT_TOLERANCE_M,
+        "tilt_max_deg": 8.0,
+        "min_forward_mps": MIN_FORWARD_MPS,
+        "max_lateral_mps": MAX_LATERAL_MPS,
+        "front_quality_center_m": FRONT_TARGET_M,
+        "pitch_barrier_rad": 0.60,
+    }
+
+
+def wheel_support(underbody, sample, foreground):
+    return (
+        underbody
+        & (foreground <= CENTER_LIMIT_M)
+        & (sample["wheel_rear_rel_edge_m"].amin(-1) >= SHORT_TREAD_REAR_MARGIN_M)
+    )
+
+
+def empty_histograms():
+    return [[0] * HISTOGRAM_BINS for _ in HISTOGRAMS]
+
+
+def validate_histograms(row, histograms):
+    if len(histograms) != len(HISTOGRAMS):
+        raise ValueError("Stair receive histogram schema differs")
+    for (_, _, _, count), histogram in zip(HISTOGRAMS, histograms, strict=True):
+        if (
+            len(histogram) != HISTOGRAM_BINS
+            or any(type(n) is not int or n < 0 for n in histogram)
+            or sum(histogram) != row[count]
+        ):
+            raise ValueError(f"Stair receive histogram counts differ: {count}")
+
+
+def median(histogram, lower, width):
+    total = sum(histogram)
+    if not total:
+        return None
+    left, right = (total - 1) // 2, total // 2
+    for i, value in enumerate(histogram):
+        left -= value
+        right -= value
+        if left < 0:
+            if i == 0 or i == HISTOGRAM_BINS - 1:
+                return None
+            first = lower + (i - 0.5) * width
+            if right < 0:
+                return first
+            for j, rest in enumerate(histogram[i + 1 :], i + 1):
+                right -= rest
+                if right < 0:
+                    return (
+                        (first + lower + (j - 0.5) * width) / 2 if j < len(histogram) - 1 else None
+                    )
+
+
+def window_summary(row, histograms):
+    def rate(count, denominator):
+        return count / denominator if denominator else None
+
+    buckets = {}
+    for low, high, key in SPEED_BUCKETS:
+        impacts, clear, guards, ready = (row[f"speed_{key}_{name}"] for name in BUCKET_FIELDS)
+        buckets[f"{low}-{high}"] = {
+            "impacts": impacts,
+            "crossed": clear,
+            "protected": guards,
+            "ready": ready,
+            "crossed_rate": rate(clear, impacts),
+            "attitude_guard_rate": rate(guards, impacts),
+            "ready_rate": rate(ready, impacts),
+        }
+    samples = {}
+    for (name, lower, width, count), histogram in zip(HISTOGRAMS, histograms, strict=True):
+        samples[name] = {
+            "count": row[count],
+            "median": median(histogram, lower, width),
+            "bin_width": width,
+            "underflow": histogram[0],
+            "overflow": histogram[-1],
+        }
+    delays = histograms[-1]
+    adoption_ms = [i - 1 for i, n in enumerate(delays) if 0 < i < len(delays) - 1 and n]
+    return {
+        "impact_buckets_mps": buckets,
+        "impact_count": row["impact"],
+        "ready_count": row["stood"],
+        "ready_rate": rate(row["stood"], row["impact"]),
+        "ready_within_1s_rate": rate(row["impact_to_stand_within_1s"], row["impact"]),
+        "attitude_guard_rate": rate(row["attitude_guard_triggered"], row["impact"]),
+        "first_adoption_range_ms": [adoption_ms[0], adoption_ms[-1]] if adoption_ms else None,
+        "first_adoption_out_of_range": row["first_adoption_out_of_range"],
+        "observations": samples,
+    }
+
+
+class MotionReceive:
+    """Dwell and reward run at 1 kHz; distributions aggregate at episode end."""
+
+    def __init__(self, age, level_count):
+        self.dwell = torch.zeros_like(age)
+        self.peak_dwell = self.dwell.clone()
+        self.load_dwell = self.dwell.clone()
+        self.load_tick = torch.full_like(age, -1)
+        self.guard_hit = torch.zeros_like(age, dtype=torch.bool)
+        self.clear = self.guard_hit.clone()
+        self.present = self.guard_hit.clone()
+        self.limits = torch.tensor(SPEED_LIMITS, device=age.device)
+        self.ready_state = self.limits.new_zeros(len(age), 3)
+        self.previous_forward = self.ready_state[:, 0].clone()
+        self.clear_forward = self.previous_forward.clone()
+        self.forward_cost = self.clear_forward.clone()
+        self.acceleration_cost = self.clear_forward.clone()
+        self.histograms = torch.zeros(
+            level_count, len(HISTOGRAMS), HISTOGRAM_BINS, device=age.device, dtype=torch.int64
+        )
+        self.hist_lower = self.ready_state.new_tensor([spec[1] for spec in HISTOGRAMS])
+        self.hist_width = self.ready_state.new_tensor([spec[2] for spec in HISTOGRAMS])
+        self.hist_index = torch.arange(len(HISTOGRAMS), device=age.device)
+
+    def reset(self, ids):
+        self.load_tick[ids] = -1
+        for value in (
+            self.dwell,
+            self.peak_dwell,
+            self.load_dwell,
+            self.guard_hit,
+            self.clear,
+            self.present,
+            self.ready_state,
+            self.previous_forward,
+            self.clear_forward,
+            self.forward_cost,
+            self.acceleration_cost,
+        ):
+            value[ids] = 0
+
+    def observe(self, sample, *, tick, level, valid, wheel_over, carries, foreground):
+        from .progress import wide_narrow
+
+        crossed = valid & wheel_over
+        vx = sample["speed_forward_mps"]
+        omega = sample["angular_speed_rad_s"]
+        front = sample["whole_front_rel_edge_m"]
+        pitch, roll = sample["angles_rad"].abs().unbind(-1)
+        height_error = sample["body_height_rel_tread_m"] - ATOMIC_STAND_HEIGHT
+        lateral2 = (sample["planar_speed_mps"].square() - vx.square()).clamp_min(0)
+        limits = self.limits[level]
+        supported = wheel_support(carries, sample, foreground)
+        self.load_dwell.copy_(torch.where(supported, self.load_dwell + 1, 0))
+        first_load = (self.load_dwell >= LOAD_MS) & (self.load_tick < 0)
+        self.load_tick.copy_(torch.where(first_load, tick, self.load_tick))
+        self.present.copy_(
+            supported
+            & (height_error.abs() <= HEIGHT_TOLERANCE_M)
+            & (pitch <= ATTITUDE_RAD)
+            & (roll <= ATTITUDE_RAD)
+            & (omega <= limits[:, 1])
+            & (lateral2 <= MAX_LATERAL_MPS**2)
+            & (vx >= MIN_FORWARD_MPS)
+            & (vx <= limits[:, 0])
+        )
+        self.dwell.copy_(torch.where(self.present, self.dwell + 1, 0))
+        state = torch.stack((vx, front, omega), -1)
+        self.ready_state.copy_(
+            torch.where((self.dwell == DWELL_MS)[:, None], state, self.ready_state)
+        )
+        next_peak = torch.maximum(self.peak_dwell, self.dwell)
+        gain = (next_peak - self.peak_dwell) / DWELL_MS
+        self.peak_dwell.copy_(next_peak)
+
+        # First geometry clearance is measured independently of later support.
+        new_clear = crossed & ~self.clear
+        self.clear_forward.copy_(torch.where(new_clear, vx, self.clear_forward))
+        forward = vx.clamp_min(0)
+        # Integrate only positive increases in forward motion. Moving back
+        # toward zero from a negative speed does not pay this cost.
+        acceleration = (forward - self.previous_forward.clamp_min(0)).clamp_min(0)
+        cost_v = (0.65 * PHYSICS_DT) * forward.square() * valid * self.clear
+        cost_dv = 0.35 * acceleration * valid * self.clear
+        self.forward_cost.add_(cost_v)
+        self.acceleration_cost.add_(cost_dv)
+        self.clear |= crossed
+        self.previous_forward.copy_(vx)
+
+        # A small signal appears as soon as the wheels clear; the strong
+        # signal requires real load. Early accepted support ends the wait cost.
+        quiet = wide_narrow(vx, 0.65, 0.18)
+        smooth = wide_narrow(omega, 1.2, 0.45)
+        position = wide_narrow(front - FRONT_TARGET_M, 0.32, 0.08)
+        early = wide_narrow(tick * PHYSICS_DT, 1.4, 0.55)
+        reward = (
+            PHYSICS_DT
+            * crossed
+            * quiet
+            * (0.25 + supported * (0.50 + 0.55 * smooth + 0.25 * position))
+        )
+        reward += 1.5 * gain * early
+        reward += first_load * early * (1.0 + 1.25 * position * quiet * smooth)
+
+        pitch_cost = ((pitch - 0.60).clamp_min(0) / 0.25).square()
+        roll_cost = ((roll - 0.32).clamp_min(0) / 0.18).square()
+        guard = valid & ((pitch >= ATTITUDE_GUARD_PITCH_RAD) | (roll >= ATTITUDE_GUARD_ROLL_RAD))
+        reward -= 2.0 * (guard & ~self.guard_hit)
+        self.guard_hit |= guard
+        return reward - cost_v - cost_dv - (2.5 * PHYSICS_DT) * valid * (pitch_cost + roll_cost)
+
+    def confirmation_tick(self, tick):
+        return (tick - (self.dwell - DWELL_MS).clamp_min(0)).clamp_min(0)
+
+    def terminal(self, p, *, tick, done, ready):
+        from .progress import wide_narrow
+
+        vx, front, omega = self.ready_state.unbind(-1)
+        load = done & (self.load_tick >= 0)
+        timing = torch.where(load, self.load_tick, tick) * PHYSICS_DT
+        alignment = (
+            wide_narrow(front - FRONT_TARGET_M, 0.32, 0.08)
+            * wide_narrow(vx, 0.65, 0.18)
+            * wide_narrow(omega, 1.2, 0.45)
+        )
+        bonus = (1.0 + 3.5 * alignment) * wide_narrow(timing, 1.4, 0.55) * ready
+
+        guard = done & self.guard_hit
+        impacted = done & p.impact
+        adopted = impacted & (p.first_adoption_ms >= 0)
+        lo, hi = HANDOFF_DELAY_MS_BOUNDS
+        values = (
+            guard,
+            load,
+            adopted,
+            adopted & ((p.first_adoption_ms < lo) | (p.first_adoption_ms > hi)),
+            torch.where(done, self.forward_cost, 0.0),
+            torch.where(done, self.acceleration_cost, 0.0),
+        )
+        for low, high, _ in SPEED_BUCKETS:
+            upper = (
+                p.impact_speed <= high if high == SPEED_BUCKETS[-1][1] else p.impact_speed < high
+            )
+            mask = impacted & (p.impact_speed >= low) & upper
+            values += (mask, mask & p.crossed, mask & guard, mask & ready)
+
+        samples = torch.stack(
+            (
+                self.clear_forward,
+                vx,
+                front,
+                omega,
+                self.confirmation_tick(tick) * PHYSICS_DT,
+                timing,
+                self.peak_dwell,
+                p.first_adoption_ms,
+            ),
+            -1,
+        )
+        include = torch.stack(
+            (done & p.crossed, ready, ready, ready, ready, load, impacted, adopted), -1
+        )
+        bins = (1 + ((samples - self.hist_lower) / self.hist_width).floor().long()).clamp(
+            0, HISTOGRAM_BINS - 1
+        )
+        group = p.course_level[:, None] * len(HISTOGRAMS) + self.hist_index
+        self.histograms.view(-1).scatter_add_(
+            0, (group * HISTOGRAM_BINS + bins).flatten(), include.flatten().long()
+        )
+        return bonus, values
+
+    def drain_histograms(self):
+        result = self.histograms.cpu().tolist()
+        self.histograms.zero_()
+        return result

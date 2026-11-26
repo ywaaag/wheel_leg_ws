@@ -573,7 +573,11 @@ class StairAdapter(GenericPPOAdapter):
     def after_update(self, context, index, metrics):
         env = self.env
         rows = env.skill.lesson.drain_counts() if env.paired else env.skill.progress.drain_counts()
-        env.course.record(rows)
+        receive = env.skill.progress.continuous
+        receive = receive.motion_receive if receive is not None else None
+        env.course.record(
+            rows, histograms=receive.drain_histograms() if receive is not None else None
+        )
         if not self.first_optimization_verified:
             if env.skill.progress.edge_catch:
                 metrics["stair_contact_pairs"] = env.core.motion_stair_readback.get("contact_pairs")

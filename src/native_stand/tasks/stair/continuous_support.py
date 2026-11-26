@@ -2,6 +2,7 @@
 
 import torch
 
+from .motion_receive import MotionReceive
 from .short_tread import (
     FIRST_TREAD_DRIFT_COST_MAX,
     FIRST_TREAD_DRIFT_COST_PER_M,
@@ -423,12 +424,15 @@ class ContinuousSupport:
         post_clear_timing=False,
         edge_catch=False,
         short_tread_stop=False,
+        receive_levels=0,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
         if post_clear_timing and not rolling_finish:
             raise ValueError("Stair post-clear timing requires a rolling finish")
-        if edge_catch and (not (rolling_finish or short_tread_stop) or post_clear_timing):
+        if edge_catch and (
+            not (rolling_finish or short_tread_stop or receive_levels) or post_clear_timing
+        ):
             raise ValueError("Stair edge catch replaces the rolling post-clear reward")
         if short_tread_stop and (rolling_finish or not (atomic and impact_timing and edge_catch)):
             raise ValueError(
@@ -440,6 +444,7 @@ class ContinuousSupport:
         self.post_clear_timing = post_clear_timing
         self.edge_catch = EdgeCatch(age) if edge_catch else None
         self.short_tread_stop = ShortTreadStop(age) if short_tread_stop else None
+        self.motion_receive = MotionReceive(age, receive_levels) if receive_levels else None
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -486,6 +491,8 @@ class ContinuousSupport:
             self.edge_catch.reset(ids)
         if self.short_tread_stop is not None:
             self.short_tread_stop.reset(ids)
+        if self.motion_receive is not None:
+            self.motion_receive.reset(ids)
 
     def observe(self, p, sample, *, valid, wheel_over, standing, touch):
         from .progress import wide_narrow
@@ -616,6 +623,17 @@ class ContinuousSupport:
                     carries=carries,
                     foreground=foreground,
                 )
+            if self.motion_receive is not None:
+                reward += self.motion_receive.observe(
+                    sample,
+                    tick=self.impact_ticks,
+                    level=p.course_level,
+                    valid=valid,
+                    wheel_over=wheel_over,
+                    carries=carries,
+                    foreground=foreground,
+                )
+                standing = self.motion_receive.present
         if self.rolling_finish:
             self.stand_forward.copy_(
                 torch.where(standing, self.stand_forward + sample["speed_forward_mps"], 0.0)
@@ -690,15 +708,20 @@ class ContinuousSupport:
             whole = done & (self.whole_clear >= 0)
             supported = done & (self.supported_clear >= 0)
             stance_entry = (self.impact_ticks - p.hold + 1).clamp_min(0) * PHYSICS_DT
+            confirm_tick = (
+                self.motion_receive.confirmation_tick(self.impact_ticks)
+                if self.motion_receive is not None
+                else self.impact_ticks
+            )
             result += (
                 whole,
                 torch.where(whole, self.whole_clear * PHYSICS_DT, 0.0),
                 supported,
                 torch.where(supported, self.supported_clear * PHYSICS_DT, 0.0),
                 valid_stand,
-                torch.where(valid_stand, impact_s, 0.0),
+                torch.where(valid_stand, confirm_tick * PHYSICS_DT, 0.0),
                 torch.where(valid_stand, stance_entry, 0.0),
-                valid_stand & (self.impact_ticks <= round(IMPACT_STAND_TARGET_S / PHYSICS_DT)),
+                valid_stand & (confirm_tick <= round(IMPACT_STAND_TARGET_S / PHYSICS_DT)),
             )
         if self.rolling_finish:
             # Choice is evaluated only after the supported dwell. A stable
@@ -716,4 +739,10 @@ class ContinuousSupport:
             )
             bonus = bonus + stop_bonus
             result += stop_stats
+        if self.motion_receive is not None:
+            receive_bonus, receive_stats = self.motion_receive.terminal(
+                p, tick=self.impact_ticks, done=done, ready=valid_stand
+            )
+            bonus = bonus + receive_bonus
+            result += receive_stats
         return bonus - tail * failed, result

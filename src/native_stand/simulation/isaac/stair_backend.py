@@ -20,6 +20,8 @@ from native_stand.tasks.stair.spec import (
     FAULT_CONTINUATION,
     GRANT_CONTINUATION,
     INTERFACE,
+    MOTION_RECEIVE_REWARD,
+    MOTION_RECEIVE_TRANSFER,
     NEW_ACTION,
     NEW_REWARD,
     NEW_STAIR_SECONDS,
@@ -116,6 +118,7 @@ def validate_job(job):
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
     relay = FIRMWARE_RELAY in job.assets or SHORT_TREAD in job.assets
     short_stop = job.reward.version == SHORT_TREAD_STOP_REWARD
+    receive = job.reward.version == MOTION_RECEIVE_REWARD
     if serial is not None and (
         serial not in ROLLING_EXECUTIONS
         or (job.reward.version not in PIPELINED_REWARDS and not relay)
@@ -123,6 +126,17 @@ def validate_job(job):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
     if job.storage.background_checkpoints != (serial == PIPELINED_EXECUTION):
         raise ValueError("Stair pipe requires its explicit background checkpoint configuration")
+    if receive and (
+        serial != PIPELINED_EXECUTION
+        or job.assets.get(PROPERTY_RESET_KEY) != PROPERTY_RESET
+        or job.limits.chain_wall_s is not None
+        or (job.runtime.envs, job.runtime.steps_per_env) != (2048, 64)
+        or job.storage.checkpoint_every_updates != 100
+        or job.storage.keep_recent_checkpoints != 2
+        or job.storage.tensorboard
+        or job.storage.save_traces
+    ):
+        raise ValueError("Motion receive Stair must keep the bound pipelined plant and save policy")
     if PROPERTY_RESET_KEY in job.assets and (
         job.assets[PROPERTY_RESET_KEY] != PROPERTY_RESET or serial not in ROLLING_EXECUTIONS
     ):
@@ -419,16 +433,35 @@ def atomic_dependencies(job):
         raise ValueError("Atomic Stair allocation identity differs")
     target = read_json(allocation["path"])
     old = run["config"]
-    timed_source = (old["action"]["version"], old["reward"]["version"]) == (NEW_ACTION, NEW_REWARD)
+    timed_source = job.reward.version != MOTION_RECEIVE_REWARD and (
+        old["action"]["version"],
+        old["reward"]["version"],
+    ) == (NEW_ACTION, NEW_REWARD)
     rolling_reseed = (
         old["action"]["version"] == ATOMIC_ACTION
         and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
     )
+    receive = (
+        old["action"]["version"] == ATOMIC_ACTION
+        and old["reward"]["version"] == SHORT_TREAD_STOP_REWARD
+        and job.reward.version == MOTION_RECEIVE_REWARD
+    )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
-    path = Path(latest.get("checkpoint", "")).resolve()
+    paths = RuntimePaths.from_assets(job.assets)
+    path = Path(paths.resolve(latest.get("checkpoint", ""))).resolve()
+    receipt = {
+        "predecessor_run": str(root),
+        "predecessor_charged_updates": used,
+        "new_run": str(Path(target["new_run"]).resolve()),
+        "remaining_updates": limit - used,
+    }
+    if receive:
+        receipt.update(
+            version=MOTION_RECEIVE_TRANSFER, source_checkpoint_sha256=latest.get("sha256")
+        )
     if (
-        not (timed_source or rolling_reseed)
+        not (timed_source or rolling_reseed or receive)
         or not run.get("logical_run_id")
         or state["run_id"] != run["run_id"]
         or state["stage"] != "formal"
@@ -449,19 +482,33 @@ def atomic_dependencies(job):
         or file_sha256(path) != latest.get("sha256")
         or job.limits.formal_updates != limit - used
         or job.limits.chain_wall_s is not None
-        or target
-        != {
-            "predecessor_run": str(root),
-            "predecessor_charged_updates": used,
-            "new_run": str(Path(target["new_run"]).resolve()),
-            "remaining_updates": limit - used,
-        }
+        or target != receipt
+        or (
+            receive
+            and (
+                job.initialization.mode != "actor_only"
+                or job.initialization.checkpoint.resolve() != path
+                or job.initialization.sha256 != latest.get("sha256")
+                or Path(target["new_run"]).resolve() == root
+                or not Path(target["new_run"]).is_absolute()
+            )
+        )
         or Path(target["new_run"]).name != job.name
     ):
         raise ValueError(
             "Atomic Stair requires a settled predecessor with a complete save and its exact remaining budget"
         )
-    paths = RuntimePaths.from_assets(job.assets)
+    if receive:
+        current = job.as_run_record()
+        old_assets = paths.view(old["assets"])
+        if any(
+            json_digest(old[key]) != json_digest(current[key])
+            for key in ("model", "observation", "action", "control")
+        ) or any(
+            json_digest(old_assets.get(key)) != json_digest(job.assets.get(key))
+            for key in (SERIAL_EXECUTION_KEY, PROPERTY_RESET_KEY, "stair_atomic_policy")
+        ):
+            raise ValueError("Motion receive Stair must keep the predecessor's execution contract")
     if rolling_reseed:
         current = job.as_run_record()
         prior_init = old["initialization"]
@@ -882,6 +929,14 @@ def validate_submission_target(job, runs_root, run_id):
             raise ValueError(
                 "Short-tread stop grant is bound to this exact --run-id and --runs-root"
             )
+    if job.reward.version == MOTION_RECEIVE_REWARD and job.limits.formal_updates:
+        allocation = RuntimePaths.from_assets(job.assets).read(
+            job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"]
+        )
+        if not run_id or (Path(runs_root) / run_id).resolve() != Path(allocation["new_run"]):
+            raise ValueError(
+                "Motion receive balance is bound to this exact --run-id and --runs-root"
+            )
 
 
 def validate_training_source(job, continuation, source, references):
@@ -1035,11 +1090,12 @@ def make_measured_env(
 
         # The flat fault probe also needs one representative spin rehearsal row.
         paired_version = job.assets.get(RUNTIME, {}).get("paired", {}).get("version")
-        probe_limit = (
-            32
-            if paired_version in (PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE, PAIRED_FLAT_DETECTION)
-            else 4
-        )
+        probe_limit = 4
+        if paired_version in (PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE, PAIRED_FLAT_DETECTION):
+            probe_limit = 32
+        elif job.reward.version == MOTION_RECEIVE_REWARD:
+            # Small same-seed fixed-weight batches for the smoke acceptance.
+            probe_limit = 128
         if (
             (skill_factory is None and RUNTIME not in job.assets)
             or type(probe_envs) is not int

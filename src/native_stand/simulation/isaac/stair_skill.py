@@ -6,6 +6,7 @@ from native_stand.tasks.motion.encoding import LEGS, WHEELS
 from native_stand.tasks.stair import observations
 from native_stand.tasks.stair.action import tuck_offset
 from native_stand.tasks.stair.course import COURSES
+from native_stand.tasks.stair.motion_receive import reward_fields, stages
 from native_stand.tasks.stair.progress import Progress
 from native_stand.tasks.stair.spec import (
     ACTION,
@@ -35,6 +36,18 @@ from native_stand.tasks.stair.spec import (
 from .handover import Handover
 from .observability import section
 from .stair_runtime import StairGeometry
+
+
+def stair_packet_tick(impact_tick, target_delay_ms, draw):
+    """Uniformly select a 10 ms packet whose adoption is 15–40 ms after impact."""
+    # The frozen V4 target ring is sampled at a 5 ms PD boundary. Count
+    # packet transport once, before choosing the eligible policy boundary.
+    transport = ((target_delay_ms + 4) // 5) * 5
+    lo, hi = HANDOFF_DELAY_MS_BOUNDS
+    first = torch.maximum((impact_tick + lo - transport + 9) // 10, (impact_tick + 9) // 10)
+    last = (impact_tick + hi - transport) // 10
+    slots = last - first + 1
+    return 10 * (first + (draw * slots).long().minimum(slots - 1))
 
 
 class StairStepFault(RuntimeError):
@@ -124,8 +137,13 @@ class StairSkill(StairGeometry):
             self.entry_target.clone() if self.progress.continuous is not None else None
         )
         self.approach_target = (
-            self.entry_target.new_zeros(env.num_envs, 2) if self.progress.short_tread_stop else None
+            self.entry_target.new_zeros(env.num_envs, 2) if self.progress.delayed_handoff else None
         )
+        if self.progress.motion_receive:
+            self.handoff_draw = self.entry_target.new_zeros(env.num_envs)
+            self.impact_origin = torch.full_like(self.progress.stair_ticks, -1)
+            self.first_stair_origin = self.impact_origin.clone()
+            self.after_v4_apply = self._track_v4_adoption
 
     def attach(self, env):
         env.stair_runtime = self
@@ -189,6 +207,15 @@ class StairSkill(StairGeometry):
                     "roll": ATTITUDE_GUARD_ROLL_RAD,
                 },
             }
+        if self.progress.motion_receive:
+            env.motion_stair_readback["motion_receive"] = {
+                **reward_fields(),
+                "stages": stages(),
+                "approach_speed_cmd_mps": list(APPROACH_SPEED_RANGE_MPS),
+                "approach_yaw_cmd_rad_s": list(APPROACH_YAW_RANGE_RAD_S),
+                "impact_to_native_first_adoption_ms": list(HANDOFF_DELAY_MS_BOUNDS),
+                "firmware_c_in_training_loop": False,
+            }
         self.set_level(self.level)
 
     def set_level(self, level):
@@ -217,7 +244,7 @@ class StairSkill(StairGeometry):
         self.entry_target[ids] = 0
         if self.previous_adopted is not None:
             self.previous_adopted[ids] = 0
-        if self.progress.short_tread_stop:
+        if self.progress.delayed_handoff:
             try:
                 from runtime_support import noise
 
@@ -234,9 +261,14 @@ class StairSkill(StairGeometry):
             self.approach_target[ids, 1] = torch.where(
                 u_yaw.abs() < 0.35, 0.0, (u_yaw * y_hi).clamp(y_lo, y_hi)
             )
-            self.progress.handoff_delay_ticks[ids] = (
-                d_lo + (u_delay * (d_hi - d_lo + 1)).long()
-            ).clamp(d_lo, d_hi)
+            if self.progress.motion_receive:
+                self.impact_origin[ids] = -1
+                self.first_stair_origin[ids] = -1
+                self.handoff_draw[ids] = u_delay
+            else:
+                self.progress.handoff_delay_ticks[ids] = (
+                    d_lo + (u_delay * (d_hi - d_lo + 1)).long()
+                ).clamp(d_lo, d_hi)
         self.geometry_cache = None
 
     def ordinary(self, env):
@@ -259,7 +291,7 @@ class StairSkill(StairGeometry):
         self.env.height_adapter.rate.copy_(
             torch.where(age < HEIGHT_RAMP, (APPROACH_HEIGHT - STAND_HEIGHT) / HEIGHT_RAMP, 0)
         )
-        active_target = self.approach_target if self.progress.short_tread_stop else target
+        active_target = self.approach_target if self.progress.delayed_handoff else target
         return torch.cat((active_target * speed_ramp[:, None], height[:, None]), dim=-1)
 
     def queue_observation_checks(self, checks):
@@ -360,6 +392,10 @@ class StairSkill(StairGeometry):
         self.entry_target.copy_(entry_target)
         self.motion_owned.copy_(motion)
         self.stair_owned.copy_(stair)
+        if self.progress.motion_receive:
+            self.first_stair_origin.masked_fill_(
+                stair & (self.first_stair_origin < 0), env.motion_timing.base.tick
+            )
         # Convert only to the plant bridge units; the sampled raw and its old
         # log-prob remain with PPO. The sole PD/FIFO owners are downstream.
         return target / self.bridge_scale, stair
@@ -479,7 +515,28 @@ class StairSkill(StairGeometry):
             observe(
                 sample, approach=self.motion_owned & ~self.progress.impact, stair=self.stair_owned
             )
+            if self.progress.motion_receive:
+                touch = self.progress.impact & (self.impact_origin < 0)
+                request = stair_packet_tick(
+                    tick, env.motion_timing.dr.target_delay, self.handoff_draw
+                )
+                delay = self.progress.handoff_delay_ticks
+                delay.copy_(torch.where(touch, request - tick, delay))
+                self.impact_origin.masked_fill_(touch, tick)
         return sample
+
+    def _track_v4_adoption(self):
+        base = self.env.motion_timing.base
+        tick = base.tick - 1
+        if tick % 5:
+            return
+        delay = self.progress.first_adoption_ms
+        first = (
+            (delay < 0)
+            & (self.first_stair_origin >= 0)
+            & (base.adopted_origin == self.first_stair_origin[:, None]).all(-1)
+        )
+        delay.copy_(torch.where(first, tick - self.impact_origin, delay))
 
     def actor_input(self, motion_obs):
         age = self.stair_age

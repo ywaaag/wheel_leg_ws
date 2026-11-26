@@ -639,6 +639,7 @@ def resume_run(
     wait_s: float = 30.0,
     device: str | None = None,
     max_updates: int | None = None,
+    wait_first_update: bool = False,
 ) -> dict[str, Any]:
     """在同一个逻辑run上续训：同一份预算、新attempt、旧记录不动。"""
     if max_updates is not None and max_updates <= 0:
@@ -777,15 +778,31 @@ def resume_run(
     identity = process_state(child.pid)
     messages: list[dict[str, Any]] = []
     try:
-        ready, _, _ = select.select([reader], [], [], wait_s)
-        if ready:
-            chunk = os.read(reader, 65536)
-            for line in chunk.split(b"\n"):
-                if line.strip():
-                    try:
-                        messages.append(json.loads(line))
-                    except (ValueError, UnicodeError):
-                        messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
+        deadline = time.monotonic() + wait_s
+        pending = b""
+        while True:
+            ready, _, _ = select.select([reader], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready or not (chunk := os.read(reader, 65536)):
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    messages.append(json.loads(line))
+                except (ValueError, UnicodeError):
+                    messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
+            # The worker already emits both events on the same pipe. Wait for
+            # the actual optimization within this one handshake when requested.
+            if (
+                not wait_first_update
+                or any(m.get("first_update_verified") for m in messages)
+                or any(
+                    m.get("status") in ("FAILED", "COMPLETED", "STOPPED_BOUNDED") for m in messages
+                )
+                or time.monotonic() >= deadline
+            ):
+                break
     finally:
         os.close(reader)
     exit_code = child.poll()
@@ -814,6 +831,7 @@ def resume_run(
         "worker_messages": messages,
         "worker_exit_code": exit_code,
         "worker_started": bool(messages) and reported.get("status") != "FAILED",
+        "first_update_verified": any(m.get("first_update_verified") for m in messages),
         "budget_limits": limits,
         "budget_used": used,
         "budget_refreshed": False,
