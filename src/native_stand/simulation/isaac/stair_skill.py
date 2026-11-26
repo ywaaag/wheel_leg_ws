@@ -209,8 +209,8 @@ class StairSkill(StairGeometry):
             }
         if self.progress.motion_receive:
             env.motion_stair_readback["motion_receive"] = {
-                **reward_fields(),
-                "stages": stages(),
+                **reward_fields(dense=self.progress.receive_dense),
+                "stages": stages(dense=self.progress.receive_dense),
                 "approach_speed_cmd_mps": list(APPROACH_SPEED_RANGE_MPS),
                 "approach_yaw_cmd_rad_s": list(APPROACH_YAW_RANGE_RAD_S),
                 "impact_to_native_first_adoption_ms": list(HANDOFF_DELAY_MS_BOUNDS),

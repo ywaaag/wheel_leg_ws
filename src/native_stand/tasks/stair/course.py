@@ -16,6 +16,7 @@ from .spec import (
     COURSE,
     EDGE_CATCH_COURSE,
     MOTION_RECEIVE_COURSE,
+    MOTION_RECEIVE_DENSE_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
     ROLLING_FORWARD_BOUNDS_MPS,
@@ -71,7 +72,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, MOTION_RECEIVE_COURSE)
+MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, MOTION_RECEIVE_DENSE_COURSE)
+EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, *MOTION_RECEIVE_COURSES)
 IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE, *EDGE_CATCH_COURSES)
 ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
 ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
@@ -90,6 +92,15 @@ COURSES = {
     MOTION_RECEIVE_COURSE: (
         motion_receive.LEVELS,
         (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS),
+    ),
+    MOTION_RECEIVE_DENSE_COURSE: (
+        motion_receive.DENSE_LEVELS,
+        (
+            *ATOMIC_TIMED_FIELDS,
+            *EDGE_CATCH_FIELDS,
+            *motion_receive.FIELDS,
+            *motion_receive.DENSE_FIELDS,
+        ),
     ),
     firmware_relay.COURSE: (
         tuple(
@@ -114,11 +125,20 @@ class Course:
         self.window = [[0] * len(self.fields) for _ in self.levels]
         self.window_start = 1
         self.receive_histograms = self._new_receive_histograms()
+        self.startup_rows = [] if self.version == MOTION_RECEIVE_DENSE_COURSE else None
 
     def _new_receive_histograms(self):
-        if self.version == MOTION_RECEIVE_COURSE:
+        if self.version in MOTION_RECEIVE_COURSES:
             return [motion_receive.empty_histograms() for _ in self.levels]
         return None
+
+    def review_startup(self, update, metrics, row):
+        if self.startup_rows is None or update > motion_receive.ACTOR_GATE_UPDATE:
+            return None
+        if update != len(self.startup_rows) + 1:
+            raise ValueError("Dense Stair startup update is not consecutive")
+        self.startup_rows.append(motion_receive.startup_row(metrics, row))
+        return motion_receive.startup_review(self.startup_rows)
 
     def record(self, rows, *, histograms=None):
         if self.version == firmware_relay.COURSE:
@@ -150,17 +170,19 @@ class Course:
         coverage = touches / row["ended"] if row["ended"] else None
         enough = touches >= MINIMUM_IMPACTS and coverage is not None and coverage >= 0.50
         receive_summary = None
-        if self.version == MOTION_RECEIVE_COURSE:
+        if self.version in MOTION_RECEIVE_COURSES:
+            dense = self.version == MOTION_RECEIVE_DENSE_COURSE
             histograms = self.receive_histograms[level]
             motion_receive.validate_histograms(row, histograms)
-            receive_summary = motion_receive.window_summary(row, histograms)
+            receive_summary = motion_receive.window_summary(row, histograms, dense=dense)
             buckets = receive_summary["impact_buckets_mps"].values()
             enough &= all(b["impacts"] >= motion_receive.MIN_IMPACTS_PER_BUCKET for b in buckets)
+            rate_key = "ready_rate" if gate == "stood" else gate + "_rate"
             safe = all(
                 b["impacts"]
                 and b["crossed_rate"] >= motion_receive.MIN_CLEARED
                 and b["attitude_guard_rate"] <= motion_receive.MAX_PROTECTED
-                and b["ready_rate"] >= threshold
+                and b[rate_key] >= threshold
                 for b in buckets
             )
             decision = (
@@ -293,6 +315,11 @@ class Course:
                 if self.receive_histograms is not None
                 else {}
             ),
+            **(
+                {"startup_rows": [row.copy() for row in self.startup_rows]}
+                if self.startup_rows is not None
+                else {}
+            ),
         }
 
     def restore(self, state):
@@ -383,7 +410,7 @@ class Course:
                         == parsed["stood"]
                         <= (
                             parsed["crossed"]
-                            if self.version == MOTION_RECEIVE_COURSE
+                            if self.version in MOTION_RECEIVE_COURSES
                             else parsed["whole_clear_count"]
                         )
                         and parsed["whole_clear_count"] <= parsed["crossed"]
@@ -481,6 +508,19 @@ class Course:
                     ):
                         raise ValueError("Stair receive speed-bucket counts differ")
             self.receive_histograms = [[bins.copy() for bins in h] for h in distributions]
+        if self.startup_rows is not None:
+            motion_receive.validate_startup_rows(state["startup_rows"])
+            self.startup_rows = [row.copy() for row in state["startup_rows"]]
+            for row in rows:
+                parsed = dict(zip(self.fields, row, strict=True))
+                trained = parsed["landing_trained"]
+                if not (
+                    0 <= parsed["landing_within_1s"] <= trained <= parsed["underbody_load_60ms"]
+                    and 0 <= parsed["landing_quality_pass"] <= trained
+                    and 0 <= parsed["landing_quality_sum"] <= trained
+                    and parsed["landing_training_bonus_sum"] >= 0
+                ):
+                    raise ValueError("Dense Stair landing counts differ")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]

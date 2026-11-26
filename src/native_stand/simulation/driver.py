@@ -398,6 +398,8 @@ def run_stage(
 
 
 def _limit_reached(context, wall_limit, space_limit, started) -> str | None:
+    if reason := getattr(context, "limit_reason", None):
+        return reason
     job = context.job
     if job.limits.sample_limit and context.samples_used >= job.limits.sample_limit:
         return "sample_limit"

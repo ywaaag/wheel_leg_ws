@@ -1,6 +1,7 @@
-"""V7: score the first state that a low-posture Motion can receive."""
+"""Physical support training and independent low-posture Motion qualification."""
 
 import math
+from statistics import median as exact_median
 
 import torch
 
@@ -15,6 +16,11 @@ from .spec import (
 
 DWELL_MS = 150
 LOAD_MS = 60
+TRAIN_LOAD_MS = 120
+TRAIN_FOLLOWUP_MS = 350
+QUALITY_MIN = 0.70
+WARMUP_UPDATES = 40
+ACTOR_GATE_UPDATE = 50
 MIN_FORWARD_MPS = -0.15
 MAX_LATERAL_MPS = 0.25
 ATTITUDE_RAD = math.radians(8)
@@ -29,6 +35,11 @@ LEVELS = (
     ("stood", (0.70, 2.55), 0.10, 0.70),
     ("stood", (0.70, 2.65), 0.25, 0.70),
 )
+DENSE_LEVELS = (
+    ("landing_trained", (0.70, 2.55), 0.0, 0.85),
+    ("landing_quality_pass", (0.70, 2.55), 0.10, 0.65),
+    ("stood", (0.70, 2.65), 0.25, 0.70),
+)
 SPEED_LIMITS = ((0.55, 0.80), (0.35, 0.65), (0.25, 0.50))
 SPEED_BUCKETS = ((1.2, 1.6, "12_16"), (1.6, 1.9, "16_19"), (1.9, 2.2, "19_22"))
 BUCKET_FIELDS = ("impact", "crossed", "protected", "ready")
@@ -40,6 +51,15 @@ FIELDS = (
     "post_clear_forward_cost_sum",
     "post_clear_acceleration_cost_sum",
     *(f"speed_{key}_{name}" for _, _, key in SPEED_BUCKETS for name in BUCKET_FIELDS),
+)
+DENSE_BUCKET_FIELDS = ("landing_trained", "landing_quality_pass")
+DENSE_FIELDS = (
+    "landing_trained",
+    "landing_within_1s",
+    "landing_quality_pass",
+    "landing_quality_sum",
+    "landing_training_bonus_sum",
+    *(f"speed_{key}_{name}" for _, _, key in SPEED_BUCKETS for name in DENSE_BUCKET_FIELDS),
 )
 
 # Fixed bins make window medians mergeable and checkpointable. First/last bins
@@ -57,20 +77,26 @@ HISTOGRAMS = (
 )
 
 
-def stages():
+def stages(*, dense=False):
     return tuple(
         {
             "max_forward_mps": forward,
             "max_angular_rad_s": omega,
             "spawn_edge_distance_m": list(row[1]),
             "max_dr_strength": row[2],
-            "minimum_ready_fraction": row[3],
+            **(
+                {"promotion_counter": row[0], "minimum_promotion_fraction": row[3]}
+                if dense
+                else {"minimum_ready_fraction": row[3]}
+            ),
         }
-        for row, (forward, omega) in zip(LEVELS, SPEED_LIMITS, strict=True)
+        for row, (forward, omega) in zip(
+            DENSE_LEVELS if dense else LEVELS, SPEED_LIMITS, strict=True
+        )
     )
 
 
-def reward_fields():
+def reward_fields(*, dense=False):
     return {
         "receiver": "motion_hold_025",
         "dwell_ms": DWELL_MS,
@@ -85,6 +111,17 @@ def reward_fields():
         "max_lateral_mps": MAX_LATERAL_MPS,
         "front_quality_center_m": FRONT_TARGET_M,
         "pitch_barrier_rad": 0.60,
+        **(
+            {
+                "training_load_dwell_ms": TRAIN_LOAD_MS,
+                "training_followup_after_load60_ms": TRAIN_FOLLOWUP_MS,
+                "minimum_mean_quality_for_stage1": QUALITY_MIN,
+                "end_training_on_support_even_if_not_motion_ready": True,
+                "continuous_quality": ["vx", "vy", "omega", "height", "front_clearance"],
+            }
+            if dense
+            else {}
+        ),
     }
 
 
@@ -134,7 +171,7 @@ def median(histogram, lower, width):
                     )
 
 
-def window_summary(row, histograms):
+def window_summary(row, histograms, *, dense=False):
     def rate(count, denominator):
         return count / denominator if denominator else None
 
@@ -149,6 +186,14 @@ def window_summary(row, histograms):
             "crossed_rate": rate(clear, impacts),
             "attitude_guard_rate": rate(guards, impacts),
             "ready_rate": rate(ready, impacts),
+            **(
+                {
+                    name + "_rate": rate(row[f"speed_{key}_{name}"], impacts)
+                    for name in DENSE_BUCKET_FIELDS
+                }
+                if dense
+                else {}
+            ),
         }
     samples = {}
     for (name, lower, width, count), histogram in zip(HISTOGRAMS, histograms, strict=True):
@@ -171,13 +216,88 @@ def window_summary(row, histograms):
         "first_adoption_range_ms": [adoption_ms[0], adoption_ms[-1]] if adoption_ms else None,
         "first_adoption_out_of_range": row["first_adoption_out_of_range"],
         "observations": samples,
+        **(
+            {
+                "landing_trained": row["landing_trained"],
+                "landing_training_rate": rate(row["landing_trained"], row["impact"]),
+                "landing_within_1s_rate": rate(row["landing_within_1s"], row["impact"]),
+                "landing_quality_mean": rate(row["landing_quality_sum"], row["landing_trained"]),
+            }
+            if dense
+            else {}
+        ),
     }
+
+
+def startup_row(metrics, row):
+    return [
+        metrics["value_loss"],
+        metrics["critic_optimizer_steps"],
+        metrics["actor_optimizer_steps"],
+        *(
+            row[f"speed_{key}_{name}"]
+            for _, _, key in SPEED_BUCKETS
+            for name in ("impact", "crossed", "protected", "landing_trained")
+        ),
+    ]
+
+
+def validate_startup_rows(rows):
+    if len(rows) > ACTOR_GATE_UPDATE or any(
+        len(row) != 3 + 4 * len(SPEED_BUCKETS)
+        or any(not math.isfinite(n) or n < 0 for n in row)
+        or any(int(n) != n for n in row[1:])
+        for row in rows
+    ):
+        raise ValueError("Dense Stair startup counters differ")
+
+
+def startup_review(rows):
+    """Release the first Actor update and then the remaining run at charged boundaries."""
+    count = len(rows)
+    if count == WARMUP_UPDATES:
+        initial = exact_median(r[0] for r in rows[:10])
+        recent = exact_median(r[0] for r in rows[-10:])
+        trained = sum(r[i] for r in rows for i in (6, 10, 14))
+        return {
+            "gate": "critic_warmup",
+            "passed": bool(
+                (recent <= 0.8 * initial or recent <= 0.12)
+                and trained > 0
+                and all(r[1] > 0 and r[2] == 0 for r in rows)
+            ),
+            "early_value_loss_median": initial,
+            "late_value_loss_median": recent,
+            "landing_trained_in_range": trained,
+        }
+    if count == ACTOR_GATE_UPDATE:
+        recent = rows[WARMUP_UPDATES:]
+        sums = [sum(v) for v in zip(*(r[3:] for r in recent), strict=True)]
+        buckets = {}
+        passed = all(r[1] > 0 and r[2] > 0 for r in recent)
+        for i, (low, high, _) in enumerate(SPEED_BUCKETS):
+            hit, clear, guard, trained = sums[4 * i : 4 * (i + 1)]
+            buckets[f"{low}-{high}"] = {
+                "impacts": hit,
+                "crossed": clear,
+                "protected": guard,
+                "landing_trained": trained,
+            }
+            passed &= (
+                hit >= MIN_IMPACTS_PER_BUCKET
+                and clear >= MIN_CLEARED * hit
+                and guard <= MAX_PROTECTED * hit
+                and trained >= 0.75 * hit
+            )
+        return {"gate": "actor_landing", "passed": passed, "buckets_mps": buckets}
+    return None
 
 
 class MotionReceive:
     """Dwell and reward run at 1 kHz; distributions aggregate at episode end."""
 
-    def __init__(self, age, level_count):
+    def __init__(self, age, level_count, *, dense=False):
+        self.dense = dense
         self.dwell = torch.zeros_like(age)
         self.peak_dwell = self.dwell.clone()
         self.load_dwell = self.dwell.clone()
@@ -197,6 +317,10 @@ class MotionReceive:
         self.hist_lower = self.ready_state.new_tensor([spec[1] for spec in HISTOGRAMS])
         self.hist_width = self.ready_state.new_tensor([spec[2] for spec in HISTOGRAMS])
         self.hist_index = torch.arange(len(HISTOGRAMS), device=age.device)
+        if dense:
+            self.quality_sum = self.previous_forward.clone()
+            self.quality_ticks = self.dwell.clone()
+            self.training_accepted = self.present.clone()
 
     def reset(self, ids):
         self.load_tick[ids] = -1
@@ -214,6 +338,10 @@ class MotionReceive:
             self.acceleration_cost,
         ):
             value[ids] = 0
+        if self.dense:
+            self.quality_sum[ids] = 0
+            self.quality_ticks[ids] = 0
+            self.training_accepted[ids] = False
 
     def observe(self, sample, *, tick, level, valid, wheel_over, carries, foreground):
         from .progress import wide_narrow
@@ -269,12 +397,36 @@ class MotionReceive:
         smooth = wide_narrow(omega, 1.2, 0.45)
         position = wide_narrow(front - FRONT_TARGET_M, 0.32, 0.08)
         early = wide_narrow(tick * PHYSICS_DT, 1.4, 0.55)
-        reward = (
-            PHYSICS_DT
-            * crossed
-            * quiet
-            * (0.25 + supported * (0.50 + 0.55 * smooth + 0.25 * position))
-        )
+        if self.dense:
+            # Add independently so an otherwise good landing still earns a
+            # height or yaw improvement while its forward speed is above goal.
+            width = 1.0 - 0.18 * level
+            quality = (
+                0.32 * wide_narrow(vx, 0.70 * width, 0.20)
+                + 0.16 * wide_narrow(lateral2.sqrt(), 0.45 * width, 0.12)
+                + 0.20 * wide_narrow(omega, 1.25 * width, 0.40)
+                + 0.15 * wide_narrow(height_error, 0.10 * width, 0.034)
+                + 0.17 * position
+            )
+            quality_tick = supported & (self.load_tick >= 0)
+            self.quality_sum.add_(quality * quality_tick)
+            self.quality_ticks.add_(quality_tick)
+            self.training_accepted.copy_(
+                quality_tick
+                & (self.load_dwell >= TRAIN_LOAD_MS)
+                & (tick - self.load_tick >= TRAIN_FOLLOWUP_MS)
+                # Let an already qualified strict dwell finish rather than
+                # ending the episode just before its 150 ms confirmation.
+                & ((self.dwell == 0) | (self.dwell >= DWELL_MS))
+            )
+            reward = PHYSICS_DT * (0.25 * crossed * quiet + 2.0 * quality_tick * quality)
+        else:
+            reward = (
+                PHYSICS_DT
+                * crossed
+                * quiet
+                * (0.25 + supported * (0.50 + 0.55 * smooth + 0.25 * position))
+            )
         reward += 1.5 * gain * early
         reward += first_load * early * (1.0 + 1.25 * position * quiet * smooth)
 
@@ -288,7 +440,7 @@ class MotionReceive:
     def confirmation_tick(self, tick):
         return (tick - (self.dwell - DWELL_MS).clamp_min(0)).clamp_min(0)
 
-    def terminal(self, p, *, tick, done, ready):
+    def terminal(self, p, *, tick, done, ready, trained):
         from .progress import wide_narrow
 
         vx, front, omega = self.ready_state.unbind(-1)
@@ -313,12 +465,30 @@ class MotionReceive:
             torch.where(done, self.forward_cost, 0.0),
             torch.where(done, self.acceleration_cost, 0.0),
         )
+        if self.dense:
+            quality = self.quality_sum / self.quality_ticks.clamp_min(1)
+            training_bonus = (
+                (2.0 + 5.0 * quality) * wide_narrow(tick * PHYSICS_DT, 2.0, 0.8) * trained
+            )
+            quality_pass = trained & (quality >= QUALITY_MIN)
+            dense_values = (
+                trained,
+                trained & (tick <= round(1.0 / PHYSICS_DT)),
+                quality_pass,
+                torch.where(trained, quality, 0.0),
+                training_bonus,
+            )
+            bonus += training_bonus
         for low, high, _ in SPEED_BUCKETS:
             upper = (
                 p.impact_speed <= high if high == SPEED_BUCKETS[-1][1] else p.impact_speed < high
             )
             mask = impacted & (p.impact_speed >= low) & upper
             values += (mask, mask & p.crossed, mask & guard, mask & ready)
+            if self.dense:
+                dense_values += (mask & trained, mask & quality_pass)
+        if self.dense:
+            values += dense_values
 
         samples = torch.stack(
             (

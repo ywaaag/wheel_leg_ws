@@ -51,7 +51,11 @@ from native_stand.tasks.stair.spec import (
     FAULT_CONTINUATION,
     GRANT_CONTINUATION,
     MOTION_RECEIVE_COURSE,
+    MOTION_RECEIVE_DENSE_COURSE,
+    MOTION_RECEIVE_DENSE_REWARD,
+    MOTION_RECEIVE_DENSE_TRANSFER,
     MOTION_RECEIVE_REWARD,
+    MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_TRANSFER,
     NEW_COURSE,
     NEW_REWARD,
@@ -83,6 +87,7 @@ POST_CLEAR_RECIPE = RECIPE.with_name("stair_atomic025_recenter_prepared.json")
 EDGE_CATCH_RECIPE = RECIPE.with_name("stair_atomic025_edge_catch_prepared.json")
 SHORT_TREAD_STOP_RECIPE = RECIPE.with_name("stair_atomic025_short_tread_stop_prepared.json")
 MOTION_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_prepared.json")
+DENSE_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_dense_prepared.json")
 
 
 def physical(n=2):
@@ -126,6 +131,7 @@ def physical(n=2):
         EDGE_CATCH_RECIPE,
         SHORT_TREAD_STOP_RECIPE,
         MOTION_RECEIVE_RECIPE,
+        DENSE_RECEIVE_RECIPE,
     ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
@@ -138,6 +144,7 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
         EDGE_CATCH_RECIPE: 31,
         SHORT_TREAD_STOP_RECIPE: 31,
         MOTION_RECEIVE_RECIPE: 31,
+        DENSE_RECEIVE_RECIPE: 31,
     }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
@@ -699,7 +706,7 @@ def test_edge_catch_rewards_aligned_main_wheel_catch_and_tracks_who_supported_fi
     assert torch.equal(retained_impulse, catch.impulse[1])
 
 
-@pytest.mark.parametrize("mode", ["timed", "reseed", "receive"])
+@pytest.mark.parametrize("mode", ["timed", "reseed", "receive", "receive_dense"])
 def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mode):
     from native_stand.simulation.isaac.stair_backend import (
         ATOMIC_BUDGET_KEY,
@@ -734,6 +741,14 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
     elif mode == "receive":
         original = load_job_config(SHORT_TREAD_STOP_RECIPE)
         job = load_job_config(MOTION_RECEIVE_RECIPE)
+    elif mode == "receive_dense":
+        original = load_job_config(MOTION_RECEIVE_RECIPE)
+        actor = tmp_path / "original_actor.pt"
+        actor.write_bytes(b"identified original actor fixture")
+        original = replace(
+            original, initialization=InitializationConfig("actor_only", actor, file_sha256(actor))
+        )
+        job = load_job_config(DENSE_RECEIVE_RECIPE)
     else:
         original = load_job_config(NEW_RECIPE)
         job = load_job_config(ATOMIC_RECIPE)
@@ -785,6 +800,12 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
                         "source_checkpoint_sha256": saved["sha256"],
                     }
                     if mode == "receive"
+                    else {
+                        "version": MOTION_RECEIVE_DENSE_TRANSFER,
+                        "source_checkpoint_sha256": saved["sha256"],
+                        "actor_seed_sha256": original.initialization.sha256,
+                    }
+                    if mode == "receive_dense"
                     else {}
                 ),
             },
@@ -802,6 +823,16 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
             validate_submission_target(job, tmp_path / "another_root", job.name)
         with pytest.raises(ValueError, match="complete save"):
             atomic_dependencies(replace(job, initialization=original.initialization))
+    if mode == "receive_dense":
+        job = replace(job, initialization=original.initialization)
+        validate_submission_target(job, tmp_path, job.name)
+        with pytest.raises(ValueError, match="original Actor seed"):
+            atomic_dependencies(
+                replace(
+                    job, initialization=InitializationConfig("actor_only", save, saved["sha256"])
+                )
+            )
+        assert atomic_dependencies(job)["atomic_stair_seed"] == reference(actor)
     assert atomic_dependencies(job)["atomic_stair_old_save"] == reference(save)
     with pytest.raises(ValueError, match="remaining budget"):
         atomic_dependencies(replace(job, limits=replace(job.limits, formal_updates=20)))
@@ -1099,7 +1130,7 @@ def test_compact_stair_checks_before_actuation_and_before_final_observation_retu
 
 @pytest.mark.parametrize(
     "reward_version",
-    [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD, EDGE_CATCH_REWARD, MOTION_RECEIVE_REWARD],
+    [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD, EDGE_CATCH_REWARD, *MOTION_RECEIVE_REWARDS],
 )
 def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(reward_version):
     original = Progress(2, "cpu", reward_version=reward_version)
@@ -1110,11 +1141,11 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
     motion = torch.tensor([True, False])
     empty = torch.zeros(2, dtype=torch.bool)
     sample["wheel_riser_N"][0, 1] = 6
-    if reward_version == MOTION_RECEIVE_REWARD:
+    if reward_version in MOTION_RECEIVE_REWARDS:
         sample["whole_front_rel_edge_m"] = torch.full((2,), 0.49)
     original.observe(sample, approach=motion, stair=empty)
     graph(sample, approach=motion, stair=empty)
-    if reward_version == MOTION_RECEIVE_REWARD:
+    if reward_version in MOTION_RECEIVE_REWARDS:
         original.first_adoption_ms[0] = candidate.first_adoption_ms[0] = 25
         sample["speed_forward_mps"].fill_(0.24)
         sample["planar_speed_mps"].fill_(0.24)
@@ -1141,7 +1172,7 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         assert candidate.continuous.edge_catch.main_onset[0] == -1
         sample["chassis_top_N"].zero_()
         sample["angles_rad"].zero_()
-    steps = motion_receive.DWELL_MS if reward_version == MOTION_RECEIVE_REWARD else STAND_TICKS
+    steps = motion_receive.DWELL_MS if reward_version in MOTION_RECEIVE_REWARDS else STAND_TICKS
     for _ in range(steps):
         original.observe(sample, approach=empty, stair=motion)
         graph(sample, approach=empty, stair=motion)
@@ -2279,6 +2310,82 @@ def test_motion_receive_shaping_does_not_saturate_and_keeps_attitude_guard():
     r = c.observe(x, **args)
     assert r[0] == r[1] and r[1] > r[2] > r[3]
     assert p.terminal_decision(~valid, controlled=valid)[0].tolist() == [False, False, False, True]
+
+
+def test_dense_stair_pays_for_reachable_landing_without_counting_a_motion_return():
+    p = Progress(4, "cpu", reward_version=MOTION_RECEIVE_DENSE_REWARD)
+    landed = p.continuous.motion_receive
+    active = torch.ones(4, dtype=torch.bool)
+    empty = ~active
+    x = physical(4)
+    x["body_weight_N"] = torch.full((4,), 70.0)
+    x["whole_front_rel_edge_m"] = torch.full((4,), 0.51)
+    x["speed_forward_mps"].fill_(1.40)
+    p.observe(x, approach=active, stair=empty)
+    x["wheel_riser_N"][:, 0] = 8
+    p.observe(x, approach=active, stair=empty)
+    p.first_adoption_ms.fill_(25)
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.03)
+    x["whole_rear_rel_edge_m"].fill_(0.03)
+    x["wheel_fore_offset_m"].fill_(0.10)
+    x["wheel_top_N"].fill_(31)
+    x["other_up_N"].zero_()
+    x["chassis_top_N"][2] = 45
+    x["speed_forward_mps"].fill_(0.75)
+    x["planar_speed_mps"].fill_(0.82)
+    x["angular_speed_rad_s"][:] = torch.tensor([2.33, 1.40, 1.40, 2.33])
+    x["body_height_rel_tread_m"][:] = torch.tensor([0.215, 0.233, 0.233, 0.215])
+    for _ in range(motion_receive.LOAD_MS + motion_receive.TRAIN_FOLLOWUP_MS - 1):
+        p.observe(x, approach=empty, stair=active)
+    assert not p.terminal_decision(empty, controlled=active)[0].any()
+    # Interrupted contact invalidates the final 120 ms support even after first load.
+    x["wheel_top_N"][3] = 0
+    p.observe(x, approach=empty, stair=active)
+    assert landed.training_accepted.tolist() == [True, True, False, False]
+    assert not landed.present.any()
+    before = p.reward.clone()
+    done, strict = p.finish(empty, controlled=active)
+    assert done.tolist() == [True, True, False, False] and not strict.any()
+    bonus = p.reward - before
+    assert bonus[1] > bonus[0] > 0 and (bonus[2:] == 0).all()
+    c = Course(MOTION_RECEIVE_DENSE_COURSE)
+    c.record(p.drain_counts(), histograms=landed.drain_histograms())
+    c.restore(c.state_dict())
+    report = c.review(50)["motion_receive_summary"]
+    assert report["landing_trained"] == 2 and report["ready_count"] == 0
+    assert report["observations"]["ready_forward_mps"]["median"] is None
+
+
+def test_dense_stair_startup_checks_restore_at_bounded_smoke_and_check_actor_rows():
+    c = Course(MOTION_RECEIVE_DENSE_COURSE)
+    end = {key: 0 for key in c.fields}
+    for _, _, key in motion_receive.SPEED_BUCKETS:
+        for name, n in (("impact", 50), ("crossed", 50), ("protected", 0), ("landing_trained", 48)):
+            end[f"speed_{key}_{name}"] = n
+    critic_only = {
+        "value_loss": 2.5,
+        "critic_optimizer_steps": 16,
+        "actor_optimizer_steps": 0,
+    }
+    for u in range(1, 4):
+        assert c.review_startup(u, critic_only, end) is None
+    resumed = Course(MOTION_RECEIVE_DENSE_COURSE)
+    resumed.restore(c.state_dict())
+    for u in range(4, 40):
+        assert resumed.review_startup(u, critic_only, end) is None
+    assert not resumed.review_startup(40, critic_only, end)["passed"]
+    # Healthy late warmup succeeds; a later Actor fault after warmup still fails.
+    for r in resumed.startup_rows[-10:]:
+        r[0] = 0.3
+    assert motion_receive.startup_review(resumed.startup_rows)["passed"]
+    actor = {**critic_only, "value_loss": 0.3, "actor_optimizer_steps": 16}
+    for u in range(41, 50):
+        assert resumed.review_startup(u, actor, end) is None
+    assert resumed.review_startup(50, actor, end)["passed"]
+    resumed.startup_rows[-1][5] = 12  # protection count in the low-speed cohort
+    assert not motion_receive.startup_review(resumed.startup_rows)["passed"]
 
 
 def test_motion_receive_native_packet_deadline_and_actual_adoption():

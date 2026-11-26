@@ -17,7 +17,8 @@ from .spec import (
     CONTINUOUS_REWARDS,
     DELAYED_HANDOFF_REWARDS,
     EDGE_CATCH_REWARDS,
-    MOTION_RECEIVE_REWARD,
+    MOTION_RECEIVE_DENSE_REWARD,
+    MOTION_RECEIVE_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
     POST_CLEAR_REWARD,
@@ -224,7 +225,8 @@ class Progress:
         self.rolling = reward_version in ROLLING_REWARDS
         self.edge_catch = reward_version in EDGE_CATCH_REWARDS
         self.short_tread_stop = reward_version == SHORT_TREAD_STOP_REWARD
-        self.motion_receive = reward_version == MOTION_RECEIVE_REWARD
+        self.motion_receive = reward_version in MOTION_RECEIVE_REWARDS
+        self.receive_dense = reward_version == MOTION_RECEIVE_DENSE_REWARD
         self.delayed_handoff = reward_version in DELAYED_HANDOFF_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
@@ -270,6 +272,7 @@ class Progress:
                 edge_catch=self.edge_catch,
                 short_tread_stop=self.short_tread_stop,
                 receive_levels=len(levels) if self.motion_receive else 0,
+                receive_dense=self.receive_dense,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
@@ -516,7 +519,10 @@ class Progress:
             ),
             self.approach_ticks >= round(APPROACH_SECONDS / PHYSICS_DT),
         )
-        return safety_end | timed | stood, stood
+        done = safety_end | timed | stood
+        if self.receive_dense:
+            done |= controlled & self.continuous.motion_receive.training_accepted
+        return done, stood
 
     def finish(self, safety_end, *, controlled, decision=None):
         if self.motion_receive:
@@ -526,8 +532,16 @@ class Progress:
             if decision is None
             else decision
         )
+        trained = (
+            done
+            & controlled
+            & ~safety_end
+            & (self.continuous.motion_receive.training_accepted | stood)
+            if self.receive_dense
+            else stood
+        )
         self.reward.add_(torch.where(stood, self.reward_weights[9], 0))
-        self.reward.add_(torch.where(controlled & done & ~stood, self.reward_weights[10], 0))
+        self.reward.add_(torch.where(controlled & done & ~trained, self.reward_weights[10], 0))
         values = (
             done,
             done & self.impact,
@@ -542,7 +556,12 @@ class Progress:
             values += self.recenter.ended_values(done, self.impact_speed)
         if self.continuous is not None:
             reward, extra = self.continuous.terminal(
-                self, done=done, stood=stood, safety_end=safety_end, controlled=controlled
+                self,
+                done=done,
+                stood=stood,
+                trained=trained,
+                safety_end=safety_end,
+                controlled=controlled,
             )
             self.reward.add_(reward)
             values += extra

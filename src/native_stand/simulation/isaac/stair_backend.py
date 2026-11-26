@@ -20,7 +20,10 @@ from native_stand.tasks.stair.spec import (
     FAULT_CONTINUATION,
     GRANT_CONTINUATION,
     INTERFACE,
+    MOTION_RECEIVE_DENSE_REWARD,
+    MOTION_RECEIVE_DENSE_TRANSFER,
     MOTION_RECEIVE_REWARD,
+    MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_TRANSFER,
     NEW_ACTION,
     NEW_REWARD,
@@ -118,7 +121,7 @@ def validate_job(job):
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
     relay = FIRMWARE_RELAY in job.assets or SHORT_TREAD in job.assets
     short_stop = job.reward.version == SHORT_TREAD_STOP_REWARD
-    receive = job.reward.version == MOTION_RECEIVE_REWARD
+    receive = job.reward.version in MOTION_RECEIVE_REWARDS
     if serial is not None and (
         serial not in ROLLING_EXECUTIONS
         or (job.reward.version not in PIPELINED_REWARDS and not relay)
@@ -433,7 +436,7 @@ def atomic_dependencies(job):
         raise ValueError("Atomic Stair allocation identity differs")
     target = read_json(allocation["path"])
     old = run["config"]
-    timed_source = job.reward.version != MOTION_RECEIVE_REWARD and (
+    timed_source = job.reward.version not in MOTION_RECEIVE_REWARDS and (
         old["action"]["version"],
         old["reward"]["version"],
     ) == (NEW_ACTION, NEW_REWARD)
@@ -441,10 +444,13 @@ def atomic_dependencies(job):
         old["action"]["version"] == ATOMIC_ACTION
         and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
     )
-    receive = (
-        old["action"]["version"] == ATOMIC_ACTION
-        and old["reward"]["version"] == SHORT_TREAD_STOP_REWARD
-        and job.reward.version == MOTION_RECEIVE_REWARD
+    reseed_receive = job.reward.version == MOTION_RECEIVE_DENSE_REWARD
+    receive = old["action"]["version"] == ATOMIC_ACTION and (
+        old["reward"]["version"],
+        job.reward.version,
+    ) in (
+        (SHORT_TREAD_STOP_REWARD, MOTION_RECEIVE_REWARD),
+        (MOTION_RECEIVE_REWARD, MOTION_RECEIVE_DENSE_REWARD),
     )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
@@ -458,8 +464,11 @@ def atomic_dependencies(job):
     }
     if receive:
         receipt.update(
-            version=MOTION_RECEIVE_TRANSFER, source_checkpoint_sha256=latest.get("sha256")
+            version=MOTION_RECEIVE_DENSE_TRANSFER if reseed_receive else MOTION_RECEIVE_TRANSFER,
+            source_checkpoint_sha256=latest.get("sha256"),
         )
+        if reseed_receive:
+            receipt["actor_seed_sha256"] = old["initialization"]["sha256"]
     if (
         not (timed_source or rolling_reseed or receive)
         or not run.get("logical_run_id")
@@ -487,8 +496,13 @@ def atomic_dependencies(job):
             receive
             and (
                 job.initialization.mode != "actor_only"
-                or job.initialization.checkpoint.resolve() != path
-                or job.initialization.sha256 != latest.get("sha256")
+                or (
+                    not reseed_receive
+                    and (
+                        job.initialization.checkpoint.resolve() != path
+                        or job.initialization.sha256 != latest.get("sha256")
+                    )
+                )
                 or Path(target["new_run"]).resolve() == root
                 or not Path(target["new_run"]).is_absolute()
             )
@@ -509,6 +523,18 @@ def atomic_dependencies(job):
             for key in (SERIAL_EXECUTION_KEY, PROPERTY_RESET_KEY, "stair_atomic_policy")
         ):
             raise ValueError("Motion receive Stair must keep the predecessor's execution contract")
+        if reseed_receive:
+            prior_actor = paths.view(old["initialization"])
+            init = job.initialization
+            if (
+                prior_actor["mode"] != "actor_only"
+                or Path(prior_actor["checkpoint"]).resolve() != init.checkpoint.resolve()
+                or prior_actor["sha256"] != init.sha256
+                or file_sha256(init.checkpoint) != init.sha256
+            ):
+                raise ValueError(
+                    "Dense Stair must reuse the settled predecessor's original Actor seed"
+                )
     if rolling_reseed:
         current = job.as_run_record()
         prior_init = old["initialization"]
@@ -929,7 +955,7 @@ def validate_submission_target(job, runs_root, run_id):
             raise ValueError(
                 "Short-tread stop grant is bound to this exact --run-id and --runs-root"
             )
-    if job.reward.version == MOTION_RECEIVE_REWARD and job.limits.formal_updates:
+    if job.reward.version in MOTION_RECEIVE_REWARDS and job.limits.formal_updates:
         allocation = RuntimePaths.from_assets(job.assets).read(
             job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"]
         )
@@ -1093,7 +1119,7 @@ def make_measured_env(
         probe_limit = 4
         if paired_version in (PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE, PAIRED_FLAT_DETECTION):
             probe_limit = 32
-        elif job.reward.version == MOTION_RECEIVE_REWARD:
+        elif job.reward.version in MOTION_RECEIVE_REWARDS:
             # Small same-seed fixed-weight batches for the smoke acceptance.
             probe_limit = 128
         if (
@@ -1158,7 +1184,8 @@ def make_measured_env(
                 headless=True,
                 device=job.runtime.device,
                 multi_gpu=False,
-                fast_shutdown=probe_flat_rows is not None,
+                fast_shutdown=probe_flat_rows is not None
+                or (job.reward.version == MOTION_RECEIVE_DENSE_REWARD and probe_envs is not None),
             )
         ).app
     finally:

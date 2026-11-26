@@ -425,6 +425,7 @@ class ContinuousSupport:
         edge_catch=False,
         short_tread_stop=False,
         receive_levels=0,
+        receive_dense=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
@@ -444,7 +445,9 @@ class ContinuousSupport:
         self.post_clear_timing = post_clear_timing
         self.edge_catch = EdgeCatch(age) if edge_catch else None
         self.short_tread_stop = ShortTreadStop(age) if short_tread_stop else None
-        self.motion_receive = MotionReceive(age, receive_levels) if receive_levels else None
+        self.motion_receive = (
+            MotionReceive(age, receive_levels, dense=receive_dense) if receive_levels else None
+        )
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -664,10 +667,10 @@ class ContinuousSupport:
             self.stand_load[:, 1] >= MAIN_SUPPORT_SHARE * ticks
         )
 
-    def terminal(self, p, *, done, stood, safety_end, controlled):
+    def terminal(self, p, *, done, stood, trained, safety_end, controlled):
         time = p.stair_ticks * PHYSICS_DT
         delay = (p.stair_ticks - self.edge).clamp_min(0) * PHYSICS_DT
-        failed = done & controlled & ~stood
+        failed = done & controlled & ~(stood | trained)
         # An early abort must not save the remaining post-edge waiting cost.
         tail = (self.wait_rate + self.stall_rate) * (NEW_STAIR_SECONDS - time).clamp_min(0)
         valid_stand = done & stood & (self.edge >= 0)
@@ -741,7 +744,7 @@ class ContinuousSupport:
             result += stop_stats
         if self.motion_receive is not None:
             receive_bonus, receive_stats = self.motion_receive.terminal(
-                p, tick=self.impact_ticks, done=done, ready=valid_stand
+                p, tick=self.impact_ticks, done=done, ready=valid_stand, trained=trained
             )
             bonus = bonus + receive_bonus
             result += receive_stats

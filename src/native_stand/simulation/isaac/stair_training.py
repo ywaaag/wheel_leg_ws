@@ -18,6 +18,7 @@ from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KE
 from native_stand.learning.ppo.source_anchor import KEY as RETENTION_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
 from native_stand.tasks.stair import firmware_relay as relay
+from native_stand.tasks.stair import motion_receive
 from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
@@ -374,6 +375,13 @@ class StairAdapter(GenericPPOAdapter):
         self.binding = json_digest({**self.binding_fields, "output": self.env.output_contract})
         if resume_from is not None and payload.get("stair_contract_sha256") != self.binding:
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
+        startup_rows = self.env.course.startup_rows
+        if startup_rows is not None:
+            if len(startup_rows) != min(context.updates_used, motion_receive.ACTOR_GATE_UPDATE):
+                raise ValueError("Dense Stair startup records differ from the saved update")
+            startup = motion_receive.startup_review(startup_rows)
+            if startup is not None and not startup["passed"]:
+                raise ValueError("Dense Stair startup check failed; repair before restarting")
         refs = self.env.references
         ancestry = {}
         if self.env.skill.action_version == ATOMIC_ACTION:
@@ -586,6 +594,13 @@ class StairAdapter(GenericPPOAdapter):
         metrics["stair_ended_episodes"] = [
             dict(zip(env.course.fields, row, strict=True)) for row in rows
         ]
+        startup = env.course.review_startup(
+            context.updates_used, metrics, metrics["stair_ended_episodes"][0]
+        )
+        if startup is not None:
+            metrics["stair_startup_gate"] = startup
+            if not startup["passed"]:
+                context.limit_reason = "stair_" + startup["gate"] + "_rejected"
         if env.paired:
             coverage = self._read_coverage()
             metrics["stair_paired_rollout"] = {
