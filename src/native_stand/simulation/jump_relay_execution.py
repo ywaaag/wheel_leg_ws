@@ -35,8 +35,19 @@ def equivalent_request(motor, compensation, scale, *, jump_owned):
     return motor + (1.0 - scale) * compensation
 
 
+def varied_motor(pd, p, d, comp, variation, caps, *, jump_owned):
+    """Randomize the identified drive without granting extra rated motor torque."""
+    kp, kd, strength = variation.split(1, dim=-1)
+    requested = pd + (kp - 1.0) * p + (kd - 1.0) * d
+    if jump_owned:
+        requested = requested + comp
+    return (requested.clamp(-caps, caps) * strength).clamp(-caps, caps)
+
+
 class RelayDrive(Execution):
-    def __init__(self, response, binding, out, count, device, caps, *, track_hp10=True):
+    def __init__(
+        self, response, binding, out, count, device, caps, *, track_hp10=True, varied=False
+    ):
         super().__init__(
             response, Response, count, device=device, effort_caps=caps, track_hp10=track_hp10
         )
@@ -52,6 +63,7 @@ class RelayDrive(Execution):
         self.pd_ok = torch.ones(count, dtype=torch.bool, device=device)
         self.fault = torch.zeros_like(self.pd_ok)
         self.jump_owned = False
+        self.drive_variation = self.last_q.new_ones((count, 3)) if varied else None
 
     def fresh_episode(self, q, dq, scale):
         # Nominal V4 initializes the device history from current measured q/dq.
@@ -155,6 +167,17 @@ class RelayDrive(Execution):
         motor_field = "final_model_nm" if self.jump_owned else "limited_nm"
         self.c_motor.copy_(abi_field(ops.frames, Frame, motor_field))
         comp = compensation_model(abi_field(ops.frames, Frame, "compensation_motor_nm").float())
+        variation = getattr(self, "drive_variation", None)
+        if variation is not None:
+            self.c_motor.copy_(
+                varied_motor(
+                    *(abi_field(ops.frames, Frame, k) for k in ("pd_nm", "p_nm", "d_nm")),
+                    comp,
+                    variation,
+                    self.caps,
+                    jump_owned=self.jump_owned,
+                )
+            )
         equivalent = equivalent_request(self.c_motor, comp, self.scale, jump_owned=self.jump_owned)
         return self.pair(equivalent)
 
@@ -173,6 +196,11 @@ class RelayDrive(Execution):
         filtered_motor = self.unpair(physical(self.motor_actual))
         self.native.copy_(filtered_motor.clamp(-self.caps, self.caps))
         self.native[:, WHEELS] = equivalent[:, WHEELS]
+        if self.drive_variation is not None:
+            wheel_caps = self.caps[:, WHEELS]
+            self.native[:, WHEELS] = (self.native[:, WHEELS] * self.drive_variation[:, 2:3]).clamp(
+                -wheel_caps, wheel_caps
+            )
         # Subtract the linear motor component before its final output clamp,
         # so a modal overshoot of the electrical channel cannot enter NET.
         self.extra.copy_(equivalent - filtered_motor)

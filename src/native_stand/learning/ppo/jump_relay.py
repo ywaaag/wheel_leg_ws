@@ -1,11 +1,78 @@
 """Load a same-contract Actor mean into a fresh PPO learner for the timed relay."""
 
+import math
 from pathlib import Path
 
 from native_stand.learning.inference import InferenceSpec, from_source
-from native_stand.tasks.jump import relay
+from native_stand.tasks.jump import relay, relay_history
+from native_stand.tasks.motion.encoding import FRAME_DIM
 
 from . import assembly
+
+
+def widen_time33_teacher(teacher, student):
+    """Embed a 33D mean in the latest history frame and preserve extra capacity."""
+    import torch
+    from torch.nn import Linear
+
+    before = [layer for layer in teacher.mlp if isinstance(layer, Linear)]
+    after = [layer for layer in student.mlp if isinstance(layer, Linear)]
+    if (
+        (teacher.input_dim, student.input_dim, teacher.output_dim, student.output_dim)
+        != (relay.ACTOR_DIM, relay_history.ACTOR_DIM, 6, 6)
+        or len(before) != len(after)
+        or any(a.out_features < b.out_features for b, a in zip(before, after, strict=True))
+    ):
+        raise ValueError("The Jump history seed needs a compatible widened ELU Actor")
+    offset = (relay_history.FRAMES - 1) * FRAME_DIM
+    with torch.no_grad():
+        first, widened = before[0], after[0]
+        size = first.out_features
+        widened.weight[:size].zero_()
+        widened.weight[:size, offset : offset + 25].copy_(first.weight[:, :25])
+        widened.weight[:size, -2:].copy_(first.weight[:, -2:])
+        # Legacy encode_task used the constant Motion and NONE one-hot values.
+        widened.bias[:size].copy_(first.bias + first.weight[:, 25] + first.weight[:, 28])
+        for old, new in zip(before[1:], after[1:], strict=True):
+            size = old.out_features
+            new.weight[:size].zero_()
+            new.weight[:size, : old.in_features].copy_(old.weight)
+            new.bias[:size].copy_(old.bias)
+    return student
+
+
+def setup_exploration(ppo, job, level):
+    """Use a reproducible per-course physical std; change only between PPO batches."""
+    import torch
+
+    from .networks import exploration_std
+
+    leg, wheel = relay.TEACHER_EXPLORATION[level]
+    std = exploration_std(
+        job.action.order,
+        leg_rad=leg,
+        wheel_rad_s=wheel,
+        leg_output_rad=job.action.leg_scale_rad,
+        wheel_output_rad_s=job.action.wheel_scale_rad_s,
+    )
+    with torch.no_grad():
+        ppo.actor.log_std.copy_(std.to(ppo.actor.log_std).log())
+    return leg, wheel, ppo.optimizer.param_groups[0]["lr"]
+
+
+def adjust_actor_rate(ppo, job, kl):
+    """React to measured drift; the updated rate lives inside saved Adam."""
+    group = ppo.optimizer.param_groups[0]
+    rate = group["lr"]
+    base, goal = job.ppo.learning_rate, job.ppo.kl_limit
+    if not math.isfinite(kl) or kl > goal:
+        rate *= 0.8
+    elif kl < goal / 3:
+        rate *= 1.05
+    rate = min(1.5 * base, max(0.25 * base, rate))
+    group["lr"] = rate
+    ppo.learning_rate = rate
+    return rate
 
 
 def bootstrap_actor(job, source):
@@ -30,13 +97,15 @@ def bootstrap_actor(job, source):
         raise ValueError("Jump relay bootstrap must contain only the declared inference Actor")
     # Historical BC serialized critic_dim inside the observation record even
     # though the Actor does not read it. All actual Actor semantics still match.
-    observation = dict(job.as_run_record()["observation"], critic_dim=relay.CRITIC_DIM)
+    observation = dict(job.as_run_record()["observation"])
+    if not relay.history_teacher(job):
+        observation["critic_dim"] = relay.CRITIC_DIM
     expected = InferenceSpec(
         "tanh",
-        relay.ACTOR_DIM,
+        job.model.actor_input,
         job.model.actor_hidden_dims,
         job.action.dim,
-        dict(version=relay.INTERFACE, observation=observation),
+        dict(version=job.model.interface, observation=observation),
         relay.contract(job),
     )
     loaded = from_source(source, expected)

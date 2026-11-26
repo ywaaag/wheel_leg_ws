@@ -238,7 +238,8 @@ def validate_repaired_source(job, grant):
 
 def available(job):
     return (
-        job.action.version == relay.ACTION and job.backend == "isaac",
+        (job.action.version == relay.ACTION or relay.history_teacher(job))
+        and job.backend == "isaac",
         "Explicit Isaac relay required",
     )
 
@@ -314,7 +315,7 @@ class RelayAdapter(GenericPPOAdapter):
         self.binding = learner_binding(job)
         if resume_from is not None and (
             resume_from.payload.get("relay_binding") != self.binding
-            or resume_from.payload.get("action_version") != relay.ACTION
+            or resume_from.payload.get("action_version") != job.action.version
             or resume_from.payload.get("runtime_state", {}).get("version") != relay.EXECUTION
             or resume_from.payload.get("runtime_state", {}).get("course", {}).get("version")
             != job.curriculum.version
@@ -383,12 +384,29 @@ class RelayAdapter(GenericPPOAdapter):
 
     def update_once(self, context, index):
         started = monotonic()
+        if relay.history_teacher(self.job):
+            from native_stand.learning.ppo.jump_relay import setup_exploration
+
+            leg_std, wheel_std, lr = setup_exploration(self.ppo, self.job, self.env.course.level)
         self.env.prepare_rollout()
         metrics = super().update_once(context, index)
         metrics["seconds_per_update"] = monotonic() - started
         metrics["jump_relay"] = self.env.last
         metrics["jump_relay_course"] = self.env.course.state_dict()
         metrics["valid_actor_samples"] = self.ppo.mask_summary["valid_actor_samples"]
+        if relay.history_teacher(self.job):
+            from native_stand.learning.ppo.jump_relay import adjust_actor_rate
+
+            kl = self.ppo.mask_summary["kl_valid_mean"]
+            changed = metrics["actor_optimizer_steps"] > 0
+            next_lr = adjust_actor_rate(self.ppo, self.job, kl) if changed else lr
+            metrics.update(
+                kl=kl,
+                actor_lr=lr,
+                actor_next_lr=next_lr,
+                exploration_leg_rad=leg_std,
+                exploration_wheel_rad_s=wheel_std,
+            )
         return metrics
 
     def after_update(self, context, index, metrics):
@@ -405,8 +423,8 @@ class RelayAdapter(GenericPPOAdapter):
             refs = {**refs, "relay_bootstrap_actor": _bootstrap_ref(self.job)}
         state.update(
             relay_binding=self.binding,
-            action_version=relay.ACTION,
-            interface_version=relay.INTERFACE,
+            action_version=self.job.action.version,
+            interface_version=self.job.model.interface,
             critic_privileged_version=self.job.model.critic_privileged_version,
             output_contract=relay.contract(self.job),
             required_dependencies=refs,

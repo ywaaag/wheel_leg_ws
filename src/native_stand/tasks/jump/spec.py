@@ -22,7 +22,7 @@ class JumpTask:
 def build_task(job):
     from . import relay
 
-    if job.action.version == relay.ACTION:
+    if job.action.version == relay.ACTION or relay.history_teacher(job):
         if job.algorithm == "distillation":
             from .relay_supervision import validate_job
 

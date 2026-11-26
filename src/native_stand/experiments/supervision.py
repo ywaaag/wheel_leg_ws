@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 PRECOMPUTED_LABELS = {
     "precomputed_physical_labels_v1": "stair_atomic_physical",
     "precomputed_jump_relay_labels_v1": "tanh",
+    "precomputed_jump_relay_history_labels_v2": "tanh",
 }
 
 
@@ -167,7 +168,8 @@ class SupervisionConfig:
             type(self.fit_epochs_per_round) is not int
             or not 1 <= self.fit_epochs_per_round <= 64
             or self.fit_epochs_per_round != 1
-            and self.dataset.get("kind") != "precomputed_jump_relay_labels_v1"
+            and self.dataset.get("kind")
+            not in ("precomputed_jump_relay_labels_v1", "precomputed_jump_relay_history_labels_v2")
         ):
             raise ValueError("Batched fit epochs require bounded Jump relay supervision")
         if labelled and (
@@ -278,7 +280,8 @@ def precomputed_validator(job):
 
     path = get_task_definition(job.task).get("supervision_contracts", {}).get(job.action.version)
     module = import_module(path) if path else None
-    if getattr(module, "LABELS", None) != job.supervision.dataset["kind"]:
+    declared = getattr(module, "LABEL_KINDS", (getattr(module, "LABELS", None),))
+    if job.supervision.dataset["kind"] not in declared:
         raise ValueError("Precomputed labels do not belong to the registered task contract")
     return module.validate_label_batch
 

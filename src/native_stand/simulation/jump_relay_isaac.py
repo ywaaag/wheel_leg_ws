@@ -14,7 +14,7 @@ from native_stand.artifacts.io import read_json
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.jump_isaac import _on_tensor_stream, open_process_app
 from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT, tensor
-from native_stand.tasks.jump import relay
+from native_stand.tasks.jump import relay, relay_history
 from native_stand.tasks.jump.geometry import ClosedChain
 from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
 from native_stand.tasks.recovery.cubic_randomization import draw
@@ -32,6 +32,37 @@ class MotionStartFrame:
     drive: dict
     failed: torch.Tensor
     plant_fault: torch.Tensor
+    observation_history: tuple | None = None
+    cohort: tuple | None = None
+
+
+class MotionFrameBank:
+    """Rotate independent cohorts; refresh one after a bounded reuse block."""
+
+    def __init__(self, size, reuses):
+        self.size, self.reuses = size, reuses
+        self.clear()
+
+    def clear(self):
+        self.frames = []
+        self.cursor = self.used = 0
+
+    def choose(self, level):
+        if self.frames and self.frames[0].level != level:
+            self.clear()
+        if len(self.frames) < self.size or self.used == self.reuses:
+            return None
+        frame = self.frames[self.cursor]
+        self.cursor = (self.cursor + 1) % len(self.frames)
+        self.used += 1
+        return frame
+
+    def append(self, frame):
+        if len(self.frames) == self.size:
+            self.frames.pop(0)
+            self.cursor = (self.cursor - 1) % self.size
+        self.frames.append(frame)
+        self.used = 0
 
 
 class IsaacRelay:
@@ -48,10 +79,17 @@ class IsaacRelay:
         self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
         self.tuck_enabled = relay.tuck_course(job)
         self.extended_tuck = relay.extended_tuck(job)
-        self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
+        self.history_teacher = relay.history_teacher(job)
+        if self.history_teacher:
+            self.course = relay.TeacherCourseWindow()
+        else:
+            self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
         self.max_approach_reuses = relay.approach_reuses(job)
         self.start_rule = job.assets.get("jump_relay_start", {})
         self.rolling_start = self.start_rule.get("version") == "rolling_motion_v1"
+        size = self.start_rule.get("bank_size")
+        self._frame_bank = MotionFrameBank(size, self.max_approach_reuses) if size else None
+        self._cohort_dr = self._loaded_cohort = None
         self.fast_tick = relay.fast_tick_options(job)
         self._start_frame = None
         self._start_frame_uses = 0
@@ -111,6 +149,7 @@ class IsaacRelay:
             measure_guides=True,
             relay_readback=self.tuck_enabled,
             relay_fast_tick=self.fast_tick is not None,
+            relay_light_motion_readback=self.fast_tick == {"version": "batched_relay_tick_v2"},
         )
         self.form_joint_cols = torch.tensor(
             [self.scene.all_ids.index(self.scene.ids[k]) for k in LEGS],
@@ -127,10 +166,12 @@ class IsaacRelay:
             self.device,
             self.job.control.effort_limits_nm,
             track_hp10=not self.tuck_enabled,
+            varied=self.history_teacher,
         )
         v = self.drive
         self.motion = self.motion.to(self.device).eval().requires_grad_(False)
         self.height = v.last_q.new_full((self.num_envs,), relay.HEIGHT)
+        self.actor_history = relay_history.History(self.height) if self.history_teacher else None
         self.leg_center = self.decoder.center.centers(self.height)
         if self.tuck_enabled:
             self.motion_center = relay.jump_reference(
@@ -147,6 +188,10 @@ class IsaacRelay:
         self.reference_q = v.last_q.new_zeros(v.last_q.shape)
         self.control_fault = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self.gravity = v.last_q.new_tensor([0.0, 0.0, -1.0]).expand(self.num_envs, -1)
+        self.heading_default = v.last_q.new_tensor([0.0, 1.0]).expand(self.num_envs, -1)
+        self.entry_heading = self.heading_default.clone()
+        self.observation_noise = 0.0
+        self.turning = False
         # Stage-A physical perturbations are written and read back once per
         # synchronized cohort, never on a handover or the 1ms path.
         self.scene_requests = tuple({"drop_m": 0.0} for _ in range(self.num_envs))
@@ -165,7 +210,7 @@ class IsaacRelay:
                 no_contact_or_inverse_in_policy_routing=True,
                 nominal_pose_m=self.pose.root_support_height_m,
                 jump_leg_center_rad=self.leg_center[0].cpu().tolist(),
-                actor_width=relay.ACTOR_DIM,
+                actor_width=self.job.model.actor_input,
                 critic_width=self.job.model.critic_input,
                 state_restore="fresh physical cohort",
                 training_start=self.job.assets.get("jump_relay_start", "fresh_motion"),
@@ -224,6 +269,8 @@ class IsaacRelay:
                 for _ in range(n)
             ]
             self.scene.physics.reset(self.drive.ids, rows, host_ids=range(n))
+            if getattr(self, "_frame_bank", None) is not None:
+                self._cohort_dr = tuple(rows)
             matrices = np.asarray(
                 [
                     [
@@ -240,6 +287,17 @@ class IsaacRelay:
             )
         m = self.drive.last_q.new_tensor(matrices)
         v = self.drive
+        if getattr(self, "history_teacher", False):
+            perturb, self.observation_noise, yaw = relay.TEACHER_DR[stage]
+            if nominal or not perturb:
+                v.drive_variation.fill_(1.0)
+            else:
+                v.drive_variation.copy_(m.new_tensor(r.uniform(1 - perturb, 1 + perturb, (n, 3))))
+            self.turning = not nominal and yaw > 0
+            if self.turning:
+                self.command[:, 1].copy_(m.new_tensor(r.uniform(-yaw, yaw, n)))
+            else:
+                self.command[:, 1].zero_()
         v.target_delay.copy_(m[:, 5].long())
         v.wheel_delay.copy_(m[:, 6:8].long())
         v.packet_age.copy_(m[:, 8].long())
@@ -267,6 +325,7 @@ class IsaacRelay:
             self.command_v,
             tuck_course=getattr(self, "tuck_enabled", False),
             extended_tuck=getattr(self, "extended_tuck", False),
+            teacher=getattr(self, "history_teacher", False),
         )
         self.catch = relay.Catch(self.command_v)
         self.episode_return = torch.zeros_like(self.command_v)
@@ -279,8 +338,14 @@ class IsaacRelay:
         self.anchor.copy_(v.adopted)
         self.sensor = None
         self.obs = None
+        history = getattr(self, "actor_history", None)
+        if history is not None:
+            history.clear()
+            self.entry_heading.copy_(self.heading_default)
 
     def _remember_motion_frame(self, approach_ms):
+        history = getattr(self, "actor_history", None)
+        bank = getattr(self, "_frame_bank", None)
         self._start_frame = MotionStartFrame(
             level=self.sample_level,
             approach_ms=approach_ms,
@@ -288,16 +353,40 @@ class IsaacRelay:
             drive=self.drive.capture_approach_frame(),
             failed=self.failed.clone(),
             plant_fault=self.plant_fault.clone(),
+            observation_history=None if history is None else history.snapshot(),
+            cohort=(
+                self._cohort_dr,
+                self.dr.clone(),
+                self.command_v.clone(),
+                self.command[:, 1:].clone(),
+            )
+            if bank is not None
+            else None,
         )
         self._start_frame_uses = 0
+        if bank is not None:
+            bank.append(self._start_frame)
+            self._loaded_cohort = self._start_frame
 
     def _replay_motion_frame(self, frame):
         # Same row order and unchanged mass, friction, command and DR.
         v = self.drive
         with self.measurement.section("jump_relay_restore_motion_frame"):
+            if frame.cohort is not None:
+                rows, dr, speed, yaw_and_height = frame.cohort
+                if self._loaded_cohort is not frame:
+                    with self.measurement.section("jump_relay_bank_dr_restore"):
+                        self.scene.physics.reset(v.ids, rows, host_ids=range(self.num_envs))
+                    self._loaded_cohort = frame
+                self.dr = dr
+                self.command_v.copy_(speed)
+                self.speed_band = (self.command_v * 1.5).long().clamp_max(2)
+                self.command[:, 1:].copy_(yaw_and_height)
             self.scene.reset_to_relay_frame(v.ids, frame.plant)
             v.load_state_dict(frame.drive)
             self._reset_rollout()
+            if frame.observation_history is not None:
+                self.actor_history.restore(frame.observation_history)
             self.failed.copy_(frame.failed)
             self.plant_fault.copy_(frame.plant_fault)
             self.sample = self.scene.measured()
@@ -369,9 +458,38 @@ class IsaacRelay:
             finite_fault_mask=self.control_fault if tuck else None,
         )[:, :16]
         sensed = v.report(true, q, dq)[:, :22]
+        noise = getattr(self, "observation_noise", 0.0)
+        if noise:
+            sensed[:, :16].add_(torch.randn_like(sensed[:, :16]).clamp(-3.0, 3.0) * noise)
+        history = getattr(self, "actor_history", None)
+        if history is not None:
+            history.push(sensed, v.tick)
         obs = torch.cat((sensed, encode_task(self.command)), -1)
         self.sensor = (v.tick, obs, true)
         return obs, true
+
+    def _heading(self, sample):
+        if not self.turning:
+            return self.heading_default
+        quat = sample["root"][:, 3:7]
+        # CAD forward is local -Z, which is +Y in the nominal world stance.
+        xy = -2 * torch.stack(
+            (
+                quat[:, 0] * quat[:, 2] + quat[:, 1] * quat[:, 3],
+                quat[:, 1] * quat[:, 2] - quat[:, 0] * quat[:, 3],
+            ),
+            -1,
+        )
+        return torch.nn.functional.normalize(xy, dim=-1, eps=1e-6)
+
+    def _speed(self, sample):
+        velocity = sample["COMv"]
+        if not getattr(self, "turning", False):
+            return velocity[:, 1], None
+        axis = self._heading(sample)
+        forward = (velocity[:, :2] * axis).sum(-1)
+        side = velocity[:, 0] * axis[:, 1] - velocity[:, 1] * axis[:, 0]
+        return forward, side
 
     def _motion_target(self):
         obs, _ = self._motion_obs()
@@ -421,19 +539,27 @@ class IsaacRelay:
         self.failed |= contact_failure | numeric
         reward = None
         if jumping:
+            forward, _ = self._speed(m)
+            travel = (
+                (m["root"][:, :2] * self.entry_heading).sum(-1)
+                if getattr(self, "turning", False)
+                else None
+            )
             reward = self.air.tick(
                 m,
                 elapsed_ms,
                 self.jump_ms,
                 observed & ~self.failed,
-                m["COMv"][:, 1],
+                forward,
                 self.command_v,
                 leg_q=m["joint"][:, 0].index_select(1, self.form_joint_cols),
                 observed=observed,
+                travel=travel,
             )
         elif catching:
             self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
-            self.catch.tick(m, elapsed_ms, self.catch_ms, m["COMv"][:, 1], self.command_v)
+            forward, lateral = self._speed(m)
+            self.catch.tick(m, elapsed_ms, self.catch_ms, forward, self.command_v, lateral=lateral)
         return reward
 
     def _interval(self, target, ms, *, jumping=False, catching=False):
@@ -458,12 +584,19 @@ class IsaacRelay:
         SDK and derivative readbacks cached by the previous rollout can be
         inference tensors. A reset at the same tick must be able to write them.
         """
-        frame = self._start_frame
-        self.approach_replayed = (
-            frame is not None
-            and frame.level == self.course.level
-            and self._start_frame_uses < self.max_approach_reuses
-        )
+        bank = getattr(self, "_frame_bank", None)
+        if bank is not None:
+            frame = bank.choose(self.course.level)
+            self._start_frame = frame
+            self.approach_replayed = frame is not None
+            self._start_frame_uses = bank.used - 1 if self.approach_replayed else 0
+        else:
+            frame = self._start_frame
+            self.approach_replayed = (
+                frame is not None
+                and frame.level == self.course.level
+                and self._start_frame_uses < self.max_approach_reuses
+            )
         if self.approach_replayed:
             if self.rolling_start:
                 if self._catch_success is None:
@@ -493,7 +626,9 @@ class IsaacRelay:
         self.drive.jump_owned = True
         self.anchor.copy_(self.drive.adopted)  # no read/write/reset of any queue
         self.jump_reference = relay.jump_reference(self.leg_center, self.command_v)
-        self.trigger_speed = self.sample["COMv"][:, 1].clone()
+        self.trigger_speed = self._speed(self.sample)[0].clone()
+        if getattr(self, "history_teacher", False):
+            self.entry_heading.copy_(self._heading(self.sample))
         self.obs = None
 
     def _motion_return(self):
@@ -694,8 +829,8 @@ class IsaacRelay:
                 self.plant_fault,
                 d.pd_ok,
                 self.command_v,
-                obs[:, 31],
-                obs[:, 32],
+                obs[:, -2],
+                obs[:, -1],
                 m["guide_contact"],
                 m["restricted"],
                 self.air.in_clearance,
@@ -763,6 +898,8 @@ class IsaacRelay:
             vals = (*vals, self.air.tuck_memory())
         if self.extended_tuck:
             vals = (*vals, self.air.aligned_clearance[:, None])
+        if self.history_teacher:
+            vals = (*vals, d.drive_variation, torch.cat((self._heading(m), self.entry_heading), -1))
         if not getattr(self, "_critic_verified", False):
             for (name, width), v in zip(self.critic_fields, vals, strict=True):
                 if v.shape != (n, width):
@@ -776,7 +913,12 @@ class IsaacRelay:
     def observations(self):
         if self.obs is None:
             mo, true = self._motion_obs()
-            ao = relay.actor_input(mo, self.phase_ms, self.jump_ms)
+            history = getattr(self, "actor_history", None)
+            ao = (
+                relay.actor_input(mo, self.phase_ms, self.jump_ms)
+                if history is None
+                else history.observation(mo[:, 22:25], self.phase_ms, self.jump_ms)
+            )
             valid = (self.live if self.mode == "jump" else self.live & False).clone()
             self.obs = TensorDict(
                 {ACTOR_KEY: ao, CRITIC_KEY: self._value(ao, true), CONTROL_KEY: valid[:, None]},
@@ -801,6 +943,9 @@ class IsaacRelay:
         self._start_frame = None
         self._start_frame_uses = 0
         self._catch_success = None
+        if getattr(self, "_frame_bank", None) is not None:
+            self._frame_bank.clear()
+            self._loaded_cohort = None
 
     def initialize_from_training_state(self, state):
         # Source repair: a fresh PhysX cohort with the same learning course and RNG.

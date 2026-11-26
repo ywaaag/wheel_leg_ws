@@ -42,8 +42,9 @@ def build_actor(job: JobConfig):
         init_std=initial_std(job),
     )
     from native_stand.tasks.jump.relay import ACTION
+    from native_stand.tasks.jump.relay_history import ACTION as HISTORY_ACTION
 
-    if job.action.version == ACTION:
+    if job.action.version in (ACTION, HISTORY_ACTION):
         # Start with small random corrections around the already adopted
         # target. A fresh network is not an instruction to fully extend.
         import torch

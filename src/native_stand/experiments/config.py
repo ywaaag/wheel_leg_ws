@@ -1000,8 +1000,11 @@ def _validate_cross_section(job: JobConfig) -> None:
         )
         or (
             (job.task, job.backend, job.algorithm) == ("jump", "isaac", "ppo")
-            and job.action.version == "jump_relay_centered_150_80_v2"
-            and job.curriculum.version == "jump_relay_tuck_speed_dr_v4"
+            and (job.action.version, job.curriculum.version)
+            in (
+                ("jump_relay_centered_150_80_v2", "jump_relay_tuck_speed_dr_v4"),
+                ("jump_relay_history5_centered_150_80_v1", "jump_relay_independent_cohorts_v6"),
+            )
         )
     ):
         raise ConfigError(
