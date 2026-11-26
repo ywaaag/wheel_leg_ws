@@ -66,6 +66,8 @@ PERFORMANCE_KEYS = (
     "jump_relay_course",
     "stair_ended_episodes",
     "stair_training_window",
+    "stair_settled_telemetry",
+    "stair_startup_gate",
     "stair_frozen_approach_episodes",
     "stair_paired_rollout",
 )

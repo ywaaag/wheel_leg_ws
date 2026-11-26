@@ -17,6 +17,7 @@ from .spec import (
     EDGE_CATCH_COURSE,
     MOTION_RECEIVE_COURSE,
     MOTION_RECEIVE_DENSE_COURSE,
+    MOTION_RECEIVE_SYM_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
     ROLLING_FORWARD_BOUNDS_MPS,
@@ -72,7 +73,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, MOTION_RECEIVE_DENSE_COURSE)
+RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, MOTION_RECEIVE_SYM_COURSE)
+MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, *RECEIVE_TRAINING_COURSES)
 EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, *MOTION_RECEIVE_COURSES)
 IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE, *EDGE_CATCH_COURSES)
 ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
@@ -95,6 +97,15 @@ COURSES = {
     ),
     MOTION_RECEIVE_DENSE_COURSE: (
         motion_receive.DENSE_LEVELS,
+        (
+            *ATOMIC_TIMED_FIELDS,
+            *EDGE_CATCH_FIELDS,
+            *motion_receive.FIELDS,
+            *motion_receive.DENSE_FIELDS,
+        ),
+    ),
+    MOTION_RECEIVE_SYM_COURSE: (
+        motion_receive.SYM_LEVELS,
         (
             *ATOMIC_TIMED_FIELDS,
             *EDGE_CATCH_FIELDS,
@@ -125,11 +136,14 @@ class Course:
         self.window = [[0] * len(self.fields) for _ in self.levels]
         self.window_start = 1
         self.receive_histograms = self._new_receive_histograms()
-        self.startup_rows = [] if self.version == MOTION_RECEIVE_DENSE_COURSE else None
+        self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None
 
     def _new_receive_histograms(self):
         if self.version in MOTION_RECEIVE_COURSES:
-            return [motion_receive.empty_histograms() for _ in self.levels]
+            return [
+                motion_receive.empty_histograms(symmetric=self.version == MOTION_RECEIVE_SYM_COURSE)
+                for _ in self.levels
+            ]
         return None
 
     def review_startup(self, update, metrics, row):
@@ -171,10 +185,13 @@ class Course:
         enough = touches >= MINIMUM_IMPACTS and coverage is not None and coverage >= 0.50
         receive_summary = None
         if self.version in MOTION_RECEIVE_COURSES:
-            dense = self.version == MOTION_RECEIVE_DENSE_COURSE
+            dense = self.version in RECEIVE_TRAINING_COURSES
+            symmetric = self.version == MOTION_RECEIVE_SYM_COURSE
             histograms = self.receive_histograms[level]
-            motion_receive.validate_histograms(row, histograms)
-            receive_summary = motion_receive.window_summary(row, histograms, dense=dense)
+            motion_receive.validate_histograms(row, histograms, symmetric=symmetric)
+            receive_summary = motion_receive.window_summary(
+                row, histograms, dense=dense, symmetric=symmetric
+            )
             buckets = receive_summary["impact_buckets_mps"].values()
             enough &= all(b["impacts"] >= motion_receive.MIN_IMPACTS_PER_BUCKET for b in buckets)
             rate_key = "ready_rate" if gate == "stood" else gate + "_rate"
@@ -487,7 +504,9 @@ class Course:
             distributions = state["receive_histograms"]
             for row, histograms in zip(rows, distributions, strict=True):
                 parsed = dict(zip(self.fields, row, strict=True))
-                motion_receive.validate_histograms(parsed, histograms)
+                motion_receive.validate_histograms(
+                    parsed, histograms, symmetric=self.version == MOTION_RECEIVE_SYM_COURSE
+                )
                 if not (
                     0 <= parsed["attitude_guard_triggered"] <= parsed["safety_ended"]
                     and parsed["stood"] <= parsed["underbody_load_60ms"] <= parsed["crossed"]

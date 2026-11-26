@@ -37,7 +37,11 @@ MOTION_RECEIVE_TRANSFER = "stair_motion_receive_balance_v1"
 MOTION_RECEIVE_DENSE_REWARD = "stair020_motion_receive_dense025_v8"
 MOTION_RECEIVE_DENSE_COURSE = "stair020_support_to_motion_receive025_v7"
 MOTION_RECEIVE_DENSE_TRANSFER = "stair_motion_receive_reseed_balance_v1"
-MOTION_RECEIVE_REWARDS = (MOTION_RECEIVE_REWARD, MOTION_RECEIVE_DENSE_REWARD)
+MOTION_RECEIVE_SYM_REWARD = "stair020_motion_receive_sym_v9"
+MOTION_RECEIVE_SYM_COURSE = "stair020_support_to_motion_receive_sym025_v8"
+MOTION_RECEIVE_SYM_TRANSFER = "stair_motion_receive_sym_reseed_new_grant_v1"
+MOTION_RECEIVE_TRAINING_REWARDS = (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD)
+MOTION_RECEIVE_REWARDS = (MOTION_RECEIVE_REWARD, *MOTION_RECEIVE_TRAINING_REWARDS)
 SHORT_TREAD_GRANT_KEY = "stair_short_tread_grant"
 SHORT_TREAD_GRANT_VERSION = "stair_short_tread_stop_grant_v1"
 CONTINUATION_KEY = "stair_tread_continuation"
@@ -127,6 +131,7 @@ REWARD_CONTRACTS = {
     SHORT_TREAD_STOP_REWARD: (SHORT_TREAD_STOP_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_REWARD: (MOTION_RECEIVE_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_DENSE_REWARD: (MOTION_RECEIVE_DENSE_COURSE, ATOMIC_WEIGHTS),
+    MOTION_RECEIVE_SYM_REWARD: (MOTION_RECEIVE_SYM_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -213,11 +218,12 @@ def build_task(job):
         course, weights = firmware_relay.COURSE, firmware_relay.WEIGHTS
         fields, stages = firmware_relay.reward_fields(), firmware_relay.stages()
     receive = job.reward.version in MOTION_RECEIVE_REWARDS
+    symmetric = job.reward.version == MOTION_RECEIVE_SYM_REWARD
     if receive:
-        dense = job.reward.version == MOTION_RECEIVE_DENSE_REWARD
+        dense = job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS
         fields, stages = (
-            motion_receive.reward_fields(dense=dense),
-            motion_receive.stages(dense=dense),
+            motion_receive.reward_fields(dense=dense, symmetric=symmetric),
+            motion_receive.stages(dense=dense, symmetric=symmetric),
         )
     new = job.reward.version in CONTINUOUS_REWARDS
     atomic = job.reward.version in ATOMIC_REWARDS
@@ -309,7 +315,12 @@ def build_task(job):
                 job.ppo.exploration_leg_rad,
                 job.ppo.exploration_wheel_rad_s,
             )
-            != (7.5e-6, 0.012, 1.5)
+            != ((1e-5, 0.015, 2.0) if symmetric else (7.5e-6, 0.012, 1.5))
+        )
+        or (
+            symmetric
+            and (job.ppo.critic_learning_rate, job.ppo.gamma, job.ppo.lam, job.ppo.clip)
+            != (9e-5, 0.995, 0.97, 0.12)
         )
         or job.ppo.dq_gain_coefficient != 0
         or job.ppo.boundary_coefficient != 0

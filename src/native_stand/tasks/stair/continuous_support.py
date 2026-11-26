@@ -426,6 +426,7 @@ class ContinuousSupport:
         short_tread_stop=False,
         receive_levels=0,
         receive_dense=False,
+        receive_symmetric=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
@@ -446,7 +447,9 @@ class ContinuousSupport:
         self.edge_catch = EdgeCatch(age) if edge_catch else None
         self.short_tread_stop = ShortTreadStop(age) if short_tread_stop else None
         self.motion_receive = (
-            MotionReceive(age, receive_levels, dense=receive_dense) if receive_levels else None
+            MotionReceive(age, receive_levels, dense=receive_dense, symmetric=receive_symmetric)
+            if receive_levels
+            else None
         )
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE

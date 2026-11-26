@@ -583,9 +583,8 @@ class StairAdapter(GenericPPOAdapter):
         rows = env.skill.lesson.drain_counts() if env.paired else env.skill.progress.drain_counts()
         receive = env.skill.progress.continuous
         receive = receive.motion_receive if receive is not None else None
-        env.course.record(
-            rows, histograms=receive.drain_histograms() if receive is not None else None
-        )
+        histograms = receive.drain_histograms() if receive is not None else None
+        env.course.record(rows, histograms=histograms)
         if not self.first_optimization_verified:
             if env.skill.progress.edge_catch:
                 metrics["stair_contact_pairs"] = env.core.motion_stair_readback.get("contact_pairs")
@@ -594,6 +593,19 @@ class StairAdapter(GenericPPOAdapter):
         metrics["stair_ended_episodes"] = [
             dict(zip(env.course.fields, row, strict=True)) for row in rows
         ]
+        if receive is not None and receive.symmetric:
+            level = env.course.level
+            summary = motion_receive.window_summary(
+                metrics["stair_ended_episodes"][level],
+                histograms[level],
+                dense=True,
+                symmetric=True,
+            )
+            metrics["stair_settled_telemetry"] = {
+                "course_level": level,
+                "adoption_range_ms": summary["first_adoption_range_ms"],
+                **{k: v for k, v in summary["observations"].items() if k.startswith("trained_")},
+            }
         startup = env.course.review_startup(
             context.updates_used, metrics, metrics["stair_ended_episodes"][0]
         )

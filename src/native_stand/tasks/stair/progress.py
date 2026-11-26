@@ -17,8 +17,9 @@ from .spec import (
     CONTINUOUS_REWARDS,
     DELAYED_HANDOFF_REWARDS,
     EDGE_CATCH_REWARDS,
-    MOTION_RECEIVE_DENSE_REWARD,
     MOTION_RECEIVE_REWARDS,
+    MOTION_RECEIVE_SYM_REWARD,
+    MOTION_RECEIVE_TRAINING_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
     POST_CLEAR_REWARD,
@@ -226,7 +227,8 @@ class Progress:
         self.edge_catch = reward_version in EDGE_CATCH_REWARDS
         self.short_tread_stop = reward_version == SHORT_TREAD_STOP_REWARD
         self.motion_receive = reward_version in MOTION_RECEIVE_REWARDS
-        self.receive_dense = reward_version == MOTION_RECEIVE_DENSE_REWARD
+        self.receive_dense = reward_version in MOTION_RECEIVE_TRAINING_REWARDS
+        self.receive_symmetric = reward_version == MOTION_RECEIVE_SYM_REWARD
         self.delayed_handoff = reward_version in DELAYED_HANDOFF_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
@@ -273,6 +275,7 @@ class Progress:
                 short_tread_stop=self.short_tread_stop,
                 receive_levels=len(levels) if self.motion_receive else 0,
                 receive_dense=self.receive_dense,
+                receive_symmetric=self.receive_symmetric,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None

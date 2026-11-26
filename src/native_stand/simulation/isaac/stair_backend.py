@@ -24,6 +24,9 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_DENSE_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
+    MOTION_RECEIVE_SYM_REWARD,
+    MOTION_RECEIVE_SYM_TRANSFER,
+    MOTION_RECEIVE_TRAINING_REWARDS,
     MOTION_RECEIVE_TRANSFER,
     NEW_ACTION,
     NEW_REWARD,
@@ -444,13 +447,15 @@ def atomic_dependencies(job):
         old["action"]["version"] == ATOMIC_ACTION
         and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
     )
-    reseed_receive = job.reward.version == MOTION_RECEIVE_DENSE_REWARD
+    reseed_receive = job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS
+    new_receive_grant = job.reward.version == MOTION_RECEIVE_SYM_REWARD
     receive = old["action"]["version"] == ATOMIC_ACTION and (
         old["reward"]["version"],
         job.reward.version,
     ) in (
         (SHORT_TREAD_STOP_REWARD, MOTION_RECEIVE_REWARD),
         (MOTION_RECEIVE_REWARD, MOTION_RECEIVE_DENSE_REWARD),
+        (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD),
     )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
@@ -460,11 +465,25 @@ def atomic_dependencies(job):
         "predecessor_run": str(root),
         "predecessor_charged_updates": used,
         "new_run": str(Path(target["new_run"]).resolve()),
-        "remaining_updates": limit - used,
     }
+    if new_receive_grant:
+        receipt.update(
+            status="APPROVED",
+            retired_remaining_updates=limit - used,
+            formal_updates=job.limits.formal_updates,
+            wall_clock_s=job.limits.chain_wall_s,
+        )
+    else:
+        receipt["remaining_updates"] = limit - used
     if receive:
         receipt.update(
-            version=MOTION_RECEIVE_DENSE_TRANSFER if reseed_receive else MOTION_RECEIVE_TRANSFER,
+            version=(
+                MOTION_RECEIVE_SYM_TRANSFER
+                if new_receive_grant
+                else MOTION_RECEIVE_DENSE_TRANSFER
+                if reseed_receive
+                else MOTION_RECEIVE_TRANSFER
+            ),
             source_checkpoint_sha256=latest.get("sha256"),
         )
         if reseed_receive:
@@ -474,14 +493,18 @@ def atomic_dependencies(job):
         or not run.get("logical_run_id")
         or state["run_id"] != run["run_id"]
         or state["stage"] != "formal"
-        or state["status"] != "STOPPED_BOUNDED"
+        or (
+            state["status"] != "STOPPED_BOUNDED"
+            and not (new_receive_grant and state["status"] == "COMPLETED")
+        )
         or state["failure"] is not None
         or budget["authorized"] is not True
         or budget["used"]["smoke"] != 0
         or budget["limits"]["smoke"] != 0
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
         or sum(a["updates"] for a in budget["attempts"].values()) != used
-        or not 0 < used < limit
+        or not 0 < used <= limit
+        or (used == limit and not new_receive_grant)
         or limit != run["limits"]["formal_updates"]
         or used != state["updates_used"]
         or used != latest.get("update")
@@ -489,7 +512,8 @@ def atomic_dependencies(job):
         or path.parent != root / "checkpoints"
         or path.stat().st_size != latest.get("bytes")
         or file_sha256(path) != latest.get("sha256")
-        or job.limits.formal_updates != limit - used
+        or job.limits.formal_updates <= 0
+        or (not new_receive_grant and job.limits.formal_updates != limit - used)
         or job.limits.chain_wall_s is not None
         or target != receipt
         or (
@@ -510,8 +534,21 @@ def atomic_dependencies(job):
         or Path(target["new_run"]).name != job.name
     ):
         raise ValueError(
-            "Atomic Stair requires a settled predecessor with a complete save and its exact remaining budget"
+            "Atomic Stair needs a settled predecessor, its complete save and the exact remaining budget or explicit new grant"
         )
+    if new_receive_grant:
+        # Verify the saved boundary, while loading the original seed separately below.
+        from native_stand.artifacts.checkpoint import load_source
+        from native_stand.artifacts.handoff import validate_resume_identity
+
+        predecessor = load_source(path)
+        validate_resume_identity(predecessor, root)
+        if (
+            predecessor.sha256 != latest["sha256"]
+            or predecessor.payload["counters"]["updates"] != used
+            or predecessor.payload.get("source_identity") != run.get("source")
+        ):
+            raise ValueError("Motion receive new grant requires its predecessor's full saved state")
     if receive:
         current = job.as_run_record()
         old_assets = paths.view(old["assets"])
@@ -532,9 +569,7 @@ def atomic_dependencies(job):
                 or prior_actor["sha256"] != init.sha256
                 or file_sha256(init.checkpoint) != init.sha256
             ):
-                raise ValueError(
-                    "Dense Stair must reuse the settled predecessor's original Actor seed"
-                )
+                raise ValueError("Stair must reuse the settled predecessor's original Actor seed")
     if rolling_reseed:
         current = job.as_run_record()
         prior_init = old["initialization"]
@@ -1185,7 +1220,9 @@ def make_measured_env(
                 device=job.runtime.device,
                 multi_gpu=False,
                 fast_shutdown=probe_flat_rows is not None
-                or (job.reward.version == MOTION_RECEIVE_DENSE_REWARD and probe_envs is not None),
+                or (
+                    job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS and probe_envs is not None
+                ),
             )
         ).app
     finally:
