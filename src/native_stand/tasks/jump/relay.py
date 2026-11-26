@@ -180,9 +180,7 @@ def fast_tick_options(job):
     if (
         not tuck_course(job)
         or not isinstance(options, dict)
-        or set(options) != {"version", "compile_response"}
-        or options["version"] != "batched_relay_tick_v1"
-        or type(options["compile_response"]) is not bool
+        or options != {"version": "batched_relay_tick_v1"}
     ):
         raise ValueError("Jump relay fast tick requires its explicit tuck execution profile")
     return options

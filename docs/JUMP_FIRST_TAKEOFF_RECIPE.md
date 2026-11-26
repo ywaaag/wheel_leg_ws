@@ -34,7 +34,7 @@ Isaac 上保持 1/5/10 ms。固定高度下 Motion 目标中心、轮几何与�
 
 也可将起点版本设为 `rolling_motion_v1`。接稳行保留同一世界的物理状态和全部 V4 队列；失败行恢复到上一批的实测起点，只有这些行的队列重定位到当前时钟。全池续跑 10 ms 的 Motion 后再交棒。周期刷新和课程消费规则与帧复用相同。JSONL 区分完整逼近、帧复用及热接力，并在热接力记录保留／复位行数。
 
-`assets.jump_relay_fast_tick={"version":"batched_relay_tick_v1","compile_response":false}` 启用设备常驻关节索引和按通道批量求外力矩。Motion 控制时仅省略当前 tick 不消费的奖励与 Critic 几何；每毫秒仍检查闭链、主轮净空及机械行程，落稳仍使用实测状态。置 `compile_response=true` 只编译非 PD tick 的 V4 Tensor 路径，5 ms 的 C 驱动调用和两种力矩语义不变。独立求解器候选 `native_plane_tgs64_6_v1`、`native_plane_tgs96_8_v1` 分别使用 64/6、96/8 位置／速度迭代；原 128/8 默认和硬门禁不变。
+`assets.jump_relay_fast_tick={"version":"batched_relay_tick_v1"}` 启用设备常驻关节索引和按通道批量求外力矩。Motion 控制时仅省略当前 tick 不消费的奖励与 Critic 几何；每毫秒仍检查闭链、主轮净空及机械行程，落稳仍使用实测状态。V4 原张量路径、5 ms 的 C 驱动调用和 TGS 128/8 保持。减少求解迭代曾改变固定 Actor 的接稳结果；非 PD tick 编译候选没有测到吞吐收益，两者不进入配方。
 
 若故障时已计费的更新比最后的完整保存点更新，不能在原 run 直接 `resume`。修复源码后，新 run 用 `initialization.mode=full`，绑定前序 run、终态、账本及其最新完整 checkpoint 的 SHA。前序分配需分别记录 `checkpoint_update`、`used_PPO_updates` 和 `uncheckpointed_updates`；差额不退款。Actor、Critic、优化器、RNG 和课程从实际保存点恢复，PhysX 从新一批真实 reset 开始。
 

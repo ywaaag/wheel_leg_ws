@@ -126,7 +126,6 @@ class IsaacRelay:
             self.device,
             self.job.control.effort_limits_nm,
             track_hp10=not self.tuck_enabled,
-            compile_response=self.fast_tick is not None and self.fast_tick["compile_response"],
         )
         v = self.drive
         self.motion = self.motion.to(self.device).eval().requires_grad_(False)
@@ -153,7 +152,6 @@ class IsaacRelay:
         self.last = {}
         self.substeps = 0
         self._begin(nominal=True)
-        v.prewarm_held_response()
         self._app_exit_code = 0
         write_json(
             self.output / "construction.json",

@@ -14,14 +14,7 @@ from .jump_collision_readback import convex_clearance, guarded_clearance
 ORDERED_TENSOR_IO = "ordered_torch_warp_reset_v1"
 CLOSURE_SOLVER = "native_plane_tgs64_v1"
 IMPACT_SOLVER = "native_plane_tgs128_v2"
-RELAY_SOLVER_64_6 = "native_plane_tgs64_6_v1"
-RELAY_SOLVER_96_8 = "native_plane_tgs96_8_v1"
-_SOLVER_ITERATIONS = {
-    CLOSURE_SOLVER: (64, 8),
-    IMPACT_SOLVER: (128, 8),
-    RELAY_SOLVER_64_6: (64, 6),
-    RELAY_SOLVER_96_8: (96, 8),
-}
+_SOLVER_POSITION_ITERATIONS = {CLOSURE_SOLVER: 64, IMPACT_SOLVER: 128}
 
 PHYSICAL_CONTRACT = {
     "version": "jump_PhysX_tiled_flat_ground_grid_coverage_v4",
@@ -37,11 +30,10 @@ PHYSICAL_CONTRACT = {
 
 
 def _solver_contract(profile):
-    position, velocity = _SOLVER_ITERATIONS[profile]
     return dict(
         version=profile,
-        position_iterations=position,
-        velocity_iterations=velocity,
+        position_iterations=_SOLVER_POSITION_ITERATIONS[profile],
+        velocity_iterations=8,
     )
 
 
@@ -102,7 +94,7 @@ def physical_contract(
         result["mechanical_stops"] = mechanical_stops
     if solver_profile is not None:
         if (
-            solver_profile not in _SOLVER_ITERATIONS
+            solver_profile not in _SOLVER_POSITION_ITERATIONS
             or ground != "native_plane_v1"
             or mechanical_stops is None
         ):
