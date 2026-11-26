@@ -46,7 +46,42 @@ extern "C" unsigned abi_size(unsigned k) {
 """
 
 
-def build_cuda(output):
+def _device_identity(device):
+    import torch
+
+    props = torch.cuda.get_device_properties(device)
+    driver = C.c_int()
+    cuda = C.CDLL("libcuda.so.1")
+    status = cuda.cuDriverGetVersion(C.byref(driver))
+    if status:
+        raise RuntimeError(f"Cannot read CUDA driver version for Jump firmware: {status}")
+    return dict(
+        device=str(torch.device(device)),
+        name=props.name,
+        uuid=str(props.uuid) if getattr(props, "uuid", None) is not None else None,
+        compute_capability=[props.major, props.minor],
+        driver_api_version=driver.value,
+        torch_cuda_version=torch.version.cuda,
+    )
+
+
+def _compile_target(device, compiler):
+    gpu = _device_identity(device)
+    major, minor = gpu["compute_capability"]
+    if type(major) is not int or type(minor) is not int or major < 1 or not 0 <= minor < 10:
+        raise ValueError(f"Invalid CUDA compute capability: {(major, minor)}")
+    arch = f"sm_{major}{minor}"
+    supported = subprocess.check_output([compiler, "--list-gpu-code"], text=True, timeout=15)
+    if arch not in supported.split():
+        raise RuntimeError(f"CUDA compiler {compiler} cannot build Jump firmware for {arch}")
+    return arch, gpu
+
+
+def build_cuda(output, *, device):
+    compiler = shutil.which("nvcc")
+    if compiler is None:
+        raise RuntimeError("CUDA compiler unavailable")
+    arch, gpu = _compile_target(device, compiler)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     reference = build(output / "reference.so")
@@ -67,9 +102,6 @@ def build_cuda(output):
         text = pattern.sub(lambda m: (m[1] or "") + "__device__ " + m[2] + " " + m[3] + "(", text)
         (output / name).write_text(text)
     (output / "wrapper.cu").write_text(WRAPPER)
-    compiler = shutil.which("nvcc")
-    if compiler is None:
-        raise RuntimeError("CUDA compiler unavailable")
     args = [
         compiler,
         "-shared",
@@ -79,7 +111,7 @@ def build_cuda(output):
         "--prec-div=true",
         "--prec-sqrt=true",
         "-O2",
-        "-arch=sm_89",
+        f"-arch={arch}",
         "-DRL_JUMP_DIRECT_V1=1",
         "-DRL_JUMP_NOMINAL_V1=0",
         str(output / "wrapper.cu"),
@@ -94,6 +126,9 @@ def build_cuda(output):
         reference=reference,
         compiler=compiler,
         compiler_sha256=file_sha256(compiler),
+        compiler_version=subprocess.check_output([compiler, "--version"], text=True, timeout=15),
+        cuda_device=gpu,
+        cuda_arch=arch,
         flags=args,
         library_sha256=file_sha256(output / "control.so"),
         generated={

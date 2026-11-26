@@ -13,9 +13,7 @@ from native_stand.simulation.jump_shared_c import Config, Frame, Input, State
 class CudaControl:
     def __init__(self, host, output, device):
         self.host, self.device, self.n = host, device, host.n
-        if torch.cuda.get_device_capability(device) != (8, 9):
-            raise ValueError("CUDA firmware build currently validated for sm89 only")
-        self.lib, self.build_receipt = build_cuda(output)
+        self.lib, self.build_receipt = build_cuda(output, device=device)
         self.lib.launch.argtypes = [C.c_int] + [C.c_void_p] * 8 + [C.c_uint, C.c_uint, C.c_void_p]
         self.lib.launch.restype = C.c_int
         for k, size in enumerate(

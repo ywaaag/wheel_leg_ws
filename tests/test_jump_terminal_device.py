@@ -13,6 +13,7 @@ from test_jump_skill_course import jump_packet, scorer
 from test_jump_unified import binding, feedback  # noqa: F401
 
 from native_stand.learning.ppo.performance import Measurement
+from native_stand.simulation import jump_cuda_build
 from native_stand.simulation.jump_cuda_control import CudaControl
 from native_stand.simulation.jump_isaac import IsaacJump
 from native_stand.simulation.jump_shared_c import Frame, Input, State
@@ -21,6 +22,27 @@ from native_stand.tasks.jump.device_reward import DeviceReward
 from native_stand.tasks.jump.geometry import CHANNELS
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+@pytest.mark.parametrize(
+    ("capability", "arch"),
+    [((8, 0), "sm_80"), ((8, 9), "sm_89"), ((9, 0), "sm_90"), ((12, 0), "sm_120")],
+)
+def test_firmware_uses_the_visible_gpu_sm_and_requires_nvcc_support(monkeypatch, capability, arch):
+    def identify(device):
+        assert device == "cuda:0"
+        return dict(compute_capability=capability)
+
+    def list_targets(command, *, text, timeout):
+        assert command == ["nvcc", "--list-gpu-code"] and text and timeout > 0
+        return "sm_86\n" + arch + "\n"
+
+    monkeypatch.setattr(jump_cuda_build, "_device_identity", identify)
+    monkeypatch.setattr(jump_cuda_build.subprocess, "check_output", list_targets)
+    assert jump_cuda_build._compile_target("cuda:0", "nvcc") == (arch, identify("cuda:0"))
+    monkeypatch.setattr(jump_cuda_build.subprocess, "check_output", lambda *a, **k: "sm_86\n")
+    with pytest.raises(RuntimeError, match=arch):
+        jump_cuda_build._compile_target("cuda:0", "nvcc")
 
 
 def device_boundary(env):
