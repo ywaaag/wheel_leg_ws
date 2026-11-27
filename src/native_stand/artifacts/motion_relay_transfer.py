@@ -5,6 +5,9 @@ from pathlib import Path
 from .io import file_sha256, read_json
 
 ALLOCATION_NAME = "independent_motion_allocation_v1.json"
+RESOURCE_FAILURE_PREFIX = (
+    "RuntimeError('Motion receive conflicts with reserved simulation on RTX 4080: "
+)
 
 
 def allocation_path(parent_run):

@@ -21,6 +21,63 @@ from native_stand.tasks.motion.relay_receive import Response, quality, report
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
+def test_zero_update_resource_refusal_retries_original_worker_handoff_and_preserves_ledger(
+    tmp_path, monkeypatch
+):
+    from native_stand.artifacts.checkpoint import save_full
+    from native_stand.artifacts.motion_relay_transfer import RESOURCE_FAILURE_PREFIX
+    from native_stand.experiments import owner
+    from native_stand.experiments.state import RunStateStore
+
+    directory = tmp_path / "motion_receive"
+    start = save_full(
+        tmp_path / "initial.pt",
+        dict(actor={}, critic={}, optimizer={}, std={}, rng={}, counters={}),
+    )
+    (directory / "checkpoints").mkdir(parents=True)
+    attempt = directory / "formal_previous"
+    attempt.mkdir()
+    record = dict(
+        config=dict(
+            task="motion",
+            backend="isaac",
+            algorithm="ppo",
+            assets={"motion_relay_receive_bank": {"path": "bound"}},
+            initialization=dict(mode="full", checkpoint=str(start), sha256=file_sha256(start)),
+        )
+    )
+    store = RunStateStore(directory)
+    store.create(run_id=directory.name, owner={"pid": 1}, stage="formal")
+    store.claim(attempt_id="a", stage="formal")
+    fault = RESOURCE_FAILURE_PREFIX + "2: /opt/isaac/python')"
+    state = store.terminal("FAILED", failure=fault)
+    book = {
+        "authorized": True,
+        "used": {"smoke": 0, "formal": 0},
+        "limits": {"smoke": 0, "formal": 8940},
+        "attempts": {
+            "a": dict(
+                stage="formal", status="FAILED", reason=fault, updates=0, output_dir=str(attempt)
+            )
+        },
+    }
+    budget = write_json(directory / "budget.json", book)
+    sealed_budget = file_sha256(budget)
+    monkeypatch.setattr(owner, "process_state", lambda pid: {"alive": False})
+    plan = owner.plan_initialization_retry(directory, record)
+    assert plan["checkpoint_sha256"] == file_sha256(start)
+    owner._arm_initialization_retry(directory, plan, "formal")
+    assert store.read()["status"] == "SUBMITTED"
+    archive = attempt / "terminal_before_initialization_retry.json"
+    assert store.read()["previous_failures"][0]["terminal_record"] == str(archive)
+    assert archive.is_file() and file_sha256(budget) == sealed_budget
+    with pytest.raises(ValueError, match="settled state/ledger"):
+        owner._arm_initialization_retry(directory, plan, "formal")
+    store.claim(attempt_id="b", stage="formal")
+    assert store.read()["updates_used"] == 0
+    assert store.read()["attempt_id"] != state["attempt_id"]
+
+
 def test_preflight_blocks_a_stair_or_foreign_compute_owner_even_with_free_memory(monkeypatch):
     from native_stand.simulation.isaac import motion_backend
 
