@@ -22,6 +22,8 @@ from native_stand.tasks.stair.spec import (
     INTERFACE,
     MOTION_RECEIVE_DENSE_REWARD,
     MOTION_RECEIVE_DENSE_TRANSFER,
+    MOTION_RECEIVE_EARLY_REWARD,
+    MOTION_RECEIVE_EARLY_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_SYM_REWARD,
@@ -447,8 +449,9 @@ def atomic_dependencies(job):
         old["action"]["version"] == ATOMIC_ACTION
         and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
     )
-    reseed_receive = job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS
+    reseed_receive = job.reward.version in (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD)
     new_receive_grant = job.reward.version == MOTION_RECEIVE_SYM_REWARD
+    early_receive = job.reward.version == MOTION_RECEIVE_EARLY_REWARD
     receive = old["action"]["version"] == ATOMIC_ACTION and (
         old["reward"]["version"],
         job.reward.version,
@@ -456,6 +459,7 @@ def atomic_dependencies(job):
         (SHORT_TREAD_STOP_REWARD, MOTION_RECEIVE_REWARD),
         (MOTION_RECEIVE_REWARD, MOTION_RECEIVE_DENSE_REWARD),
         (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD),
+        (MOTION_RECEIVE_SYM_REWARD, MOTION_RECEIVE_EARLY_REWARD),
     )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
@@ -480,6 +484,8 @@ def atomic_dependencies(job):
             version=(
                 MOTION_RECEIVE_SYM_TRANSFER
                 if new_receive_grant
+                else MOTION_RECEIVE_EARLY_TRANSFER
+                if early_receive
                 else MOTION_RECEIVE_DENSE_TRANSFER
                 if reseed_receive
                 else MOTION_RECEIVE_TRANSFER
@@ -536,8 +542,8 @@ def atomic_dependencies(job):
         raise ValueError(
             "Atomic Stair needs a settled predecessor, its complete save and the exact remaining budget or explicit new grant"
         )
-    if new_receive_grant:
-        # Verify the saved boundary, while loading the original seed separately below.
+    if new_receive_grant or early_receive:
+        # A new Actor-only run still needs the bound complete predecessor save.
         from native_stand.artifacts.checkpoint import load_source
         from native_stand.artifacts.handoff import validate_resume_identity
 
@@ -548,7 +554,11 @@ def atomic_dependencies(job):
             or predecessor.payload["counters"]["updates"] != used
             or predecessor.payload.get("source_identity") != run.get("source")
         ):
-            raise ValueError("Motion receive new grant requires its predecessor's full saved state")
+            raise ValueError("Motion receive requires its predecessor's full saved state")
+    if early_receive:
+        attempt = budget["attempts"].get(state.get("attempt_id"), {})
+        if (attempt.get("status"), attempt.get("exit_code")) != ("STOPPED_BOUNDED", 0):
+            raise ValueError("Early handoff requires a normally exited predecessor attempt")
     if receive:
         current = job.as_run_record()
         old_assets = paths.view(old["assets"])

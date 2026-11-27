@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "name": "stair_atomic025_early_handoff_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "stair",
+  "model": {
+    "interface": "stair_mcu31_goal025_v1",
+    "actor_input": 31,
+    "critic_input": 562,
+    "actor_hidden_dims": [
+      256,
+      256,
+      128
+    ],
+    "critic_hidden_dims": [
+      512,
+      512,
+      256
+    ],
+    "critic_privileged_version": "stair_v4_causal562_v1",
+    "action_version": "stair_atomic_physical025_v1"
+  },
+  "observation": {
+    "actor_dim": 31,
+    "critic_dim": 562
+  },
+  "action": {
+    "version": "stair_atomic_physical025_v1",
+    "leg_scale_rad": 0.15,
+    "wheel_scale_rad_s": 100.0
+  },
+  "control": {
+    "height_command_m": 0.25
+  },
+  "reward": {
+    "version": "stair020_early_handoff025_v10",
+    "weights": [
+      0.5,
+      2.25,
+      1.5,
+      1.75,
+      1.25,
+      0.75,
+      -0.85,
+      -1.0,
+      0.5,
+      8.0,
+      -5.0,
+      0.0
+    ],
+    "fields": {
+      "receiver": "motion_hold_025",
+      "dwell_ms": 50,
+      "min_each_wheel_N": 2.0,
+      "min_main_weight_fraction": 0.6,
+      "min_main_support_share": 0.7,
+      "wheel_fore_offset_max_m": 0.12,
+      "wheel_rear_margin_m": 0.02,
+      "height_tolerance_m": 0.045,
+      "min_forward_mps": -0.25,
+      "max_lateral_mps": 0.3,
+      "pitch_barrier_rad": 0.6,
+      "training_load_dwell_ms": 50,
+      "end_training_on_support_even_if_not_motion_ready": true,
+      "continuous_quality": [
+        "vx",
+        "leg_symmetry",
+        "front_excess",
+        "omega",
+        "vy",
+        "height"
+      ],
+      "settled_ema_alpha": 0.015,
+      "forward_cost_per_s": 2.0,
+      "positive_forward_increment_cost": 1.0,
+      "supported_quality_reward_per_s": 3.5,
+      "front_excess_threshold_m": 0.44,
+      "max_fore_asym_m": 0.05,
+      "max_length_asym_m": 0.04,
+      "pitch_max_deg": 15.0,
+      "roll_max_deg": 12.0,
+      "support_break_cost": 0.25,
+      "unloaded_cost_per_s": 1.2,
+      "training_followup_after_load50_ms": 250
+    }
+  },
+  "curriculum": {
+    "version": "stair020_early_handoff025_v9",
+    "stage": 0,
+    "stages": [
+      {
+        "max_forward_mps": 0.45,
+        "max_angular_rad_s": 2.2,
+        "spawn_edge_distance_m": [
+          0.7,
+          2.55
+        ],
+        "max_dr_strength": 0.0,
+        "promotion_counter": "stood",
+        "minimum_promotion_fraction": 0.75
+      },
+      {
+        "max_forward_mps": 0.35,
+        "max_angular_rad_s": 2.0,
+        "spawn_edge_distance_m": [
+          0.7,
+          2.55
+        ],
+        "max_dr_strength": 0.1,
+        "promotion_counter": "stood",
+        "minimum_promotion_fraction": 0.7
+      },
+      {
+        "max_forward_mps": 0.25,
+        "max_angular_rad_s": 1.8,
+        "spawn_edge_distance_m": [
+          0.7,
+          2.65
+        ],
+        "max_dr_strength": 0.25,
+        "promotion_counter": "stood",
+        "minimum_promotion_fraction": 0.7
+      }
+    ]
+  },
+  "evaluation": {
+    "protocol_version": "stair_training_only_v1",
+    "seconds": 5.0,
+    "conditions": []
+  },
+  "runtime": {
+    "envs": 2048,
+    "steps_per_env": 64,
+    "seed": 2026112501
+  },
+  "ppo": {
+    "learning_rate": 1e-05,
+    "critic_learning_rate": 9e-05,
+    "gamma": 0.995,
+    "lam": 0.97,
+    "clip": 0.12,
+    "critic_warmup_updates": 40,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.015,
+    "exploration_wheel_rad_s": 2.0
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null,
+    "evaluation_wall_s": null
+  },
+  "storage": {
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 2,
+    "tensorboard": false,
+    "save_traces": false,
+    "metrics_every_updates": 1,
+    "background_checkpoints": true
+  },
+  "assets": {
+    "preparation_only": true,
+    "stair_impact_solver": {
+      "version": "stair_impact_tgs64_v1",
+      "position_iterations": 64,
+      "velocity_iterations": 6
+    },
+    "stair_execution_optimization": "stair_pipelined_geometry_v2",
+    "motion_model_property_reset": "motion_physx_property_reset_v1"
+  }
+}

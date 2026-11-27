@@ -40,7 +40,11 @@ MOTION_RECEIVE_DENSE_TRANSFER = "stair_motion_receive_reseed_balance_v1"
 MOTION_RECEIVE_SYM_REWARD = "stair020_motion_receive_sym_v9"
 MOTION_RECEIVE_SYM_COURSE = "stair020_support_to_motion_receive_sym025_v8"
 MOTION_RECEIVE_SYM_TRANSFER = "stair_motion_receive_sym_reseed_new_grant_v1"
-MOTION_RECEIVE_TRAINING_REWARDS = (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD)
+MOTION_RECEIVE_EARLY_REWARD = "stair020_early_handoff025_v10"
+MOTION_RECEIVE_EARLY_COURSE = "stair020_early_handoff025_v9"
+MOTION_RECEIVE_EARLY_TRANSFER = "stair_early_handoff_balance_v1"
+MOTION_RECEIVE_SYMMETRIC_REWARDS = (MOTION_RECEIVE_SYM_REWARD, MOTION_RECEIVE_EARLY_REWARD)
+MOTION_RECEIVE_TRAINING_REWARDS = (MOTION_RECEIVE_DENSE_REWARD, *MOTION_RECEIVE_SYMMETRIC_REWARDS)
 MOTION_RECEIVE_REWARDS = (MOTION_RECEIVE_REWARD, *MOTION_RECEIVE_TRAINING_REWARDS)
 SHORT_TREAD_GRANT_KEY = "stair_short_tread_grant"
 SHORT_TREAD_GRANT_VERSION = "stair_short_tread_stop_grant_v1"
@@ -132,6 +136,7 @@ REWARD_CONTRACTS = {
     MOTION_RECEIVE_REWARD: (MOTION_RECEIVE_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_DENSE_REWARD: (MOTION_RECEIVE_DENSE_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_SYM_REWARD: (MOTION_RECEIVE_SYM_COURSE, ATOMIC_WEIGHTS),
+    MOTION_RECEIVE_EARLY_REWARD: (MOTION_RECEIVE_EARLY_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -218,12 +223,16 @@ def build_task(job):
         course, weights = firmware_relay.COURSE, firmware_relay.WEIGHTS
         fields, stages = firmware_relay.reward_fields(), firmware_relay.stages()
     receive = job.reward.version in MOTION_RECEIVE_REWARDS
-    symmetric = job.reward.version == MOTION_RECEIVE_SYM_REWARD
+    symmetric = job.reward.version in MOTION_RECEIVE_SYMMETRIC_REWARDS
     if receive:
-        dense = job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS
+        options = {
+            "dense": job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS,
+            "symmetric": symmetric,
+            "early": job.reward.version == MOTION_RECEIVE_EARLY_REWARD,
+        }
         fields, stages = (
-            motion_receive.reward_fields(dense=dense, symmetric=symmetric),
-            motion_receive.stages(dense=dense, symmetric=symmetric),
+            motion_receive.reward_fields(**options),
+            motion_receive.stages(**options),
         )
     new = job.reward.version in CONTINUOUS_REWARDS
     atomic = job.reward.version in ATOMIC_REWARDS

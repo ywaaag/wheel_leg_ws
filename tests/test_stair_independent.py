@@ -54,6 +54,9 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_DENSE_COURSE,
     MOTION_RECEIVE_DENSE_REWARD,
     MOTION_RECEIVE_DENSE_TRANSFER,
+    MOTION_RECEIVE_EARLY_COURSE,
+    MOTION_RECEIVE_EARLY_REWARD,
+    MOTION_RECEIVE_EARLY_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_SYM_COURSE,
@@ -92,6 +95,7 @@ SHORT_TREAD_STOP_RECIPE = RECIPE.with_name("stair_atomic025_short_tread_stop_pre
 MOTION_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_prepared.json")
 DENSE_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_dense_prepared.json")
 SYM_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_sym_prepared.json")
+EARLY_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_early_handoff_prepared.json")
 
 
 def physical(n=2):
@@ -137,6 +141,7 @@ def physical(n=2):
         MOTION_RECEIVE_RECIPE,
         DENSE_RECEIVE_RECIPE,
         SYM_RECEIVE_RECIPE,
+        EARLY_RECEIVE_RECIPE,
     ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
@@ -151,6 +156,7 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
         MOTION_RECEIVE_RECIPE: 31,
         DENSE_RECEIVE_RECIPE: 31,
         SYM_RECEIVE_RECIPE: 31,
+        EARLY_RECEIVE_RECIPE: 31,
     }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
@@ -714,7 +720,9 @@ def test_edge_catch_rewards_aligned_main_wheel_catch_and_tracks_who_supported_fi
     assert torch.equal(retained_impulse, catch.impulse[1])
 
 
-@pytest.mark.parametrize("mode", ["timed", "reseed", "receive", "receive_dense", "receive_sym"])
+@pytest.mark.parametrize(
+    "mode", ["timed", "reseed", "receive", "receive_dense", "receive_sym", "receive_early"]
+)
 def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mode):
     from native_stand.simulation.isaac.stair_backend import (
         ATOMIC_BUDGET_KEY,
@@ -749,23 +757,27 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
     elif mode == "receive":
         original = load_job_config(SHORT_TREAD_STOP_RECIPE)
         job = load_job_config(MOTION_RECEIVE_RECIPE)
-    elif mode in ("receive_dense", "receive_sym"):
-        original = load_job_config(
-            DENSE_RECEIVE_RECIPE if mode == "receive_sym" else MOTION_RECEIVE_RECIPE
-        )
+    elif mode in ("receive_dense", "receive_sym", "receive_early"):
+        recipes = {
+            "receive_dense": (MOTION_RECEIVE_RECIPE, DENSE_RECEIVE_RECIPE),
+            "receive_sym": (DENSE_RECEIVE_RECIPE, SYM_RECEIVE_RECIPE),
+            "receive_early": (SYM_RECEIVE_RECIPE, EARLY_RECEIVE_RECIPE),
+        }
+        original_recipe, new_recipe = recipes[mode]
+        original = load_job_config(original_recipe)
         actor = tmp_path / "original_actor.pt"
         actor.write_bytes(b"identified original actor fixture")
         original = replace(
             original, initialization=InitializationConfig("actor_only", actor, file_sha256(actor))
         )
-        job = load_job_config(SYM_RECEIVE_RECIPE if mode == "receive_sym" else DENSE_RECEIVE_RECIPE)
+        job = load_job_config(new_recipe)
     else:
         original = load_job_config(NEW_RECIPE)
         job = load_job_config(ATOMIC_RECIPE)
     previous = tmp_path / "timed"
     save = previous / "checkpoints/model_update_8.pt"
     save.parent.mkdir(parents=True)
-    if mode == "receive_sym":
+    if mode in ("receive_sym", "receive_early"):
         save_full(
             save,
             {
@@ -799,13 +811,14 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
             "status": "STOPPED_BOUNDED",
             "failure": None,
             "updates_used": 8,
+            "attempt_id": "one",
             "latest_model": saved,
         },
         "budget": {
             "authorized": True,
             "used": {"formal": 8, "smoke": 0},
             "limits": {"formal": 20, "smoke": 0},
-            "attempts": {"one": {"status": "STOPPED_BOUNDED", "updates": 8}},
+            "attempts": {"one": {"status": "STOPPED_BOUNDED", "updates": 8, "exit_code": 0}},
         },
     }
     table = {k: reference(write_json(previous / f"{k}.json", value)) for k, value in record.items()}
@@ -831,15 +844,18 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
                 ),
                 **(
                     {
-                        "version": MOTION_RECEIVE_TRANSFER,
+                        "version": {
+                            "receive": MOTION_RECEIVE_TRANSFER,
+                            "receive_dense": MOTION_RECEIVE_DENSE_TRANSFER,
+                            "receive_early": MOTION_RECEIVE_EARLY_TRANSFER,
+                        }[mode],
                         "source_checkpoint_sha256": saved["sha256"],
                     }
-                    if mode == "receive"
-                    else {
-                        "version": MOTION_RECEIVE_DENSE_TRANSFER,
-                        "source_checkpoint_sha256": saved["sha256"],
-                        "actor_seed_sha256": original.initialization.sha256,
-                    }
+                    if mode in ("receive", "receive_dense", "receive_early")
+                    else {}
+                ),
+                **(
+                    {"actor_seed_sha256": original.initialization.sha256}
                     if mode == "receive_dense"
                     else {}
                 ),
@@ -851,13 +867,19 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
         assets={**job.assets, ATOMIC_BUDGET_KEY: table},
         limits=replace(job.limits, formal_updates=10000 if mode == "receive_sym" else 12),
     )
-    if mode == "receive":
+    if mode in ("receive", "receive_early"):
         job = replace(job, initialization=InitializationConfig("actor_only", save, saved["sha256"]))
         validate_submission_target(job, tmp_path, job.name)
         with pytest.raises(ValueError, match="exact --run-id"):
             validate_submission_target(job, tmp_path / "another_root", job.name)
         with pytest.raises(ValueError, match="complete save"):
             atomic_dependencies(replace(job, initialization=original.initialization))
+    if mode == "receive_early":
+        assert atomic_dependencies(job)["atomic_stair_seed"] == reference(save)
+        with pytest.raises(ValueError, match="complete save"):
+            atomic_dependencies(
+                replace(job, initialization=replace(job.initialization, sha256="0" * 64))
+            )
     if mode in ("receive_dense", "receive_sym"):
         job = replace(job, initialization=original.initialization)
         validate_submission_target(job, tmp_path, job.name)
@@ -2583,6 +2605,188 @@ def test_symmetric_stair_promotion_needs_quality_in_every_speed_bucket():
     assert roll(100, [40, 40, 24])["decision"] == "FAILED" and course.level == 0
     assert roll(150, [32, 30, 28])["decision"] == "PASSED" and course.level == 0
     assert roll(200, [32, 30, 28])["next_level"] == 1
+
+
+def _receive_landing(reward, n):
+    p = Progress(n, "cpu", reward_version=reward)
+    on = torch.ones(n, dtype=torch.bool)
+    off = ~on
+    x = physical(n)
+    x["body_weight_N"] = torch.full((n,), 70.0)
+    x["whole_front_rel_edge_m"] = torch.full((n,), 0.48)
+    x["speed_forward_mps"].fill_(1.45)
+    p.observe(x, approach=on, stair=off)
+    x["wheel_riser_N"][:, 0] = 6
+    p.observe(x, approach=on, stair=off)
+    p.first_adoption_ms[:] = 23
+    x["wheel_riser_N"].zero_()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_rear_rel_edge_m"].fill_(0.03)
+    x["whole_rear_rel_edge_m"].fill_(0.03)
+    x["wheel_fore_offset_m"].zero_()
+    x["wheel_top_N"].fill_(30)
+    x["other_up_N"].zero_()
+    x["body_height_rel_tread_m"].fill_(0.25)
+    x["speed_forward_mps"].zero_()
+    x["planar_speed_mps"].zero_()
+    return p, x, on, off
+
+
+@pytest.mark.parametrize(
+    "version,dwell",
+    [
+        (MOTION_RECEIVE_REWARD, 150),
+        (MOTION_RECEIVE_DENSE_REWARD, 150),
+        (MOTION_RECEIVE_SYM_REWARD, 150),
+        (MOTION_RECEIVE_EARLY_REWARD, 50),
+    ],
+)
+def test_receive_version_dwell_reaches_progress_and_saved_course(version, dwell):
+    early = version == MOTION_RECEIVE_EARLY_REWARD
+    n = 6 if early else 1
+    p, x, on, off = _receive_landing(version, n)
+    receive = p.continuous.motion_receive
+    if early:
+        x["body_height_rel_tread_m"][:] = torch.tensor([0.205, 0.204, 0.205, 0.25, 0.25, 0.25])
+        x["speed_forward_mps"][:] = torch.tensor([-0.20, -0.20, -0.26, 0.0, 0.0, 0.0])
+        x["planar_speed_mps"].copy_(x["speed_forward_mps"].abs())
+        x["angular_speed_rad_s"][0] = 2.10
+        x["angles_rad"][0] = x["angles_rad"].new_tensor([0.24, 0.20])
+        x["wheel_fore_offset_m"][3, 0] = 0.051
+        x["leg_length_m"][4, 0] += 0.041
+        x["wheel_top_N"][5, 1] = 1.9
+        # A long front does not make a short-tread success, but it must not
+        # turn a well-supported state into a hard failure in this course.
+        x["whole_front_rel_edge_m"][0] = 0.75
+    for _ in range(dwell - 1):
+        p.observe(x, approach=off, stair=on)
+    assert not p.terminal_decision(off, controlled=on)[0].any()
+    p.observe(x, approach=off, stair=on)
+    done, stood = p.finish(off, controlled=on)
+    assert done.tolist() == stood.tolist() == [True] + [False] * (n - 1)
+    assert receive.dwell_ms == dwell and receive.dwell[0].item() == dwell
+    course = Course(p.course_version)
+    course.record(p.drain_counts(), histograms=receive.drain_histograms())
+    source = course.state_dict()
+    restored = Course(p.course_version)
+    restored.restore(source)
+    assert restored.state_dict() == source
+    review = restored.review(50)
+    row = review["rows"][0]
+    if early:
+        assert row["underbody_load_50ms"] == row["stood"] == row["landing_trained"] == 1
+        assert row["underbody_load_60ms"] == row["landing_training_bonus_sum"] == 0
+        obs = review["motion_receive_summary"]["observations"]
+        assert len(obs) == 15
+        assert obs["clear_to_ready_s"]["median"] == pytest.approx(0.05, abs=0.0125)
+        assert obs["post_clear_support_breaks"]["median"] == 0
+        assert obs["ready_forward_mps"]["median"] == pytest.approx(-0.20, abs=0.003)
+        assert obs["ready_omega_rad_s"]["median"] == pytest.approx(2.10, abs=0.006)
+        for key, *_ in motion_receive.TRAINED_HISTOGRAMS:
+            assert obs[key]["count"] == 1 and obs[key]["median"] is not None
+        source["receive_histograms"][0][-1][1] += 1
+        with pytest.raises(ValueError, match="histogram counts"):
+            restored.restore(source)
+    else:
+        assert row["underbody_load_60ms"] == row["stood"] == 1
+
+
+def test_early_handoff_reload_counts_and_resets_at_a_real_support_break():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_EARLY_REWARD, 2)
+    receive = p.continuous.motion_receive
+    x["wheel_bottom_rel_tread_m"].fill_(-0.02)
+    p.observe(x, approach=off, stair=on)
+    assert not receive.ever_carries.any() and (receive.clear_tick < 0).all()
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_top_N"][1, 0] = 0
+    for _ in range(49):
+        p.observe(x, approach=off, stair=on)
+    # Dropping one wheel breaks the entire 50 ms window.
+    x["wheel_top_N"][0, 0] = 0
+    p.observe(x, approach=off, stair=on)
+    assert not p.terminal_decision(off, controlled=on)[0].any()
+    assert not receive.dwell.any()
+    assert receive.support_breaks.tolist() == [1, 0]
+    assert receive.support_cost.tolist() == pytest.approx([0.2512, 0])
+    p.observe(x, approach=off, stair=on)
+    assert receive.support_breaks.tolist() == [1, 0]
+    assert receive.support_cost.tolist() == pytest.approx([0.2524, 0])
+    x["wheel_top_N"][0, 0] = 30
+    for _ in range(50):
+        p.observe(x, approach=off, stair=on)
+    assert p.terminal_decision(off, controlled=on)[1].tolist() == [True, False]
+    p.reset(torch.tensor([0]), 0)
+    assert receive.clear_tick[0] == receive.early_load_tick[0] == -1
+    assert not receive.ever_carries[0] and not receive.prev_carries[0]
+    assert receive.support_breaks[0] == receive.support_cost[0] == 0
+
+
+def test_early_terminal_rewards_both_faster_clear_to_ready_and_faster_impact_to_ready():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_EARLY_REWARD, 3)
+    receive = p.continuous.motion_receive
+    args = dict(valid=on, wheel_over=on, foreground=torch.zeros(3), level=p.course_level)
+    receive.observe(x, tick=torch.tensor([450, 350, 850]), carries=off, **args)
+    for dt in range(1, 56):
+        tick = torch.tensor([450, 450, 850]) + dt
+        receive.observe(x, tick=tick, carries=on, **args)
+    assert receive.confirmation_tick(tick).tolist() == [500, 500, 900]
+    p.crossed.fill_(True)
+    p.first_adoption_ms.fill_(23)
+    bonus, _ = receive.terminal(p, tick=tick, done=on, ready=on, trained=on)
+    assert (bonus[0] > bonus[1:]).all()
+    scores = receive.position_score(torch.tensor([0.43, 0.44, 0.50, 0.78, 1.18, 1.35]))
+    assert scores[0] == scores[1] and (scores[1:].diff() < 0).all()
+
+
+def test_early_fallback_does_not_truncate_in_progress_confirmation():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_EARLY_REWARD, 2)
+    x["speed_forward_mps"].fill_(0.60)
+    x["planar_speed_mps"].fill_(0.60)
+    for _ in range(274):
+        p.observe(x, approach=off, stair=on)
+    x["speed_forward_mps"][0] = x["planar_speed_mps"][0] = 0.30
+    for _ in range(26):
+        p.observe(x, approach=off, stair=on)
+    done, stood = p.finish(off, controlled=on)
+    assert done.tolist() == [False, True] and not stood.any()
+    row = dict(zip(p.fields, p.drain_counts()[0], strict=True))
+    assert row["landing_trained"] == 1 and row["landing_training_bonus_sum"] > 0
+    for _ in range(24):
+        p.observe(x, approach=off, stair=on)
+    assert p.terminal_decision(off, controlled=on)[1].tolist() == [True, False]
+
+
+def test_early_course_unlocks_dr_by_stood_in_all_three_buckets():
+    course = Course(MOTION_RECEIVE_EARLY_COURSE)
+
+    def roll(update, successes):
+        row = dict.fromkeys(course.fields, 0)
+        row.update(
+            ended=120,
+            impact=120,
+            crossed=120,
+            stood=sum(successes),
+            landing_trained=120,
+            first_adoption_count=120,
+            underbody_load_50ms=120,
+        )
+        for (_, _, key), n in zip(motion_receive.SPEED_BUCKETS, successes, strict=True):
+            for field, count in (("impact", 40), ("crossed", 40), ("ready", n)):
+                row[f"speed_{key}_{field}"] = count
+        rows = [[0] * len(row) for _ in course.levels]
+        rows[course.level] = list(row.values())
+        histograms = [motion_receive.empty_histograms(early=True) for _ in course.levels]
+        for i, (_, _, _, count) in enumerate(motion_receive.histogram_layout(True, early=True)):
+            histograms[course.level][i][10] = row[count]
+        course.record(rows, histograms=histograms)
+        return course.review(update)
+
+    assert roll(50, [40, 40, 29])["decision"] == "FAILED"
+    for u, step in ((100, 0), (150, 1), (200, 1), (250, 2)):
+        window = roll(u, [30, 30, 30])
+        assert window["rows"][window["course_level"]]["landing_quality_pass"] == 0
+        assert window["next_level"] == step
+    assert [row[2] for row in course.levels] == [0.0, 0.10, 0.25]
 
 
 def test_motion_receive_native_packet_deadline_and_actual_adoption():

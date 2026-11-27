@@ -19,6 +19,18 @@ LOAD_MS = 60
 TRAIN_LOAD_MS = 120
 TRAIN_FOLLOWUP_MS = 350
 SYM_FOLLOWUP_MS = 500
+EARLY_DWELL_MS = 50
+EARLY_LOAD_MS = 50
+EARLY_FOLLOWUP_MS = 250
+EARLY_HEIGHT_TOLERANCE_M = 0.045
+EARLY_PITCH_DEG, EARLY_ROLL_DEG = 15.0, 12.0
+EARLY_MIN_FORWARD_MPS = -0.25
+EARLY_MAX_LATERAL_MPS = 0.30
+EARLY_FRONT_LIMIT_M = 0.44
+EARLY_FORWARD_COST = 2.00
+EARLY_ACCELERATION_COST = 1.00
+SUPPORT_BREAK_COST = 0.25
+UNLOADED_COST_PER_S = 1.20
 SYM_EMA_ALPHA = 0.015
 SYM_FORE_LIMIT_M = 0.05
 SYM_LENGTH_LIMIT_M = 0.04
@@ -53,6 +65,7 @@ SYM_LEVELS = (
 )
 SPEED_LIMITS = ((0.55, 0.80), (0.35, 0.65), (0.25, 0.50))
 SYM_SPEED_LIMITS = ((0.50, 0.75), (0.35, 0.60), (0.25, 0.50))
+EARLY_SPEED_LIMITS = ((0.45, 2.20), (0.35, 2.00), (0.25, 1.80))
 SPEED_BUCKETS = ((1.2, 1.6, "12_16"), (1.6, 1.9, "16_19"), (1.9, 2.2, "19_22"))
 BUCKET_FIELDS = ("impact", "crossed", "protected", "ready")
 FIELDS = (
@@ -72,6 +85,11 @@ DENSE_FIELDS = (
     "landing_quality_sum",
     "landing_training_bonus_sum",
     *(f"speed_{key}_{name}" for _, _, key in SPEED_BUCKETS for name in DENSE_BUCKET_FIELDS),
+)
+EARLY_FIELDS = (
+    "underbody_load_50ms",
+    "post_clear_support_breaks_sum",
+    "post_clear_support_cost_sum",
 )
 
 # Fixed bins make window medians mergeable and checkpointable. First/last bins
@@ -96,11 +114,26 @@ TRAINED_HISTOGRAMS = (
 )
 
 
-def histogram_layout(symmetric):
+EARLY_HISTOGRAMS = (
+    ("clear_to_ready_s", 0.0, 0.025, "stood"),
+    ("post_clear_support_breaks", -0.5, 1.0, "crossed"),
+)
+_EARLY_BASE_HISTOGRAMS = (
+    HISTOGRAMS[0],
+    ("ready_forward_mps", -0.26, 0.005, "stood"),
+    HISTOGRAMS[2],
+    ("ready_omega_rad_s", 0.0, 0.01, "stood"),
+    *HISTOGRAMS[4:],
+)
+
+
+def histogram_layout(symmetric, *, early=False):
+    if early:
+        return _EARLY_BASE_HISTOGRAMS + TRAINED_HISTOGRAMS + EARLY_HISTOGRAMS
     return HISTOGRAMS + TRAINED_HISTOGRAMS if symmetric else HISTOGRAMS
 
 
-def stages(*, dense=False, symmetric=False):
+def stages(*, dense=False, symmetric=False, early=False):
     return tuple(
         {
             "max_forward_mps": forward,
@@ -114,14 +147,14 @@ def stages(*, dense=False, symmetric=False):
             ),
         }
         for row, (forward, omega) in zip(
-            SYM_LEVELS if symmetric else DENSE_LEVELS if dense else LEVELS,
-            SYM_SPEED_LIMITS if symmetric else SPEED_LIMITS,
+            LEVELS if early else SYM_LEVELS if symmetric else DENSE_LEVELS if dense else LEVELS,
+            EARLY_SPEED_LIMITS if early else SYM_SPEED_LIMITS if symmetric else SPEED_LIMITS,
             strict=True,
         )
     )
 
 
-def reward_fields(*, dense=False, symmetric=False):
+def reward_fields(*, dense=False, symmetric=False, early=False):
     result = {
         "receiver": "motion_hold_025",
         "dwell_ms": DWELL_MS,
@@ -164,6 +197,26 @@ def reward_fields(*, dense=False, symmetric=False):
             maximum_settled_forward_mps_stage0=SYM_QUALITY_MAX_FORWARD_MPS,
             continuous_quality=["vx", "leg_symmetry", "front_excess", "omega", "vy", "height"],
         )
+    if early:
+        result.pop("tilt_max_deg")
+        result.pop("minimum_settled_quality_stage0")
+        result.pop("maximum_settled_forward_mps_stage0")
+        result.pop("training_followup_after_load60_ms")
+        result.update(
+            dwell_ms=EARLY_DWELL_MS,
+            height_tolerance_m=EARLY_HEIGHT_TOLERANCE_M,
+            pitch_max_deg=EARLY_PITCH_DEG,
+            roll_max_deg=EARLY_ROLL_DEG,
+            min_forward_mps=EARLY_MIN_FORWARD_MPS,
+            max_lateral_mps=EARLY_MAX_LATERAL_MPS,
+            front_excess_threshold_m=EARLY_FRONT_LIMIT_M,
+            forward_cost_per_s=EARLY_FORWARD_COST,
+            positive_forward_increment_cost=EARLY_ACCELERATION_COST,
+            support_break_cost=SUPPORT_BREAK_COST,
+            unloaded_cost_per_s=UNLOADED_COST_PER_S,
+            training_load_dwell_ms=EARLY_LOAD_MS,
+            training_followup_after_load50_ms=EARLY_FOLLOWUP_MS,
+        )
     return result
 
 
@@ -175,12 +228,12 @@ def wheel_support(underbody, sample, foreground):
     )
 
 
-def empty_histograms(*, symmetric=False):
-    return [[0] * HISTOGRAM_BINS for _ in histogram_layout(symmetric)]
+def empty_histograms(*, symmetric=False, early=False):
+    return [[0] * HISTOGRAM_BINS for _ in histogram_layout(symmetric, early=early)]
 
 
-def validate_histograms(row, histograms, *, symmetric=False):
-    layout = histogram_layout(symmetric)
+def validate_histograms(row, histograms, *, symmetric=False, early=False):
+    layout = histogram_layout(symmetric, early=early)
     if len(histograms) != len(layout):
         raise ValueError("Stair receive histogram schema differs")
     for (_, _, _, count), histogram in zip(layout, histograms, strict=True):
@@ -214,7 +267,7 @@ def median(histogram, lower, width):
                     )
 
 
-def window_summary(row, histograms, *, dense=False, symmetric=False):
+def window_summary(row, histograms, *, dense=False, symmetric=False, early=False):
     def rate(count, denominator):
         return count / denominator if denominator else None
 
@@ -240,7 +293,7 @@ def window_summary(row, histograms, *, dense=False, symmetric=False):
         }
     samples = {}
     for (name, lower, width, count), histogram in zip(
-        histogram_layout(symmetric), histograms, strict=True
+        histogram_layout(symmetric, early=early), histograms, strict=True
     ):
         samples[name] = {
             "count": row[count],
@@ -346,9 +399,11 @@ def startup_review(rows):
 class MotionReceive:
     """Dwell and reward run at 1 kHz; distributions aggregate at episode end."""
 
-    def __init__(self, age, level_count, *, dense=False, symmetric=False):
+    def __init__(self, age, level_count, *, dense=False, symmetric=False, early=False):
         self.dense = dense
         self.symmetric = symmetric
+        self.early = early
+        self.dwell_ms = EARLY_DWELL_MS if early else DWELL_MS
         self.dwell = torch.zeros_like(age)
         self.peak_dwell = self.dwell.clone()
         self.load_dwell = self.dwell.clone()
@@ -357,14 +412,15 @@ class MotionReceive:
         self.clear = self.guard_hit.clone()
         self.present = self.guard_hit.clone()
         self.limits = torch.tensor(
-            SYM_SPEED_LIMITS if symmetric else SPEED_LIMITS, device=age.device
+            EARLY_SPEED_LIMITS if early else SYM_SPEED_LIMITS if symmetric else SPEED_LIMITS,
+            device=age.device,
         )
         self.ready_state = self.limits.new_zeros(len(age), 3)
         self.previous_forward = self.ready_state[:, 0].clone()
         self.clear_forward = self.previous_forward.clone()
         self.forward_cost = self.clear_forward.clone()
         self.acceleration_cost = self.clear_forward.clone()
-        layout = histogram_layout(symmetric)
+        layout = histogram_layout(symmetric, early=early)
         self.histograms = torch.zeros(
             level_count, len(layout), HISTOGRAM_BINS, device=age.device, dtype=torch.int64
         )
@@ -379,6 +435,14 @@ class MotionReceive:
                 self.settled = self.limits.new_zeros(len(age), 6)
             else:
                 self.quality_sum = self.previous_forward.clone()
+        if early:
+            self.early_load_tick = self.load_tick.clone()
+            self.clear_tick = self.load_tick.clone()
+            self.ever_carries = self.clear.clone()
+            self.prev_carries = self.clear.clone()
+            self.support_breaks = self.dwell.clone()
+            self.support_cost = self.forward_cost.clone()
+            self.ready_symmetry = self.clear_forward.clone()
 
     def reset(self, ids):
         self.load_tick[ids] = -1
@@ -403,13 +467,31 @@ class MotionReceive:
                 self.settled[ids] = 0
             else:
                 self.quality_sum[ids] = 0
+        if self.early:
+            self.early_load_tick[ids] = -1
+            self.clear_tick[ids] = -1
+            for value in (
+                self.ever_carries,
+                self.prev_carries,
+                self.support_breaks,
+                self.support_cost,
+                self.ready_symmetry,
+            ):
+                value[ids] = 0
 
     def position_score(self, front):
         from .progress import wide_narrow
 
+        if self.early:
+            return wide_narrow((front - EARLY_FRONT_LIMIT_M).clamp_min(0), 0.22, 0.06)
         if self.symmetric:
             return wide_narrow((front - SYM_FRONT_LIMIT_M).clamp_min(0), 0.28, 0.07)
         return wide_narrow(front - FRONT_TARGET_M, 0.32, 0.08)
+
+    def early_forward_score(self, vx, width):
+        from .progress import wide_narrow
+
+        return wide_narrow(vx.clamp_min(0) + (-vx - 0.15).clamp_min(0), 0.35 * width, 0.12)
 
     def observe(self, sample, *, tick, level, valid, wheel_over, carries, foreground):
         from .progress import wide_narrow
@@ -429,16 +511,30 @@ class MotionReceive:
             fore_asym = (fore_l - fore_r).abs()
             length_asym = (len_l - len_r).abs()
         self.load_dwell.copy_(torch.where(supported, self.load_dwell + 1, 0))
-        first_load = (self.load_dwell >= LOAD_MS) & (self.load_tick < 0)
-        self.load_tick.copy_(torch.where(first_load, tick, self.load_tick))
+        load60 = (self.load_dwell >= LOAD_MS) & (self.load_tick < 0)
+        self.load_tick.copy_(torch.where(load60, tick, self.load_tick))
+        height_ok = height_error.abs() <= HEIGHT_TOLERANCE_M
+        pitch_limit = roll_limit = ATTITUDE_RAD
+        minimum_vx, maximum_vy = MIN_FORWARD_MPS, MAX_LATERAL_MPS
+        load_tick, first_load = self.load_tick, load60
+        if self.early:
+            height = sample["body_height_rel_tread_m"]
+            height_ok = (height >= ATOMIC_STAND_HEIGHT - EARLY_HEIGHT_TOLERANCE_M) & (
+                height <= ATOMIC_STAND_HEIGHT + EARLY_HEIGHT_TOLERANCE_M
+            )
+            pitch_limit, roll_limit = math.radians(EARLY_PITCH_DEG), math.radians(EARLY_ROLL_DEG)
+            minimum_vx, maximum_vy = EARLY_MIN_FORWARD_MPS, EARLY_MAX_LATERAL_MPS
+            load_tick = self.early_load_tick
+            first_load = (self.load_dwell >= EARLY_LOAD_MS) & (load_tick < 0)
+            load_tick.copy_(torch.where(first_load, tick, load_tick))
         present = (
             supported
-            & (height_error.abs() <= HEIGHT_TOLERANCE_M)
-            & (pitch <= ATTITUDE_RAD)
-            & (roll <= ATTITUDE_RAD)
+            & height_ok
+            & (pitch <= pitch_limit)
+            & (roll <= roll_limit)
             & (omega <= limits[:, 1])
-            & (lateral2 <= MAX_LATERAL_MPS**2)
-            & (vx >= MIN_FORWARD_MPS)
+            & (lateral2 <= maximum_vy**2)
+            & (vx >= minimum_vx)
             & (vx <= limits[:, 0])
         )
         if self.symmetric:
@@ -446,11 +542,10 @@ class MotionReceive:
         self.present.copy_(present)
         self.dwell.copy_(torch.where(self.present, self.dwell + 1, 0))
         state = torch.stack((vx, front, omega), -1)
-        self.ready_state.copy_(
-            torch.where((self.dwell == DWELL_MS)[:, None], state, self.ready_state)
-        )
+        confirmed_now = self.dwell == self.dwell_ms
+        self.ready_state.copy_(torch.where(confirmed_now[:, None], state, self.ready_state))
         next_peak = torch.maximum(self.peak_dwell, self.dwell)
-        gain = (next_peak - self.peak_dwell) / DWELL_MS
+        gain = (next_peak - self.peak_dwell) / self.dwell_ms
         self.peak_dwell.copy_(next_peak)
 
         # First geometry clearance is measured independently of later support.
@@ -461,15 +556,27 @@ class MotionReceive:
         # toward zero from a negative speed does not pay this cost.
         acceleration = (forward - self.previous_forward.clamp_min(0)).clamp_min(0)
         cost_v = (
-            ((1.60 if self.symmetric else 0.65) * PHYSICS_DT)
+            ((EARLY_FORWARD_COST if self.early else 1.60 if self.symmetric else 0.65) * PHYSICS_DT)
             * forward.square()
             * valid
             * self.clear
         )
-        cost_dv = (0.80 if self.symmetric else 0.35) * acceleration * valid * self.clear
+        increment_cost = EARLY_ACCELERATION_COST if self.early else 0.80 if self.symmetric else 0.35
+        cost_dv = increment_cost * acceleration * valid * self.clear
         self.forward_cost.add_(cost_v)
         self.acceleration_cost.add_(cost_dv)
         self.clear |= crossed
+        if self.early:
+            self.clear_tick.copy_(torch.where(new_clear, tick, self.clear_tick))
+            after_clear = valid & self.clear
+            lost = after_clear & self.prev_carries & ~carries
+            self.ever_carries |= after_clear & carries
+            self.prev_carries.copy_(after_clear & carries)
+            self.support_breaks.add_(lost)
+            bounce = SUPPORT_BREAK_COST * lost + (UNLOADED_COST_PER_S * PHYSICS_DT) * (
+                after_clear & self.ever_carries & ~carries
+            )
+            self.support_cost.add_(bounce)
         self.previous_forward.copy_(vx)
 
         # A small signal appears as soon as the wheels clear; the strong
@@ -482,19 +589,32 @@ class MotionReceive:
             # Add independently so an otherwise good landing still earns a
             # height or yaw improvement while its forward speed is above goal.
             width = 1.0 - 0.18 * level
-            quality_tick = supported & (self.load_tick >= 0)
+            quality_tick = supported & (load_tick >= 0)
             if self.symmetric:
                 symmetry = 0.70 * wide_narrow(fore_asym, 0.075, 0.025) + 0.30 * wide_narrow(
                     length_asym, 0.055, 0.018
                 )
-                quality = (
-                    0.34 * wide_narrow(vx, 0.55 * width, 0.16)
-                    + 0.24 * symmetry
-                    + 0.16 * position
-                    + 0.12 * wide_narrow(omega, 1.00 * width, 0.35)
-                    + 0.07 * wide_narrow(lateral2.sqrt(), 0.40 * width, 0.12)
-                    + 0.07 * wide_narrow(height_error, 0.09 * width, 0.030)
-                )
+                if self.early:
+                    self.ready_symmetry.copy_(
+                        torch.where(confirmed_now, symmetry, self.ready_symmetry)
+                    )
+                    quality = (
+                        0.34 * self.early_forward_score(vx, width)
+                        + 0.26 * position
+                        + 0.20 * symmetry
+                        + 0.10 * wide_narrow(height_error, 0.08, 0.03)
+                        + 0.05 * wide_narrow(omega, 1.80 * width, 0.60)
+                        + 0.05 * wide_narrow(lateral2.sqrt(), 0.40 * width, 0.12)
+                    )
+                else:
+                    quality = (
+                        0.34 * wide_narrow(vx, 0.55 * width, 0.16)
+                        + 0.24 * symmetry
+                        + 0.16 * position
+                        + 0.12 * wide_narrow(omega, 1.00 * width, 0.35)
+                        + 0.07 * wide_narrow(lateral2.sqrt(), 0.40 * width, 0.12)
+                        + 0.07 * wide_narrow(height_error, 0.09 * width, 0.030)
+                    )
                 observed = torch.stack((quality, vx, front, omega, fore_asym, length_asym), -1)
                 alpha = torch.where(self.quality_ticks == 0, 1.0, SYM_EMA_ALPHA)
                 self.settled.lerp_(observed, (alpha * quality_tick)[:, None])
@@ -506,6 +626,8 @@ class MotionReceive:
                 reward = (
                     PHYSICS_DT * (0.25 * crossed * quiet + 3.5 * quality_tick * quality) - cost_asym
                 )
+                if self.early:
+                    reward -= bounce
             else:
                 quality = (
                     0.32 * wide_narrow(vx, 0.70 * width, 0.20)
@@ -519,14 +641,20 @@ class MotionReceive:
             self.quality_ticks.add_(quality_tick)
             self.training_accepted.copy_(
                 quality_tick
-                & (self.load_dwell >= TRAIN_LOAD_MS)
+                & (self.load_dwell >= (EARLY_LOAD_MS if self.early else TRAIN_LOAD_MS))
                 & (
-                    tick - self.load_tick
-                    >= (SYM_FOLLOWUP_MS if self.symmetric else TRAIN_FOLLOWUP_MS)
+                    tick - load_tick
+                    >= (
+                        EARLY_FOLLOWUP_MS
+                        if self.early
+                        else SYM_FOLLOWUP_MS
+                        if self.symmetric
+                        else TRAIN_FOLLOWUP_MS
+                    )
                 )
                 # Let an already qualified strict dwell finish rather than
                 # ending the episode just before its 150 ms confirmation.
-                & ((self.dwell == 0) | (self.dwell >= DWELL_MS))
+                & ((self.dwell == 0) | (self.dwell >= self.dwell_ms))
             )
         else:
             reward = (
@@ -546,7 +674,7 @@ class MotionReceive:
         return reward - cost_v - cost_dv - (2.5 * PHYSICS_DT) * valid * (pitch_cost + roll_cost)
 
     def confirmation_tick(self, tick):
-        return (tick - (self.dwell - DWELL_MS).clamp_min(0)).clamp_min(0)
+        return (tick - (self.dwell - self.dwell_ms).clamp_min(0)).clamp_min(0)
 
     def terminal(self, p, *, tick, done, ready, trained):
         from .progress import wide_narrow
@@ -554,11 +682,26 @@ class MotionReceive:
         vx, front, omega = self.ready_state.unbind(-1)
         load = done & (self.load_tick >= 0)
         timing = torch.where(load, self.load_tick, tick) * PHYSICS_DT
-        alignment = (
-            self.position_score(front) * wide_narrow(vx, 0.65, 0.18) * wide_narrow(omega, 1.2, 0.45)
-        )
-        bonus_time = self.confirmation_tick(tick) * PHYSICS_DT if self.symmetric else timing
-        bonus = (1.0 + 3.5 * alignment) * wide_narrow(bonus_time, 1.4, 0.55) * ready
+        confirm_tick = self.confirmation_tick(tick)
+        if self.early:
+            alignment = (
+                self.position_score(front)
+                * self.early_forward_score(vx, 1.0 - 0.18 * p.course_level)
+                * self.ready_symmetry
+            )
+            clear_to_ready_s = (confirm_tick - self.clear_tick).clamp_min(0) * PHYSICS_DT
+            timing_factor = 0.55 * wide_narrow(clear_to_ready_s, 0.22, 0.08) + 0.45 * wide_narrow(
+                confirm_tick * PHYSICS_DT, 0.85, 0.35
+            )
+            bonus = (1.50 + 4.5 * alignment) * timing_factor * ready
+        else:
+            alignment = (
+                self.position_score(front)
+                * wide_narrow(vx, 0.65, 0.18)
+                * wide_narrow(omega, 1.2, 0.45)
+            )
+            bonus_time = confirm_tick * PHYSICS_DT if self.symmetric else timing
+            bonus = (1.0 + 3.5 * alignment) * wide_narrow(bonus_time, 1.4, 0.55) * ready
 
         guard = done & self.guard_hit
         impacted = done & p.impact
@@ -575,12 +718,20 @@ class MotionReceive:
         if self.dense:
             if self.symmetric:
                 quality, svx, _, _, fore_asym, length_asym = self.settled.unbind(-1)
-                training_bonus = (
-                    (0.5 + 7.0 * quality)
-                    * wide_narrow(tick * PHYSICS_DT, 2.2, 0.9)
-                    * trained
-                    * ~ready
-                )
+                if self.early:
+                    training_bonus = (
+                        (0.5 + 5.0 * quality)
+                        * wide_narrow(tick * PHYSICS_DT, 1.8, 0.7)
+                        * trained
+                        * ~ready
+                    )
+                else:
+                    training_bonus = (
+                        (0.5 + 7.0 * quality)
+                        * wide_narrow(tick * PHYSICS_DT, 2.2, 0.9)
+                        * trained
+                        * ~ready
+                    )
                 quality_pass = (
                     trained
                     & (quality >= QUALITY_MIN)
@@ -614,27 +765,36 @@ class MotionReceive:
         if self.dense:
             values += dense_values
 
+        crossed = done & p.crossed
         samples = torch.stack(
             (
                 self.clear_forward,
                 vx,
                 front,
                 omega,
-                self.confirmation_tick(tick) * PHYSICS_DT,
+                confirm_tick * PHYSICS_DT,
                 timing,
                 self.peak_dwell,
                 p.first_adoption_ms,
             ),
             -1,
         )
-        include = torch.stack(
-            (done & p.crossed, ready, ready, ready, ready, load, impacted, adopted), -1
-        )
+        include = torch.stack((crossed, ready, ready, ready, ready, load, impacted, adopted), -1)
         if self.symmetric:
             samples = torch.cat((samples, self.settled[:, 1:]), dim=-1)
             include = torch.cat(
                 (include, trained[:, None].expand(-1, len(TRAINED_HISTOGRAMS))), dim=-1
             )
+        if self.early:
+            values += (
+                done & (self.early_load_tick >= 0),
+                torch.where(crossed, self.support_breaks, 0),
+                torch.where(crossed, self.support_cost, 0.0),
+            )
+            samples = torch.cat(
+                (samples, torch.stack((clear_to_ready_s, self.support_breaks), -1)), dim=-1
+            )
+            include = torch.cat((include, torch.stack((ready, crossed), -1)), dim=-1)
         bins = (1 + ((samples - self.hist_lower) / self.hist_width).floor().long()).clamp(
             0, HISTOGRAM_BINS - 1
         )

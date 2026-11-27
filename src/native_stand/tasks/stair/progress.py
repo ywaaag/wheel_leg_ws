@@ -6,7 +6,6 @@ import torch
 
 from .continuous_support import ContinuousSupport
 from .course import COURSES
-from .motion_receive import DWELL_MS
 from .spec import (
     APPROACH_SECONDS,
     ATOMIC_REWARDS,
@@ -17,8 +16,9 @@ from .spec import (
     CONTINUOUS_REWARDS,
     DELAYED_HANDOFF_REWARDS,
     EDGE_CATCH_REWARDS,
+    MOTION_RECEIVE_EARLY_REWARD,
     MOTION_RECEIVE_REWARDS,
-    MOTION_RECEIVE_SYM_REWARD,
+    MOTION_RECEIVE_SYMMETRIC_REWARDS,
     MOTION_RECEIVE_TRAINING_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
@@ -228,7 +228,8 @@ class Progress:
         self.short_tread_stop = reward_version == SHORT_TREAD_STOP_REWARD
         self.motion_receive = reward_version in MOTION_RECEIVE_REWARDS
         self.receive_dense = reward_version in MOTION_RECEIVE_TRAINING_REWARDS
-        self.receive_symmetric = reward_version == MOTION_RECEIVE_SYM_REWARD
+        self.receive_symmetric = reward_version in MOTION_RECEIVE_SYMMETRIC_REWARDS
+        self.receive_early = reward_version == MOTION_RECEIVE_EARLY_REWARD
         self.delayed_handoff = reward_version in DELAYED_HANDOFF_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
@@ -276,6 +277,7 @@ class Progress:
                 receive_levels=len(levels) if self.motion_receive else 0,
                 receive_dense=self.receive_dense,
                 receive_symmetric=self.receive_symmetric,
+                receive_early=self.receive_early,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
@@ -505,8 +507,9 @@ class Progress:
 
     def terminal_decision(self, safety_end, *, controlled):
         if self.motion_receive:
-            safety_end = safety_end | self.continuous.motion_receive.guard_hit
-            stood = controlled & (self.hold >= DWELL_MS) & self.crossed & ~safety_end
+            receive = self.continuous.motion_receive
+            safety_end = safety_end | receive.guard_hit
+            stood = controlled & (self.hold >= receive.dwell_ms) & self.crossed & ~safety_end
         else:
             rms_ok = (self.hold_angles2 <= self.hold[:, None] * math.radians(3) ** 2).all(-1)
             stood = controlled & (self.hold >= STAND_TICKS) & rms_ok & self.crossed & ~safety_end

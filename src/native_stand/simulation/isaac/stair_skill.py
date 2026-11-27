@@ -211,6 +211,7 @@ class StairSkill(StairGeometry):
             mode = {
                 "dense": self.progress.receive_dense,
                 "symmetric": self.progress.receive_symmetric,
+                "early": self.progress.receive_early,
             }
             env.motion_stair_readback["motion_receive"] = {
                 **reward_fields(**mode),

@@ -600,12 +600,28 @@ class StairAdapter(GenericPPOAdapter):
                 histograms[level],
                 dense=True,
                 symmetric=True,
+                early=receive.early,
             )
             metrics["stair_settled_telemetry"] = {
                 "course_level": level,
                 "adoption_range_ms": summary["first_adoption_range_ms"],
                 **{k: v for k, v in summary["observations"].items() if k.startswith("trained_")},
             }
+            if receive.early:
+                metrics["stair_early_handoff"] = {
+                    "ready_count": summary["ready_count"],
+                    "impact_count": summary["impact_count"],
+                    **{
+                        k: summary["observations"][k]
+                        for k in (
+                            "ready_front_m",
+                            "ready_forward_mps",
+                            "impact_to_ready_s",
+                            "clear_to_ready_s",
+                            "post_clear_support_breaks",
+                        )
+                    },
+                }
         startup = env.course.review_startup(
             context.updates_used, metrics, metrics["stair_ended_episodes"][0]
         )

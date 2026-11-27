@@ -17,6 +17,7 @@ from .spec import (
     EDGE_CATCH_COURSE,
     MOTION_RECEIVE_COURSE,
     MOTION_RECEIVE_DENSE_COURSE,
+    MOTION_RECEIVE_EARLY_COURSE,
     MOTION_RECEIVE_SYM_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
@@ -73,7 +74,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, MOTION_RECEIVE_SYM_COURSE)
+RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, MOTION_RECEIVE_EARLY_COURSE)
+RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, *RECEIVE_SYMMETRIC_COURSES)
 MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, *RECEIVE_TRAINING_COURSES)
 EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, *MOTION_RECEIVE_COURSES)
 IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE, *EDGE_CATCH_COURSES)
@@ -81,6 +83,8 @@ ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
 ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
 ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
 SHORT_TREAD_STOP_ALL_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *SHORT_TREAD_STOP_FIELDS)
+RECEIVE_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS)
+DENSE_RECEIVE_FIELDS = (*RECEIVE_FIELDS, *motion_receive.DENSE_FIELDS)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
@@ -93,25 +97,19 @@ COURSES = {
     SHORT_TREAD_STOP_COURSE: (SHORT_TREAD_STOP_LEVELS, SHORT_TREAD_STOP_ALL_FIELDS),
     MOTION_RECEIVE_COURSE: (
         motion_receive.LEVELS,
-        (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS),
+        RECEIVE_FIELDS,
     ),
     MOTION_RECEIVE_DENSE_COURSE: (
         motion_receive.DENSE_LEVELS,
-        (
-            *ATOMIC_TIMED_FIELDS,
-            *EDGE_CATCH_FIELDS,
-            *motion_receive.FIELDS,
-            *motion_receive.DENSE_FIELDS,
-        ),
+        DENSE_RECEIVE_FIELDS,
     ),
     MOTION_RECEIVE_SYM_COURSE: (
         motion_receive.SYM_LEVELS,
-        (
-            *ATOMIC_TIMED_FIELDS,
-            *EDGE_CATCH_FIELDS,
-            *motion_receive.FIELDS,
-            *motion_receive.DENSE_FIELDS,
-        ),
+        DENSE_RECEIVE_FIELDS,
+    ),
+    MOTION_RECEIVE_EARLY_COURSE: (
+        motion_receive.LEVELS,
+        (*DENSE_RECEIVE_FIELDS, *motion_receive.EARLY_FIELDS),
     ),
     firmware_relay.COURSE: (
         tuple(
@@ -135,15 +133,16 @@ class Course:
         self.streak = 0
         self.window = [[0] * len(self.fields) for _ in self.levels]
         self.window_start = 1
+        self.receive_options = {
+            "symmetric": version in RECEIVE_SYMMETRIC_COURSES,
+            "early": version == MOTION_RECEIVE_EARLY_COURSE,
+        }
         self.receive_histograms = self._new_receive_histograms()
         self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None
 
     def _new_receive_histograms(self):
         if self.version in MOTION_RECEIVE_COURSES:
-            return [
-                motion_receive.empty_histograms(symmetric=self.version == MOTION_RECEIVE_SYM_COURSE)
-                for _ in self.levels
-            ]
+            return [motion_receive.empty_histograms(**self.receive_options) for _ in self.levels]
         return None
 
     def review_startup(self, update, metrics, row):
@@ -186,11 +185,10 @@ class Course:
         receive_summary = None
         if self.version in MOTION_RECEIVE_COURSES:
             dense = self.version in RECEIVE_TRAINING_COURSES
-            symmetric = self.version == MOTION_RECEIVE_SYM_COURSE
             histograms = self.receive_histograms[level]
-            motion_receive.validate_histograms(row, histograms, symmetric=symmetric)
+            motion_receive.validate_histograms(row, histograms, **self.receive_options)
             receive_summary = motion_receive.window_summary(
-                row, histograms, dense=dense, symmetric=symmetric
+                row, histograms, dense=dense, **self.receive_options
             )
             buckets = receive_summary["impact_buckets_mps"].values()
             enough &= all(b["impacts"] >= motion_receive.MIN_IMPACTS_PER_BUCKET for b in buckets)
@@ -376,10 +374,14 @@ class Course:
             if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)
             else ()
         ):
+            # The independent 150 ms historical tread counter is retained.
+            # v10 can confirm the receiving pose before that counter matures.
+            stand_limit = row[6] if self.receive_options["early"] else row[7]
             if (
                 any(n < 0 for n in row[6:12])
                 or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
-                or not 0 <= row[4] <= row[7] <= row[6] <= row[3]
+                or not 0 <= row[4] <= stand_limit <= row[6] <= row[3]
+                or not 0 <= row[7] <= row[6]
                 or any(row[i] > row[1] for i in (9, 10, 11))
             ):
                 raise ValueError("Stair tread transfer counts are inconsistent")
@@ -502,19 +504,29 @@ class Course:
                             raise ValueError("Stair speed-bucket count hierarchy differs")
         if self.receive_histograms is not None:
             distributions = state["receive_histograms"]
+            early = self.receive_options["early"]
+            support_key = "underbody_load_50ms" if early else "underbody_load_60ms"
             for row, histograms in zip(rows, distributions, strict=True):
                 parsed = dict(zip(self.fields, row, strict=True))
-                motion_receive.validate_histograms(
-                    parsed, histograms, symmetric=self.version == MOTION_RECEIVE_SYM_COURSE
-                )
+                motion_receive.validate_histograms(parsed, histograms, **self.receive_options)
                 if not (
                     0 <= parsed["attitude_guard_triggered"] <= parsed["safety_ended"]
-                    and parsed["stood"] <= parsed["underbody_load_60ms"] <= parsed["crossed"]
+                    and parsed["stood"] <= parsed[support_key] <= parsed["crossed"]
                     and parsed["crossed"] <= parsed["first_adoption_count"] <= parsed["impact"]
                     and 0 <= parsed["first_adoption_out_of_range"] <= parsed["first_adoption_count"]
                     and all(parsed[key] >= 0 for key in motion_receive.FIELDS)
                 ):
                     raise ValueError("Stair receive phase counts differ")
+                if early:
+                    breaks = parsed["post_clear_support_breaks_sum"]
+                    if not (
+                        parsed["underbody_load_60ms"] <= parsed["underbody_load_50ms"]
+                        and parsed[support_key] == int(parsed[support_key])
+                        and breaks == int(breaks)
+                        and breaks >= 0
+                        and parsed["post_clear_support_cost_sum"] >= 0
+                    ):
+                        raise ValueError("Stair early support counts differ")
                 for _, _, key in motion_receive.SPEED_BUCKETS:
                     hit, clear, guard, ready = (
                         parsed[f"speed_{key}_{name}"] for name in motion_receive.BUCKET_FIELDS
@@ -534,7 +546,7 @@ class Course:
                 parsed = dict(zip(self.fields, row, strict=True))
                 trained = parsed["landing_trained"]
                 if not (
-                    0 <= parsed["landing_within_1s"] <= trained <= parsed["underbody_load_60ms"]
+                    0 <= parsed["landing_within_1s"] <= trained <= parsed[support_key]
                     and 0 <= parsed["landing_quality_pass"] <= trained
                     and 0 <= parsed["landing_quality_sum"] <= trained
                     and parsed["landing_training_bonus_sum"] >= 0
