@@ -240,6 +240,7 @@ def test_shared_player_stops_on_the_same_truth_motion_limit(motion):
     from native_stand.tasks.jump.spec import build_task
 
     player = JumpPlayer.__new__(JumpPlayer)
+    player.terrain = None
     player.motion_limits = config()
     player.plan = SimpleNamespace(output_contract=build_task(stationary_job()).contract)
     player.records = []
