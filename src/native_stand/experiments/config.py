@@ -1004,6 +1004,7 @@ def _validate_cross_section(job: JobConfig) -> None:
             in (
                 ("jump_relay_centered_150_80_v2", "jump_relay_tuck_speed_dr_v4"),
                 ("jump_relay_history5_centered_150_80_v1", "jump_relay_independent_cohorts_v6"),
+                ("jump_relay_history5_centered_150_80_v1", "jump_relay_height_ladder_v7"),
             )
         )
     ):

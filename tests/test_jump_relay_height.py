@@ -13,9 +13,14 @@ from test_jump_relay import air_tick, packet
 from test_jump_relay_history import history_job
 
 from native_stand.artifacts.checkpoint import load_actor_source, load_source, save_full
-from native_stand.artifacts.io import file_sha256, read_jsonl, write_json
+from native_stand.artifacts.io import file_sha256, read_json, read_jsonl, write_json
 from native_stand.artifacts.metrics import MetricsWriter
-from native_stand.experiments.config import InitializationConfig, load_job_config
+from native_stand.experiments.config import (
+    ConfigError,
+    InitializationConfig,
+    job_from_record,
+    load_job_config,
+)
 from native_stand.learning.ppo import assembly
 from native_stand.simulation.dispatch import require_supported
 from native_stand.simulation.engine import GenericPPOAdapter
@@ -57,6 +62,26 @@ def test_height_plans_are_distinct_from_v6_and_require_integer_catch_windows():
     ):
         with pytest.raises(ValueError, match="catch windows"):
             relay.build_task(replace(job, assets={**job.assets, "jump_relay": {**rule, **invalid}}))
+
+
+def test_formal_height_config_admits_actor_seed_and_preserves_run_contract(tmp_path):
+    raw = read_json(height_job().config_path)
+    raw["assets"].pop("preparation_only")
+    raw["initialization"] = dict(mode="actor_only", checkpoint="v6/u400.pt", sha256="a" * 64)
+    raw["limits"]["formal_updates"] = 9226
+    path = write_json(tmp_path / "training.json", raw)
+    job = load_job_config(path)
+    assert job.initialization.checkpoint == tmp_path / "v6/u400.pt"
+    contract = relay.build_task(job).contract
+    frozen = job_from_record(
+        read_json(write_json(tmp_path / "run_config.json", job.as_run_record()))
+    )
+    assert relay.build_task(frozen).contract == contract
+    assert frozen.initialization == job.initialization
+    assert frozen.limits.formal_updates == 9226
+    raw["curriculum"]["version"] += "_unknown"
+    with pytest.raises(ConfigError, match="actor_only只接入"):
+        load_job_config(write_json(tmp_path / "wrong_course.json", raw))
 
 
 @pytest.fixture
