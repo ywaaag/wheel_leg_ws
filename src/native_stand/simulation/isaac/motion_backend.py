@@ -312,12 +312,23 @@ def check_receive_compute_admission(job):
         if sharing:
             proc = Path("/proc") / pid
             try:
-                env = (proc / "environ").read_bytes().split(b"\0")
                 argv = (proc / "cmdline").read_bytes()
             except FileNotFoundError:
                 continue
+            try:
+                env = (proc / "environ").read_bytes().split(b"\0")
+            except FileNotFoundError:
+                continue
             except PermissionError as exc:
-                raise RuntimeError(f"Cannot identify RTX 4080 compute owner PID {pid}") from exc
+                # Privileged viewer processes may hide environ. Admit only a
+                # user-approved executable and entrypoint pair in this case.
+                args = argv.decode(errors="replace").split("\0")
+                if len(args) < 2 or not any(
+                    args[0] == v["executable"] and Path(args[1]).name == v["entrypoint"]
+                    for v in sharing.get("approved_viewers", [])
+                ):
+                    raise RuntimeError(f"Cannot identify RTX 4080 compute owner PID {pid}") from exc
+                env = []
             session = next(
                 (
                     v.removeprefix(b"HAPI_SESSION_ID=")
