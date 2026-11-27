@@ -711,6 +711,8 @@ def cmd_play(args):
         path_mapping=args.path_mapping,
         checkpoint_sha256=args.checkpoint_sha256,
         terrain_map=args.terrain_map,
+        arena=args.scene == "rmuc2027" and not args.terrain_map,
+        arena_directory=args.map_assets_dir,
         solver_profile=args.solver_profile,
     )
     if args.headless and (args.steps is None or args.steps < 1):
@@ -1011,6 +1013,16 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("--dry-run", action="store_true")
     play.add_argument("--path-mapping", help="本机RuntimePaths映射JSON；只读派生视图")
     play.add_argument("--checkpoint-sha256", help="加载时核对实际checkpoint SHA256")
+    play.add_argument(
+        "--scene",
+        choices=("rmuc2027", "source"),
+        default="rmuc2027",
+        help="默认RMUC 2027 flat_base_v4；source沿来源场景；--terrain-map显式改用H1",
+    )
+    play.add_argument(
+        "--map-assets-dir",
+        help="RM地图资产目录；默认数据根assets/terrains/RM/flat_base_v4，逐SHA校验USD/XML/OBJ",
+    )
     play.add_argument("--terrain-map", action="store_true", help="Motion平地＋四种H1真实碰撞地图")
     play.add_argument(
         "--panel-port", type=int, help="本机网页独占控制端口，始终不保存；断线保持最后命令"

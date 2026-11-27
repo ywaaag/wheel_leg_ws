@@ -39,6 +39,9 @@ class PlaybackPlan:
             execution="one shared GUI/headless loop",
             terrain_map=bool(self.assets.get("terrain_map")),
             solver_profile=self.assets.get("solver_profile", "legacy_xml_v1"),
+            scene=self.assets.get("arena_scene", {}).get(
+                "version", "H1" if self.assets.get("terrain_map") else "source"
+            ),
             capability_accepted=False,
         )
         if self.job.task == "jump":
@@ -77,6 +80,8 @@ def plan(
     path_mapping=None,
     checkpoint_sha256=None,
     terrain_map=False,
+    arena_directory=None,
+    arena=False,
     solver_profile="legacy_xml_v1",
 ):
     deployment = None
@@ -116,6 +121,12 @@ def plan(
         if deployment.get("files", {}).get(path.name) != model_sha256:
             raise ValueError("部署Actor SHA与manifest不一致")
         model_assets["deployment_manifest"] = deployment
+    if arena and terrain_map:
+        raise ValueError("RM地图与H1地图不能同时选择")
+    if arena:
+        from .rmuc_scene import scene_config
+
+        model_assets["arena_scene"] = scene_config(arena_directory)
     if terrain_map:
         if job.task != "motion":
             raise ValueError("H1交互地图只支持Motion")
@@ -222,6 +233,8 @@ def plan(
         raise ValueError("未知MuJoCo求解器profile")
     assets["solver_profile"] = solver_profile
     assets["terrain_map"] = terrain_map
+    if arena:
+        assets.pop("stair_scene", None)
     assets.update(model_assets)
     if job.assets.get("motion_vm1_contract"):
         from .motion_vm1_plant import load_contract

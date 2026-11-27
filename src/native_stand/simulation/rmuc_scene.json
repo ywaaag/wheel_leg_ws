@@ -1,0 +1,13 @@
+{
+  "version": "rmuc_2027_flat_base_v4",
+  "relative_directory": "assets/terrains/RM/flat_base_v4",
+  "files": {
+    "rmuc_2027.usdc": "0d3cb8499781da0e9d474965588c4982945ec1b8188b746d872f7b2c289d9b7b",
+    "rmuc_2027.mjcf.xml": "3cf12c2e17d106cc4254dd746e4aca5bc0768011b450c40fc9e59bc5b5a5166a",
+    "rmuc_2027.obj": "a509e8e48f6698496dd014acdf0c9b0b8449cfb984485c1e30c7069f2e2477a6"
+  },
+  "spawn_xy": [
+    2.0,
+    2.0
+  ]
+}

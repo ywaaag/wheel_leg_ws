@@ -44,6 +44,11 @@ class MotionPlayer:
 
             self.terrain = load_scene(plan.assets["stair_scene"])
             self.ground_height = self.terrain.height
+        if plan.assets.get("arena_scene"):
+            from .rmuc_scene import Arena
+
+            self.terrain = Arena(plan.assets["arena_scene"])
+            self.ground_height = self.terrain.height
         self.spawn = "flat"
         self.recording = True
         self.reset_count = -1
@@ -278,8 +283,12 @@ class MotionPlayer:
         positive_gap_normal = {"left_wheel": 0.0, "right_wheel": 0.0}
         for index, contact in enumerate(d.contact):
             a, b = contact.geom
-            for robot, ground in [(a, b), (b, a)]:
-                if m.geom_bodyid[ground] != 0:
+            pairs = [(a, b), (b, a)]
+            if self.terrain is not None and hasattr(self.terrain, "robot_geom"):
+                robot_geom = self.terrain.robot_geom(contact)
+                pairs = [] if robot_geom is None else [(robot_geom, self.terrain.ground_ids[0])]
+            for robot, ground in pairs:
+                if ground < 0 or m.geom_bodyid[ground] != 0:
                     continue
                 body = self.contact_wheel_names.get(robot)
                 if body in contacts:

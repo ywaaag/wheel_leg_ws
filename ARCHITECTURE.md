@@ -426,3 +426,5 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 `learning/distillation/routing.RoutedReference`复用原label的逐行Teacher选择及物理合同，注入同一MotionPlayer作为诊断Teacher。原始权重和运行previous只读，不平均六通道、不增加部署输入、不导出路由控制器。分阶段矩阵在每轮引用中绑定路由Teacher完整身份，参考命令序列与Student完全一致。
 
 可选`iteration.teacher_selection`仍由原owner/worker及DiagnosticPool执行：单Teacher同条件开发对照→显式路由候选闭环→纯Teacher评分选定→既有BC/DAgger。任务层`teacher_domain`的v3域组合安静C0、低速/纯自转vM1与扩展u2200，只读取当前31D；候选域必须互补。任务层`replication_selection`显式支持`teacher_qualified_only_v1`：所有矩阵行保留，来源失败不进入Student义务，覆盖下限和合格项保真共同决定阶段/最终通过。原全矩阵默认语义保持；资格回执、选择身份和物理消耗沿用原产物/预算协议，部署包绑定有限验收范围与原始证据，不新增trainer、进程管理器或索引。
+
+播放器的默认RM场景由 `cli play` 传入 `playback.plan`，`rmuc_scene` 只负责SHA绑定资产、三角flex场景拼接和同源几何高度查询。Motion／Recovery复用原terrain接口；Jump通过原make_plant与模型factory的可选terrain参数接入，同一run_loop、推理与C/V4时钟不变。flex接触按contact.flex定位，不能把-1 geom索引当作机器人几何。公共plan默认仍沿来源，诊断与sim2sim不暗换参考地图；交互CLI明确显示有效scene。USD为Isaac原生资产，不在MuJoCo中用视觉凸包代替碰撞。
