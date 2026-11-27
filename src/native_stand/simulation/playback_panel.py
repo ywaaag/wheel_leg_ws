@@ -11,19 +11,26 @@ from .playback import Controls
 
 class PlaybackCommands(Plan):
     def __init__(self, plant):
-        super().__init__(max_speed=4.0, max_yaw_speed=4.0, backend="MuJoCo")
+        super().__init__(
+            max_speed=4.0,
+            max_yaw_speed=4.0,
+            backend="Isaac"
+            if getattr(plant.plan, "assets", {}).get("engine") == "isaac"
+            else "MuJoCo",
+        )
         self.pause_supported = True
         self._paused = True
         self._height = plant.plan.job.control.height_command_m
-        self.bounds = plant.plan.output_contract["height_command_range_m"]
+        self.bounds = plant.plan.output_contract.get("height_command_range_m", [0.34, 0.34])
         self.spawns = list(plant.terrain.spawns) if plant.terrain else ["flat"]
         self._scene_request = None
         self._quit = False
+        self._jump_key = False
         self.recording = plant.recording
         self.error = None
 
     def apply(self, payload):
-        allowed = {"vx", "yaw", "height", "paused", "stop", "reset", "scene", "quit"}
+        allowed = {"vx", "yaw", "height", "paused", "stop", "reset", "scene", "quit", "jump_key"}
         if not isinstance(payload, dict) or set(payload) - allowed:
             raise ValueError("只支持Motion运动、高度、暂停、重置、地形与关闭命令")
         # Explicit raw setpoints: no hidden clamp, ramp, filter or compensation.
@@ -36,7 +43,7 @@ class PlaybackCommands(Plan):
                 raise ValueError(k + "必须为有限数值")
         if "height" in payload and not self.bounds[0] <= payload["height"] <= self.bounds[1]:
             raise ValueError("height超出模型合同")
-        for k in ("paused", "stop", "reset", "quit"):
+        for k in ("paused", "stop", "reset", "quit", "jump_key"):
             if k in payload and type(payload[k]) is not bool:
                 raise ValueError(k + "必须是bool")
         if "scene" in payload and payload["scene"] not in self.spawns:
@@ -57,6 +64,8 @@ class PlaybackCommands(Plan):
                 self._scene_request = payload["scene"]
                 self._target = [0.0, 0.0]
                 self._pending["reset"] = True
+            if "jump_key" in payload:
+                self._jump_key = payload["jump_key"]
             if payload.get("quit"):
                 self._quit = True
             self.requests += 1
@@ -83,6 +92,7 @@ class PlaybackCommands(Plan):
                 reset=self._pending["reset"],
                 scene=self._scene_request,
                 quit=self._quit,
+                jump_key=self._jump_key,
             )
             self._pending["reset"] = False
             self._scene_request = None
@@ -90,6 +100,8 @@ class PlaybackCommands(Plan):
 
 
 class WebControls(Controls):
+    external_input = True
+
     def __init__(self, plant):
         super().__init__()
         plant.web_owner = True
@@ -113,6 +125,7 @@ class WebControls(Controls):
             row = self.plan.consume()
             self.vx, self.yaw, self.height = row["vx"], row["yaw"], row["height"]
             self.paused, self.quit_requested = row["paused"], row["quit"]
+            self.jump_key = row["jump_key"]
             if row["scene"] is not None:
                 plant.spawn = row["scene"]
             self.reset_requested |= row["reset"]

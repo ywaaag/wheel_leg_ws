@@ -29,7 +29,10 @@ class PlaybackPlan:
             control=self.job.as_run_record()["control"],
             timing=self.timing,
             asset_sha256=self.assets["asset_sha256"],
-            C_core="jump_ABI4" if self.job.task == "jump" else "rl_policy_core_v1",
+            C_core="relay_C_V4"
+            if self.assets.get("relay_inputs")
+            else ("jump_ABI4" if self.job.task == "jump" else "rl_policy_core_v1"),
+            engine=self.assets.get("engine", "mujoco"),
             driver_caps_nm=list(self.job.control.effort_limits_nm),
             intermediate_wheel_PD_cap_nm=max(
                 self.job.control.effort_limits_nm[2], self.job.control.effort_limits_nm[5]
@@ -80,10 +83,22 @@ def plan(
     path_mapping=None,
     checkpoint_sha256=None,
     terrain_map=False,
+    relay_inputs=None,
+    engine=None,
     arena_directory=None,
     arena=False,
     solver_profile="legacy_xml_v1",
 ):
+    if relay_inputs is not None:
+        from .relay_playback import prepare
+
+        if checkpoint_sha256 is not None and file_sha256(checkpoint) != checkpoint_sha256:
+            raise ValueError("播放checkpoint SHA不同")
+        if terrain_map:
+            raise ValueError("115D relay reference requires native Plane, not H1")
+        return prepare(checkpoint, relay_inputs, arena=arena, engine=engine)
+    if engine not in (None, "mujoco"):
+        raise ValueError("Isaac play currently requires explicit --relay-inputs")
     deployment = None
     if run is None:
         run, checkpoint, deployment = resolve_model_run(checkpoint)
@@ -133,6 +148,8 @@ def plan(
         from .playback_terrain import load_atlas
 
         load_atlas(job.assets["terrain_scene"])
+    if job.model.interface == "jump_motion22_history5_time115_v1":
+        raise ValueError("115D Jump relay requires --relay-inputs; not ABI4 JumpPlayer")
     if job.task == "jump":
         from .jump_backend import validate_job
 
@@ -304,13 +321,16 @@ def run_loop(plant, controls, *, steps, viewer=None):
         if viewer is not None:
             now = time.monotonic()
             if controls.paused or now >= render_at:
-                if getattr(plant, "web_owner", False):
+                if getattr(plant, "web_owner", False) and hasattr(plant, "data"):
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
                 viewer.sync()
                 render_at = now + 1 / 60
             time.sleep(1 / 60 if controls.paused else max(0.0, plant.physics_dt))
         elif controls.paused:
-            raise ValueError("headless暂停需要外部输入源，拒绝无界空转")
+            if getattr(controls, "external_input", False):
+                time.sleep(0.02)
+            else:
+                raise ValueError("headless暂停需要外部输入源，拒绝无界空转")
     return dict(
         physics_steps=completed, control_tick=plant.execution.tick, capability_accepted=False
     )
@@ -328,6 +348,10 @@ def create_player(prepared, *, directory=None, diagnostic_target_transform=None)
     expected_sha = prepared.assets.get("checkpoint_sha256")
     if expected_sha is not None and source.sha256 != expected_sha:
         raise ValueError("打开的实际模型SHA不同")
+    if prepared.assets.get("relay_inputs"):
+        from .relay_playback import create
+
+        return create(prepared, source, directory=directory)
     output = source.payload.get("output_contract", source.payload.get("contract"))
     deployment = prepared.assets.get("deployment_manifest")
     if deployment is not None:
@@ -400,11 +424,33 @@ def create_player(prepared, *, directory=None, diagnostic_target_transform=None)
 
 
 def run(
-    prepared, *, headless=False, steps=None, panel_port=None, panel_host="127.0.0.1", no_save=False
+    prepared,
+    *,
+    headless=False,
+    steps=None,
+    panel_port=None,
+    panel_host="127.0.0.1",
+    no_save=False,
+    vx=0.0,
+    yaw=0.0,
+    jump_at_ms=None,
+    capture_dir=None,
 ):
     import shutil
     import tempfile
 
+    if capture_dir is not None:
+        if not prepared.assets.get("relay_inputs"):
+            raise ValueError("Live pose capture currently requires the explicit relay adapter")
+        capture_dir = Path(capture_dir).resolve()
+        if capture_dir.exists() or capture_dir.is_relative_to(prepared.run):
+            raise ValueError("Capture must be a new path outside the source handoff/run")
+    if capture_dir is not None and panel_port is not None:
+        raise ValueError("Interactive web sessions do not save captures")
+    if prepared.assets.get("relay_inputs"):
+        prepared.assets.update(
+            gui=not headless, capture_dir=str(capture_dir) if capture_dir else None
+        )
     # Web sessions are always ephemeral, regardless of the recording default for batch playback.
     no_save = no_save or panel_port is not None
     # Build products are ephemeral; no-save never writes trajectory/result/log files.
@@ -423,6 +469,10 @@ def run(
             panel_port=panel_port,
             panel_host=panel_host,
             no_save=no_save,
+            vx=vx,
+            yaw=yaw,
+            jump_at_ms=jump_at_ms,
+            capture_dir=capture_dir,
         )
     finally:
         if no_save:
@@ -441,22 +491,37 @@ def _run_player(
     panel_port=None,
     panel_host="127.0.0.1",
     no_save=False,
+    vx=0.0,
+    yaw=0.0,
+    jump_at_ms=None,
+    capture_dir=None,
 ):
     server = None
     try:
-        controls = Controls()
+        controls = Controls(vx=vx, yaw=yaw)
+        if jump_at_ms is not None:
+            from .relay_playback import ScheduledControls
+
+            controls = ScheduledControls(vx=vx, yaw=yaw, jump_at_ms=jump_at_ms)
         if panel_port is not None:
-            if prepared.job.task != "motion":
+            if prepared.job.task != "motion" and not prepared.assets.get("relay_inputs"):
                 raise ValueError("网页交互目前只支持Motion")
             from .playback_panel import WebControls, start
 
             controls = WebControls(plant)
+            controls.plan.apply(dict(vx=vx, yaw=yaw))
             server, _ = start(controls.plan, panel_port, host=panel_host)
             print(
                 f"Motion panel http://{panel_host}:{server.server_port} (no-save={no_save})",
                 flush=True,
             )
-        if headless:
+        if hasattr(plant, "bind_controls"):
+            plant.bind_controls(controls)
+        if not headless and prepared.assets.get("relay_inputs"):
+            from .relay_playback import IsaacViewer
+
+            result = run_loop(plant, controls, steps=steps, viewer=IsaacViewer(plant))
+        elif headless:
             if steps is None or steps < 1:
                 raise ValueError("headless必须给出正整数--steps")
             result = run_loop(plant, controls, steps=steps)
@@ -473,6 +538,11 @@ def _run_player(
         result.update(
             checkpoint=str(source.path), sha256=source.sha256, C_core=binding, saved=not no_save
         )
+        if capture_dir is not None:
+            result["capture"] = plant.save_capture(capture_dir)
+            result["saved"] = True
+        if hasattr(plant, "summary"):
+            result["relay"] = plant.summary()
         if not no_save:
             from native_stand.artifacts.io import write_json, write_npz
 

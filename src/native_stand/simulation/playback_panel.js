@@ -65,6 +65,7 @@ function sendHeld() {
 function releaseKeys(force=false) {
   const active=state.held.size>0;state.held.clear();
   if(active||force)enqueue({vx:0,yaw:0});
+  enqueue({jump_key:false});
   paintKeys();
 }
 function command(payload) {state.held.clear();paintKeys();enqueue(payload);}
@@ -73,6 +74,7 @@ $('keyboard').addEventListener('click',()=>{
 });
 document.addEventListener('keydown',event=>{
   if(!state.enabled||!state.connected||event.isComposing||event.ctrlKey||event.metaKey||event.altKey||editable(event.target))return;
+  if(event.code==='KeyJ') {event.preventDefault();if(!event.repeat)enqueue({jump_key:true});return;}
   if(aliases[event.code]) {
     event.preventDefault();if(state.held.has(event.code))return;
     state.held.add(event.code);sendHeld();
@@ -82,6 +84,7 @@ document.addEventListener('keydown',event=>{
   }
 });
 document.addEventListener('keyup',event=>{
+  if(event.code==='KeyJ') {enqueue({jump_key:false});return;}
   if(!state.held.has(event.code))return;
   event.preventDefault();state.held.delete(event.code);sendHeld();
 });

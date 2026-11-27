@@ -697,6 +697,14 @@ def cmd_diagnose(args) -> int:
 def cmd_play(args):
     from native_stand.simulation.playback import plan, run
 
+    if args.jump_at_ms is not None and args.panel_port is not None:
+        raise CommandError("定时J回归与网页输入只能选择一个控制归属", EXIT_INVALID)
+    if args.jump_at_ms is not None and (args.jump_at_ms < 40 or args.jump_at_ms % 10):
+        raise CommandError("--jump-at-ms须>=40且10ms对齐", EXIT_INVALID)
+    if args.capture_dir is not None and (args.capture_dir.exists() or args.panel_port is not None):
+        raise CommandError("capture须新目录且不能用于网页会话", EXIT_INVALID)
+    if args.relay_inputs is not None and (args.run is not None or args.path_mapping is not None):
+        raise CommandError("接力来源与RuntimePaths由显式handoff绑定，不接受覆盖", EXIT_INVALID)
     prepared = plan(
         _run_dir(args.run) if args.run else None,
         args.checkpoint,
@@ -704,6 +712,8 @@ def cmd_play(args):
         checkpoint_sha256=args.checkpoint_sha256,
         terrain_map=args.terrain_map,
         arena=args.scene == "rmuc2027" and not args.terrain_map,
+        relay_inputs=args.relay_inputs,
+        engine=args.engine,
         arena_directory=args.map_assets_dir,
         solver_profile=args.solver_profile,
     )
@@ -719,6 +729,10 @@ def cmd_play(args):
             panel_port=args.panel_port,
             panel_host=args.panel_host,
             no_save=args.no_save,
+            vx=args.vx,
+            yaw=args.yaw,
+            jump_at_ms=args.jump_at_ms,
+            capture_dir=args.capture_dir,
         )
     )
     _emit(args, payload)
@@ -993,10 +1007,26 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.set_defaults(func=cmd_inspect)
 
     play = sub.add_parser(
-        "play", help="统一MuJoCo播放（GUI/headless同一控制循环）", parents=[json_flag]
+        "play",
+        help="统一实时播放（MuJoCo／显式Isaac接力；GUI/headless共用控制循环）",
+        parents=[json_flag],
     )
     play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
     play.add_argument("--checkpoint", required=True)
+    play.add_argument(
+        "--relay-inputs", type=Path, help="只读115D Jump/Motion接力交接清单；须--scene source"
+    )
+    play.add_argument(
+        "--engine", choices=("isaac", "mujoco"), help="接力参考仅isaac；普通播放为mujoco"
+    )
+    play.add_argument("--vx", type=float, default=0.0, help="初始前进命令m/s；不暗加ramp")
+    play.add_argument("--yaw", type=float, default=0.0)
+    play.add_argument(
+        "--jump-at-ms", type=int, help="有界回归在该物理时钟产生一次J上升沿，10ms对齐"
+    )
+    play.add_argument(
+        "--capture-dir", type=Path, help="显式保存接力原始轨迹和位姿供record生成视频；拒绝覆盖"
+    )
     play.add_argument("--headless", action="store_true")
     play.add_argument("--steps", type=int, default=None)
     play.add_argument("--dry-run", action="store_true")

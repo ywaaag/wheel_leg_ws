@@ -76,7 +76,7 @@ def test_no_save_uses_memory_build_and_cleans_on_exit(monkeypatch):
     monkeypatch.setattr(playback, "run_loop", lambda *a, **k: {"physics_steps": 2})
     monkeypatch.setattr(io, "write_npz", lambda *a: pytest.fail("unexpected trace write"))
     monkeypatch.setattr(io, "write_json", lambda *a: pytest.fail("unexpected result write"))
-    result = playback.run(NS(), headless=True, steps=2, no_save=True)
+    result = playback.run(NS(assets={}), headless=True, steps=2, no_save=True)
     assert not result["saved"] and not p.recording
     assert folders[0].parent == Path("/dev/shm") and not folders[0].exists()
 

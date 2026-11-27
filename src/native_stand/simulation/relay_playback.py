@@ -1,0 +1,484 @@
+"""Live inference adapter: existing Isaac relay scene/drive and public play loop."""
+
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from native_stand.artifacts.io import file_sha256, read_json, write_json, write_npz
+from native_stand.artifacts.runtime_paths import RuntimePaths
+from native_stand.experiments.config import job_from_record
+from native_stand.learning.inference import InferenceSpec, from_source, load_model
+from native_stand.tasks.jump import relay, relay_history
+from native_stand.tasks.jump.relay_playback import Handover
+from native_stand.tasks.motion.action_contract import ActionDecoder
+
+from .playback import Controls, PlaybackPlan
+
+
+def _verified(ref):
+    if file_sha256(ref["path"]) != ref["sha256"]:
+        raise ValueError("Relay input SHA differs: " + ref["path"])
+    return Path(ref["path"])
+
+
+def prepare(checkpoint, inputs, *, arena=False, engine=None):
+    if arena or engine not in (None, "isaac"):
+        raise ValueError(
+            "115D relay requires --scene source --engine isaac; MuJoCo adaptation NOT_SUPPORTED"
+        )
+    inputs = Path(inputs).resolve()
+    packet = read_json(inputs)
+    for name in ("run_record", "source_release", "runtime_paths", "jump", "motion"):
+        _verified(packet[name])
+    if Path(checkpoint).resolve() != Path(packet["jump"]["path"]).resolve():
+        raise ValueError("Relay checkpoint differs from explicit handoff")
+    from native_stand.artifacts.source_release import verify
+
+    release = packet["source_release"]
+    verify(Path(release["path"]).parent, expected=release["content_sha256"])
+    mapping = RuntimePaths.from_assets({"path_mapping": packet["runtime_paths"]})
+    original = read_json(packet["run_record"]["path"])["config"]
+    mapped = mapping.view(original)
+
+    # References and source_root are derived read-only; original remote run stays untouched.
+    def refs(value):
+        if isinstance(value, dict):
+            return {
+                k: mapping.resolve(v) if k == "path" and isinstance(v, str) else refs(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [refs(v) for v in value]
+        return value
+
+    mapped = refs(mapped)
+    mapped["source_root"] = str(Path(release["path"]).parent / "src")
+    mapped["assets"]["source_release"] = release
+    job = job_from_record(mapped)
+    spec = InferenceSpec.from_record(packet["jump"]["inference_spec"])
+    motion = InferenceSpec.from_record(packet["motion"]["inference_spec"])
+    output = spec.output_contract
+    if (
+        job.model.interface,
+        job.action.version,
+        spec.input_contract["version"],
+        output["action_version"],
+    ) != (
+        relay_history.INTERFACE,
+        relay_history.ACTION,
+        relay_history.INTERFACE,
+        relay_history.ACTION,
+    ):
+        raise ValueError("Relay explicit input/action contract differs")
+    if (spec.kind, spec.input_dim, spec.hidden_dims, spec.output_dim) != (
+        "tanh",
+        115,
+        (1024, 768, 512),
+        6,
+    ):
+        raise ValueError("Unsupported declared relay network")
+    if (job.control.physics_dt_s, job.control.pd_dt_s, job.control.policy_dt_s) != (
+        0.001,
+        0.005,
+        0.01,
+    ) or tuple(job.control.effort_limits_nm) != (40.0, 40.0, 4.8, 40.0, 40.0, 4.8):
+        raise ValueError("Relay control timing/effort differs")
+    if (
+        packet["execution"]["ground"] != "native_plane_v1"
+        or packet["execution"]["solver"] != "native_plane_tgs128_v2"
+    ):
+        raise ValueError("Relay requires the native Plane TGS128/8 reference")
+    if output["schedule"]["jump_ms"] != 700 or output["schedule"]["blend_ms"] != 30:
+        raise ValueError("Relay timed handoff differs")
+    if (
+        output["motion_actor_sha256"] != packet["motion"]["sha256"]
+        or output["motion_export_sha256"] != packet["motion"]["manifest"]["sha256"]
+    ):
+        raise ValueError("Relay frozen Motion identity differs")
+    _verified(packet["motion"]["manifest"])
+    export = read_json(packet["motion"]["manifest"]["path"])
+    if (
+        InferenceSpec.from_record(export["inference_spec"]) != motion
+        or export["files"]["actor.pt"] != packet["motion"]["sha256"]
+    ):
+        raise ValueError("Motion manifest semantics differ")
+    for key, ref in packet["playback_dependencies"].items():
+        _verified(ref)
+        if (
+            job.assets["jump_bindings"][key]["sha256"] != ref["sha256"]
+            or Path(job.assets["jump_bindings"][key]["path"]).resolve()
+            != Path(ref["path"]).resolve()
+        ):
+            raise ValueError("RuntimePaths dependency differs: " + key)
+    # Check current execution consumers against frozen bytes, not merely tensor width.
+    source = Path(__file__).parent
+    frozen = Path(release["path"]).parent / "src/native_stand/simulation"
+    for name in ("jump_relay_execution.py", "jump_response.py", "recovery_isaac/execution.py"):
+        if file_sha256(source / name) != file_sha256(frozen / name):
+            raise ValueError("Unverified relay execution implementation: " + name)
+    assets = dict(
+        engine="isaac",
+        relay_inputs=str(inputs),
+        relay_packet=packet,
+        checkpoint_sha256=packet["jump"]["sha256"],
+        bindings=packet["playback_dependencies"],
+        asset_sha256=packet["playback_dependencies"]["asset"]["sha256"],
+        solver_profile="native_plane_tgs128_v2",
+    )
+    return PlaybackPlan(
+        inputs.parent,
+        Path(checkpoint).resolve(),
+        job,
+        assets,
+        output,
+        dict(
+            physics_ms=1,
+            PD_ms=5,
+            Actor_ms=10,
+            jump_ms=700,
+            blend_ms=30,
+            previous="actual adopted target",
+            observation_history="five real 10ms frames, oldest first",
+        ),
+    )
+
+
+class ScheduledControls(Controls):
+    def __init__(self, *, vx, yaw, jump_at_ms):
+        super().__init__(vx=vx, yaw=yaw)
+        if type(jump_at_ms) is not int or jump_at_ms < 40 or jump_at_ms % 10:
+            raise ValueError("Jump time must be >=40ms on a 10ms boundary")
+        self.at = jump_at_ms
+
+    def sync(self, plant):
+        self.jump_key = plant.execution.tick == self.at
+
+
+def create(prepared, source, *, directory=None):
+    import tempfile
+
+    packet = prepared.assets["relay_packet"]
+    jump = from_source(source, InferenceSpec.from_record(packet["jump"]["inference_spec"]))
+    motion = load_model(
+        packet["motion"]["path"],
+        InferenceSpec.from_record(packet["motion"]["inference_spec"]),
+        sha256=packet["motion"]["sha256"],
+    )
+    # No Critic, optimizer, curriculum restore, resource allocation, owner or training worker.
+    folder = Path(directory or tempfile.mkdtemp(prefix="relay-player-"))
+    plant = IsaacPlayer(prepared, jump, motion, folder)
+    return source, plant, plant.env.board, folder
+
+
+class IsaacPlayer:
+    physics_dt = 0.001
+
+    def __init__(self, prepared, jump, motion, folder):
+        from native_stand.learning.ppo.performance import Measurement
+
+        from .jump_isaac import open_process_app
+        from .jump_relay_isaac import IsaacRelay
+
+        packet = prepared.assets["relay_packet"]
+        job = prepared.job
+        job = replace(
+            job,
+            runtime=replace(
+                job.runtime, envs=1, headless=not prepared.assets.get("gui", False), device="cuda:0"
+            ),
+        )
+        decoder = ActionDecoder.from_contract(packet["motion"]["inference_spec"]["output_contract"])
+        gui = prepared.assets.get("gui", False)
+
+        class ReferenceWorld(IsaacRelay):
+            def _build(self, resources):
+                self.tuck_enabled = True
+                self.app = open_process_app(self.device, self._exit_kit, headless=not gui)
+                import warp as wp
+
+                wp.init()
+                self._torch_stream = torch.cuda.current_stream(self.device)
+                self._tensor_stream = wp.stream_from_torch(self._torch_stream)
+                self._build_scene(resources)
+
+        self.plan = prepared
+        self.env = ReferenceWorld(
+            job,
+            {"purpose": "bounded inference playback, no PPO"},
+            motion.actor,
+            decoder,
+            folder,
+            Measurement(False, "cuda:0"),
+        )
+        self.execution = self.env.drive
+        self.jump = jump
+        e = self.env
+        e.scene.sim.set_camera_view(eye=(2.0, -2.0, 1.2), target=(0.0, 0.5, 0.3))
+        jump.actor.to(self.env.device)
+        self.recording = False
+        self.terrain = None
+        self.spawn = "flat"
+        self.resets = 0
+        self.pose_rows = []
+        self.capture_enabled = bool(prepared.assets.get("capture_dir"))
+        self.rows = deque(maxlen=None if self.capture_enabled else 10000)
+        self.reset()
+
+    def bind_controls(self, controls):
+        if not self.plan.assets.get("gui") or getattr(self, "web_owner", False):
+            return
+        import carb.input
+        import omni.appwindow
+
+        keyboard = omni.appwindow.get_default_app_window().get_keyboard()
+        self.input_interface = carb.input.acquire_input_interface()
+
+        def event(row, *_):
+            pressed = row.type == carb.input.KeyboardEventType.KEY_PRESS
+            released = row.type == carb.input.KeyboardEventType.KEY_RELEASE
+            if row.input == carb.input.KeyboardInput.J and (pressed or released):
+                controls.jump_key = pressed
+            if pressed:
+                codes = {
+                    carb.input.KeyboardInput.SPACE: 32,
+                    carb.input.KeyboardInput.R: ord("r"),
+                    carb.input.KeyboardInput.UP: 265,
+                    carb.input.KeyboardInput.DOWN: 264,
+                    carb.input.KeyboardInput.LEFT: 263,
+                    carb.input.KeyboardInput.RIGHT: 262,
+                }
+                if row.input in codes:
+                    controls.key(codes[row.input])
+            return True
+
+        self.keyboard_subscription = self.input_interface.subscribe_to_keyboard_events(
+            keyboard, event
+        )
+
+    def reset(self):
+        e = self.env
+        e._begin(nominal=True)
+        e.drive.command = e.command
+        e.drive.jump_owned = False
+        self.handover = Handover(e.drive.adopted, e.jump_ms)
+        self.pending_key = False
+        self.rows.clear()
+        self.pose_rows.clear()
+        self.resets += 1
+
+    def step(self, controls):
+        e, v = self.env, self.execution
+        t = v.tick
+        # A legacy callback can request a single pulse; native/web adapters expose
+        # key levels and their release, so OS repeats never create new edges.
+        if controls.jump_requested:
+            self.pending_key = True
+            controls.jump_requested = False
+        self.pending_key |= bool(getattr(controls, "jump_key", False))
+        if t % 10 == 0:
+            if controls.height not in (None, 0.34):
+                raise ValueError("Relay only supports the frozen .34m command")
+            if not np.isfinite([controls.vx, controls.yaw]).all():
+                raise ValueError("Nonfinite relay command")
+            e.command[:] = e.command.new_tensor([controls.vx, controls.yaw, 0.34])
+            e.sensor = None
+            observation, _ = e._motion_obs()
+            key = bool(getattr(controls, "jump_key", False)) or self.pending_key
+            switched = self.handover.observe(observation[:, :22], t, key, v.adopted)
+            self.pending_key = False
+            if switched:
+                self.handover.events[-1]["actual_forward_m_s"] = float(e.sample["COMv"][0, 1])
+            if self.handover.owner == "jump":
+                raw = self.jump.mean(self.handover.jump_observation(e.command, t))
+                reference = relay.jump_reference(e.leg_center, e.command[:, 0])
+                target = relay.jump_target(raw, reference, e.action_scale, e.action_cap)
+            else:
+                target = e._motion_target()
+            v.jump_owned = self.handover.owner == "jump"
+            v.submit(self.handover.target(target, t), fault_mask=e.control_fault)
+        q, dq = e._binding_packet()
+        sample = e.sample
+        if "gravity" not in sample:
+            sample = {**sample, "gravity": e.scene.inverse(sample["root"][:, 3:7], e.gravity)}
+        motor, net, extra = v.step_relay(q, dq, sample)
+        if not bool(torch.isfinite(motor).all()) or bool(v.fault.any()) or not bool(v.pd_ok.all()):
+            raise FloatingPointError("Relay execution fault; refusing fabricated output")
+        e.scene.apply_effort(motor, net + extra)
+        e.sample = e.scene.measured()
+        self._record()
+
+    def _record(self):
+        e = self.env
+        m = e.sample
+        row = dict(
+            tick=self.execution.tick,
+            owner=self.handover.owner,
+            forward=float(m["COMv"][0, 1]),
+            vertical=float(m["COMv"][0, 2]),
+            normal=m["normal"][0].detach().cpu().numpy().copy(),
+            clearance=m["clearance"][0].detach().cpu().numpy().copy(),
+            root=m["root"][0].detach().cpu().numpy().copy(),
+            adopted=self.execution.adopted[0].detach().cpu().numpy().copy(),
+        )
+        self.rows.append(row)
+        if self.capture_enabled and self.execution.tick % 10 == 0:
+            from .jump_isaac_scene import tensor
+
+            d = e.scene.robot.data
+            self.pose_rows.append(
+                (
+                    self.execution.tick,
+                    tensor(d.body_link_pos_w)[0].cpu().numpy().copy(),
+                    tensor(d.body_link_quat_w)[0].cpu().numpy().copy(),
+                )
+            )
+
+    def telemetry(self):
+        m = self.env.sample
+        r = m["root"][0]
+        return dict(
+            simulation_time_s=self.execution.tick * 0.001,
+            steps=self.execution.tick,
+            resets=self.resets,
+            adopted_command=self.env.command[0].cpu().tolist(),
+            vx_world=float(m["COMv"][0, 0]),
+            vy_world=float(m["COMv"][0, 1]),
+            vx=float(m["COMv"][0, 1]),
+            yaw=float(r[12]),
+            yaw_rate_world=float(m["omega"][0, 2]),
+            height=float(r[2]),
+            roll=float(m["tilt"][0, 0]),
+            pitch=float(m["tilt"][0, 1]),
+            contact_geometric_left=bool(m["normal"][0, 1] > 2),
+            contact_geometric_right=bool(m["normal"][0, 0] > 2),
+            terrain="native_plane_v1",
+            owner=self.handover.owner,
+            events=self.handover.events,
+            actual_target=self.execution.adopted[0].cpu().tolist(),
+            adopted=self.execution.adopted[0].cpu().tolist(),
+            requested=self.execution.requested[0].cpu().tolist(),
+            motor=self.execution.native[0].cpu().tolist(),
+            NET=(self.execution.NET[0] + self.execution.extra[0]).cpu().tolist(),
+            normal_force_geometric_left_N=float(m["normal"][0, 1]),
+            normal_force_geometric_right_N=float(m["normal"][0, 0]),
+            position_xy=r[:2].cpu().tolist(),
+            solver_profile="native_plane_tgs128_v2",
+            recording=self.recording,
+        )
+
+    def summary(self):
+        events = self.handover.events
+        result = dict(events=events, backend="isaac", PPO_updates=0, capability_accepted=False)
+        if not self.rows:
+            return result
+        jump = next((x["tick"] for x in events if x["owner"] == "jump"), None)
+        ret = next((x["tick"] for x in events if x["owner"] == "motion"), None)
+        air = [
+            x
+            for x in self.rows
+            if jump is not None
+            and x["tick"] >= jump
+            and float(np.min(x["clearance"])) > 0.02
+            and not np.any(x["normal"] > 2)
+        ]
+        result["takeoff"] = (
+            None
+            if not air
+            else dict(
+                tick=air[0]["tick"], forward_m_s=air[0]["forward"], vertical_m_s=air[0]["vertical"]
+            )
+        )
+        landed = (
+            []
+            if not air
+            else [x for x in self.rows if x["tick"] > air[0]["tick"] and np.all(x["normal"] > 2)]
+        )
+        result["landing"] = (
+            None if not landed else dict(tick=landed[0]["tick"], forward_m_s=landed[0]["forward"])
+        )
+        post = [] if ret is None else [x for x in self.rows if x["tick"] >= ret + 1200]
+        result["motion_after_1200ms"] = (
+            None
+            if not post
+            else dict(
+                tick=post[0]["tick"],
+                forward_m_s=post[0]["forward"],
+                height_m=float(post[0]["root"][2]),
+            )
+        )
+        return result
+
+    def trace(self):
+        return {
+            k: np.asarray([r[k] for r in self.rows])
+            for k in (
+                "tick",
+                "owner",
+                "forward",
+                "vertical",
+                "normal",
+                "clearance",
+                "root",
+                "adopted",
+            )
+        }
+
+    def save_capture(self, directory):
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=False)
+        write_npz(directory / "signals.npz", self.trace())
+        ticks, pos, quat = zip(*self.pose_rows, strict=True)
+        # Same Isaac SDK tensor convention as existing jump_video_capture: xyzw.
+        quat = np.asarray(quat)
+        write_npz(
+            directory / "trace.npz",
+            dict(
+                ticks=np.asarray(ticks),
+                body_names=np.asarray(self.env.scene.robot.body_names),
+                body_position_m=np.asarray(pos),
+                body_quaternion_xyzw=quat,
+            ),
+        )
+        trace = directory / "trace.npz"
+        write_json(
+            directory / "capture.json",
+            dict(
+                version="wheel_leg_pose_capture_v1",
+                task="jump",
+                trace_sha256=file_sha256(trace),
+                physics_dt_s=0.001,
+                pose_quaternion_order="xyzw",
+                original_usd=self.plan.assets["bindings"]["asset"],
+                ground_z_m=0.0,
+                root_body="robot",
+                relay=self.summary(),
+            ),
+        )
+        write_json(directory / "relay.json", self.summary())
+        write_json(
+            directory / "physical.json",
+            dict(
+                physical=self.env.scene.physical_contract,
+                readback=self.env.scene.collision_readback,
+            ),
+        )
+        return str(directory)
+
+    def close(self):
+        self.env.close()
+
+
+class IsaacViewer:
+    def __init__(self, plant):
+        self.plant = plant
+        self.cam = SimpleNamespace(lookat=np.zeros(3))
+
+    def is_running(self):
+        return self.plant.env.app.is_running()
+
+    def sync(self):
+        self.plant.env.scene.sim.render()

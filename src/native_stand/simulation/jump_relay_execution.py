@@ -4,6 +4,8 @@ import math
 
 import torch
 
+from native_stand.tasks.jump.relay import POLICY_MS
+
 from .jump_cuda_control import CudaControl
 from .jump_device_c import abi_field
 from .jump_response import Response, modal, physical
@@ -33,8 +35,19 @@ def equivalent_request(motor, compensation, scale, *, jump_owned):
     return motor + (1.0 - scale) * compensation
 
 
+def varied_motor(pd, p, d, comp, variation, caps, *, jump_owned):
+    """Randomize the identified drive without granting extra rated motor torque."""
+    kp, kd, strength = variation.split(1, dim=-1)
+    requested = pd + (kp - 1.0) * p + (kd - 1.0) * d
+    if jump_owned:
+        requested = requested + comp
+    return (requested.clamp(-caps, caps) * strength).clamp(-caps, caps)
+
+
 class RelayDrive(Execution):
-    def __init__(self, response, binding, out, count, device, caps, *, track_hp10=True):
+    def __init__(
+        self, response, binding, out, count, device, caps, *, track_hp10=True, varied=False
+    ):
         super().__init__(
             response, Response, count, device=device, effort_caps=caps, track_hp10=track_hp10
         )
@@ -50,6 +63,7 @@ class RelayDrive(Execution):
         self.pd_ok = torch.ones(count, dtype=torch.bool, device=device)
         self.fault = torch.zeros_like(self.pd_ok)
         self.jump_owned = False
+        self.drive_variation = self.last_q.new_ones((count, 3)) if varied else None
 
     def fresh_episode(self, q, dq, scale):
         # Nominal V4 initializes the device history from current measured q/dq.
@@ -64,6 +78,76 @@ class RelayDrive(Execution):
             value.zero_()
         self.pd_ok.fill_(True)
         self.fault.zero_()
+
+    def capture_approach_frame(self):
+        # Keep causal V4 and sensor/target rings with their logical clock.
+        # The op-5 C motor function is stateless; the next PD sample fills
+        # its input again from the restored execution and real physics.
+        frame = self.state_dict()
+        for name in ("q", "dq", "command"):
+            frame["tensors"].pop(name, None)
+        return frame
+
+    def restore_approach_rows(self, frame, rows):
+        """Restore just failed rows, rebasing their history to the live world clock."""
+        delta = self.tick - frame["tick"]
+        if delta < 0 or delta % POLICY_MS or frame["n"] != self.n:
+            raise ValueError("Jump relay frame must align to the live policy clock")
+        original = frame["tensors"]
+        for name in (
+            "raw",
+            "range_request",
+            "requested",
+            "adopted",
+            "motor",
+            "NET",
+            "wheel_PD",
+            "wheel_raw",
+            "last_q",
+            "last_dq",
+            "effective_packet_age",
+            "hp_low",
+            "hp_power",
+            "hp_count",
+            "scale",
+            "c_motor",
+            "native",
+            "extra",
+            "pd_ok",
+            "fault",
+        ):
+            getattr(self, name).index_copy_(0, rows, original[name].index_select(0, rows))
+        for name in ("request_tick", "adopted_origin", "birth", "observed_tick"):
+            values = original[name].index_select(0, rows)
+            rebase = torch.where(values >= 0, values + delta, values)
+            getattr(self, name).index_copy_(0, rows, rebase)
+        for name in (
+            "targets",
+            "origins",
+            "wheel_queue",
+            "motors",
+            "NETs",
+            "motor_queue",
+            "packet",
+            "qhistory",
+            "dqhistory",
+            "target_policy_history",
+            "motor_policy_history",
+        ):
+            buffer = getattr(self, name)
+            offsets = delta if len(buffer) == 128 else delta // POLICY_MS
+            values = original[name].index_select(1, rows)
+            if name == "origins":
+                values.add_(delta)
+            buffer.index_copy_(1, rows, values.roll(offsets, dims=0))
+        pairs = (rows[:, None] * 2 + self.columns.new_tensor([0, 1])).flatten()
+        for name in ("theta", "omega", "motor_actual"):
+            getattr(self, name).index_copy_(0, pairs, original[name].index_select(0, pairs))
+        for name in ("filtered", "heldq", "heldv", "des", "des_unclipped", "actual", "color"):
+            getattr(self.leg, name).index_copy_(0, pairs, frame["leg"][name].index_select(0, pairs))
+        for name in ("qhist", "vhist", "queue"):
+            values = frame["leg"][name].index_select(1, pairs)
+            getattr(self.leg, name).index_copy_(1, pairs, values.roll(delta, dims=0))
 
     def _pd(self, held_q, held_dq, _):
         s = self.sample
@@ -83,6 +167,17 @@ class RelayDrive(Execution):
         motor_field = "final_model_nm" if self.jump_owned else "limited_nm"
         self.c_motor.copy_(abi_field(ops.frames, Frame, motor_field))
         comp = compensation_model(abi_field(ops.frames, Frame, "compensation_motor_nm").float())
+        variation = getattr(self, "drive_variation", None)
+        if variation is not None:
+            self.c_motor.copy_(
+                varied_motor(
+                    *(abi_field(ops.frames, Frame, k) for k in ("pd_nm", "p_nm", "d_nm")),
+                    comp,
+                    variation,
+                    self.caps,
+                    jump_owned=self.jump_owned,
+                )
+            )
         equivalent = equivalent_request(self.c_motor, comp, self.scale, jump_owned=self.jump_owned)
         return self.pair(equivalent)
 
@@ -101,6 +196,11 @@ class RelayDrive(Execution):
         filtered_motor = self.unpair(physical(self.motor_actual))
         self.native.copy_(filtered_motor.clamp(-self.caps, self.caps))
         self.native[:, WHEELS] = equivalent[:, WHEELS]
+        if self.drive_variation is not None:
+            wheel_caps = self.caps[:, WHEELS]
+            self.native[:, WHEELS] = (self.native[:, WHEELS] * self.drive_variation[:, 2:3]).clamp(
+                -wheel_caps, wheel_caps
+            )
         # Subtract the linear motor component before its final output clamp,
         # so a modal overshoot of the electrical channel cannot enter NET.
         self.extra.copy_(equivalent - filtered_motor)
