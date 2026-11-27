@@ -103,6 +103,17 @@ def validate_job(job):
                 from native_stand.artifacts.branch_initialization import require_allocated
 
                 require_allocated(job)
+        from native_stand.tasks.motion.split_course import RELAY_RECEIVE_COURSE
+
+        if job.curriculum.version == RELAY_RECEIVE_COURSE:
+            from native_stand.tasks.motion.relay_receive import VERSION
+
+            from .motion_relay_assets import read_bank
+
+            if job.reward.version != VERSION or "stair" in job.reward.fields:
+                raise ValueError("Motion receive needs its independent reward version")
+            template = execution_json(job.assets["runtime_template"], job.assets)
+            read_bank(job, expected_asset_sha256=template["asset_sha256"])
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
 
@@ -206,6 +217,23 @@ def unavailable_reason(job):
     return available(job)[1]
 
 
+def validate_submission_target(job, runs_root, run_id):
+    from native_stand.artifacts.branch_initialization import require_allocated
+
+    allocation = require_allocated(job)
+    if (
+        allocation
+        and "run_path" in allocation
+        and (
+            not run_id
+            or (Path(runs_root) / run_id).resolve() != Path(allocation["run_path"]).resolve()
+        )
+    ):
+        raise ValueError(
+            "Independent Motion allocation requires the exact --runs-root and --run-id"
+        )
+
+
 def preflight(job):
     validate_job(job)
     from native_stand.artifacts.branch_initialization import require_allocated
@@ -249,7 +277,36 @@ def preflight(job):
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Motion依赖身份不同: " + key)
-    return v4_resource_preflight(job)
+    from .motion_relay_assets import ASSET_KEY
+
+    result = v4_resource_preflight(job)
+    if job.assets.get(ASSET_KEY):
+        result["exclusive_compute_snapshot"] = check_receive_gpu_idle(job)
+    return result
+
+
+def check_receive_gpu_idle(job):
+    """One resource admission snapshot. Display clients are not Isaac workers."""
+    gpu = job.assets["physical_gpu_uuid"]
+    query = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-compute-apps=gpu_uuid,pid,process_name",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    )
+    blockers = []
+    display = {"Xorg", "Xwayland", "gnome-shell", "nxnode.bin"}
+    for row in query.splitlines():
+        if not row.strip():
+            continue
+        uuid, pid, process = (value.strip() for value in row.split(",", 2))
+        if uuid == gpu and int(pid) != os.getpid() and Path(process).name not in display:
+            blockers.append(f"{pid}: {process}")
+    if blockers:
+        raise RuntimeError("Motion receive requires an idle RTX 4080: " + "; ".join(blockers))
+    return {"gpu_uuid": gpu, "compute_blockers": blockers}
 
 
 def v4_resource_preflight(job):
@@ -337,6 +394,12 @@ class MotionProductionAdapter:
         )
         if allocation is not None and context.run_dir.name != allocation["run_id"]:
             raise ValueError("有界分配只能由唯一声明的run消费")
+        if (
+            allocation is not None
+            and allocation.get("run_path")
+            and context.run_dir.resolve() != Path(allocation["run_path"]).resolve()
+        ):
+            raise ValueError("Independent Motion worker allocation path differs")
         job = context.job
         validate_job(job)
         self.context = context
@@ -586,15 +649,16 @@ class MotionProductionAdapter:
         if self.job.assets.get("motor_limits") or "contract" in response:
             references["V4"] = dict(path=response["contract"], sha256=response["contract_sha256"])
         branch = self.source.get("branch_initialization_record")
+        if self.job.assets.get("motion_relay_receive_bank"):
+            references["motion_relay_receive_bank"] = self.job.assets["motion_relay_receive_bank"]
         if branch is not None:
             paths = RuntimePaths.from_assets(self.job.assets)
             references["branch_initialization"] = paths.view(
                 self.job.assets["branch_initialization"]
             )
             from native_stand.artifacts.branch_initialization import (
-                CONTINUED_COURSE,
                 COURSE_RECORDS,
-                NEW_COURSE_GRANTS,
+                TRAINING_COURSE_RECORDS,
             )
             from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
 
@@ -610,13 +674,15 @@ class MotionProductionAdapter:
             elif branch["version"] in COURSE_RECORDS:
                 for key in ("source_run", "observed_state", "observed_budget", "output_contract"):
                     references["branch_" + key] = paths.view(branch[key])
-                if branch["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE):
+                if branch["version"] in TRAINING_COURSE_RECORDS:
                     for key in (
                         "allocation",
                         "settlement",
                         *(("new_authorization",) if branch.get("new_authorization") else ()),
                     ):
                         references["branch_" + key] = paths.view(branch[key])
+                for key, ref in branch.get("paired_credit", {}).items():
+                    references["paired_credit_" + key] = paths.view(ref)
             else:
                 for key in ("selection", "settlement"):
                     references["branch_" + key] = paths.view(branch[key])
@@ -665,7 +731,12 @@ class MotionProductionAdapter:
     def _open_environment(self):
         import signal
 
+        from .motion_relay_assets import ASSET_KEY
+
         job = self.job
+        if ASSET_KEY in job.assets:
+            receipt = check_receive_gpu_idle(job)
+            write_json(self.context.output / "compute_admission.json", receipt)
         from .legacy_support import activate_view, loaded_legacy_sources
 
         activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
@@ -1102,6 +1173,7 @@ class MotionProductionAdapter:
             )
         scope = getattr(self, "_update_scope", {})
         if index == 1 and not (self.context.run_dir / "source/first_update.json").is_file():
+            relay = getattr(self.env, "motion_relay_receive", None)
             write_json(
                 self.context.run_dir / "source/first_update.json",
                 {
@@ -1112,6 +1184,7 @@ class MotionProductionAdapter:
                     "PPO": scope.get("detail"),
                     "physical_ticks": self.env.motion_timing.tick,
                     "physical_control": self.physical_readback(),
+                    **({"motion_receive": relay.readback()} if relay is not None else {}),
                 },
             )
         if (

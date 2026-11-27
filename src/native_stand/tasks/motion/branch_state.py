@@ -50,6 +50,14 @@ def confirmation_execution_identity(job):
             ),
             **(
                 {
+                    "relay_receive_bank": semantic(record["assets"]["motion_relay_receive_bank"]),
+                    "relay_reward": record["reward"]["version"],
+                }
+                if record["assets"].get("motion_relay_receive_bank")
+                else {}
+            ),
+            **(
+                {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),
                     "stair_reward": record["reward"].get("fields", {}).get("stair"),
                 }

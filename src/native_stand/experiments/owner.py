@@ -646,6 +646,9 @@ def resume_run(
     record = read_json(directory / "run.json")
     if record is None:
         raise FileNotFoundError(f"不是新结构run目录: {directory}")
+    from native_stand.artifacts.motion_relay_transfer import check_paired_resume
+
+    check_paired_resume(directory, record)
     state = RunStateStore(directory).read()
     if state.get("status") in ("RUNNING", "SUBMITTED"):
         raise ValueError("该run仍有未结束的attempt；先确认原进程已退出")

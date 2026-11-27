@@ -264,6 +264,10 @@ def cmd_resume(args) -> int:
     record = read_json(source / "run.json")
     if record is None:
         raise CommandError(f"不是新结构run目录: {source}", EXIT_INVALID)
+    if args.dry_run:
+        from native_stand.artifacts.motion_relay_transfer import check_paired_resume
+
+        check_paired_resume(source, record)
     # 只认run内保存的有效配置；原始config_path仅作来源说明，文件即使删除也不影响恢复。
     job = job_from_record(record["config"])
     if job.algorithm == "distillation":

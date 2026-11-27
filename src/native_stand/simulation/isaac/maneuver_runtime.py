@@ -7,6 +7,7 @@ import torch
 from native_stand.tasks.motion.maneuver_course import CRITIC_VERSION, DIM
 from native_stand.tasks.motion.maneuver_program import (
     RELAY_RAISE_VERSION,
+    RELAY_RECEIVE_VERSION,
     relay_cohort_id,
     relay_phase_flags,
     relay_tensor_program,
@@ -99,6 +100,8 @@ def append_critic(env, value):
     elif getattr(env, "maneuver_command_program_version", None) == RELAY_RAISE_VERSION:
         cohort = env.maneuver_relay_cohort[env.command_index]
         quiet, ramp = relay_phase_flags(age, env.maneuver_goal_height, cohort)
+    elif getattr(env, "motion_relay_receive", None) is not None:
+        quiet, ramp = env.motion_relay_receive.phase_flags(age, env.maneuver_goal_height)
     if getattr(env, "stair_runtime", None) is not None:
         quiet, ramp = env.stair_runtime.phase_flags(age, quiet, ramp)
     extra = torch.stack(
@@ -163,6 +166,9 @@ def environment_class(base, config, *, reward_config=None):
                     retained_apply(self, config, reward_config)
                 else:
                     apply(self, config)
+                relay = getattr(self, "motion_relay_receive", None)
+                if relay is not None:
+                    relay.observe(result)
                 if stairs is not None:
                     result = stairs.finish(*result)
                     stairs.apply_reward()
@@ -177,7 +183,7 @@ def environment_class(base, config, *, reward_config=None):
     return ManeuverEnvironment
 
 
-def attach(env, config, *, reward_config=None, command_program_version=None):
+def attach(env, config, *, reward_config=None, command_program_version=None, relay_bank=None):
     from critic_candidate import FIELDS as MEMORY_FIELDS
     from critic_tensor import FIELDS as BASE_FIELDS
 
@@ -202,14 +208,19 @@ def attach(env, config, *, reward_config=None, command_program_version=None):
             tensor_program,
         )
 
-        if command_program_version not in (VERSION, EXTENDED_VERSION, RELAY_RAISE_VERSION):
+        if command_program_version not in (
+            VERSION,
+            EXTENDED_VERSION,
+            RELAY_RAISE_VERSION,
+            RELAY_RECEIVE_VERSION,
+        ):
             raise ValueError("Unknown maneuver timing version")
         command_function = (
             extended_tensor_program
             if command_program_version == EXTENDED_VERSION
             else tensor_program
         )
-    if command_program_version == RELAY_RAISE_VERSION:
+    if command_program_version in (RELAY_RAISE_VERSION, RELAY_RECEIVE_VERSION):
         env.maneuver_relay_cohort = torch.tensor(
             [relay_cohort_id(axis) for axis in env.stage_spec["maneuver_tasks"]], device=env.device
         )
@@ -219,6 +230,11 @@ def attach(env, config, *, reward_config=None, command_program_version=None):
                 age, target, goals, env.maneuver_relay_cohort[env.command_index]
             )
 
+    if command_program_version == RELAY_RECEIVE_VERSION:
+        from .motion_relay_runtime import RelayRuntime
+
+        env.motion_relay_receive = RelayRuntime(env, relay_bank)
+        command_function = env.motion_relay_receive.command
     env.maneuver_command_program_version = command_program_version
 
     def command(target, age, training):

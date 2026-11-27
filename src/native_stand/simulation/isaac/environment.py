@@ -208,12 +208,14 @@ def environment(
     )
     if maneuver:
         from .maneuver_runtime import attach
+        from .motion_relay_assets import read_bank
 
         attach(
             env,
             corrections,
             reward_config=job.reward.fields["maneuver"],
             command_program_version=stage.get("command_program_version"),
+            relay_bank=read_bank(job, expected_asset_sha256=spec["asset_sha256"]),
         )
         env.planned_value_ready = job.model.critic_input in (877, 881)
         env.extended_height_quality = job.action.version in (

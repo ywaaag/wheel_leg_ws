@@ -275,8 +275,13 @@ def subclass(
                 from .terrain_scene import align_reset_height
 
                 align_reset_height(self, ids)
+            relay = getattr(self, "motion_relay_receive", None)
+            if relay is not None:
+                relay_rows = relay.reset_pose(ids)
             with section(self.measurement, "motion.execution_reset", parent=parent):
                 t.reset(ids)
+                if relay is not None:
+                    relay.after_execution_reset(ids, relay_rows)
             value_cache = getattr(self, "_motion_value_cache", None)
             if value_cache is not None:
                 value_cache.invalidate(reason="partial_reset")
@@ -412,6 +417,10 @@ def runtime_readback(env, obs):
     from ground_height import contract, from_env
 
     h = from_env(env)
+    relay = getattr(env, "motion_relay_receive", None)
+    normal_height = env.height_adapter.target
+    if relay is not None:
+        normal_height = normal_height[relay.cohort != 4]
     checks = dict(
         actor31=obs["student_actor"].shape == (env.num_envs, 31),
         critic863=obs["student_critic"].shape == (env.num_envs, 863),
@@ -420,9 +429,7 @@ def runtime_readback(env, obs):
         separate_NET=True,
         no_old_C_spring=bool((b.compensation == 0).all()),
         target_queue_valid=bool(((b.delays >= 0) & (b.delays <= 20)).all()),
-        normal_height034=bool(
-            torch.isclose(env.height_adapter.target, torch.tensor(0.34, device=env.device)).all()
-        ),
+        normal_height034=bool(torch.isclose(normal_height, normal_height.new_tensor(0.34)).all()),
         caps_not_raised=bool((env.identified_dr.caps[:, LEGS] <= 40).all()),
         physics_clock_synchronized=t.leg.tick == b.tick,
         root_height_matches_current_plane=bool(

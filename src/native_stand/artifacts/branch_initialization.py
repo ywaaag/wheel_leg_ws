@@ -14,9 +14,11 @@ ALLOCATED_TRAINING = "selected_full_allocated_branch_v3"
 PREPARATION = "full_motion_course_preparation_v1"
 ALLOCATED_COURSE = "full_motion_course_allocated_v2"
 CONTINUED_COURSE = "full_motion_course_continued_v1"
+TRANSFERRED_MOTION_COURSE = "full_motion_course_from_settled_paired_credit_v1"
 ALLOCATED_STAIR_COURSE = "full_motion_stair_allocated_v1"
 NEW_COURSE_GRANTS = (ALLOCATED_COURSE, ALLOCATED_STAIR_COURSE)
-COURSE_RECORDS = (PREPARATION, *NEW_COURSE_GRANTS, CONTINUED_COURSE)
+TRAINING_COURSE_RECORDS = (*NEW_COURSE_GRANTS, CONTINUED_COURSE, TRANSFERRED_MOTION_COURSE)
+COURSE_RECORDS = (PREPARATION, *TRAINING_COURSE_RECORDS)
 
 
 def _matches_checkpoint(reference, update, path, sha):
@@ -61,7 +63,7 @@ def _read_preparation(record, paths):
         or record.get("budget_status")
         != (
             "MOTION_TRAINING"
-            if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE)
+            if record["version"] in TRAINING_COURSE_RECORDS
             else "PREPARATION_ONLY"
         )
     ):
@@ -91,13 +93,38 @@ def _read_preparation(record, paths):
         or state["latest_model"]["update"] > used
         or selected["model_local_update"] > used
         or record["source_model_online_updates"] != historical + selected["model_local_update"]
-        or record["authorization_spent_updates"] != historical + used
-        or record["shared_remaining_updates"] != sum(budget["limits"].values()) - used
-        or record["authorization_spent_updates"] + record["shared_remaining_updates"] != original
         or record["rolled_back_updates_not_refunded"] is not True
     ):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
     _check_selected_stair_checkpoint(record, paths, state, selected)
+    if record["version"] == TRANSFERRED_MOTION_COURSE:
+        from .motion_relay_transfer import settled_motion_credit
+
+        charged, remainder, grant = settled_motion_credit(paths, record["paired_credit"])
+        if (
+            run["config"]["task"] != "motion"
+            or state["status"] != "STOPPED_BOUNDED"
+            or state["failure"] is not None
+            or not budget["authorized"]
+            or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+            or sum(a["updates"] for a in budget["attempts"].values()) != used
+            or record.get("new_authorization")
+            or record.get("preserve_course")
+            or record.get("prior_smoke_updates", 0) != 0
+            or record.get("adopted_grant_updates") != grant
+            or record["authorization_spent_updates"] != charged
+            or record["shared_remaining_updates"] != remainder
+            or record["settlement"] != record["paired_credit"]["terminal_receipt"]
+        ):
+            raise ValueError(
+                "Motion full source and settled transferred credit must be independent"
+            )
+    elif (
+        record["authorization_spent_updates"] != historical + used
+        or record["shared_remaining_updates"] != sum(budget["limits"].values()) - used
+        or record["authorization_spent_updates"] + record["shared_remaining_updates"] != original
+    ):
+        raise ValueError("课程准备的模型进度与实际消耗不一致")
     if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE) and (
         state["status"] not in ("FAILED", "STOPPED_BOUNDED", "COMPLETED")
         or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
@@ -256,7 +283,7 @@ def validate_source(job, loaded):
         ):
             raise ValueError("保留课程进度必须使用同课程、奖励与采样布局的完整接续")
         reselection = record.get("selected_checkpoint_inventory") is not None
-        if (preserve_course or reselection) and (
+        if (preserve_course or reselection or record["version"] == TRANSFERRED_MOTION_COURSE) and (
             (reselection and not stair_continuation)
             or not source_run.get("logical_run_id")
             or source.get("logical_run_id") != source_run["logical_run_id"]
@@ -267,6 +294,13 @@ def validate_source(job, loaded):
         ):
             raise ValueError("完整接续的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
+            if key == "reward" and record["version"] == TRANSFERRED_MOTION_COURSE:
+                expected = copy.deepcopy(original["reward"])
+                expected["version"] = "motion_flat_relay_receive_v2"
+                expected["fields"].pop("stair", None)
+                if current["reward"] != expected:
+                    raise ValueError("Motion relay transfer may only add receive-specific shaping")
+                continue
             if key == "reward" and (
                 record["version"] == ALLOCATED_STAIR_COURSE or stair_continuation
             ):
@@ -365,7 +399,7 @@ def require_allocated(job):
     if record["version"] == PREPARATION:
         raise ValueError("课程准备不是训练分配；必须先完成旧attempt结算和显式接续")
     training = (
-        record["version"] in (ALLOCATED_TRAINING, *NEW_COURSE_GRANTS, CONTINUED_COURSE)
+        record["version"] in (ALLOCATED_TRAINING, *TRAINING_COURSE_RECORDS)
         and record.get("budget_status") == "MOTION_TRAINING"
     )
     if not training and (
@@ -454,6 +488,29 @@ def require_allocated(job):
     if len(matches) != 1:
         raise ValueError("配方没有唯一smoke分配")
     entry = matches[0]
+    if record["version"] == TRANSFERRED_MOTION_COURSE:
+        from .motion_relay_transfer import allocation_path
+
+        donor = Path(paths.resolve(record["paired_credit"]["run"]["path"])).resolve().parent
+        if (
+            Path(paths.resolve(ref["path"])).resolve() != allocation_path(donor)
+            or plan.get("paired_run") != str(donor)
+            or plan.get("policy") != "motion"
+            or plan.get("stair_credit_transferred") is not False
+        ):
+            raise ValueError("Motion transfer must consume one canonical policy allocation")
+    if record["version"] == TRANSFERRED_MOTION_COURSE and (
+        len(entries) != 1
+        or not Path(entry.get("run_path", "")).is_absolute()
+        or Path(entry["run_path"]).name != job.name
+        or not job.notifications.enabled
+        or job.limits.chain_wall_s is not None
+        or job.limits.sample_limit is not None
+        or job.limits.smoke_updates != 0
+        or job.limits.formal_updates != available
+        or job.assets["original_online_limit"] != record["adopted_grant_updates"]
+    ):
+        raise ValueError("Transferred Motion credit is bound to one notified and unrefreshed run")
     if (
         job.limits.smoke_updates != entry["smoke_updates"]
         or job.limits.formal_updates != entry["formal_updates"]

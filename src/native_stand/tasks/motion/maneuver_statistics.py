@@ -6,7 +6,12 @@ import copy
 
 import torch
 
-from .maneuver_program import RELAY_RAISE_VERSION, RELAY_SPEED_RAMP_MS, relay_times
+from .maneuver_program import (
+    RELAY_RAISE_VERSION,
+    RELAY_RECEIVE_VERSION,
+    RELAY_SPEED_RAMP_MS,
+    relay_times,
+)
 from .maneuver_targets import MINIMUM_SIGNED_YAW_GAIN, mode_masks
 from .sample_accounting import SampleAccounting
 
@@ -44,11 +49,18 @@ def episode_class(base_class, *, version=VERSION):
             self.samples_by_cohort = self.sample_accounting.cohort[0]
             self._last_export_identity = self._last_export_report = None
             self.fast_relay = env.stage_spec.get("command_program_version") == RELAY_RAISE_VERSION
+            self.relay_receive = (
+                env.stage_spec.get("command_program_version") == RELAY_RECEIVE_VERSION
+            )
             if self.fast_relay:
                 # Raise samples/error, speed-ramp samples/error, offered and
                 # physically eligible launches, transient passes.
                 self.fast_response = torch.zeros(n, 7, device=device)
                 self.fast_groups = torch.zeros(k, 7, device=device)
+            if self.relay_receive:
+                from .relay_receive import WINDOW_COLUMNS
+
+                self.receive_groups = torch.zeros(k, WINDOW_COLUMNS, device=device)
             if response_checked:
                 self.response_sums = torch.zeros(n, 4, device=device)
                 self.response_groups = torch.zeros(k, 6, device=device)
@@ -67,6 +79,8 @@ def episode_class(base_class, *, version=VERSION):
                 names.append("response_groups")
             if self.fast_relay:
                 names.append("fast_groups")
+            if self.relay_receive:
+                names.append("receive_groups")
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -290,6 +304,13 @@ def episode_class(base_class, *, version=VERSION):
                 data[:, 6] = response_ok.float()
                 self.fast_groups.index_add_(0, index, data)
                 passed &= (e.maneuver_relay_cohort[index] == 0) | response_ok
+            if self.relay_receive:
+                cohort = e.maneuver_relay_cohort[index]
+                response_ok, values = e.motion_relay_receive.response.end(
+                    ids, cohort, e.target_xy[ids, 0]
+                )
+                self.receive_groups.index_add_(0, index, values * (cohort > 0)[:, None])
+                passed &= (cohort == 0) | response_ok
             self.count.index_add_(0, index, torch.ones_like(count))
             self.complete.index_add_(0, index, full.float())
             self.quality.index_add_(0, index, quality.float())
@@ -364,6 +385,10 @@ def episode_class(base_class, *, version=VERSION):
             rows = []
             responses = self.response_groups.cpu().tolist() if response_checked else None
             fast = self.fast_groups.cpu().tolist() if self.fast_relay else None
+            if self.relay_receive:
+                from .relay_receive import report as relay_report
+
+                receive = self.receive_groups.cpu().tolist()
             for i, a in enumerate(all_values):
                 n = a[0]
                 v = [x / n if n else None for x in a[4:]]
@@ -410,15 +435,6 @@ def episode_class(base_class, *, version=VERSION):
                         if abs(stage["commands"][i][0]) > 0.05
                         else MINIMUM_SIGNED_YAW_GAIN
                     )
-                if fast is not None and stage["maneuver_tasks"][i].startswith("relay_"):
-                    nh, eh, nv, ev, offered, ready, transient_pass = fast[i]
-                    rows[-1].update(
-                        raise_command_MAE_m=eh / nh if nh else None,
-                        ramp_speed_MAE_mps=ev / nv if nv else None,
-                        launch_samples=int(offered),
-                        true_support_launch_fraction=ready / n if n else None,
-                        timed_response_pass_fraction=transient_pass / n if n else None,
-                    )
                     rows[-1].update(
                         yaw_response_required=required,
                         minimum_signed_yaw_gain=minimum_gain if required else None,
@@ -429,6 +445,20 @@ def episode_class(base_class, *, version=VERSION):
                         measured_motion_bank_mean_rad=extra[2],
                         measured_motion_bank_MAE_rad=extra[3],
                         bank_diagnostic="measured vx*yaw projection; not independent force/curve certification",
+                    )
+                axis = stage["maneuver_tasks"][i]
+                if fast is not None and axis.startswith("relay_"):
+                    nh, eh, nv, ev, offered, ready, transient_pass = fast[i]
+                    rows[-1].update(
+                        raise_command_MAE_m=eh / nh if nh else None,
+                        ramp_speed_MAE_mps=ev / nv if nv else None,
+                        launch_samples=int(offered),
+                        true_support_launch_fraction=ready / n if n else None,
+                        timed_response_pass_fraction=transient_pass / n if n else None,
+                    )
+                if self.relay_receive and axis.startswith("relay_"):
+                    rows[-1]["relay_response"] = relay_report(
+                        n, receive[i], receive=axis == "relay_receive"
                     )
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
@@ -453,6 +483,8 @@ def episode_class(base_class, *, version=VERSION):
                 self.response_groups.zero_()
             if self.fast_relay:
                 self.fast_groups.zero_()
+            if self.relay_receive:
+                self.receive_groups.zero_()
             result = dict(
                 version=version,
                 stage_revision=stage["id"],
