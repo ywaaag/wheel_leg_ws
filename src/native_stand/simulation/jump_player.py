@@ -21,7 +21,14 @@ class JumpPlayer:
             build_actor(spec_for_job(plan.job, plan.output_contract)).eval().requires_grad_(False)
         )
         self.actor.load_state_dict(payload["actor"], strict=True)
-        self.plant = make_plant(plan.job, output=output, charge_step=lambda n: None)
+        self.terrain = None
+        if plan.assets.get("arena_scene"):
+            from .rmuc_scene import Arena
+
+            self.terrain = Arena(plan.assets["arena_scene"])
+        self.plant = make_plant(
+            plan.job, output=output, charge_step=lambda n: None, terrain=self.terrain
+        )
         self.execution = self.plant.execution
         self.model = self.plant.model
         self.data = self.plant.data
@@ -39,6 +46,8 @@ class JumpPlayer:
         )
 
     def step(self, controls):
+        if self.terrain is not None:
+            self.terrain.check_bounds(self.data.qpos[None, :2])
         p, e = self.plant, self.execution
         envelope = self.plan.output_contract["control"]["balance_command_envelope"]
         if abs(controls.vx) > envelope["vx_m_s"] or abs(controls.yaw) > envelope["yaw_rad_s"]:

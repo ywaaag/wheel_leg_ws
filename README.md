@@ -44,6 +44,8 @@ Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](do
 
 高速双向纯自转另见[Spin能力矩阵](docs/SPIN_CAPABILITY_MATRIX.md)：0.34m平地优先，正反方向独立探索有限端点，不预设最终yaw上限。现有Spin准备起点是015合同的共同u3000，区别于Motion050 Student；矩阵区分目标、拟议门槛及当前配方，不分配新额度或启动训练。
 
+独立 Stair 的蒸馏、补教与验收使用 [Stair 能力矩阵](docs/STAIR_CAPABILITY_MATRIX.md)：先保留宽速过阶、双主轮真实接重和低速交回，再验证 Motion050 低姿刹停、真实 C 交接及 0.50 m 实体短踏面多级通过。各格分别记录 Teacher 资格、数据覆盖和独立验收。
+
 训练、sim2sim、播放与部署共同遵循[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)：Isaac和MuJoCo使用同源完整V4，不额外叠加旧弹簧／C补偿；已有015实机保留原补偿。V4表示等效响应，采集力矩扣除补偿不消除实测q／dq中的补偿影响；当前共享C播放不等于完整电控补偿链验证。采集版本绑定和新050部署边界见该说明。
 
 第二轮第一块的准备配置为`configs/jobs/motion_u1500_turn_focus_v3_prepared.json`：约36%转弯、9%地形和55%基础复习，0.34m固定高度，细化yaw阶梯并检查基础保留。完整u1500来源和准备记录通过数据根SHA引用，缺材料不能直接运行。正式CLI计划检查：`PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train --config configs/jobs/motion_u1500_turn_focus_v3_prepared.json --dry-run --json`。配置为零额度，正式提交仍被拒绝；不代表已有GPU或能力验证。具体设计和接续边界见矩阵末节。
@@ -227,6 +229,29 @@ Motion的`motion_multiheight020_support_center_050_80_v1`是独立±0.50rad/±80
 `MotionPlayer` → 公共推理factory、共享C编码/解码/PD及`PlaybackExecution`完整V4。
 网页仅复用已有`students.motion_panel.Plan`锁与HTTP命令/遥测服务，不创建第二个物理循环。
 Motion／Recovery播放器只接受轮限矩4.8 N·m，旧轮限矩合同明确拒绝，不静默覆盖。
+
+115D Jump 接力通过同一 `play` 入口，须显式 `--relay-inputs HANDOFF/playback_inputs.json --scene source --engine isaac`。它消费已核验的 Jump Actor 与冻结 Motion050，按显式输入／动作合同派发，不使用37D ABI4 JumpPlayer，不恢复Critic、优化器、课程或训练预算。当前接力参考为同源Isaac原生Plane、机械止挡和TGS128/8；MuJoCo接力尚未实现，明确拒绝，不继承交互RM地图默认。
+
+接力在Motion期间每10ms积累22D实际传感器／实际采用目标，五帧真实历史齐全后，J上升沿触发Jump。Jump固定700ms后回切Motion，两次交棒从当时实际目标插值30ms；物理世界、V4、观测及运输队列不中断，接触力不参与控制权切换。GUI中上下键调整前进命令、左右键调整yaw，J按下／释放触发一次，空格暂停、R重置。网页可显式加`--panel-port 8765`，GUI键盘让出归属；网页启用键盘后按J，按住不连跳，失焦释放J。网页退出仍保持最后运动命令，应先停止或暂停。
+
+```bash
+cd /home/kellen/wheel_leg_worktrees/playback
+PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand play \
+  --checkpoint /home/kellen/wheel_leg_training_data/history/jump_relay_u400_playback_handoff_20261127/checkpoints/model_update_400.pt \
+  --relay-inputs /home/kellen/wheel_leg_training_data/history/jump_relay_u400_playback_handoff_20261127/playback_inputs.json \
+  --scene source --engine isaac --vx 2.00 --yaw 0 --no-save \
+  --headless --steps 60000 --panel-port 8765
+```
+
+网页访问`http://127.0.0.1:8765/`，先继续，再启用键盘并按J；保持初始2m/s命令不需要按W。跨机访问须显式指定`--panel-host 本机IP`。原生Isaac GUI去掉headless/steps/panel参数，在实际可用X11会话启动；不自动创建DISPLAY会话。本轮主机未发现`:2`套接字，GUI尚未实测。
+
+有界自动回归去掉网页参数，将步数改为`--steps 3300`并追加`--jump-at-ms 1200`；dry-run再追加`--dry-run --json`，不开引擎或端口。`--vx`直接设置命令，不暗加ramp。显式`--capture-dir NEW_DIR`保存该次真实播放的信号和位姿，之后沿原`record --trace NEW_DIR/trace.npz --capture NEW_DIR/capture.json --speed 1 --output VIDEO.mp4`生成1×视频。无capture参数不保存这些数据，网页会话拒绝capture。暂停不推进物理、历史或接力时钟；只有reset重建初态。
+
+播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。
+
+MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，在(2,2)m平地区域出生，高度依据同源三角面射线计算，地面约0.110m。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载，普通RM地图播放仍使用MuJoCo；115D接力显式复用原Isaac场景，不另建循环。两引擎接触求解不宣称等价；摩擦0.5为地图原占位值，机器人全场通行及跳跃尚未实测。
+
+显式 `--scene source` 使用原run场景；`--terrain-map` 改用原H1地图。诊断、sim2sim和训练不继承此交互CLI默认，不改冻结spec或历史执行条件。以下u1500命令显式选择H1：
 
 本机u1500示例（保留数据只读，不导入远端SDK或执行远端环境脚本）：
 

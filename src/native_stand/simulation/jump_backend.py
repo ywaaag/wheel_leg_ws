@@ -76,7 +76,7 @@ def preflight(job):
     )
 
 
-def make_plant(job, *, output, charge_step, binding=None, inputs=None):
+def make_plant(job, *, output, charge_step, binding=None, inputs=None, terrain=None):
     from .jump_build import build
     from .jump_response import Response
     from .jump_unified import UnifiedPlant, job_controller_config
@@ -102,6 +102,7 @@ def make_plant(job, *, output, charge_step, binding=None, inputs=None):
         config=job_controller_config(job),
         charge_step=charge_step,
         solver="closure_contact_tight_v1",
+        terrain=terrain,
     )
     from native_stand.tasks.jump.outcome import attempt_entry
 
