@@ -36,6 +36,7 @@ class EngineeringPlant(JumpProbePlant):
         charge_step,
         solver,
         execution_factory,
+        terrain=None,
     ):
         self.geometry = ClosedChain(description, springs, stop_margin_m=0.0)
         shape = self.geometry.solve(0.28)
@@ -47,13 +48,18 @@ class EngineeringPlant(JumpProbePlant):
             response_class,
             shape,
             charge_step=charge_step,
+            terrain=terrain,
             execution_factory=partial(execution_factory, library, library_sha=library_sha),
         )
         self._reset_shapes = {0.28: shape}
         self._measurement_epoch = 0
         self._parameter_epoch = 0
         self.root = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "robot")
-        self.ground = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
+        self.ground = (
+            terrain.ground_ids[0]
+            if terrain is not None
+            else mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
+        )
         self.wheel_bodies = [
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, s + "_wheel")
             for s in ("left", "right")
@@ -117,7 +123,12 @@ class EngineeringPlant(JumpProbePlant):
                 size = m.geom_size[g]
                 extent = size[1] * axis + size[0] * np.sqrt(max(0.0, 1 - axis * axis))
                 bottoms.append(d.geom_xpos[g, 2] - extent)
-            clear.append(min(bottoms))
+            ground = (
+                0.0
+                if self.terrain is None
+                else float(self.terrain.height(d.xpos[body][None, :2])[0])
+            )
+            clear.append(min(bottoms) - ground)
         return np.asarray(clear)
 
     def capture_solved_forces(self, m, d):
@@ -125,9 +136,16 @@ class EngineeringPlant(JumpProbePlant):
         contact = np.zeros(2, dtype=bool)
         restricted = False
         for c in d.contact:
-            if self.ground not in (c.geom1, c.geom2) or c.efc_address < 0:
+            if self.terrain is not None:
+                other = self.terrain.robot_geom(c)
+            else:
+                other = (
+                    (c.geom2 if c.geom1 == self.ground else c.geom1)
+                    if self.ground in (c.geom1, c.geom2)
+                    else None
+                )
+            if other is None or c.efc_address < 0:
                 continue
-            other = c.geom2 if c.geom1 == self.ground else c.geom1
             body = int(m.geom_bodyid[other])
             if body in self.wheel_bodies:
                 contact[self.wheel_bodies.index(body)] = True

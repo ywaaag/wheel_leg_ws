@@ -230,3 +230,19 @@ def test_jump_plan_binds_model_identity_and_deployment_before_task_dispatch(tmp_
     )
     with pytest.raises(ValueError, match="实际模型SHA"):
         playback.create_player(prepared)
+
+
+def test_cli_default_arena_and_explicit_source_share_existing_plan(monkeypatch):
+    from native_stand.cli import main
+
+    seen = []
+    def fake_plan(*args, **kwargs):
+        seen.append(kwargs)
+        return NS(record=lambda: {"physics_steps": 0})
+    monkeypatch.setattr(playback, "plan", fake_plan)
+    assert main(["play", "--checkpoint", "fixture.pt", "--dry-run", "--json"]) == 0
+    assert seen[-1]["arena"] is True
+    assert main(["play", "--checkpoint", "fixture.pt", "--scene", "source", "--dry-run"]) == 0
+    assert seen[-1]["arena"] is False
+    assert main(["play", "--checkpoint", "fixture.pt", "--terrain-map", "--dry-run"]) == 0
+    assert seen[-1]["arena"] is False and seen[-1]["terrain_map"] is True

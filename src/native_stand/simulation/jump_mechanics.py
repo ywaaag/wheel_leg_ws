@@ -23,7 +23,9 @@ def _pose(t):
     return dict(pos=_vector(t[:3, 3]), quat=_vector(q[[3, 0, 1, 2]]))
 
 
-def model_from_description(description, *, V4_contract=None, mechanics=None, physical_probe=False):
+def model_from_description(
+    description, *, V4_contract=None, mechanics=None, physical_probe=False, terrain=None
+):
     import mujoco
 
     xml = ET.Element("mujoco", model="jump_full_USD_static")
@@ -41,6 +43,9 @@ def model_from_description(description, *, V4_contract=None, mechanics=None, phy
         friction=".5 .005 .0001",
         solref=".008 1",
     )
+    if terrain is not None:
+        world.remove(world.find("geom[@name='ground']"))
+        terrain.author(xml, world, None)
     root = ET.SubElement(
         world, "body", name="robot", pos="0 0 .34", quat=".7071067811865476 .7071067811865476 0 0"
     )
@@ -172,6 +177,8 @@ def model_from_description(description, *, V4_contract=None, mechanics=None, phy
             model.dof_armature[dof] = mechanics["armature"][name]
             model.dof_damping[dof] = mechanics["damping"][name]
             model.dof_frictionloss[dof] = mechanics["friction_loss_Nm"][name]
+    if terrain is not None:
+        terrain.install(model)
     return model, refs
 
 

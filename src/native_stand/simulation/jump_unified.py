@@ -137,6 +137,9 @@ class UnifiedPlant(ScoringPlant):
         self.invalidate_measurements()
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[2] = shape.root_support_height_m + case.get("drop_m", 0.0)
+        if self.terrain is not None:
+            self.data.qpos[:2] = self.terrain.spawns["flat"]
+            self.data.qpos[2] += float(self.terrain.height(self.data.qpos[None, :2])[0])
         for name, joint in self.refs.items():
             self.data.qpos[self.model.jnt_qposadr[joint]] = shape.q[name]
         self.command[:] = case["command"]
