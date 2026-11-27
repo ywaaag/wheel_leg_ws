@@ -92,7 +92,13 @@ def prepare(checkpoint, inputs, *, arena=False, engine=None):
         or packet["execution"]["solver"] != "native_plane_tgs128_v2"
     ):
         raise ValueError("Relay requires the native Plane TGS128/8 reference")
-    if output["schedule"]["jump_ms"] != 700 or output["schedule"]["blend_ms"] != 30:
+    jump_ms = output["schedule"]["jump_ms"]
+    windows = relay.HEIGHT_WINDOWS_MS if relay.height_course(job) else (700,)
+    if (
+        type(jump_ms) is not int
+        or jump_ms not in windows
+        or output["schedule"] != relay.contract(job)["schedule"]
+    ):
         raise ValueError("Relay timed handoff differs")
     if (
         output["motion_actor_sha256"] != packet["motion"]["sha256"]
@@ -139,7 +145,7 @@ def prepare(checkpoint, inputs, *, arena=False, engine=None):
             physics_ms=1,
             PD_ms=5,
             Actor_ms=10,
-            jump_ms=700,
+            jump_ms=jump_ms,
             blend_ms=30,
             previous="actual adopted target",
             observation_history="five real 10ms frames, oldest first",

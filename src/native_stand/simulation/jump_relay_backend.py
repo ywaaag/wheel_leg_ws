@@ -54,7 +54,10 @@ def validate_job(job):
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.ppo.jump_relay import bootstrap_actor
 
-        bootstrap_actor(job, load_actor_source(job.initialization.checkpoint))
+        source = load_actor_source(job.initialization.checkpoint)
+        bootstrap_actor(job, source)
+        if relay.height_course(job):
+            validate_height_source(job, grant, source)
     if (
         job.assets.get("jump_ground") != "native_plane_v1"
         or job.assets.get("jump_wheel_collision") is not None
@@ -136,6 +139,10 @@ def allocation(job):
             or record["total_PPO_updates"] != prior["total_PPO_updates"] - prior["used_PPO_updates"]
         ):
             raise ValueError("Jump relay predecessor and remaining allocation differ")
+        if relay.height_course(job) and any(
+            attempt["status"] == "RUNNING" for attempt in budget.get("attempts", {}).values()
+        ):
+            raise ValueError("Jump v7 predecessor still has an unsettled attempt")
     if job.initialization.mode == "actor_only" and (
         "prior_allocation" not in record
         or record.get("actor_initialization") != _bootstrap_ref(job)
@@ -154,6 +161,42 @@ def _read_binding(ref):
 def _bootstrap_ref(job):
     init = job.initialization
     return dict(path=str(init.checkpoint), sha256=init.sha256)
+
+
+def validate_height_source(job, grant, source):
+    """Prove that the selected v6 Actor is a paid checkpoint of the stopped run."""
+    from native_stand.experiments.config import job_from_record
+
+    prior = grant.get("prior_allocation", {})
+    if not {"run", "state", "budget", "run_id", "checkpoint"} <= prior.keys():
+        raise ValueError("Jump v7 must bind the stopped v6 run and selected baseline")
+    before, state = (_read_binding(prior[k]) for k in ("run", "state"))
+    previous = job_from_record(before["config"])
+    run = Path(prior["run"]["path"]).resolve().parent
+    p = source.payload
+    update = p["update"]
+    refs = job.assets["jump_bindings"]
+    old_refs = previous.assets["jump_bindings"]
+    if (
+        state.get("status") != "STOPPED_BOUNDED"
+        or state.get("failure") is not None
+        or state.get("run_id") != before.get("run_id")
+        or state["run_id"] != prior["run_id"]
+        or state["updates_used"] < update
+        or (state.get("latest_model") or {}).get("update") != state["updates_used"]
+        or Path(prior["state"]["path"]).resolve() != run / "state.json"
+        or Path(prior["budget"]["path"]).resolve() != run / "budget.json"
+        or prior["checkpoint"] != _bootstrap_ref(job)
+        or source.path != run / "checkpoints" / f"model_update_{update}.pt"
+        or Path(p.get("run_identity", "")).resolve() != run
+        or p.get("logical_run_id") != before.get("logical_run_id")
+        or p.get("source_identity") != before["source"]
+        or previous.reward.version != relay.TEACHER_REWARD
+        or previous.curriculum.version != relay.TEACHER_COURSE
+        or any(old_refs[key]["sha256"] != refs[key]["sha256"] for key in REQUIRED)
+        or p.get("relay_binding") != learner_binding(previous)
+    ):
+        raise ValueError("Jump v7 seed differs from the paid, stopped v6 execution lineage")
 
 
 def learner_binding(job):

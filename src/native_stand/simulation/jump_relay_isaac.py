@@ -14,7 +14,7 @@ from native_stand.artifacts.io import read_json
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.jump_isaac import _on_tensor_stream, open_process_app
 from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT, tensor
-from native_stand.tasks.jump import relay, relay_history
+from native_stand.tasks.jump import relay, relay_height, relay_history
 from native_stand.tasks.jump.geometry import ClosedChain
 from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
 from native_stand.tasks.recovery.cubic_randomization import draw
@@ -80,7 +80,10 @@ class IsaacRelay:
         self.tuck_enabled = relay.tuck_course(job)
         self.extended_tuck = relay.extended_tuck(job)
         self.history_teacher = relay.history_teacher(job)
-        if self.history_teacher:
+        self.height_enabled = relay.height_course(job)
+        if self.height_enabled:
+            self.course = relay_height.HeightCourseWindow()
+        elif self.history_teacher:
             self.course = relay.TeacherCourseWindow()
         else:
             self.course = relay.TuckCourseWindow() if self.tuck_enabled else relay.CourseWindow()
@@ -156,6 +159,8 @@ class IsaacRelay:
             device=self.device,
             dtype=torch.long,
         )
+        if self.height_enabled:
+            self.launch_channels = torch.tensor(LEGS, device=self.device)
         self.scene.reset_measurement = self.measurement
         self.board = build(self.output / "jump_abi4.so", measurement=self.measurement)
         self.drive = RelayDrive(
@@ -288,7 +293,8 @@ class IsaacRelay:
         m = self.drive.last_q.new_tensor(matrices)
         v = self.drive
         if getattr(self, "history_teacher", False):
-            perturb, self.observation_noise, yaw = relay.TEACHER_DR[stage]
+            dr = relay.HEIGHT_DR if self.height_enabled else relay.TEACHER_DR
+            perturb, self.observation_noise, yaw = dr[stage]
             if nominal or not perturb:
                 v.drive_variation.fill_(1.0)
             else:
@@ -321,13 +327,18 @@ class IsaacRelay:
         self.episode_start = v.tick
         self.phase_ms = 0
         self.mode = "approach"
+        high = getattr(self, "height_enabled", False)
         self.air = relay.AirProgress(
             self.command_v,
             tuck_course=getattr(self, "tuck_enabled", False),
             extended_tuck=getattr(self, "extended_tuck", False),
             teacher=getattr(self, "history_teacher", False),
+            high=high,
         )
         self.catch = relay.Catch(self.command_v)
+        if high:
+            self.launch = relay_height.LaunchProgress(self.command_v)
+            self.catch_window_ms = self.catch_ms
         self.episode_return = torch.zeros_like(self.command_v)
         self.live = torch.ones_like(self.control_fault)
         self.eligible = self.live.clone()
@@ -501,6 +512,7 @@ class IsaacRelay:
 
     def _physics(self, elapsed_ms, *, jumping=False, catching=False):
         scene, v = self.scene, self.drive
+        high = getattr(self, "height_enabled", False)
         q, dq = self._binding_packet()
         a = self.sample
         if v.tick % 5 == 0 and "gravity" not in a:
@@ -556,10 +568,30 @@ class IsaacRelay:
                 observed=observed,
                 travel=travel,
             )
+            if high:
+                self.launch.tick(
+                    a,
+                    m,
+                    observed & ~self.failed & ~self.air.taken,
+                    motor.index_select(1, self.launch_channels),
+                    dq.index_select(1, self.launch_channels),
+                )
         elif catching:
             self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
             forward, lateral = self._speed(m)
-            self.catch.tick(m, elapsed_ms, self.catch_ms, forward, self.command_v, lateral=lateral)
+            if high:
+                self.catch.tick(
+                    m,
+                    elapsed_ms,
+                    forward,
+                    self.command_v,
+                    lateral,
+                    self.eligible & ~self.failed & self.air.landed,
+                )
+            else:
+                self.catch.tick(
+                    m, elapsed_ms, self.catch_ms, forward, self.command_v, lateral=lateral
+                )
         return reward
 
     def _interval(self, target, ms, *, jumping=False, catching=False):
@@ -622,6 +654,12 @@ class IsaacRelay:
             self.eligible,
         )
         self.air.supported.copy_((self.sample["normal"] > 2.0).all(-1) & self.eligible)
+        if getattr(self, "height_enabled", False):
+            self.launch.start(self.sample)
+            self.catch = relay_height.DualCatch(
+                self.command_v, self.job.assets["jump_relay"], reused=self.approach_replayed
+            )
+            self.catch_window_ms = self.catch.selected.end_ms
         self.mode = "jump"
         self.drive.jump_owned = True
         self.anchor.copy_(self.drive.adopted)  # no read/write/reset of any queue
@@ -637,8 +675,9 @@ class IsaacRelay:
         self.anchor.copy_(self.drive.adopted)
         at_switch = self.sample
         self.catch_executed_ms = 0
+        horizon = getattr(self, "catch_window_ms", self.catch_ms)
         with self.measurement.section("jump_relay_motion_catch"):
-            for ms in range(0, self.catch_ms, 10):
+            for ms in range(0, horizon, 10):
                 if ms % CATCH_CHECK_MS == 0 and not bool(
                     (self.eligible & ~self.failed & self.air.taken).any()
                 ):
@@ -648,7 +687,7 @@ class IsaacRelay:
                 target = relay.blend_target(self.anchor, self._motion_target(), ms)
                 self._interval(target, ms, catching=True)
                 self.catch_executed_ms = ms + 10
-        valid = self.eligible & ~self.failed & (self.catch_executed_ms == self.catch_ms)
+        valid = self.eligible & ~self.failed & (self.catch_executed_ms == horizon)
         if self.fast_tick is not None:
             # Terminal Critic observations still use the full schema.
             self.sample = self.scene.measured()
@@ -751,14 +790,70 @@ class IsaacRelay:
                         high_speed,
                     ),
                 )
-        scope, summary = relay.summarise_outcomes(self.speed_band, marks, stats, tuck_course=tuck)
+        high = getattr(self, "height_enabled", False)
+        if high:
+            anchor = self.command_v == self.speed_band.to(self.command_v)
+            caught_tall = quality_caught & tuck_reached & (air.rise >= self.course.target_m)
+            full_window = self.catch.full is not None
+            paired = full_window and self.catch_executed_ms >= self.catch.short.end_ms
+            high_caught = full_window & success & (air.rise >= relay_height.HIGH_JUMP_M)
+            shadow = paired & self.catch.short.passed
+            marks.update(
+                height_anchor_attempted=anchor,
+                height_anchor_caught=anchor & success,
+                height_anchor_quality_caught=anchor & quality_caught,
+                height_anchor_caught_tuck_at_target=anchor & caught_tall,
+                height_anchor_plant_fault=anchor & self.plant_fault,
+                height_anchor_expected_entry=anchor & entered & (entry_error <= 0.30),
+                high_jump_full_caught=high_caught,
+                high_jump_short_missed=high_caught & ~shadow,
+                short_shadow_caught=shadow,
+                short_shadow_false_positive=shadow & ~success,
+            )
+            exact_high_speed = self.command_v == 2.0
+            compression = self.launch.spring_compression()
+            stats.update(
+                motion_stable_onset_ms=(
+                    self.catch.ready_since.float(),
+                    success & (self.catch.ready_since > 0),
+                ),
+                takeoff_up_m_s=(air.departure_vz, took_off),
+                speed_2mps_spring_compression_m=(compression.mean(-1), took_off & exact_high_speed),
+                speed_2mps_supported_positive_work_J=(
+                    self.launch.supported_work.sum(-1),
+                    took_off & exact_high_speed,
+                ),
+                speed_2mps_fresh_extension_work_J=(
+                    self.launch.work.sum(-1),
+                    took_off & exact_high_speed,
+                ),
+                speed_2mps_first_touchdown_ms=(
+                    air.first_land_ms.float(),
+                    landed & exact_high_speed,
+                ),
+            )
+        scope, summary = relay.summarise_outcomes(
+            self.speed_band, marks, stats, tuck_course=tuck, height_course=high
+        )
+        if high:
+            counts = summary["counts"]
+            denom = counts["high_jump_full_caught"]
+            summary["rates"]["high_jump_short_missed_rate"] = (
+                counts["high_jump_short_missed"] / denom if denom else None
+            )
+            summary.update(
+                height_target_m=self.course.target_m,
+                catch_window="full_1200" if full_window else "reused_750",
+                short_shadow_measured=paired,
+            )
         self.last = dict(
             **summary,
             approach_ms=self.approach_ms,
             jump_ms=self.jump_ms,
-            catch_ms=self.catch_ms,
+            catch_ms=getattr(self, "catch_window_ms", self.catch_ms),
             catch_executed_ms=self.catch_executed_ms,
-            catch_early_stop=self.catch_executed_ms < self.catch_ms,
+            catch_early_stop=self.catch_executed_ms
+            < getattr(self, "catch_window_ms", self.catch_ms),
             normal_outcomes=True,
             stage_used=self.sample_level,
         )
@@ -797,7 +892,12 @@ class IsaacRelay:
             handoff, success = self._motion_return()
             if getattr(self, "rolling_start", False):
                 self._catch_success = success
-            credit = self.air.terminal_reward(success, self.scene.physics.mass.sum(-1))
+            mass = self.scene.physics.mass.sum(-1)
+            credit = (
+                self.air.terminal_reward(success, mass, launch=self.launch)
+                if getattr(self, "height_enabled", False)
+                else self.air.terminal_reward(success, mass)
+            )
             # Frozen rollout is part of this terminal outcome, not additional
             # Jump decision steps. Apply gamma only on the actual PPO sequence.
             reward += torch.where(self.live, credit, 0.0)
@@ -900,6 +1000,12 @@ class IsaacRelay:
             vals = (*vals, self.air.aligned_clearance[:, None])
         if self.history_teacher:
             vals = (*vals, d.drive_variation, torch.cat((self._heading(m), self.entry_heading), -1))
+        if getattr(self, "height_enabled", False):
+            vals = (
+                *vals,
+                self.launch.memory(self.air.departure_vz),
+                self.command_v.new_full((n, 1), self.catch_window_ms * 0.001),
+            )
         if not getattr(self, "_critic_verified", False):
             for (name, width), v in zip(self.critic_fields, vals, strict=True):
                 if v.shape != (n, width):

@@ -47,7 +47,8 @@ def setup_exploration(ppo, job, level):
 
     from .networks import exploration_std
 
-    leg, wheel = relay.TEACHER_EXPLORATION[level]
+    schedule = relay.HEIGHT_EXPLORATION if relay.height_course(job) else relay.TEACHER_EXPLORATION
+    leg, wheel = schedule[level]
     std = exploration_std(
         job.action.order,
         leg_rad=leg,
@@ -85,7 +86,32 @@ def bootstrap_actor(job, source):
     ):
         raise ValueError("Jump relay needs its declared Actor source")
     payload = source.payload
-    if {
+    high = relay.height_course(job)
+    contract = relay.contract(job)
+    observation = dict(job.as_run_record()["observation"])
+    if high:
+        from native_stand.artifacts.checkpoint import FULL_STATE_KEYS, SCHEMA_VERSION
+
+        update = payload.get("update")
+        runtime = payload.get("runtime_state", {})
+        if (
+            payload.get("schema_version") != SCHEMA_VERSION
+            or not set(FULL_STATE_KEYS) <= payload.keys()
+            or update not in (400, 500)
+            or payload["counters"].get("updates") != update
+            or payload.get("critic_privileged_version") != relay.TEACHER_CRITIC
+            or payload.get("action_version") != relay_history.ACTION
+            or payload.get("interface_version") != relay_history.INTERFACE
+            or runtime.get("version") != relay.EXECUTION
+            or runtime.get("course", {}).get("version") != relay.TEACHER_COURSE
+            or payload.get("output_contract") is None
+        ):
+            raise ValueError("Jump v7 needs an identified v6 full u400/u500 checkpoint")
+        observation["critic_dim"] = relay.TEACHER_CRITIC_DIM
+        schedule = contract["schedule"]
+        schedule["jump_ms"] = 700
+        del schedule["training_reused_catch_ms"], schedule["training_reused_catch_stable_ms"]
+    elif {
         "critic",
         "optimizer",
         "training_rng",
@@ -97,7 +123,6 @@ def bootstrap_actor(job, source):
         raise ValueError("Jump relay bootstrap must contain only the declared inference Actor")
     # Historical BC serialized critic_dim inside the observation record even
     # though the Actor does not read it. All actual Actor semantics still match.
-    observation = dict(job.as_run_record()["observation"])
     if not relay.history_teacher(job):
         observation["critic_dim"] = relay.CRITIC_DIM
     expected = InferenceSpec(
@@ -106,9 +131,16 @@ def bootstrap_actor(job, source):
         job.model.actor_hidden_dims,
         job.action.dim,
         dict(version=job.model.interface, observation=observation),
-        relay.contract(job),
+        contract,
     )
     loaded = from_source(source, expected)
+    if high:
+        import torch
+
+        # Re-express the t/700 column in the new t/T units. With the same
+        # elapsed time and sensed history, the initial mean is unchanged.
+        with torch.no_grad():
+            loaded.actor.mlp[0].weight[:, -1].mul_(job.assets["jump_relay"]["jump_ms"] / 700.0)
     if any(not value.isfinite().all() for value in loaded.actor.state_dict().values()):
         raise ValueError("Nonfinite Jump relay bootstrap Actor")
     return loaded.actor

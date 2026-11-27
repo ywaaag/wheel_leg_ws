@@ -385,6 +385,8 @@ Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1`
 
 五帧接力通过 registry 的独立 Actor 合同复用同一 `RelayAdapter`、`IsaacRelay`、V4 和公共 PPO。`tasks.jump.relay_history` 保存 10 ms 的部署可读帧，与 `relay_supervision` 的完整轨迹重叠校验共用编码；`MotionFrameBank` 恢复同一批物理随机化和 V4 历史，课程仍只消费完全新逼近。115D Actor 和 675D Critic 不与 33D 旧接力做全状态恢复。`jump_cuda_build` 读取选中设备能力和编译器目标列表，拒绝隐式跨架构回退。监督热启及轻量 Student 复用同一 `distill`，部署前仍需独立验收。
 
+v7 继续使用五帧 Actor、通用 PPO 与帧池。`tasks.jump.relay_height` 定义支撑电机作功、短／长接稳窗和高度晋级；`IsaacRelay` 把逐毫秒实际读回和接稳结果送入评分，687D Critic 增加蓄力记忆及接稳窗。`learning.ppo.jump_relay` 校验 v6 Actor 来源并换算归一化时钟权重；`GenericPPOAdapter` 区分完整文件供 Actor 初始化与同 run 完整恢复。短窗只用于复用更，完整逼近的同轨迹短窗用于诊断，晋级只看完整窗。详见 [v7 高跳课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v7-带速高跳课程)。
+
 同一五帧合同的主机预验通过 `wheel-leg export` 和 `artifacts.deployment` 发布。`simulation.jump_relay_deployment` 绑定 Motion050、验证以 SHA 指定的时序 golden，复用 `control_core` 编码、Motion 解码与 C 构建，以及共享 ELU／Tanh 网络生成器。专用 `rl_jump_relay` 维护历史、按键上升沿和两次定时插值，只返回采用前的请求，不进入旧 37D C/FSM 或板端发送链。接口和时序证据限度见 [Jump 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#五帧-teacher-与小模型部署路线)。
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
@@ -431,4 +433,4 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 
 播放器的默认RM场景由 `cli play` 传入 `playback.plan`，`rmuc_scene` 只负责SHA绑定资产、三角flex场景拼接和同源几何高度查询。Motion／Recovery复用原terrain接口；Jump通过原make_plant与模型factory的可选terrain参数接入，同一run_loop、推理与C/V4时钟不变。flex接触按contact.flex定位，不能把-1 geom索引当作机器人几何。公共plan默认仍沿来源，诊断与sim2sim不暗换参考地图；交互CLI明确显示有效scene。USD为Isaac原生资产，不在MuJoCo中用视觉凸包代替碰撞。
 
-115D实时接力消费者由`playback.plan`按显式handoff与`jump_motion22_history5_time115_v1`接入`simulation.relay_playback`，经公共InferenceSpec/load_model、原IsaacRelay/IsaacScene/RelayDrive创建单一世界，再回到公共run_loop；不创建owner、PPO或第二播放循环。`tasks.jump.relay_playback.Handover`只持有真实历史、按键边沿和700/30ms时钟，复用relay/relay_history数学，不读取接触。GUI及网页各用原控制归属，ScheduledControls在同一物理时钟注入有界回归的单次J。RuntimePaths/source_release构造只读本机依赖视图，不改原远端run。record只渲染本次显式capture的真实位姿，不作为实时策略的替代。MuJoCo115D接力当前拒绝；普通Motion/Recovery/ABI4播放保留现有适配。
+115D实时接力消费者由`playback.plan`按显式handoff与`jump_motion22_history5_time115_v1`接入`simulation.relay_playback`，经公共InferenceSpec/load_model、原IsaacRelay/IsaacScene/RelayDrive创建单一世界，再回到公共run_loop；不创建owner、PPO或第二播放循环。`tasks.jump.relay_playback.Handover`只持有真实历史、按键边沿和冻结合同的接管／30ms插值时钟，复用relay/relay_history数学，不读取接触。GUI及网页各用原控制归属，ScheduledControls在同一物理时钟注入有界回归的单次J。RuntimePaths/source_release构造只读本机依赖视图，不改原远端run。record只渲染本次显式capture的真实位姿，不作为实时策略的替代。MuJoCo115D接力当前拒绝；普通Motion/Recovery/ABI4播放保留现有适配。

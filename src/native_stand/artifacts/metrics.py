@@ -96,6 +96,7 @@ RELAY_BOARD_FIELDS = {
         "caught_tuck_rate",
         "quality_virtual_clear_rate",
         "high_actual_entry_rate",
+        "high_jump_short_missed_rate",
     ),
     "means": (
         "COM_rise_m",
@@ -115,6 +116,12 @@ RELAY_BOARD_FIELDS = {
         "caught_aligned_clearance_m",
         "high_speed_actual_entry_m_s",
         "high_speed_entry_in_1p8_to_2p0",
+        "motion_stable_onset_ms",
+        "takeoff_up_m_s",
+        "speed_2mps_spring_compression_m",
+        "speed_2mps_supported_positive_work_J",
+        "speed_2mps_fresh_extension_work_J",
+        "speed_2mps_first_touchdown_ms",
         *RELAY_FORM_SCALARS,
     ),
     "maxima": (
@@ -126,7 +133,13 @@ RELAY_BOARD_FIELDS = {
         "high_speed_entry_shortfall_m_s",
         *RELAY_FORM_SCALARS,
     ),
-    "counts": ("failed_positive_return",),
+    "counts": (
+        "failed_positive_return",
+        "high_jump_full_caught",
+        "high_jump_short_missed",
+        "short_shadow_caught",
+        "short_shadow_false_positive",
+    ),
 }
 
 
@@ -137,7 +150,7 @@ def _relay_scalars(record):
             group_values = relay.get(group, {})
             for key in fields:
                 yield f"jump_relay/{group}/{key}", group_values.get(key)
-        for key in ("stage_used", "approach_ms", "catch_executed_ms"):
+        for key in ("stage_used", "approach_ms", "catch_executed_ms", "height_target_m"):
             yield f"jump_relay/{key}", relay.get(key)
     course = record.get("jump_relay_course")
     if isinstance(course, Mapping):

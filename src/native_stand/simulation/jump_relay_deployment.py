@@ -82,7 +82,7 @@ def export_execution(job, spec):
         != dict(
             frame_dim=22,
             actor_dim=115,
-            critic_dim=675,
+            critic_dim=sum(width for _, width in relay.critic_fields(job)),
             leg_input_scale_rad=1.5,
             wheel_input_scale_rad_s=100.0,
         )
@@ -91,6 +91,7 @@ def export_execution(job, spec):
         or type(jump_ms) is not int
         or not 550 <= jump_ms <= relay.TEACHER_MAX_JUMP_MS
         or jump_ms % relay.POLICY_MS
+        or (relay.height_course(job) and jump_ms not in relay.HEIGHT_WINDOWS_MS)
         or not all(spec.output_contract[k] for k in ("motion_actor_sha256", "motion_export_sha256"))
     ):
         raise ValueError("Jump host export needs the exact five-frame timed relay contract")
