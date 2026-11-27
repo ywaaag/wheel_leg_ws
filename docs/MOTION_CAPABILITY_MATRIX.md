@@ -240,3 +240,11 @@ Teacher未过某项时仍保留完整失败格，继续可改善的学生核心�
 用户明确要求只复刻Teacher时，使用`configs/jobs/motion050_teacher_replication_auto.json`与显式`teacher_qualified_only_v1`范围。先分别对照三Teacher，再以Teacher开发证据选择当前可见输入路由；低速前后边界、vM1纯自转与可选C0安静域均需闭环验证。全部111条件继续报告，沿用上述原始判据；每个条件仅在匹配Teacher已通过时要求Student通过并保真。未合格来源不能阻止其他能力阶段解锁，也不能被标成已学会；各开发/最终组要求至少75%来源合格，且合格项全部通过才授予有限复刻accepted。双轮各>2N承重率严格>60%不变。用法及最终部署范围见[自动工作流](MOTION_DISTILLATION_WORKFLOW.md)。
 
 该复刻配方的`continuation`模式每块都比较完整矩阵，阶段仅决定补教权重，不再用基础阶段未过阻止其他已会Teacher能力的测试。严格选中学生与探索训练候选分别保存，后者的核心退化不能通过晋级或导出。停滞时自动调整失败条件采样、监督轮数和学习率，并轮换失败能力组；仍保留旧成功锚、新学生真实闭环状态及完整episode划分。Teacher来源缺口逐项保留；开发子集全部通过后才冻结并进行独立最终检查，最终反馈不回灌。
+
+## 统一水平、低姿急刹与抗跌落配方（v3）
+
+`configs/jobs/motion050_unified_v3_overrides.json`（课程 `motion040_relay_brake_drop_level_branch_v3`、奖励 `motion_flat_relay_brake_drop_level_v3`、时序 `motion040_relay_brake_drop_level_schedule_v3`）在不改变 31D Actor 输入、881D Critic 结构、050/80 动作合同和腿 40/轮 4.8 N·m 限矩的前提下，将水平过弯、直行云台微调、0.25 m 低姿急刹、静止抬升短距爆发及 5–35 cm 带速跌落顺应缓冲统一到同一独立 Motion 训练合同：
+
+- **全场景零横滚参考**：奖励、质量终止与 Critic 统一使用 `roll_reference = 0`；稳态统计直接检查 roll/pitch RMS ≤ 3°、峰值 ≤ 5°，平地站立与直线（含 `straight_micro_yaw`）检查 hip/active 镜像 RMS ≤ 0.06 rad，原地自转检查世界水平漂移峰值 ≤ 1.0 m/s。
+- **五条平地重点轴**（65% focus，另含 8% clean、7% combined DR、20% 六项 anchors 含 `low_stand025`）：`relay_brake025`（0.25 m 低姿接回急刹去后溜）、`relay_brake_rise_launch`（低姿急刹停稳后抬升至 0.40 m 并短距爆发至 1.4/1.7/2.0 m/s）、`drop_catch`（原生水平面 5–35 cm 等效落距、0/1/2/2.5 m/s、自由落体与低空注速双模式等能量释放，1 kHz 主轮触地采样、350 ms 缓冲窗免除高度惩罚并检查 1 s 回稳与零机体触地）、`level_turn`（四象限水平过弯，允许腿差动、要求有符号 yaw 增益 ≥ 0.75）、`straight_micro_yaw`（直行 ±0.05–0.25 rad/s 小幅航向微调，保持镜像对称与零横滚，要求有符号 yaw 增益 ≥ 0.35）。
+- **准入门槛**：正式分配开启前必须通过同源码/同求解器的零 PPO 15 点（5–35 cm × 0/1/2 m/s × 双模式）物理门禁（25–35 cm 闭链残差 ≤ 2 mm、轮穿地 ≤ 1 mm、全部高落距行真实触地）；旧 v2 配方与 run 保持只读。训练窗口不授予独立能力矩阵、MuJoCo 或实机通过。

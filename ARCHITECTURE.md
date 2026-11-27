@@ -279,6 +279,8 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 独立 Motion 接回配方仍用 SplitCourse 和完整 881D 恢复。`tasks/motion/relay_receive.py`消费真实轮载、姿态和位移，拥有接重／抬升／加速的奖励与窗口定义；Isaac 工厂在 V4 reset 前使用 SHA 绑定的闭链姿态库。分拆时 `artifacts/motion_relay_transfer.py` 读取共享末段终态和两侧记录，只把 Motion 剩额绑定到一个独立 run；学习状态从单独登记的同合同 Motion 检查点读取。共享旧记录保持原样，标准 resume 检查已结算的分拆记录。正常训练候选和固定权重接回证据分别登记。
 
+统一水平与抗跌落 `Motion050 v3`（`motion040_relay_brake_drop_level_branch_v3`／`motion_flat_relay_brake_drop_level_v3`）复用同一 SplitCourse、V4 生产 adapter、881D Critic 和完整恢复边界，不改 31D 输入或 050/80 动作合同。`tasks/motion/unified_level.py`、`unified_progress.py` 与 `unified_reward.py` 定义五条平地重点轴（`relay_brake025`、`relay_brake_rise_launch`、`drop_catch`、`level_turn`、`straight_micro_yaw`）、零横滚参考、350 ms 跌落缓冲窗及因果统计；`simulation/isaac/motion_unified_{assets,poses,runtime}.py` 绑定离线闭链 `receive/drop` 姿态库、1 kHz 主轮触地与非轮体接触采样、可选 `TGS128` 求解器读回及零 PPO 25–35 cm 物理过门证据校验（`require_physical_evidence`）。`experiments/owner.py` 允许显式 `assets.model_index`，使机械盘新 run 继续复用本机唯一 `models.json`。
+
 ### 只读看板扩展
 
 `cli.dashboard → integrations.dashboard → artifacts.dashboard.Catalog`。HTTP服务仅绑定loopback，固定路由和opaque证据ID，不暴露文件目录、命令执行或训练控制。标准库读取不导入训练或物理依赖。领域通过纯计算展示适配器消费既有诊断，不重新评分；首个适配为 `tasks.motion.dashboard.training_windows`。新增领域提供目标说明、条件身份和已有判定；未提供的列保持UNKNOWN。不得从key猜测DR/地形或由部分指标推导已掌握。训练、固定模型和实机证据不得混排；后台采集/独立评估不属于看板。

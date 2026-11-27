@@ -294,10 +294,28 @@ def validate_source(job, loaded):
         ):
             raise ValueError("完整接续的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
-            if key == "reward" and record["version"] == TRANSFERRED_MOTION_COURSE:
+            if (
+                key == "reward"
+                and record["version"] in (PREPARATION, TRANSFERRED_MOTION_COURSE)
+                and current["curriculum"]["version"]
+                in (
+                    "motion040_relay_receive_branch_v2",
+                    "motion040_relay_brake_drop_level_branch_v3",
+                )
+            ):
                 expected = copy.deepcopy(original["reward"])
-                expected["version"] = "motion_flat_relay_receive_v2"
                 expected["fields"].pop("stair", None)
+                if current["curriculum"]["version"] == "motion040_relay_brake_drop_level_branch_v3":
+                    expected["version"] = "motion_flat_relay_brake_drop_level_v3"
+                    if "unified_level" not in current["reward"]["fields"]:
+                        raise ValueError(
+                            "Motion v3 transfer requires explicit unified_level reward"
+                        )
+                    expected["fields"]["unified_level"] = current["reward"]["fields"][
+                        "unified_level"
+                    ]
+                else:
+                    expected["version"] = "motion_flat_relay_receive_v2"
                 if current["reward"] != expected:
                     raise ValueError("Motion relay transfer may only add receive-specific shaping")
                 continue
@@ -407,10 +425,10 @@ def require_allocated(job):
     ):
         raise ValueError("Motion/Spin共同余额尚未分配；本配方仅供CPU准备，不可提交训练")
     paths = RuntimePaths.from_assets(job.assets)
-    ref = record["allocation"]
-    if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
+    alloc_ref = record["allocation"]
+    if file_sha256(paths.resolve(alloc_ref["path"])) != alloc_ref["sha256"]:
         raise ValueError("共同额度分配身份改变")
-    plan = paths.read(ref["path"])
+    plan = paths.read(alloc_ref["path"])
     entries = plan["allocations"]
     charged = 0
     for previous in plan.get("prior_consumed_runs", []):
@@ -498,7 +516,9 @@ def require_allocated(job):
             or plan.get("stair_credit_transferred") is not False
         ):
             raise ValueError("Motion transfer must consume one canonical policy allocation")
-        check_motion_replacement(paths, donor, Path(paths.resolve(ref["path"])).resolve(), plan)
+        check_motion_replacement(
+            paths, donor, Path(paths.resolve(alloc_ref["path"])).resolve(), plan
+        )
     if record["version"] == TRANSFERRED_MOTION_COURSE and (
         len(entries) != 1
         or not Path(entry.get("run_path", "")).is_absolute()

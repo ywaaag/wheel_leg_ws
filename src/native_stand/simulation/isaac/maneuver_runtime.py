@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from native_stand.tasks.motion import unified_level as unified
 from native_stand.tasks.motion.maneuver_course import CRITIC_VERSION, DIM
 from native_stand.tasks.motion.maneuver_program import (
     RELAY_RAISE_VERSION,
@@ -45,15 +46,30 @@ class QualityAdapter:
 
     def observe(self, **kw):
         actual = kw["posture"]
-        p, w = quality_inputs(
-            actual,
-            kw["wheel_offset"],
-            self.env.motion_action_command,
-            is_flat=getattr(self.env, "motion_flat_terrain", None),
-        )
+        v3 = getattr(self.env, "motion_unified", None)
+        command = self.env.motion_action_command
+        if v3 is None:
+            p, w = quality_inputs(
+                actual,
+                kw["wheel_offset"],
+                command,
+                is_flat=getattr(self.env, "motion_flat_terrain", None),
+            )
+        else:
+            asym = ~v3.modes(command)["symmetry_required"]
+            p = actual.clone()
+            p[:, 2:4] = torch.where(
+                asym[:, None], actual[:, 2:4].mean(-1, keepdim=True), actual[:, 2:4]
+            )
+            p[:, 4:6] = torch.where(asym[:, None], 0, actual[:, 4:6])
+            w = torch.where(asym, 0, kw["wheel_offset"])
         measured_height = kw["height"]
         if getattr(self.env, "extended_height_quality", False):
             measured_height = measured_height + 0.34 - self.env.motion_action_command[:, 2]
+        if v3 is not None:
+            # Only the legacy target-height gate is inapplicable in flight
+            # and during compression. All other channels see measured state.
+            measured_height = torch.where(v3.exempt_height(), 0.34, measured_height)
         decision = self.original.observe(
             **{
                 **kw,
@@ -69,6 +85,11 @@ class QualityAdapter:
         decision["causes"][:, 1] |= hard
         decision["terminated"] |= hard
         self.original.sent |= hard
+        if v3 is not None:
+            body = (v3.axis == unified.DROP) & v3.progress.body_hit & kw["controlled"] & kw["valid"]
+            decision["terminated"] |= body
+            self.original.sent |= body
+            self.env.recovery_cause_snapshot[:, 4] |= body
         return decision
 
 
@@ -77,7 +98,8 @@ def append_critic(env, value):
         raise RuntimeError("Expected actual V4 causal863 prefix")
     value = value.clone()
     cmd = env.command
-    ref = roll_target(cmd)
+    v3 = getattr(env, "motion_unified", None)
+    ref = unified.roll_target(cmd) if v3 is not None else roll_target(cmd)
     from ground_height import from_env
 
     height_error = from_env(env) - cmd[:, 2]
@@ -87,7 +109,11 @@ def append_critic(env, value):
     k = env.maneuver_critic_columns["kinematics"]
     value[:, k] = height_error / 0.04
     value[:, k + 2] = (env.standing_snapshot[:, 1] - ref) / 0.05
-    mode = mode_masks(cmd, is_flat=getattr(env, "motion_flat_terrain", None))
+    mode = (
+        v3.modes(cmd)
+        if v3 is not None
+        else mode_masks(cmd, is_flat=getattr(env, "motion_flat_terrain", None))
+    )
     age = env.rise_hold.episode.steps.float() * 0.01
     quiet, ramp = (age >= 3) & (age < 6), (age >= 6) & (age < 8)
     if (
@@ -102,6 +128,8 @@ def append_critic(env, value):
         quiet, ramp = relay_phase_flags(age, env.maneuver_goal_height, cohort)
     elif getattr(env, "motion_relay_receive", None) is not None:
         quiet, ramp = env.motion_relay_receive.phase_flags(age, env.maneuver_goal_height)
+    elif v3 is not None:
+        quiet, ramp = v3.phase_flags(age, env.maneuver_goal_height)
     if getattr(env, "stair_runtime", None) is not None:
         quiet, ramp = env.stair_runtime.phase_flags(age, quiet, ramp)
     extra = torch.stack(
@@ -153,9 +181,23 @@ def environment_class(base, config, *, reward_config=None):
             stairs = getattr(self, "stair_runtime", None)
             if stairs is not None:
                 stairs.sample()
+            v3 = getattr(self, "motion_unified", None)
+            if v3 is not None:
+                v3.sample_native()
             result = super()._get_dones()
             if getattr(self, "maneuver_ready", False):
-                if (
+                if v3 is not None:
+                    from native_stand.tasks.motion.unified_reward import apply as v3_reward
+
+                    result = v3.finish(result)
+                    age = self.rise_hold.episode.steps.float() * 0.01
+                    scoring = (
+                        age
+                        >= unified.scoring_start(self.target_xy, self.maneuver_goal_height, v3.axis)
+                    ) & (age <= 31.0)
+                    v3.observe(result, scoring)
+                    v3_reward(self, config)
+                elif (
                     reward_config is not None
                     and reward_config.get("version") != "motion48_height_bank_mode_reward_v1"
                 ):
@@ -183,7 +225,9 @@ def environment_class(base, config, *, reward_config=None):
     return ManeuverEnvironment
 
 
-def attach(env, config, *, reward_config=None, command_program_version=None, relay_bank=None):
+def attach(
+    env, config, *, reward_config=None, command_program_version=None, relay_bank=None, v3_banks=None
+):
     from critic_candidate import FIELDS as MEMORY_FIELDS
     from critic_tensor import FIELDS as BASE_FIELDS
 
@@ -213,6 +257,7 @@ def attach(env, config, *, reward_config=None, command_program_version=None, rel
             EXTENDED_VERSION,
             RELAY_RAISE_VERSION,
             RELAY_RECEIVE_VERSION,
+            unified.PROGRAM,
         ):
             raise ValueError("Unknown maneuver timing version")
         command_function = (
@@ -235,6 +280,11 @@ def attach(env, config, *, reward_config=None, command_program_version=None, rel
 
         env.motion_relay_receive = RelayRuntime(env, relay_bank)
         command_function = env.motion_relay_receive.command
+    elif command_program_version == unified.PROGRAM:
+        from .motion_unified_runtime import UnifiedRuntime
+
+        env.motion_unified = UnifiedRuntime(env, v3_banks)
+        command_function = env.motion_unified.command
     env.maneuver_command_program_version = command_program_version
 
     def command(target, age, training):

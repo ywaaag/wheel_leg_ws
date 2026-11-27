@@ -179,12 +179,17 @@ def create_run(
     runs_root = resolve_runs_root(runs_root)
     identifier = run_id or experiment_run_id(purpose or job.name)
     directory = Path(runs_root) / identifier
+    explicit_index = job.assets.get("model_index")
+    index = Path(explicit_index) if explicit_index else Path(runs_root) / "models.json"
+    if explicit_index and (not index.is_absolute() or not index.is_file()):
+        raise ValueError("Explicit model_index must be the existing absolute registry file")
+    index = index.resolve()
     if job.assets.get("path_mapping"):
         from native_stand.artifacts.model_refs import ModelIndex, initialize_fixed
         from native_stand.artifacts.runtime_paths import RuntimePaths
 
         initialize_fixed(
-            ModelIndex(Path(runs_root) / "models.json"),
+            ModelIndex(index),
             PROJECT_ROOT / "configs/model_refs.json",
             paths=RuntimePaths.from_assets(job.assets),
         )
@@ -198,7 +203,7 @@ def create_run(
         "schema_version": 1,
         "run_id": identifier,
         "logical_run_id": __import__("uuid").uuid4().hex,
-        "model_index": str((Path(runs_root) / "models.json").resolve()),
+        "model_index": str(index),
         "created_unix_s": time.time(),
         "config": job.as_run_record(),
         "plan": build_plan(job),
@@ -637,7 +642,8 @@ def plan_initialization_retry(directory, record):
 
     directory = Path(directory).resolve()
     cfg = record["config"]
-    if not cfg.get("assets", {}).get("motion_relay_receive_bank"):
+    assets = cfg.get("assets", {})
+    if not (assets.get("motion_relay_receive_bank") or assets.get("motion_unified_level")):
         return None
     state = RunStateStore(directory).read()
     if state.get("status") != "FAILED" or not (state.get("failure") or "").startswith(

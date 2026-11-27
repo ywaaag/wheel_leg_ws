@@ -22,6 +22,7 @@ def confirmation_execution_identity(job):
             return [semantic(v) for v in value]
         return value
 
+    v3 = record["assets"].get("motion_unified_level")
     return json_digest(
         dict(
             version="motion_split_confirmation_execution_v1",
@@ -54,6 +55,14 @@ def confirmation_execution_identity(job):
                     "relay_reward": record["reward"]["version"],
                 }
                 if record["assets"].get("motion_relay_receive_bank")
+                else {}
+            ),
+            **(
+                {
+                    "unified_level": semantic({k: v3[k] for k in ("receive", "drop", "solver")}),
+                    "unified_reward": record["reward"]["version"],
+                }
+                if v3
                 else {}
             ),
             **(

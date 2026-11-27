@@ -114,6 +114,23 @@ def validate_job(job):
                 raise ValueError("Motion receive needs its independent reward version")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_bank(job, expected_asset_sha256=template["asset_sha256"])
+        from native_stand.tasks.motion import unified_level as unified
+
+        if job.curriculum.version == unified.COURSE:
+            from native_stand.tasks.motion.unified_reward import configuration as unified_reward
+
+            from .motion_unified_assets import read_banks, require_physical_evidence
+
+            if (
+                job.reward.version != unified.REWARD
+                or "stair" in job.reward.fields
+                or job.reward.fields.get("unified_level") != unified_reward()
+            ):
+                raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
+            template = execution_json(job.assets["runtime_template"], job.assets)
+            read_banks(job, expected_asset_sha256=template["asset_sha256"])
+            if job.limits.smoke_updates or job.limits.formal_updates:
+                require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
 
@@ -277,10 +294,12 @@ def preflight(job):
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Motion依赖身份不同: " + key)
+    from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+
     from .motion_relay_assets import ASSET_KEY
 
     result = v4_resource_preflight(job)
-    if job.assets.get(ASSET_KEY):
+    if job.assets.get(ASSET_KEY) or job.assets.get(UNIFIED_KEY):
         target_root = Path(allocation["run_path"]).parent
         if shutil.disk_usage(target_root).free < 2 * 1024**3:
             raise RuntimeError("Motion receive run filesystem has less than 2 GiB free")
@@ -729,6 +748,11 @@ class MotionProductionAdapter:
         branch = self.source.get("branch_initialization_record")
         if self.job.assets.get("motion_relay_receive_bank"):
             references["motion_relay_receive_bank"] = self.job.assets["motion_relay_receive_bank"]
+        unified_assets = self.job.assets.get("motion_unified_level")
+        if unified_assets:
+            for key in ("receive", "drop", "physical_evidence"):
+                if unified_assets.get(key):
+                    references["motion_unified_" + key] = unified_assets[key]
         if branch is not None:
             paths = RuntimePaths.from_assets(self.job.assets)
             references["branch_initialization"] = paths.view(
@@ -809,10 +833,12 @@ class MotionProductionAdapter:
     def _open_environment(self):
         import signal
 
+        from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+
         from .motion_relay_assets import ASSET_KEY
 
         job = self.job
-        if ASSET_KEY in job.assets:
+        if ASSET_KEY in job.assets or UNIFIED_KEY in job.assets:
             receipt = check_receive_compute_admission(job)
             write_json(self.context.output / "compute_admission.json", receipt)
         from .legacy_support import activate_view, loaded_legacy_sources
@@ -957,6 +983,12 @@ class MotionProductionAdapter:
             from .maneuver_planned import readback as planned_readback
 
             readback["planned_Critic"] = planned_readback(self.env, self.obs)
+        if job.assets.get("motion_unified_level"):
+            from .motion_unified_assets import solver_readback
+
+            readback["motion_unified_solver"] = solver_readback(
+                self.env, job.assets["motion_unified_level"]["solver"]
+            )
         if getattr(self.env, "motion_terrain_readback", None) is not None:
             readback["terrain"] = self.env.motion_terrain_readback
         if getattr(self.env, "motion_stair_readback", None) is not None:
@@ -1252,6 +1284,7 @@ class MotionProductionAdapter:
         scope = getattr(self, "_update_scope", {})
         if index == 1 and not (self.context.run_dir / "source/first_update.json").is_file():
             relay = getattr(self.env, "motion_relay_receive", None)
+            unified_rt = getattr(self.env, "motion_unified", None)
             write_json(
                 self.context.run_dir / "source/first_update.json",
                 {
@@ -1263,6 +1296,7 @@ class MotionProductionAdapter:
                     "physical_ticks": self.env.motion_timing.tick,
                     "physical_control": self.physical_readback(),
                     **({"motion_receive": relay.readback()} if relay is not None else {}),
+                    **({"motion_unified": unified_rt.readback()} if unified_rt is not None else {}),
                 },
             )
         if (
@@ -2108,6 +2142,11 @@ def annotate_retention(value, env, job):
             wheel_support=env.recovery_snapshot[:, 10:12],
         )
     valid &= (env.command[:, 2] - 0.34).abs() < 1e-6
+    unified_rt = getattr(env, "motion_unified", None)
+    if unified_rt is not None:
+        # Dynamic drop_catch rows share the 0.34 m nominal command; never pull
+        # impact absorption back toward nominal flat standing Teacher actions.
+        valid &= unified_rt.axis == 0
     if job.assets.get("terrain_scene") is not None:
         # Same command on rough terrain is a NEW dynamic state; the nominal
         # flat Teacher bank is not a label for that state.

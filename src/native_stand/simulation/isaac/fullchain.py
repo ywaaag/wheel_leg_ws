@@ -155,7 +155,25 @@ def subclass(
             super()._setup_scene()
             from slope_tiles import setup
 
-            setup(self, info)
+            from native_stand.tasks.motion.unified_level import PROGRAM
+
+            stage = self.stage_spec
+            if stage.get("command_program_version") == PROGRAM:
+                # The frozen ground factory interprets the purpose "motion"
+                # as native horizontal Plane, independently of parameter DR.
+                self.stage_spec = {
+                    **stage,
+                    "cohort_purposes": [
+                        "motion" if a == "drop_catch" else p
+                        for a, p in zip(
+                            stage["maneuver_tasks"], stage["cohort_purposes"], strict=True
+                        )
+                    ],
+                }
+            try:
+                setup(self, info)
+            finally:
+                self.stage_spec = stage
             if info.get("terrain_scene") is not None:
                 from .terrain_scene import setup as setup_terrain
 
@@ -275,7 +293,9 @@ def subclass(
                 from .terrain_scene import align_reset_height
 
                 align_reset_height(self, ids)
-            relay = getattr(self, "motion_relay_receive", None)
+            relay = getattr(self, "motion_unified", None) or getattr(
+                self, "motion_relay_receive", None
+            )
             if relay is not None:
                 relay_rows = relay.reset_pose(ids)
             with section(self.measurement, "motion.execution_reset", parent=parent):
@@ -319,6 +339,9 @@ def subclass(
 
         def _apply_action(self):
             if self.identified_ready:
+                unified = getattr(self, "motion_unified", None)
+                if unified is not None:
+                    unified.sample_native()
                 self.motion_timing.apply()
             else:
                 super()._apply_action()
@@ -417,9 +440,12 @@ def runtime_readback(env, obs):
     from ground_height import contract, from_env
 
     h = from_env(env)
+    unified = getattr(env, "motion_unified", None)
     relay = getattr(env, "motion_relay_receive", None)
     normal_height = env.height_adapter.target
-    if relay is not None:
+    if unified is not None:
+        normal_height = normal_height[unified.axis == 0]
+    elif relay is not None:
         normal_height = normal_height[relay.cohort != 4]
     checks = dict(
         actor31=obs["student_actor"].shape == (env.num_envs, 31),

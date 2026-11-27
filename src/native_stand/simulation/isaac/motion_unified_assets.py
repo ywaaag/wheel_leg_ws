@@ -1,0 +1,168 @@
+"""v3 bank, plant and measured zero-PPO qualification boundaries."""
+
+from __future__ import annotations
+
+import math
+
+from native_stand.artifacts.io import file_sha256, json_digest, read_json
+from native_stand.artifacts.runtime_paths import RuntimePaths
+from native_stand.tasks.motion import unified_level as u
+
+DEFAULT = "source_motion_tgs"
+TGS128 = "motion_impact_tgs128_8_v1"
+
+
+def physical_identity(job):
+    from native_stand.tasks.motion.branch_state import confirmation_execution_identity
+
+    return confirmation_execution_identity(job)
+
+
+def read_banks(job, *, expected_asset_sha256):
+    config = job.assets.get(u.ASSET_KEY)
+    if job.curriculum.version != u.COURSE:
+        if config is not None:
+            raise ValueError("Motion v3 banks are only valid with the v3 course")
+        return None
+    if (
+        not config
+        or set(config) != {"receive", "drop", "solver", "physical_evidence"}
+        or config["solver"] not in (DEFAULT, TGS128)
+        or job.model.actor_input != 31
+        or job.model.critic_input != 881
+        or job.action.version != "motion_multiheight020_support_center_050_80_v1"
+        or job.action.leg_scale_rad != 0.5
+        or job.action.wheel_scale_rad_s != 80
+        or tuple(job.control.effort_limits_nm) != (40, 40, 4.8, 40, 40, 4.8)
+        or job.assets.get("stair_scene")
+    ):
+        raise ValueError("Motion v3 requires 31D/881D, 050/80 and the original V4 limits")
+    from .motion_relay_assets import validate_gpu_sharing
+    from .motion_unified_poses import DROP_BANK, RECEIVE_BANK
+
+    validate_gpu_sharing(job)
+
+    paths = RuntimePaths.from_assets(job.assets)
+    banks = []
+    for key, version, groups, width in (
+        ("receive", RECEIVE_BANK, u.RECEIVE_LEVELS, 4 * len(u.RECEIVE_HEIGHTS)),
+        ("drop", DROP_BANK, u.DROP_LEVELS, 5 * len(u.DROP_LENGTHS)),
+    ):
+        ref = config[key]
+        if (
+            set(ref) != {"path", "sha256"}
+            or file_sha256(paths.resolve(ref["path"])) != ref["sha256"]
+        ):
+            raise ValueError("Motion v3 bank identity differs: " + key)
+        bank = paths.read(ref["path"])
+        names = bank["joint_names"]
+        if (
+            bank["version"] != version
+            or bank["asset_sha256"] != expected_asset_sha256
+            or len(names) != len(set(names))
+            or len(bank["levels"]) != len(groups)
+        ):
+            raise ValueError("Motion v3 bank parent geometry or layout differs")
+        for i, rows in enumerate(bank["levels"]):
+            if len(rows) != width:
+                raise ValueError("Motion v3 bank does not cover its declared pose bins")
+            for j, row in enumerate(rows):
+                for label, n in (
+                    ("q", len(names)),
+                    ("dq", len(names)),
+                    ("quaternion", 4),
+                    ("wheel_gain", 2),
+                    ("angular_w", 3),
+                    ("wheel_gaps_m", 2),
+                ):
+                    if len(row[label]) != n or not all(math.isfinite(x) for x in row[label]):
+                        raise ValueError("Motion v3 malformed seed " + label)
+                if (
+                    not 0 <= row["closure_m"] <= 1e-4
+                    or not row["chassis_gap_m"] >= 0.02
+                    or not row["min_gap_m"] >= -1e-5
+                    or not math.isfinite(row["height_m"])
+                    or abs(sum(v * v for v in row["quaternion"]) - 1) > 1e-6
+                    or math.hypot(*row["angular_w"])
+                    > (groups[i][3] if key == "receive" else groups[i][4]) + 1e-6
+                ):
+                    raise ValueError("Motion v3 seed violates geometric margins")
+                if key == "receive" and (
+                    row["nominal_height_m"] != u.RECEIVE_HEIGHTS[j // 4]
+                    or not 0 <= row["geometry_envelope_fraction"] <= 1
+                    or abs(row["vertical_mps"]) > groups[i][4] + 1e-6
+                ):
+                    raise ValueError("Motion v3 receive height/rate differs")
+                if key == "drop" and (
+                    row["nominal_leg_length_m"] != u.DROP_LENGTHS[j // 5]
+                    or any(
+                        abs(x - row["nominal_leg_length_m"]) > 1e-5
+                        for x in row["hip_to_wheel_lengths_m"]
+                    )
+                ):
+                    raise ValueError("Motion v3 drop hip-wheel length differs")
+        banks.append(bank)
+    if banks[0]["joint_names"] != banks[1]["joint_names"]:
+        raise ValueError("Motion v3 release banks must bind the same articulation order")
+    return banks
+
+
+def require_physical_evidence(job):
+    """Train only after the same source and solver passed the bounded drop grid."""
+    config = job.assets[u.ASSET_KEY]
+    ref = config["physical_evidence"]
+    if not ref:
+        raise ValueError("Motion v3 needs zero-PPO 25–35 cm physical acceptance before a worker")
+    paths = RuntimePaths.from_assets(job.assets)
+    path = paths.resolve(ref["path"])
+    evidence = read_json(path)
+    if (
+        set(ref) != {"path", "sha256"}
+        or file_sha256(path) != ref["sha256"]
+        or evidence["version"] != "motion_v3_drop_physical_gate_v1"
+        or evidence["status"] != "PASSED"
+        or evidence["ppo_updates"] != 0
+        or evidence["plant_sha256"] != physical_identity(job)
+        or evidence["source_sha256"] != job.initialization.sha256
+        or evidence["solver_request"] != config["solver"]
+        or evidence["grid_sha256"]
+        != json_digest([[h, v] for h in (0.05, 0.10, 0.15, 0.25, 0.35) for v in (0.0, 1.0, 2.0)])
+        or not evidence["has_both_modes_all_grid_points"]
+        or not evidence["all_high_rows_touched"]
+        or not 0 <= evidence["high_closure_m"] <= 0.002
+        or not 0 <= evidence["high_wheel_penetration_m"] <= 0.001
+    ):
+        raise ValueError("Motion v3 physical qualification differs from this frozen job")
+    return evidence
+
+
+def configure_solver(cfg, value):
+    if value == TGS128:
+        from .stair_scene import configure_solver as configure
+
+        configure(cfg, {"position_iterations": 128, "velocity_iterations": 8})
+
+
+def solver_readback(env, value):
+    from pxr import Usd, UsdPhysics
+
+    stage = env.sim.stage
+    robot = stage.GetPrimAtPath("/World/envs/env_0/Robot")
+    roots = [p for p in Usd.PrimRange(robot) if p.HasAPI(UsdPhysics.ArticulationRootAPI)]
+    if len(roots) != 1:
+        raise ValueError("Cannot identify v3 articulation solver")
+    sim = stage.GetPrimAtPath(env.sim.cfg.physics_prim_path)
+    result = {"requested": value, "solver_type": sim.GetAttribute("physxScene:solverType").Get()}
+    for axis in ("Position", "Velocity"):
+        authored = roots[0].GetAttribute(f"physxArticulation:solver{axis}IterationCount").Get()
+        lo = sim.GetAttribute(f"physxScene:min{axis}IterationCount").Get()
+        hi = sim.GetAttribute(f"physxScene:max{axis}IterationCount").Get()
+        if authored is None or lo is None or hi is None:
+            raise ValueError("Cannot read effective PhysX iteration limits")
+        result[axis.lower() + "_iterations"] = max(lo, min(authored, hi))
+    if result["solver_type"] != "TGS" or (
+        value == TGS128
+        and (result["position_iterations"], result["velocity_iterations"]) != (128, 8)
+    ):
+        raise ValueError("v3 TGS articulation solver readback does not match")
+    return result

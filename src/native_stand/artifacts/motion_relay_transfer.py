@@ -79,9 +79,10 @@ def check_motion_replacement(paths, donor, allocation, plan):
                 "formal_updates",
                 "source_sha256",
                 "output_contract_sha256",
-                "execution_sha256",
             )
         )
+        or not isinstance(plan["allocations"][0].get("execution_sha256"), str)
+        or len(plan["allocations"][0]["execution_sha256"]) != 64
     ):
         raise ValueError("Old Motion allocation must have failed only admission before learning")
 

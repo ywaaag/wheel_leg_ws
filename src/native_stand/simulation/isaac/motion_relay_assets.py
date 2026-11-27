@@ -9,16 +9,7 @@ ASSET_KEY = "motion_relay_receive_bank"
 VERSION = "motion_closed_chain_receive_bank_v1"
 
 
-def read_bank(job, *, expected_asset_sha256):
-    from native_stand.tasks.motion.split_course import RELAY_RECEIVE_COURSE
-
-    ref = job.assets.get(ASSET_KEY)
-    if job.curriculum.version != RELAY_RECEIVE_COURSE:
-        if ref is not None:
-            raise ValueError("Motion receive bank requires its declared course")
-        return None
-    if not ref or set(ref) != {"path", "sha256"}:
-        raise ValueError("Motion receive course requires a SHA-bound closed-chain bank")
+def validate_gpu_sharing(job):
     sharing = job.assets.get("motion_relay_gpu_sharing")
     if sharing is not None and (
         set(sharing) - {"mode", "excluded_sessions", "approved_viewers", "approved_stair_runs"}
@@ -48,6 +39,20 @@ def read_bank(job, *, expected_asset_sha256):
         )
     ):
         raise ValueError("Motion receive GPU sharing must preserve explicit session exclusions")
+    return sharing
+
+
+def read_bank(job, *, expected_asset_sha256):
+    from native_stand.tasks.motion.split_course import RELAY_RECEIVE_COURSE
+
+    ref = job.assets.get(ASSET_KEY)
+    if job.curriculum.version != RELAY_RECEIVE_COURSE:
+        if ref is not None:
+            raise ValueError("Motion receive bank requires its declared course")
+        return None
+    if not ref or set(ref) != {"path", "sha256"}:
+        raise ValueError("Motion receive course requires a SHA-bound closed-chain bank")
+    validate_gpu_sharing(job)
     path = RuntimePaths.from_assets(job.assets).resolve(ref["path"])
     if file_sha256(path) != ref["sha256"]:
         raise ValueError("Motion receive pose bank SHA differs")
