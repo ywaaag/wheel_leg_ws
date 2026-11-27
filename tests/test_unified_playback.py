@@ -43,7 +43,7 @@ def test_play_dry_run_no_model_deserialize_build_engine_or_ports(tmp_path,monkey
     monkeypatch.setattr(builtins,'__import__',guarded)
     monkeypatch.setattr('subprocess.run',lambda *a,**k:pytest.fail('dry-run compiled or spawned'))
     monkeypatch.setattr('socket.socket',lambda *a,**k:pytest.fail('dry-run probed a port'))
-    assert main(['play','--run',str(run),'--checkpoint','explicit.pt','--headless','--steps','12','--dry-run','--json'])==0
+    assert main(['play','--scene','source','--run',str(run),'--checkpoint','explicit.pt','--headless','--steps','12','--dry-run','--json'])==0
     result=json.loads(capsys.readouterr().out)
     assert result['checkpoint']==str(checkpoint)
     assert result['physics_steps']==0 and result['timing']['wheel_transport_nominal_ms']==[7,11]

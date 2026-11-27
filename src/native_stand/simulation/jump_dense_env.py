@@ -33,9 +33,16 @@ class ScoringPlant(EngineeringPlant):
         super().capture_solved_forces(model, data)
         force, slip = np.zeros(2), np.zeros(2)
         for index, contact in enumerate(data.contact):
-            if self.ground not in (contact.geom1, contact.geom2) or contact.efc_address < 0:
+            if self.terrain is not None:
+                other = self.terrain.robot_geom(contact)
+            else:
+                other = (
+                    (contact.geom2 if contact.geom1 == self.ground else contact.geom1)
+                    if self.ground in (contact.geom1, contact.geom2)
+                    else None
+                )
+            if other is None or contact.efc_address < 0:
                 continue
-            other = contact.geom2 if contact.geom1 == self.ground else contact.geom1
             body = int(model.geom_bodyid[other])
             if body not in self.wheel_bodies:
                 continue

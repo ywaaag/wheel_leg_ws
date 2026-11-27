@@ -44,9 +44,11 @@ class JumpProbePlant:
         motor_cap_factor=1.0,
         charge_step=None,
         execution_factory=None,
+        terrain=None,
     ):
         if plant not in ("V4", "mechanical350") or motor_cap_factor not in (1.0, 0.8):
             raise ValueError("Explicit finite candidate")
+        self.terrain = terrain
         self.description = description
         self.springs = springs
         self.plant = plant
@@ -56,6 +58,7 @@ class JumpProbePlant:
             V4_contract=V4 if plant == "V4" else None,
             mechanics=mechanics,
             physical_probe=True,
+            terrain=terrain,
         )
         self.data = static_data(self.model, self.refs, entry_shape)
         self.qids = np.array([self.model.jnt_qposadr[self.refs[n]] for n in CHANNELS])

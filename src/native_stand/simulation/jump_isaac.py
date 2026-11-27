@@ -48,7 +48,7 @@ from native_stand.tasks.jump.unified_reward import LaunchShapePacket, UnifiedPac
 _PROCESS_APP = None
 
 
-def open_process_app(device, at_exit):
+def open_process_app(device, at_exit, *, headless=True):
     """Reuse one headless Kit application across sequential Jump scenes."""
     from isaaclab.app import AppLauncher
 
@@ -58,7 +58,7 @@ def open_process_app(device, at_exit):
     if _PROCESS_APP is None:
         with preserve_worker_signals():
             _PROCESS_APP = AppLauncher(
-                dict(headless=True, device=device, multi_gpu=False, fast_shutdown=True)
+                dict(headless=headless, device=device, multi_gpu=False, fast_shutdown=True)
             ).app
         # Kit fast shutdown must happen after the common worker settles.
         atexit.register(at_exit)
