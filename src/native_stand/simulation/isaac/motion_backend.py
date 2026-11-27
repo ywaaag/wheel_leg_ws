@@ -341,6 +341,8 @@ def check_receive_compute_admission(job):
                 name in argv
                 for name in (b"calibrate_stair_firmware.py", b"replay_stair_calibration.py")
             )
+            if reserved and _approved_stair_training(argv, session, pid, sharing):
+                reserved = False
             if not reserved:
                 allowed.append({"pid": int(pid), "process": process})
                 continue
@@ -353,6 +355,36 @@ def check_receive_compute_admission(job):
         )
         raise RuntimeError(reason + "; ".join(blockers))
     return {"gpu_uuid": gpu, "sharing": bool(sharing), "compute_blockers": [], "allowed": allowed}
+
+
+def _approved_stair_training(argv, session, pid, sharing):
+    """An explicit exception for a real independent PPO worker, never a zero-PPO probe."""
+    args = argv.decode(errors="replace").rstrip("\0").split("\0")
+    if (
+        args[1:3] != ["-m", "native_stand.experiments.worker"]
+        or "--run-dir" not in args
+        or args.index("--run-dir") + 1 >= len(args)
+    ):
+        return False
+    path = Path(args[args.index("--run-dir") + 1]).resolve()
+    for entry in sharing.get("approved_stair_runs", []):
+        if session != entry["session"].encode() or path != Path(entry["path"]).resolve():
+            continue
+        spec = path / "run.json"
+        if not spec.is_file() or file_sha256(spec) != entry["run_sha256"]:
+            return False
+        run = read_json(spec)
+        config = run["config"]
+        state = read_json(path / "state.json") or {}
+        return (
+            (config["task"], config["backend"], config["algorithm"]) == ("stair", "isaac", "ppo")
+            and not config["assets"].get("stair_firmware_runtime", {}).get("paired")
+            and state.get("run_id") == run["run_id"] == path.name
+            and state.get("status") == "RUNNING"
+            and int(state.get("worker_pid") or 0) == int(pid)
+            and state.get("stage") == "formal"
+        )
+    return False
 
 
 def v4_resource_preflight(job):

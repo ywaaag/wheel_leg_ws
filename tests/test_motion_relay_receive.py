@@ -9,7 +9,9 @@ import torch
 from native_stand.artifacts.io import file_sha256, write_json
 from native_stand.artifacts.motion_relay_transfer import (
     allocation_path,
+    check_motion_replacement,
     check_paired_resume,
+    replacement_path,
     settled_motion_credit,
 )
 from native_stand.artifacts.runtime_paths import RuntimePaths
@@ -19,6 +21,72 @@ from native_stand.tasks.motion.maneuver_program import receive_tensor_program
 from native_stand.tasks.motion.relay_receive import Response, quality, report
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_one_replacement_retires_old_motion_path_only_after_zero_charge(tmp_path):
+    from native_stand.artifacts.motion_relay_transfer import RESOURCE_FAILURE_PREFIX
+
+    donor, old, new = (tmp_path / n for n in ("donor", "old_motion", "new_motion"))
+    failure = RESOURCE_FAILURE_PREFIX + "11: /opt/isaac/python')"
+
+    def ref(path, value):
+        write_json(path, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    prior = dict(
+        paired_run=str(donor),
+        policy="motion",
+        stair_credit_transferred=False,
+        settlement_sha256="a" * 64,
+        already_consumed_updates=1060,
+        remaining_before_allocation=8940,
+        allocations=[
+            dict(
+                run_id=old.name,
+                run_path=str(old),
+                branch="motion",
+                formal_updates=8940,
+                smoke_updates=0,
+                source_sha256="b" * 64,
+                output_contract_sha256="c" * 64,
+                execution_sha256="d" * 64,
+            )
+        ],
+    )
+    before = ref(allocation_path(donor), prior)
+    check_motion_replacement(RuntimePaths(), donor, allocation_path(donor), prior)
+    previous_budget = dict(
+        limits=dict(formal=8940, smoke=0),
+        used=dict(formal=0, smoke=0),
+        attempts=dict(a=dict(stage="formal", status="FAILED", updates=0, reason=failure)),
+    )
+    state = ref(
+        old / "state.json",
+        dict(
+            run_id=old.name,
+            status="FAILED",
+            updates_used=0,
+            samples_used=0,
+            latest_model=None,
+            failure=failure,
+        ),
+    )
+    budget = ref(old / "budget.json", previous_budget)
+    now = dict(
+        **{k: v for k, v in prior.items() if k != "allocations"},
+        replaces_allocation=before,
+        allocations=[{**prior["allocations"][0], "run_id": new.name, "run_path": str(new)}],
+        retired_unstarted_runs=[dict(state=state, budget=budget)],
+    )
+    ref(replacement_path(donor), now)
+    check_motion_replacement(RuntimePaths(), donor, replacement_path(donor), now)
+    assert file_sha256(allocation_path(donor)) == before["sha256"]
+    with pytest.raises(ValueError, match="retired"):
+        check_motion_replacement(RuntimePaths(), donor, allocation_path(donor), prior)
+    previous_budget["used"]["formal"] = 1
+    now["retired_unstarted_runs"][0]["budget"] = ref(old / "budget.json", previous_budget)
+    with pytest.raises(ValueError, match="before learning"):
+        check_motion_replacement(RuntimePaths(), donor, replacement_path(donor), now)
 
 
 def test_zero_update_resource_refusal_retries_original_worker_handoff_and_preserves_ledger(
@@ -119,6 +187,53 @@ def test_shared_admission_keeps_reserved_session_exclusion(monkeypatch):
         "read_bytes",
         lambda p: b"viewer.py" if p.name == "cmdline" else b"HAPI_SESSION_ID=" + session.encode(),
     )
+    with pytest.raises(RuntimeError, match="reserved simulation"):
+        check_receive_compute_admission(job)
+
+
+def test_shared_admission_can_name_one_formal_stair_run_without_admitting_probes(
+    tmp_path, monkeypatch
+):
+    from native_stand.simulation.isaac import motion_backend
+
+    run = write_json(
+        tmp_path / "run.json",
+        dict(
+            run_id=tmp_path.name,
+            config=dict(task="stair", backend="isaac", algorithm="ppo", assets={}),
+        ),
+    )
+    state = write_json(
+        tmp_path / "state.json",
+        dict(run_id=tmp_path.name, worker_pid=267, status="RUNNING", stage="formal"),
+    )
+    session = "00000000-0000-0000-0000-000000000111"
+    tag = b"HAPI_SESSION_ID=" + session.encode()
+    job = SimpleNamespace(
+        assets={
+            "physical_gpu_uuid": "GPU-4080",
+            "motion_relay_gpu_sharing": {
+                "mode": "shared",
+                "excluded_sessions": [session],
+                "approved_stair_runs": [
+                    dict(path=str(tmp_path), session=session, run_sha256=file_sha256(run))
+                ],
+            },
+        }
+    )
+    args = b"/bin/python\0-m\0native_stand.experiments.worker\0--run-dir\0" + str(tmp_path).encode()
+    monkeypatch.setattr(
+        motion_backend.subprocess, "check_output", lambda *a, **k: "GPU-4080, 267, /bin/python\n"
+    )
+    monkeypatch.setattr(
+        motion_backend.Path, "read_bytes", lambda p: args if p.name == "cmdline" else tag
+    )
+    # File SHA verification uses an independent open/read, not just a process name.
+    assert check_receive_compute_admission(job)["allowed"][0]["pid"] == 267
+    write_json(state, dict(run_id=tmp_path.name, worker_pid=269, status="RUNNING", stage="formal"))
+    with pytest.raises(RuntimeError, match="reserved simulation"):
+        check_receive_compute_admission(job)
+    args = b"/bin/python\0/opt/capture_stair_zero_ppo.py\0--run-dir\0" + str(tmp_path).encode()
     with pytest.raises(RuntimeError, match="reserved simulation"):
         check_receive_compute_admission(job)
 

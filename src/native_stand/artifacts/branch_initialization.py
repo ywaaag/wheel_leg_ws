@@ -489,16 +489,16 @@ def require_allocated(job):
         raise ValueError("配方没有唯一smoke分配")
     entry = matches[0]
     if record["version"] == TRANSFERRED_MOTION_COURSE:
-        from .motion_relay_transfer import allocation_path
+        from .motion_relay_transfer import check_motion_replacement
 
         donor = Path(paths.resolve(record["paired_credit"]["run"]["path"])).resolve().parent
         if (
-            Path(paths.resolve(ref["path"])).resolve() != allocation_path(donor)
-            or plan.get("paired_run") != str(donor)
+            plan.get("paired_run") != str(donor)
             or plan.get("policy") != "motion"
             or plan.get("stair_credit_transferred") is not False
         ):
             raise ValueError("Motion transfer must consume one canonical policy allocation")
+        check_motion_replacement(paths, donor, Path(paths.resolve(ref["path"])).resolve(), plan)
     if record["version"] == TRANSFERRED_MOTION_COURSE and (
         len(entries) != 1
         or not Path(entry.get("run_path", "")).is_absolute()

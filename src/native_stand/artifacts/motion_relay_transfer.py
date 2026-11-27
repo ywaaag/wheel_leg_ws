@@ -5,6 +5,7 @@ from pathlib import Path
 from .io import file_sha256, read_json
 
 ALLOCATION_NAME = "independent_motion_allocation_v1.json"
+REPLACEMENT_NAME = "independent_motion_zero_update_replacement_v1.json"
 RESOURCE_FAILURE_PREFIX = (
     "RuntimeError('Motion receive conflicts with reserved simulation on RTX 4080: "
 )
@@ -13,6 +14,76 @@ RESOURCE_FAILURE_PREFIX = (
 def allocation_path(parent_run):
     root = Path(parent_run).resolve()
     return root.parent / "history" / root.name / ALLOCATION_NAME
+
+
+def replacement_path(parent_run):
+    return allocation_path(parent_run).with_name(REPLACEMENT_NAME)
+
+
+def check_motion_replacement(paths, donor, allocation, plan):
+    """Preserve both immutable records; only a never-charged allocation may be replaced."""
+    previous_path = allocation_path(donor)
+    successor = replacement_path(donor)
+    if allocation == previous_path:
+        if successor.exists():
+            raise ValueError("This zero-update Motion allocation was retired")
+        return
+    previous_ref = plan.get("replaces_allocation", {})
+    retired = plan.get("retired_unstarted_runs", [])
+    if (
+        allocation != successor
+        or paths.resolve(previous_ref.get("path", "")) != str(previous_path)
+        or len(retired) != 1
+    ):
+        raise ValueError("Motion replacement is not bound to the settled previous allocation")
+    previous_plan = checked_record(paths, previous_ref)
+    entries = previous_plan["allocations"]
+    entry = entries[0]
+    root = Path(entry["run_path"]).resolve()
+    refs = retired[0]
+    state = checked_record(paths, refs["state"])
+    budget = checked_record(paths, refs["budget"])
+    if (
+        len(entries) != 1
+        or previous_plan.get("paired_run") != str(donor)
+        or previous_plan.get("policy") != "motion"
+        or previous_plan.get("stair_credit_transferred") is not False
+        or previous_plan["settlement_sha256"] != plan["settlement_sha256"]
+        or previous_plan["already_consumed_updates"] != plan["already_consumed_updates"]
+        or previous_plan["remaining_before_allocation"] != plan["remaining_before_allocation"]
+        or any(
+            Path(paths.resolve(refs[name]["path"])).resolve() != root / f"{name}.json"
+            for name in ("state", "budget")
+        )
+        or state["run_id"] != root.name
+        or state["status"] != "FAILED"
+        or state["updates_used"]
+        or state["samples_used"]
+        or state.get("latest_model")
+        or not (state["failure"] or "").startswith(RESOURCE_FAILURE_PREFIX)
+        or budget["limits"] != {"smoke": entry["smoke_updates"], "formal": entry["formal_updates"]}
+        or budget["used"] != {"smoke": 0, "formal": 0}
+        or not budget["attempts"]
+        or any(
+            a["stage"] != "formal"
+            or a["status"] != "FAILED"
+            or a["updates"] != 0
+            or not (a.get("reason") or "").startswith(RESOURCE_FAILURE_PREFIX)
+            for a in budget["attempts"].values()
+        )
+        or any(
+            plan["allocations"][0][key] != entry[key]
+            for key in (
+                "branch",
+                "smoke_updates",
+                "formal_updates",
+                "source_sha256",
+                "output_contract_sha256",
+                "execution_sha256",
+            )
+        )
+    ):
+        raise ValueError("Old Motion allocation must have failed only admission before learning")
 
 
 def check_paired_resume(run_dir, record):

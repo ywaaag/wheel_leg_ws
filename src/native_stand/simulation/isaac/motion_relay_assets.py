@@ -21,7 +21,8 @@ def read_bank(job, *, expected_asset_sha256):
         raise ValueError("Motion receive course requires a SHA-bound closed-chain bank")
     sharing = job.assets.get("motion_relay_gpu_sharing")
     if sharing is not None and (
-        set(sharing) != {"mode", "excluded_sessions", "approved_viewers"}
+        set(sharing) - {"mode", "excluded_sessions", "approved_viewers", "approved_stair_runs"}
+        or not {"mode", "excluded_sessions", "approved_viewers"} <= set(sharing)
         or sharing["mode"] != "shared"
         or not isinstance(sharing["excluded_sessions"], list)
         or not all(isinstance(x, str) and len(x) == 36 for x in sharing["excluded_sessions"])
@@ -34,6 +35,16 @@ def read_bank(job, *, expected_asset_sha256):
             or "/" in x["entrypoint"]
             or not x["entrypoint"].endswith(".py")
             for x in sharing["approved_viewers"]
+        )
+        or not isinstance(sharing.get("approved_stair_runs", []), list)
+        or any(
+            set(x) != {"path", "session", "run_sha256"}
+            or x["session"] not in sharing["excluded_sessions"]
+            or not isinstance(x["path"], str)
+            or not x["path"].startswith("/")
+            or not isinstance(x["run_sha256"], str)
+            or len(x["run_sha256"]) != 64
+            for x in sharing.get("approved_stair_runs", [])
         )
     ):
         raise ValueError("Motion receive GPU sharing must preserve explicit session exclusions")
