@@ -19,6 +19,14 @@ def read_bank(job, *, expected_asset_sha256):
         return None
     if not ref or set(ref) != {"path", "sha256"}:
         raise ValueError("Motion receive course requires a SHA-bound closed-chain bank")
+    sharing = job.assets.get("motion_relay_gpu_sharing")
+    if sharing is not None and (
+        set(sharing) != {"mode", "excluded_sessions"}
+        or sharing["mode"] != "shared"
+        or not isinstance(sharing["excluded_sessions"], list)
+        or not all(isinstance(x, str) and len(x) == 36 for x in sharing["excluded_sessions"])
+    ):
+        raise ValueError("Motion receive GPU sharing must preserve explicit session exclusions")
     path = RuntimePaths.from_assets(job.assets).resolve(ref["path"])
     if file_sha256(path) != ref["sha256"]:
         raise ValueError("Motion receive pose bank SHA differs")

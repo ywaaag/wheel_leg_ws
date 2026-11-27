@@ -13,7 +13,7 @@ from native_stand.artifacts.motion_relay_transfer import (
     settled_motion_credit,
 )
 from native_stand.artifacts.runtime_paths import RuntimePaths
-from native_stand.simulation.isaac.motion_backend import check_receive_gpu_idle
+from native_stand.simulation.isaac.motion_backend import check_receive_compute_admission
 from native_stand.simulation.isaac.motion_relay_runtime import RelayRuntime
 from native_stand.tasks.motion.maneuver_program import receive_tensor_program
 from native_stand.tasks.motion.relay_receive import Response, quality, report
@@ -30,14 +30,40 @@ def test_preflight_blocks_a_stair_or_foreign_compute_owner_even_with_free_memory
     monkeypatch.setattr(
         motion_backend.subprocess, "check_output", lambda *a, **k: display + other_gpu
     )
-    assert check_receive_gpu_idle(job)["compute_blockers"] == []
+    assert check_receive_compute_admission(job)["compute_blockers"] == []
     monkeypatch.setattr(
         motion_backend.subprocess,
         "check_output",
         lambda *a, **k: display + "GPU-4080, 2626991, /isaac/bin/python\n",
     )
     with pytest.raises(RuntimeError, match="2626991"):
-        check_receive_gpu_idle(job)
+        check_receive_compute_admission(job)
+
+
+def test_shared_admission_keeps_reserved_session_exclusion(monkeypatch):
+    from native_stand.simulation.isaac import motion_backend
+
+    session = "00000000-0000-0000-0000-000000000111"
+    job = SimpleNamespace(
+        assets={
+            "physical_gpu_uuid": "GPU-4080",
+            "motion_relay_gpu_sharing": {"mode": "shared", "excluded_sessions": [session]},
+        }
+    )
+    monkeypatch.setattr(
+        motion_backend.subprocess, "check_output", lambda *a, **k: "GPU-4080, 267, /bin/python\n"
+    )
+    monkeypatch.setattr(
+        motion_backend.Path, "read_bytes", lambda p: b"viewer.py" if p.name == "cmdline" else b""
+    )
+    assert check_receive_compute_admission(job)["allowed"][0]["pid"] == 267
+    monkeypatch.setattr(
+        motion_backend.Path,
+        "read_bytes",
+        lambda p: b"viewer.py" if p.name == "cmdline" else b"HAPI_SESSION_ID=" + session.encode(),
+    )
+    with pytest.raises(RuntimeError, match="reserved simulation"):
+        check_receive_compute_admission(job)
 
 
 def test_window_waits_for_real_support_tracks_velocity_from_both_origins_and_counts_failures():

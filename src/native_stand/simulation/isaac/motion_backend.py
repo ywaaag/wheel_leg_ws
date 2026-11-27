@@ -238,7 +238,7 @@ def preflight(job):
     validate_job(job)
     from native_stand.artifacts.branch_initialization import require_allocated
 
-    require_allocated(job)
+    allocation = require_allocated(job)
     if file_sha256(job.initialization.checkpoint) != job.initialization.sha256:
         raise ValueError("最新完整来源SHA不匹配")
     for name in ("runtime_template", "prefix_onnx"):
@@ -281,13 +281,18 @@ def preflight(job):
 
     result = v4_resource_preflight(job)
     if job.assets.get(ASSET_KEY):
-        result["exclusive_compute_snapshot"] = check_receive_gpu_idle(job)
+        target_root = Path(allocation["run_path"]).parent
+        if shutil.disk_usage(target_root).free < 2 * 1024**3:
+            raise RuntimeError("Motion receive run filesystem has less than 2 GiB free")
+        result["compute_admission"] = check_receive_compute_admission(job)
     return result
 
 
-def check_receive_gpu_idle(job):
-    """One resource admission snapshot. Display clients are not Isaac workers."""
+def check_receive_compute_admission(job):
+    """One snapshot; shared compute still excludes designated simulation sessions."""
     gpu = job.assets["physical_gpu_uuid"]
+    sharing = job.assets.get("motion_relay_gpu_sharing")
+    excluded_sessions = {s.encode() for s in sharing["excluded_sessions"]} if sharing else set()
     query = subprocess.check_output(
         [
             "nvidia-smi",
@@ -296,17 +301,47 @@ def check_receive_gpu_idle(job):
         ],
         text=True,
     )
-    blockers = []
+    blockers, allowed = [], []
     display = {"Xorg", "Xwayland", "gnome-shell", "nxnode.bin"}
     for row in query.splitlines():
         if not row.strip():
             continue
         uuid, pid, process = (value.strip() for value in row.split(",", 2))
-        if uuid == gpu and int(pid) != os.getpid() and Path(process).name not in display:
-            blockers.append(f"{pid}: {process}")
+        if uuid != gpu or int(pid) == os.getpid() or Path(process).name in display:
+            continue
+        if sharing:
+            proc = Path("/proc") / pid
+            try:
+                env = (proc / "environ").read_bytes().split(b"\0")
+                argv = (proc / "cmdline").read_bytes()
+            except FileNotFoundError:
+                continue
+            except PermissionError as exc:
+                raise RuntimeError(f"Cannot identify RTX 4080 compute owner PID {pid}") from exc
+            session = next(
+                (
+                    v.removeprefix(b"HAPI_SESSION_ID=")
+                    for v in env
+                    if v.startswith(b"HAPI_SESSION_ID=")
+                ),
+                None,
+            )
+            reserved = session in excluded_sessions or any(
+                name in argv
+                for name in (b"calibrate_stair_firmware.py", b"replay_stair_calibration.py")
+            )
+            if not reserved:
+                allowed.append({"pid": int(pid), "process": process})
+                continue
+        blockers.append(f"{pid}: {process}")
     if blockers:
-        raise RuntimeError("Motion receive requires an idle RTX 4080: " + "; ".join(blockers))
-    return {"gpu_uuid": gpu, "compute_blockers": blockers}
+        reason = (
+            "Motion receive conflicts with reserved simulation on RTX 4080: "
+            if sharing
+            else "Motion receive requires an idle RTX 4080: "
+        )
+        raise RuntimeError(reason + "; ".join(blockers))
+    return {"gpu_uuid": gpu, "sharing": bool(sharing), "compute_blockers": [], "allowed": allowed}
 
 
 def v4_resource_preflight(job):
@@ -735,7 +770,7 @@ class MotionProductionAdapter:
 
         job = self.job
         if ASSET_KEY in job.assets:
-            receipt = check_receive_gpu_idle(job)
+            receipt = check_receive_compute_admission(job)
             write_json(self.context.output / "compute_admission.json", receipt)
         from .legacy_support import activate_view, loaded_legacy_sources
 
