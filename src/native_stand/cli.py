@@ -713,6 +713,7 @@ def cmd_play(args):
         terrain_map=args.terrain_map,
         arena=args.scene == "rmuc2027" and not args.terrain_map,
         relay_inputs=args.relay_inputs,
+        robot_visuals=args.robot_visuals,
         engine=args.engine,
         arena_directory=args.map_assets_dir,
         solver_profile=args.solver_profile,
@@ -1013,6 +1014,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
     play.add_argument("--checkpoint", required=True)
+    play.add_argument(
+        "--robot-visuals",
+        choices=("collision", "cad"),
+        default="collision",
+        help="默认轻量碰撞外形；cad加载完整USD视觉，仅影响显示",
+    )
     play.add_argument(
         "--relay-inputs",
         type=Path,

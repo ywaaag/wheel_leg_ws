@@ -85,6 +85,7 @@ def plan(
     checkpoint_sha256=None,
     terrain_map=False,
     relay_inputs=None,
+    robot_visuals="collision",
     engine=None,
     arena_directory=None,
     arena=False,
@@ -104,6 +105,7 @@ def plan(
             engine=engine,
             arena_directory=arena_directory,
             solver_profile=solver_profile,
+            robot_visuals=robot_visuals,
         )
     if engine not in (None, "mujoco"):
         raise ValueError("Isaac play currently requires explicit --relay-inputs")
@@ -309,6 +311,7 @@ def run_loop(plant, controls, *, steps, viewer=None):
 
     completed = 0
     render_at = 0.0
+    next_tick_at = time.monotonic()
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
             break
@@ -336,7 +339,16 @@ def run_loop(plant, controls, *, steps, viewer=None):
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
                 viewer.sync()
                 render_at = now + 1 / 60
-            time.sleep(1 / 60 if controls.paused else max(0.0, plant.physics_dt))
+            if controls.paused:
+                time.sleep(1 / 60)
+                next_tick_at = time.monotonic()
+            else:
+                # Sleep only the remainder; slow physics must not pay an extra dt.
+                now = time.monotonic()
+                next_tick_at = max(next_tick_at + plant.physics_dt, now)
+                remaining = next_tick_at - now
+                if remaining > 0:
+                    time.sleep(remaining)
         elif controls.paused:
             if getattr(controls, "external_input", False):
                 time.sleep(0.02)
@@ -556,7 +568,11 @@ def _run_player(
                     prepared.assets.get("relay_inputs")
                     and prepared.assets.get("engine") == "mujoco"
                 ):
-                    viewer.opt.geomgroup[3] = 0
+                    cad = prepared.assets.get("robot_visuals") == "cad"
+                    viewer.opt.geomgroup[3] = not cad
+                    viewer.opt.geomgroup[2] = cad
+                    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
+                    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
                 viewer.cam.distance = 2.5
                 viewer.cam.elevation = -20
                 viewer.cam.lookat[:] = plant.data.qpos[:3]

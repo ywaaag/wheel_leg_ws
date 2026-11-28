@@ -26,8 +26,17 @@ def _verified(ref):
 
 
 def prepare(
-    checkpoint, inputs, *, arena=False, engine=None, arena_directory=None, solver_profile=None
+    checkpoint,
+    inputs,
+    *,
+    arena=False,
+    engine=None,
+    arena_directory=None,
+    solver_profile=None,
+    robot_visuals="collision",
 ):
+    if robot_visuals not in ("collision", "cad"):
+        raise ValueError("Unknown robot visual mode")
     engine = engine or "mujoco"
     if engine not in ("isaac", "mujoco") or (engine == "isaac" and arena):
         raise ValueError(
@@ -141,6 +150,7 @@ def prepare(
         raise ValueError("Local relay firmware source manifest differs from frozen execution")
     assets = dict(
         engine=engine,
+        robot_visuals=robot_visuals,
         execution_adapter=dict(
             version="relay_host_or_cuda_v1", sha256=file_sha256(source / "jump_relay_execution.py")
         ),

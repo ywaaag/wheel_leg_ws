@@ -93,7 +93,7 @@ class MujocoWorld:
             motor_caps=list(self.job.control.effort_limits_nm),
             terrain=self.terrain,
             scene=SceneConfig(),
-            visual_asset=refs["asset"],
+            visual_asset=refs["asset"] if prepared.assets.get("robot_visuals") == "cad" else None,
         )
         self.data = mujoco.MjData(self.model)
         self.root = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "robot")

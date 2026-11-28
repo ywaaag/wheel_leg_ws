@@ -211,3 +211,23 @@ def test_visible_jump_button_command_is_consumed_once_without_losing_a_click():
     c.plan.jump_supported = False
     with pytest.raises(ValueError, match="不支持"):
         c.plan.apply({"jump": True})
+
+
+def test_gui_pacing_does_not_add_dt_after_slow_physics(monkeypatch):
+    from native_stand.simulation import playback
+    import time
+
+    clock = [0.0]
+    slept = []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda delay: slept.append(delay))
+    p = NS(physics_dt=0.001, execution=NS(tick=0))
+
+    def step(c):
+        clock[0] += 0.02
+        p.execution.tick += 1
+
+    p.step = step
+    viewer = NS(is_running=lambda: True, sync=lambda: None)
+    playback.run_loop(p, playback.Controls(), steps=2, viewer=viewer)
+    assert slept == []
