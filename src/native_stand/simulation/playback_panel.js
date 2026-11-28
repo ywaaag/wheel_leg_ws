@@ -132,6 +132,8 @@ function curves(){for(const [field,index]of [['vx',0],['yaw',1],['height',2]])dr
 function render(data) {
   const t=data.telemetry||{};
   state.paused=!!data.paused;state.connected=true;
+  $('jump').disabled=!data.jump_supported||data.paused||t.owner==='jump';
+  $('jump-hint').textContent=!data.jump_supported?'当前模型未启用接力跳跃':data.paused?'先点击继续，再点击跳跃或按J':t.owner==='jump'?'Jump接管中，按冻结时钟自动交回Motion':'Motion巡航中；点击跳跃或启用键盘后按J';
   $('mode').textContent=data.paused?'已暂停 · 点击继续':'运行中';
   $('mode').style.color=data.paused?'var(--amber)':'var(--green)';
   $('pause').disabled=data.paused;$('resume').disabled=!data.paused;
@@ -156,3 +158,5 @@ function render(data) {
 async function poll(){try{const response=await fetch('/telemetry',{cache:'no-store'});if(!response.ok)throw Error(response.status);render(await response.json());}
   catch(error){if(state.connected)releaseKeys();state.connected=false;$('mode').textContent='连接断开';report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
 window.addEventListener('resize',curves);void poll();
+
+$('jump').onclick=()=>{enqueue({jump:true});$('jump').blur();};

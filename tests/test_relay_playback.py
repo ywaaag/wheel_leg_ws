@@ -184,3 +184,30 @@ def test_keyboard_interrupt_closes_viewer_before_plant(monkeypatch, tmp_path):
             prepared, None, plant, {}, tmp_path, headless=False, steps=None, no_save=True
         )
     assert events == ["viewer", "plant"]
+
+
+def test_visible_jump_button_command_is_consumed_once_without_losing_a_click():
+    from native_stand.simulation.playback_panel import WebControls
+
+    plant = NS(
+        plan=NS(
+            assets={"relay_inputs": "fixture"},
+            job=NS(control=NS(height_command_m=0.34)),
+            output_contract={},
+        ),
+        terrain=None,
+        recording=False,
+        telemetry=lambda: {},
+    )
+    c = WebControls(plant)
+    assert c.plan.snapshot()["jump_supported"]
+    c.plan.apply({"jump": True})
+    c.sync(plant)
+    assert c.jump_requested
+    c.jump_requested = False
+    c.next_read = 0
+    c.sync(plant)
+    assert not c.jump_requested
+    c.plan.jump_supported = False
+    with pytest.raises(ValueError, match="不支持"):
+        c.plan.apply({"jump": True})

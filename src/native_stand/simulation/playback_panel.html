@@ -10,8 +10,9 @@
 <div class="field"><label for="yaw">yaw rad/s</label><input id="yaw" type="number" step="0.25" value="0"></div>
 <div class="field"><label for="height">高度 m</label><input id="height" type="number" step="0.01" min="0.20" max="0.40" value="0.34"></div>
 <button id="send" class="primary">发送数值命令</button>
-<div class="buttons"><button id="pause">暂停</button><button id="resume" class="primary">继续</button><button id="stop">停止命令</button><button id="reset">重置当前区域</button></div>
+<div class="buttons"><button id="pause">暂停</button><button id="resume" class="primary">继续</button><button id="stop">停止命令</button><button id="jump" class="primary" disabled>跳跃 · J</button><button id="reset">重置当前区域</button></div>
 <hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2>网页键盘</h2>
+<p id="jump-hint" class="note">接力跳跃状态读取中</p>
 <button id="keyboard" aria-pressed="false">启用键盘控制</button>
 <div class="field"><label for="key-speed">按键前进速度 m/s</label><input id="key-speed" type="number" value="0.5" min="0.01" step="0.25"></div>
 <div class="field"><label for="key-yaw">按键转速 rad/s</label><input id="key-yaw" type="number" value="0.5" min="0.01" step="0.25"></div>

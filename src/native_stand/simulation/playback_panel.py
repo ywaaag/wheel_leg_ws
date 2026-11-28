@@ -26,11 +26,24 @@ class PlaybackCommands(Plan):
         self._scene_request = None
         self._quit = False
         self._jump_key = False
+        self._jump_pending = False
+        self.jump_supported = bool(getattr(plant.plan, "assets", {}).get("relay_inputs"))
         self.recording = plant.recording
         self.error = None
 
     def apply(self, payload):
-        allowed = {"vx", "yaw", "height", "paused", "stop", "reset", "scene", "quit", "jump_key"}
+        allowed = {
+            "vx",
+            "yaw",
+            "height",
+            "paused",
+            "stop",
+            "reset",
+            "scene",
+            "quit",
+            "jump_key",
+            "jump",
+        }
         if not isinstance(payload, dict) or set(payload) - allowed:
             raise ValueError("只支持Motion运动、高度、暂停、重置、地形与关闭命令")
         # Explicit raw setpoints: no hidden clamp, ramp, filter or compensation.
@@ -43,9 +56,11 @@ class PlaybackCommands(Plan):
                 raise ValueError(k + "必须为有限数值")
         if "height" in payload and not self.bounds[0] <= payload["height"] <= self.bounds[1]:
             raise ValueError("height超出模型合同")
-        for k in ("paused", "stop", "reset", "quit", "jump_key"):
+        for k in ("paused", "stop", "reset", "quit", "jump_key", "jump"):
             if k in payload and type(payload[k]) is not bool:
                 raise ValueError(k + "必须是bool")
+        if payload.get("jump") and not self.jump_supported:
+            raise ValueError("当前模型不支持接力跳跃")
         if "scene" in payload and payload["scene"] not in self.spawns:
             raise ValueError("未知地形")
         with self._lock:
@@ -64,6 +79,8 @@ class PlaybackCommands(Plan):
                 self._scene_request = payload["scene"]
                 self._target = [0.0, 0.0]
                 self._pending["reset"] = True
+            if payload.get("jump"):
+                self._jump_pending = True
             if "jump_key" in payload:
                 self._jump_key = payload["jump_key"]
             if payload.get("quit"):
@@ -75,6 +92,7 @@ class PlaybackCommands(Plan):
         result = super().snapshot()
         result.update(
             scenes=self.spawns,
+            jump_supported=self.jump_supported,
             disconnect_behavior="保持最后命令；请先停止或暂停再关闭网页",
             height_bounds=self.bounds,
             recording=self.recording,
@@ -93,9 +111,11 @@ class PlaybackCommands(Plan):
                 scene=self._scene_request,
                 quit=self._quit,
                 jump_key=self._jump_key,
+                jump=self._jump_pending,
             )
             self._pending["reset"] = False
             self._scene_request = None
+            self._jump_pending = False
         return row
 
 
@@ -126,6 +146,7 @@ class WebControls(Controls):
             self.vx, self.yaw, self.height = row["vx"], row["yaw"], row["height"]
             self.paused, self.quit_requested = row["paused"], row["quit"]
             self.jump_key = row["jump_key"]
+            self.jump_requested |= row["jump"]
             if row["scene"] is not None:
                 plant.spawn = row["scene"]
             self.reset_requested |= row["reset"]

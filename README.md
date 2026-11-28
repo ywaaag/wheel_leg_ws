@@ -234,7 +234,7 @@ Jump v7 u400 使用 `history/jump_relay_v7_u400_sim2sim_handoff_20261128/playbac
 
 115D Jump 接力通过同一 `play` 入口，显式提供 `--relay-inputs HANDOFF/playback_inputs.json`，默认同样使用MuJoCo及RM地图；`--scene source`改用平地，`--engine isaac --scene source`选择原生Isaac参考。它消费已核验的 Jump Actor 与冻结 Motion050，按显式输入／动作合同派发，不使用37D ABI4 JumpPlayer，不恢复Critic、优化器、课程或训练预算。Isaac参考为同源原生Plane、机械止挡和TGS128/8；MuJoCo适配复用USD几何、止挡、惯量、完整V4和C电机算式，默认`closure_contact_tight_v1`。MuJoCo闭链与接触求解不能等价为PhysX TGS，两者结果分别记录。
 
-接力在Motion期间每10ms积累22D实际传感器／实际采用目标，五帧真实历史齐全后，J上升沿触发Jump。Jump按冻结合同700／800／850ms后回切Motion，两次交棒从当时实际目标插值30ms；物理世界、V4、观测及运输队列不中断，接触力不参与控制权切换。GUI中上下键调整前进命令、左右键调整yaw，J按下／释放触发一次，空格暂停、R重置。网页可显式加`--panel-port 8765`，GUI键盘让出归属；网页启用键盘后按J，按住不连跳，失焦释放J。网页退出仍保持最后运动命令，应先停止或暂停。
+接力在Motion期间每10ms积累22D实际传感器／实际采用目标，五帧真实历史齐全后，J上升沿触发Jump。Jump按冻结合同700／800／850ms后回切Motion，两次交棒从当时实际目标插值30ms；物理世界、V4、观测及运输队列不中断，接触力不参与控制权切换。GUI中上下键调整前进命令、左右键调整yaw，J按下／释放触发一次，空格暂停、R重置。网页可显式加`--panel-port 8765`，GUI键盘让出归属；网页可直接点击“跳跃 · J”按钮，无需启用键盘；也可启用键盘后按J，按住不连跳，失焦释放J。网页退出仍保持最后运动命令，应先停止或暂停。
 
 ```bash
 cd /home/kellen/wheel_leg_worktrees/playback
