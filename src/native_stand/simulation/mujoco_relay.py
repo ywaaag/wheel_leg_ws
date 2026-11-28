@@ -20,6 +20,7 @@ from native_stand.tasks.motion.encoding import encode_frame, encode_task
 from .jump_cuda_control import CudaControl
 from .jump_shared_c import Frame, Input
 from .playback import Controls
+from .relay_diagnostic import FLAT_CONTACT_SOLVER
 from .relay_playback import RelayPlayer
 
 
@@ -71,6 +72,8 @@ class MujocoWorld:
         self.mj = mujoco
         self.job = prepared.job
         self.jump_ms = prepared.timing["jump_ms"]
+        self.diagnostic = bool(prepared.assets.get("relay_diagnostic"))
+        profile = prepared.assets["solver_profile"]
         self.motion = motion.actor
         self.decoder = ActionDecoder.from_contract(motion.spec.output_contract)
         refs = prepared.assets["bindings"]
@@ -94,6 +97,7 @@ class MujocoWorld:
             terrain=self.terrain,
             scene=SceneConfig(),
             visual_asset=refs["asset"] if prepared.assets.get("robot_visuals") == "cad" else None,
+            self_collision=not (self.diagnostic or profile == FLAT_CONTACT_SOLVER),
         )
         self.data = mujoco.MjData(self.model)
         self.root = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "robot")
@@ -115,6 +119,19 @@ class MujocoWorld:
             mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i) for i in self.body_ids
         ]
         self.robot = SimpleNamespace(body_names=self.body_names)
+        self.wheel_geoms = [np.flatnonzero(self.model.geom_bodyid == b) for b in self.wheels]
+        self.knees = {
+            name: self.refs[name]
+            for name in prepared.assets["relay_packet"]["execution"]["mechanical_stops"][
+                "joint_limits_rad"
+            ]
+        }
+        guide_bodies = [
+            i
+            for i, name in zip(self.body_ids, self.body_names, strict=True)
+            if name.startswith("guide_wheel_")
+        ]
+        self.guide_geoms = np.flatnonzero(np.isin(self.model.geom_bodyid, guide_bodies))
         self.hips = [
             np.asarray(
                 next(j for j in description["joints"] if j["name"] == s + "_hip_pitch")[
@@ -128,37 +145,28 @@ class MujocoWorld:
             if self.terrain
             else [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")]
         )
-        profile = prepared.assets["solver_profile"]
+        resolved = profile in ("relay_contact_stop_guard_v1", FLAT_CONTACT_SOLVER)
+        solver_refs = dict(ground=self.ground_ids, wheels=self.wheels)
         self.solver = apply(
             self.model,
-            dict(ground=self.ground_ids, wheels=self.wheels),
-            "closure_contact_tight_v1" if profile == "relay_contact_stop_guard_v1" else profile,
+            solver_refs,
+            "closure_contact_tight_v1" if resolved else profile,
         )
-        if profile == "relay_contact_stop_guard_v1":
-            # Explicit sim2sim prototype delta. Never alter the nominal source profile.
-            geoms = [
-                i
-                for i in range(self.model.ngeom)
-                if self.model.geom_bodyid[i] in self.wheels
-                or (
-                    mujoco.mj_id2name(
-                        self.model, mujoco.mjtObj.mjOBJ_BODY, int(self.model.geom_bodyid[i])
-                    )
-                    or ""
-                ).startswith("guide_wheel_")
-            ]
-            knees = [
-                self.refs[n]
-                for n in prepared.assets["relay_packet"]["execution"]["mechanical_stops"][
-                    "joint_limits_rad"
-                ]
-            ]
-            self.model.geom_margin[geoms] = 0.004
+        if resolved:
+            from native_stand.students.mujoco_solver import readback
+
+            margin = 0.0005 if profile == FLAT_CONTACT_SOLVER else 0.004
+            knees = list(self.knees.values())
+            self.model.geom_margin[np.concatenate([*self.wheel_geoms, self.guide_geoms])] = margin
             self.model.jnt_solref[knees] = [0.002, 1.0]
+            if profile == FLAT_CONTACT_SOLVER:
+                self.model.jnt_solimp[knees] = [0.999, 0.9999, 0.0001, 0.5, 2.0]
+                self.model.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
             self.solver.update(
                 version=profile,
                 base="closure_contact_tight_v1",
-                explicit_delta=dict(main_and_guide_margin_m=0.004, knee_stop_solref_s=0.002),
+                effective=readback(self.model, solver_refs),
+                explicit_delta=dict(main_and_guide_margin_m=margin, knee_stop_solref_s=0.002),
                 physical_equivalence=False,
             )
 
@@ -218,7 +226,49 @@ class MujocoWorld:
         self.sensor = None
         self.scene = self
         self.normal = np.zeros(2)
+        self.actual_ticks = 0
         self.sample = None
+        if self.diagnostic:
+            if self.terrain is not None or not len(self.guide_geoms):
+                raise ValueError("Relay diagnostics require the authored guide wheels on a plane")
+            self.guide_bodies = np.unique(self.model.geom_bodyid[self.guide_geoms])
+            self.restricted_bodies = np.setdiff1d(
+                self.body_ids, np.r_[self.wheels, self.guide_bodies]
+            )
+            self.ground_force = np.zeros((self.model.nbody, 3))
+            self.spring_anchors = [
+                [
+                    (self.model.body(a["body"].rsplit("/", 1)[-1]).id, np.asarray(a["local_m"]))
+                    for a in spring["anchors"]
+                ]
+                for spring in springs
+            ]
+            self.loop_sites = np.asarray(
+                [[self.model.site(f"loop{i}{end}").id for end in ("a", "b")] for i in range(4)]
+            )
+            self.collision_readback["flat_diagnostics"] = self.flat_readback()
+
+    def flat_readback(self):
+        from native_stand.students.mujoco_solver import readback
+
+        m = self.model
+        return dict(
+            solver=readback(m, dict(ground=self.ground_ids, wheels=self.wheels)),
+            guide_margin_m=m.geom_margin[self.guide_geoms].tolist(),
+            guide_solref=m.geom_solref[self.guide_geoms].tolist(),
+            guide_solimp=m.geom_solimp[self.guide_geoms].tolist(),
+            knee_solref={k: m.jnt_solref[j].tolist() for k, j in self.knees.items()},
+            knee_solimp={k: m.jnt_solimp[j].tolist() for k, j in self.knees.items()},
+            total_mass_kg=float(m.body_mass.sum()),
+            self_collision_pairs=int(m.npair),
+            quaternion_order="xyzw",
+            timings=dict(
+                actor_age_ms=self.drive.packet_age.tolist(),
+                target_delay_ms=self.drive.target_delay.tolist(),
+                wheel_delay_ms=self.drive.wheel_delay.tolist(),
+            ),
+            normal_sampling="solved contact over preceding 1ms; poses are post-integration",
+        )
 
     def _begin(self, *, nominal=True):
         m, d = self.model, self.data
@@ -235,6 +285,8 @@ class MujocoWorld:
         self.drive.fresh_episode(*self._binding_packet(), torch.ones(1, 1))
         self.control_fault.zero_()
         self.normal.fill(0)
+        if self.diagnostic:
+            self.ground_force.fill(0)
         self.sample = self.measured()
         self.sensor = None
 
@@ -262,11 +314,12 @@ class MujocoWorld:
         self.sensor = (v.tick, obs, true)
         return obs, true
 
-    def _motion_target(self):
+    def _motion_target(self, *, return_mean=False):
         obs, _ = self._motion_obs()
         with torch.inference_mode():
             raw = self.motion.mean(obs)
-        return self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
+        target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
+        return (target, raw) if return_mean else target
 
     def apply_effort(self, motor, NET):
         m, d, mj = self.model, self.data, self.mj
@@ -274,6 +327,9 @@ class MujocoWorld:
         d.qfrc_applied[:] = 0
         d.qfrc_applied[self.vids] = NET[0].numpy()
         mj.mj_step(m, d)
+        self.actual_ticks += 1
+        if self.diagnostic:
+            self.ground_force.fill(0)
         # Preserve solved contact forces before forward refreshes pose/constraints.
         self.normal.fill(0)
         for index, c in enumerate(d.contact):
@@ -285,10 +341,16 @@ class MujocoWorld:
             if robot is None or robot < 0:
                 continue
             body = m.geom_bodyid[robot]
-            if body in self.wheels:
+            if body in self.wheels or self.diagnostic:
+                if c.efc_address < 0:
+                    continue
                 force = np.zeros(6)
                 mj.mj_contactForce(m, d, index, force)
-                self.normal[self.wheels.index(body)] += max(0.0, float(force[0]))
+                if body in self.wheels:
+                    self.normal[self.wheels.index(body)] += max(0.0, float(force[0]))
+                if self.diagnostic:
+                    direction = 1 if c.geom1 in self.ground_ids else -1
+                    self.ground_force[body] += direction * (c.frame.reshape(3, 3).T @ force[:3])
         mj.mj_forward(m, d)
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("MuJoCo relay nonfinite physical state")
@@ -311,17 +373,13 @@ class MujocoWorld:
         mj.mj_subtreeVel(m, d)
         comv = d.subtree_linvel[self.root].copy()
         lengths = []
-        clearance = []
-        for body, hip in zip(self.wheels, self.hips, strict=True):
+        clearance, swings = [], []
+        for body, hip, geoms in zip(self.wheels, self.hips, self.wheel_geoms, strict=True):
             delta = rot.T @ (d.xpos[body] - (d.xpos[self.root] + rot @ hip))
             lengths.append(np.linalg.norm(delta[1:]))
-            bottoms = []
-            for g in np.flatnonzero((m.geom_bodyid == body) & (m.geom_contype != 0)):
-                axis = abs(d.geom_xmat[g].reshape(3, 3)[2, 2])
-                radius, half = m.geom_size[g, :2]
-                bottoms.append(
-                    d.geom_xpos[g, 2] - (half * axis + radius * np.sqrt(max(0.0, 1 - axis * axis)))
-                )
+            if self.diagnostic:
+                swings.append(np.arctan2(-delta[2], -delta[1]))
+            bottoms = self._cylinder_bottom(geoms)
             ground = (
                 0.0
                 if self.terrain is None
@@ -333,7 +391,7 @@ class MujocoWorld:
             return torch.tensor(np.asarray(x)[None], dtype=torch.float32)
 
         ground_z = 0.0 if self.terrain is None else float(self.terrain.height(d.qpos[None, :2])[0])
-        return dict(
+        result = dict(
             ground_z=torch.tensor([ground_z], dtype=torch.float32),
             root=row(root),
             COMv=row(comv),
@@ -344,6 +402,31 @@ class MujocoWorld:
             normal=row(self.normal),
             clearance=row(clearance),
         )
+        if self.diagnostic:
+            spring = []
+            for anchors in self.spring_anchors:
+                a, b = (d.xpos[i] + d.xmat[i].reshape(3, 3) @ p for i, p in anchors)
+                spring.append(np.linalg.norm(a - b))
+            sites = d.site_xpos[self.loop_sites]
+            result.update(
+                COM=row(d.subtree_com[self.root]),
+                swing=row(swings),
+                closure=row(np.linalg.norm(sites[:, 0] - sites[:, 1], axis=-1)),
+                guide_clearance=row([self._cylinder_bottom(self.guide_geoms).min()]),
+                guide_contact=row([(self.ground_force[self.guide_bodies, 2] > 1).any()]),
+                restricted=row(
+                    [(np.linalg.norm(self.ground_force[self.restricted_bodies], axis=-1) > 1).any()]
+                ),
+                spring=row(spring),
+                knee_rad=row([d.qpos[m.jnt_qposadr[j]] for j in self.knees.values()]),
+            )
+        return result
+
+    def _cylinder_bottom(self, geoms):
+        d, m = self.data, self.model
+        axis = np.abs(d.geom_xmat[geoms, 8])
+        radius, half = m.geom_size[geoms, :2].T
+        return d.geom_xpos[geoms, 2] - (half * axis + radius * np.sqrt(np.maximum(0, 1 - axis**2)))
 
     def close(self):
         pass

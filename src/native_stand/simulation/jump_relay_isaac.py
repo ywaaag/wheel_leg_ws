@@ -267,13 +267,15 @@ class IsaacRelay:
         self.sensor = (v.tick, obs, true)
         return obs, true
 
-    def _motion_target(self):
+    def _motion_target(self, *, return_mean=False):
         obs, _ = self._motion_obs()
         raw = self.motion.mean(obs)
         if self.tuck_enabled:
             self.control_fault |= ~torch.isfinite(raw).all(-1)
-            return self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
-        return self.decoder.decode(raw, self.height)["requested_target"]
+            target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
+        else:
+            target = self.decoder.decode(raw, self.height)["requested_target"]
+        return (target, raw) if return_mean else target
 
     def _physics(self, elapsed_ms, *, jumping=False, catching=False):
         scene, v = self.scene, self.drive

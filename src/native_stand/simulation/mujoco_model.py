@@ -27,6 +27,7 @@ def model_from_description(
     terrain=None,
     motor_caps=None,
     visual_asset=None,
+    self_collision=True,
 ):
     import mujoco
 
@@ -155,6 +156,7 @@ def model_from_description(
                 forcelimited="true",
                 forcerange=f"{-cap} {cap}",
             )
+    if physical_probe and self_collision:
         contact = ET.SubElement(xml, "contact")
         # The platform supports ground collisions for every authored primitive;
         # pair only mechanically nonadjacent limbs against the chassis box.
