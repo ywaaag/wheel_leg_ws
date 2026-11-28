@@ -58,11 +58,30 @@ def validate_job(job):
             or type(optimization["compile_tensor_tick"]) is not bool
         ):
             raise ValueError("未知V4执行加速合同")
+    from native_stand.tasks.motion import downhill
     from native_stand.tasks.motion.spec import build_task
 
     # The worker consumes this exact Task, not just the decoder JSON.
     build_task(job)
+    from native_stand.tasks.motion import unified_level as unified
     from native_stand.tasks.motion.course_strategy import LEGACY_VERSION, resolve
+
+    descending = job.curriculum.version == unified.DOWNHILL_COURSE
+    if descending:
+        if (
+            job.assets.get(downhill.SCENE_KEY) != downhill.geometry_configuration()
+            or job.reward.fields.get("downhill") != downhill.reward_configuration()
+            or job.assets.get("stair_scene")
+        ):
+            raise ValueError(
+                "Motion downhill requires its explicit scene, contact reward and plane cohorts"
+            )
+    elif (
+        downhill.SCENE_KEY in job.assets
+        or downhill.EVIDENCE_KEY in job.assets
+        or "downhill" in job.reward.fields
+    ):
+        raise ValueError("Downhill is only supported by the explicit Motion v4 course")
 
     if job.curriculum.version != LEGACY_VERSION:
         strategy = resolve(job.curriculum.version)
@@ -114,23 +133,40 @@ def validate_job(job):
                 raise ValueError("Motion receive needs its independent reward version")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_bank(job, expected_asset_sha256=template["asset_sha256"])
-        from native_stand.tasks.motion import unified_level as unified
-
-        if job.curriculum.version == unified.COURSE:
+        if job.curriculum.version in unified.COURSE_REWARDS:
             from native_stand.tasks.motion.unified_reward import configuration as unified_reward
 
-            from .motion_unified_assets import read_banks, require_physical_evidence
+            from .motion_unified_assets import (
+                read_banks,
+                require_downhill_evidence,
+                require_physical_evidence,
+            )
 
             if (
-                job.reward.version != unified.REWARD
+                job.reward.version != unified.COURSE_REWARDS[job.curriculum.version]
                 or "stair" in job.reward.fields
                 or job.reward.fields.get("unified_level") != unified_reward()
             ):
                 raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
+            if descending:
+                from native_stand.experiments.config import job_from_record
+
+                paths = RuntimePaths.from_assets(job.assets)
+                parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
+                if (
+                    not branch.get("downhill_transition")
+                    or parent.curriculum.version != unified.COURSE
+                    or parent.assets[unified.ASSET_KEY] != job.assets[unified.ASSET_KEY]
+                ):
+                    raise ValueError("Motion downhill must retain its v3 flat drop plant evidence")
+                require_physical_evidence(parent)
             if job.limits.smoke_updates or job.limits.formal_updates:
-                require_physical_evidence(job)
+                if descending:
+                    require_downhill_evidence(job)
+                else:
+                    require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
 
@@ -753,6 +789,10 @@ class MotionProductionAdapter:
             for key in ("receive", "drop", "physical_evidence"):
                 if unified_assets.get(key):
                     references["motion_unified_" + key] = unified_assets[key]
+        if self.job.assets.get("motion_downhill_physical_evidence"):
+            references["motion_downhill_physical_evidence"] = self.job.assets[
+                "motion_downhill_physical_evidence"
+            ]
         if branch is not None:
             paths = RuntimePaths.from_assets(self.job.assets)
             references["branch_initialization"] = paths.view(

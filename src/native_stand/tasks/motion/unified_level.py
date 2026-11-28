@@ -6,12 +6,19 @@ import math
 
 import torch
 
+from .downhill import AXIS as DOWNHILL_AXIS
+from .downhill import RISERS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
 
 COURSE = "motion040_relay_brake_drop_level_branch_v3"
 PROGRAM = "motion040_relay_brake_drop_level_schedule_v3"
 REWARD = "motion_flat_relay_brake_drop_level_v3"
 ASSET_KEY = "motion_unified_level"
+DOWNHILL_COURSE = "motion040_relay_brake_drop_level_downhill_branch_v4"
+DOWNHILL_PROGRAM = "motion040_relay_brake_drop_level_downhill_schedule_v4"
+DOWNHILL_REWARD = "motion_flat_relay_brake_drop_level_downhill_v4"
+COURSE_REWARDS = {COURSE: REWARD, DOWNHILL_COURSE: DOWNHILL_REWARD}
+PROGRAMS = (PROGRAM, DOWNHILL_PROGRAM)
 
 AXES = (
     "relay_brake025",
@@ -21,6 +28,7 @@ AXES = (
     "straight_micro_yaw",
 )
 BRAKE, LAUNCH, DROP, TURN, MICRO = range(1, 6)
+DOWNHILL = 6
 SHORT_STEPS = 300
 BUFFER_MS = 350
 ANGLE_PEAK = math.radians(5)
@@ -67,19 +75,24 @@ ANCHORS = dict(
 
 
 def validate_course(config):
+    downhill = config["version"] == DOWNHILL_COURSE
+    targets = {**TARGETS, DOWNHILL_AXIS: [[1.0, 0.0, 0.34]] * len(RISERS)} if downhill else TARGETS
+    weights = {**WEIGHTS, "drop_catch": 0.12, DOWNHILL_AXIS: 0.14} if downhill else WEIGHTS
     if (
-        config["command_program_version"] != PROGRAM
-        or config["targets"] != TARGETS
+        config["command_program_version"] != (DOWNHILL_PROGRAM if downhill else PROGRAM)
+        or config["targets"] != targets
         or config["fractions"] != FRACTIONS
-        or config["focus_weights"] != WEIGHTS
+        or config["focus_weights"] != weights
         or config["anchors"] != ANCHORS
         or config["minimum_signed_yaw_gain"] != 0.75
-        or config["terrain_by_axis"]
+        or config["terrain_by_axis"] != ({DOWNHILL_AXIS: DOWNHILL_AXIS} if downhill else {})
     ):
-        raise ValueError("Unified Motion v3 must use its five explicit flat focus axes")
+        raise ValueError("Unified Motion course, sampling or terrain declaration differs")
 
 
 def axis_id(name):
+    if name == DOWNHILL_AXIS:
+        return DOWNHILL
     return AXES.index(name) + 1 if name in AXES else 0
 
 
@@ -115,7 +128,7 @@ def modes(command, axis, *, asymmetric, is_flat):
     spin = ~moving & turning & (axis != MICRO)
     straight = moving & ~travel
     standing = ~moving & ~spin
-    symmetry = (straight | standing) & ~asymmetric
+    symmetry = (straight | standing) & ~asymmetric & (axis != DOWNHILL)
     if is_flat is not None:
         symmetry &= is_flat
     return dict(
@@ -159,11 +172,12 @@ def schedule(age, target, goals, axis, rise, launch, wave):
     cmd[:, 2] = torch.where(halt, torch.where(climbing, h, 0.25), cmd[:, 2])
     v = torch.where(launch >= 0, ((age - launch) / 0.28).clamp(0, 1), 0)
     cmd[:, 0] = torch.where(halt, torch.where(axis == LAUNCH, v * target[:, 0], 0), cmd[:, 0])
-    cmd[:, 1] = torch.where(halt | (axis == DROP), 0, cmd[:, 1])
-    cmd[:, 0] = torch.where(axis == DROP, target[:, 0], cmd[:, 0])
-    cmd[:, 2] = torch.where(axis == DROP, goals, cmd[:, 2])
+    continuous = (axis == DROP) | (axis == DOWNHILL)
+    cmd[:, 1] = torch.where(halt | continuous, 0, cmd[:, 1])
+    cmd[:, 0] = torch.where(continuous, target[:, 0], cmd[:, 0])
+    cmd[:, 2] = torch.where(continuous, goals, cmd[:, 2])
     changing = climbing & (age - rise < 0.40 - 1e-5)
-    rate = torch.where(halt | (axis == DROP), torch.where(changing, 0.375, 0), rate)
+    rate = torch.where(halt | continuous, torch.where(changing, 0.375, 0), rate)
     return cmd, rate
 
 
@@ -171,8 +185,12 @@ def phase_flags(age, goals, axis, launch, special_settled):
     quiet, ramp = extended_phase_flags(age, goals)
     halt = (axis == BRAKE) | (axis == LAUNCH)
     return (
-        torch.where(halt | (axis == DROP), special_settled, quiet),
-        torch.where(halt | (axis == DROP), (launch >= 0) & (age - launch < 0.28), ramp),
+        torch.where(halt | (axis == DROP) | (axis == DOWNHILL), special_settled, quiet),
+        torch.where(
+            halt | (axis == DROP) | (axis == DOWNHILL),
+            (launch >= 0) & (age - launch < 0.28),
+            ramp,
+        ),
     )
 
 
@@ -180,7 +198,7 @@ def scoring_start(target, goals, axis):
     micro = axis == MICRO
     xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
     return torch.where(
-        (axis >= BRAKE) & (axis <= DROP),
+        (axis == DOWNHILL) | ((axis >= BRAKE) & (axis <= DROP)),
         torch.full_like(goals, 2.25),
         extended_scored_start(xy, goals),
     )

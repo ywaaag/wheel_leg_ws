@@ -20,7 +20,7 @@ def physical_identity(job):
 
 def read_banks(job, *, expected_asset_sha256):
     config = job.assets.get(u.ASSET_KEY)
-    if job.curriculum.version != u.COURSE:
+    if job.curriculum.version not in u.COURSE_REWARDS:
         if config is not None:
             raise ValueError("Motion v3 banks are only valid with the v3 course")
         return None
@@ -133,6 +133,39 @@ def require_physical_evidence(job):
         or not 0 <= evidence["high_wheel_penetration_m"] <= 0.001
     ):
         raise ValueError("Motion v3 physical qualification differs from this frozen job")
+    return evidence
+
+
+def require_downhill_evidence(job):
+    """A static mesh declaration alone cannot qualify the new collision path."""
+    from native_stand.tasks.motion import downhill as d
+
+    ref = job.assets.get(d.EVIDENCE_KEY)
+    if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
+        raise ValueError(
+            "Motion downhill requires a zero-PPO native contact report before training"
+        )
+    paths = RuntimePaths.from_assets(job.assets)
+    path = paths.resolve(ref["path"])
+    if file_sha256(path) != ref["sha256"]:
+        raise ValueError("Motion downhill physical receipt SHA differs")
+    evidence = read_json(path)
+    if (
+        evidence.get("version") != "motion_downhill_native_physics_v1"
+        or evidence.get("status") != "PASSED"
+        or evidence.get("ppo_updates") != 0
+        or evidence.get("plant_sha256") != physical_identity(job)
+        or evidence.get("source_sha256") != job.initialization.sha256
+        or evidence.get("solver_request") != job.assets[u.ASSET_KEY]["solver"]
+        or evidence.get("geometry") != d.geometry_configuration()
+        or not evidence.get("spawn_and_surface_verified")
+        or not evidence.get("contact_pairs_verified")
+        or not evidence.get("last_tread_collision_verified")
+        or not evidence.get("no_runtime_fault")
+        or not 0 <= evidence.get("max_closure_m", math.inf) <= 0.002
+        or not 0 <= evidence.get("max_wheel_penetration_m", math.inf) <= 0.001
+    ):
+        raise ValueError("Motion downhill contact/geometry qualification differs from this job")
     return evidence
 
 

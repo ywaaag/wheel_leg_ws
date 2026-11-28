@@ -70,6 +70,9 @@ class QualityAdapter:
             # Only the legacy target-height gate is inapplicable in flight
             # and during compression. All other channels see measured state.
             measured_height = torch.where(v3.exempt_height(), 0.34, measured_height)
+        downhill = None if v3 is None else v3.downhill
+        if downhill is not None:
+            kw["support_grace"] = downhill.expand(downhill.progress.air)
         decision = self.original.observe(
             **{
                 **kw,
@@ -87,8 +90,14 @@ class QualityAdapter:
         self.original.sent |= hard
         if v3 is not None:
             body = (v3.axis == unified.DROP) & v3.progress.body_hit & kw["controlled"] & kw["valid"]
-            decision["terminated"] |= body
-            self.original.sent |= body
+            failed = body
+            if downhill is not None:
+                active = kw["controlled"] & kw["valid"]
+                body = body | (downhill.expand(downhill.progress.body_hit) & active)
+                failed = body | (downhill.expand(downhill.progress.failed()) & active)
+                decision["causes"][:, -1] |= downhill.expand(downhill.progress.long_air) & active
+            decision["terminated"] |= failed
+            self.original.sent |= failed
             self.env.recovery_cause_snapshot[:, 4] |= body
         return decision
 
@@ -157,6 +166,12 @@ def append_critic(env, value):
 
 def environment_class(base, config, *, reward_config=None):
     class ManeuverEnvironment(base):
+        def close(self):
+            runtime = getattr(self, "motion_unified", None)
+            if runtime is not None and runtime.downhill is not None:
+                runtime.downhill.close()
+            return super().close()
+
         def _reset_idx(self, ids):
             result = super()._reset_idx(ids)
             if getattr(self, "maneuver_ready", False):
@@ -257,7 +272,7 @@ def attach(
             EXTENDED_VERSION,
             RELAY_RAISE_VERSION,
             RELAY_RECEIVE_VERSION,
-            unified.PROGRAM,
+            *unified.PROGRAMS,
         ):
             raise ValueError("Unknown maneuver timing version")
         command_function = (
@@ -280,7 +295,7 @@ def attach(
 
         env.motion_relay_receive = RelayRuntime(env, relay_bank)
         command_function = env.motion_relay_receive.command
-    elif command_program_version == unified.PROGRAM:
+    elif command_program_version in unified.PROGRAMS:
         from .motion_unified_runtime import UnifiedRuntime
 
         env.motion_unified = UnifiedRuntime(env, v3_banks)

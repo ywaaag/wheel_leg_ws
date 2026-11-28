@@ -26,7 +26,7 @@ class QualityTermination:
   self.config=config;self.ticks=torch.zeros(n,len(CAUSES),device=device,dtype=torch.long)
   self.age=torch.zeros(n,device=device,dtype=torch.long);self.sent=torch.zeros(n,device=device,dtype=torch.bool)
  def reset(self,ids):self.ticks[ids]=0;self.age[ids]=0;self.sent[ids]=False
- def observe(self,*,posture,height,wheel_offset,contacts,target,controlled,valid):
+ def observe(self,*,posture,height,wheel_offset,contacts,target,controlled,valid,support_grace=None):
   c=self.config;n=len(self.age)
   if posture.shape!=(n,10) or height.shape!=(n,) or wheel_offset.shape!=(n,) or contacts.shape!=(n,2) or target.shape!=(n,2):raise ValueError('quality observation shape differs')
   if controlled.shape!=(n,) or valid.shape!=(n,) or controlled.dtype!=torch.bool or valid.dtype!=torch.bool:raise ValueError('quality control masks differ')
@@ -35,6 +35,7 @@ class QualityTermination:
   pitch_limit=torch.where((target!=0).any(-1),pitch.new_tensor(c['pitch_soft_motion_rad']),pitch.new_tensor(c['pitch_soft_zero_rad']))
   soft=torch.stack((pitch>pitch_limit,roll>c['roll_soft_rad'],leg>c['leg_difference_soft_m'],wheel>c['wheel_offset_soft_m'],mirror>c['mirror_soft_rad'],
    (height<c['height_soft_band_m'][0])|(height>c['height_soft_band_m'][1]),(contacts<=c['contact_threshold_n']).all(-1)),-1)
+  if support_grace is not None:soft[:,-1]&=~support_grace
   hard=torch.stack((pitch>c['pitch_hard_rad'],roll>c['roll_hard_rad'],leg>c['leg_difference_hard_m'],wheel>c['wheel_offset_hard_m'],mirror>c['mirror_hard_rad'],
    (height<c['height_hard_band_m'][0])|(height>c['height_hard_band_m'][1]),torch.zeros_like(active)),-1)
   eligible=active&(self.age*c['dt_s']>c['controlled_grace_s'])

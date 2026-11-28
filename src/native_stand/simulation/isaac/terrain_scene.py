@@ -13,7 +13,11 @@ def align_reset_height(env, ids):
         from .stair_scene import reset_position
 
         reset_position(env, ids)
-    selected = ids[~env.motion_flat_terrain[ids]]
+    rough = ~env.motion_flat_terrain[ids]
+    if (downhill := getattr(env, "motion_downhill_risers", None)) is not None:
+        # The downhill closed-chain reset writes position + ground lift once.
+        rough &= downhill[ids] == 0
+    selected = ids[rough]
     if len(selected):
         xy = data.root_pos_w.torch[:, :2]
         if not bool(env.motion_surface.contains(xy)[selected].all()):

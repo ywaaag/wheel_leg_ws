@@ -270,6 +270,38 @@ def validate_source(job, loaded):
         stair_continuation = (
             record["version"] in (PREPARATION, CONTINUED_COURSE) and "reward_transition" in record
         )
+        downhill = record.get("downhill_transition")
+        if downhill is not None:
+            target = current["assets"]["branch_course"]
+            previous = source["motion_course_state"]
+            axis = "downhill020"
+            if (
+                record["version"] not in (PREPARATION, CONTINUED_COURSE)
+                or stair_continuation
+                or record.get("preserve_course")
+                or original["curriculum"]["version"] != "motion040_relay_brake_drop_level_branch_v3"
+                or current["curriculum"]["version"]
+                != "motion040_relay_brake_drop_level_downhill_branch_v4"
+                or original["reward"]["version"] != "motion_flat_relay_brake_drop_level_v3"
+                or current["reward"]["version"] != "motion_flat_relay_brake_drop_level_downhill_v4"
+                or downhill
+                != {
+                    "source_reward_sha256": json_digest(original["reward"]),
+                    "target_reward_sha256": json_digest(current["reward"]),
+                    "geometry_sha256": json_digest(current["assets"].get("motion_downhill_scene")),
+                }
+                or target["initial_levels"] != {**previous["levels"], axis: 0}
+                or target["initial_DR_level"] != previous["general_DR_frontier"]
+                or previous["version"] != original["curriculum"]["version"]
+                or any(
+                    original["assets"]["motion_unified_level"][key]
+                    != current["assets"]["motion_unified_level"][key]
+                    for key in ("receive", "drop", "solver", "physical_evidence")
+                )
+            ):
+                raise ValueError(
+                    "Motion downhill must use the explicit v3-to-v4 task and course transition"
+                )
         preserve_course = record.get("preserve_course") is True
         if preserve_course and (
             record["version"] not in (PREPARATION, CONTINUED_COURSE)
@@ -283,7 +315,12 @@ def validate_source(job, loaded):
         ):
             raise ValueError("保留课程进度必须使用同课程、奖励与采样布局的完整接续")
         reselection = record.get("selected_checkpoint_inventory") is not None
-        if (preserve_course or reselection or record["version"] == TRANSFERRED_MOTION_COURSE) and (
+        if (
+            preserve_course
+            or reselection
+            or downhill is not None
+            or record["version"] == TRANSFERRED_MOTION_COURSE
+        ) and (
             (reselection and not stair_continuation)
             or not source_run.get("logical_run_id")
             or source.get("logical_run_id") != source_run["logical_run_id"]
@@ -294,6 +331,13 @@ def validate_source(job, loaded):
         ):
             raise ValueError("完整接续的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
+            if key == "reward" and downhill is not None:
+                expected = copy.deepcopy(original["reward"])
+                expected["version"] = current["reward"]["version"]
+                expected["fields"]["downhill"] = current["reward"]["fields"]["downhill"]
+                if current["reward"] != expected:
+                    raise ValueError("Motion downhill may only add downhill-specific rewards")
+                continue
             if (
                 key == "reward"
                 and record["version"] in (PREPARATION, TRANSFERRED_MOTION_COURSE)
@@ -365,7 +409,7 @@ def validate_source(job, loaded):
             "framework_dependency",
             *(
                 ("frozen_source_root", "frozen_bundle", "modal_basis", "stair_scene")
-                if stair_continuation or preserve_course
+                if stair_continuation or preserve_course or downhill is not None
                 else ()
             ),
         ):

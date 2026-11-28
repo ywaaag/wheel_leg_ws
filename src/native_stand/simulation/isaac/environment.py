@@ -56,6 +56,7 @@ def environment(
     maneuver = strategy is not None and strategy.maneuver
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
+    from native_stand.tasks.motion.downhill import SCENE_KEY
     from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
 
     if job.assets.get(UNIFIED_KEY):
@@ -158,6 +159,7 @@ def environment(
                 else {}
             ),
             **({"stair_scene": job.assets["stair_scene"]} if job.assets.get("stair_scene") else {}),
+            **({SCENE_KEY: job.assets[SCENE_KEY]} if job.assets.get(SCENE_KEY) else {}),
         },
         spec["student_training"]["height_dr_state"],
         handover=router,

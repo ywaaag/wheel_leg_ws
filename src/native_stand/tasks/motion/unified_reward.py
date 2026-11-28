@@ -36,8 +36,8 @@ def drop_masks(axis, touch_ms, now_ms):
     return drop & airborne, drop & absorbing
 
 
-def vertical_columns(*, height_error, vz, height_rate, deficit, air, buffer):
-    expose = ~(air | buffer)
+def vertical_columns(*, height_error, vz, height_rate, deficit, air, buffer, transition=False):
+    expose = ~(air | buffer | transition)
     return {
         "height": torch.where(expose, height_density(height_error), 0.0),
         "height_continuous_tail": torch.where(expose, -0.75 * huber(height_error / 0.04), 0.0),
@@ -66,6 +66,12 @@ def apply(env, scale_config):
         result["total"] += result["dt"].sum(-1) - before
     now = env.motion_timing.tick
     air, buffer = drop_masks(axis, t.touch_ms, now)
+    down = runtime.downhill
+    height_transition = False
+    if down is not None:
+        air |= down.expand(down.progress.air)
+        buffer |= down.expand(down.progress.buffer)
+        height_transition = down.expand(down.progress.height_transition)
     data = env.robot.data
     velocity = data.root_lin_vel_w.torch
     vz = velocity[:, 2]
@@ -73,7 +79,7 @@ def apply(env, scale_config):
         from native_stand.simulation.ground_surface import velocity_from_env
 
         vz = velocity_from_env(env)
-    special = (axis >= u.BRAKE) & (axis <= u.DROP)
+    special = ((axis >= u.BRAKE) & (axis <= u.DROP)) | (axis == u.DOWNHILL)
     vx = torch.where(special, velocity[:, 1], s[:, 7])
     forces = runtime.loads()
     deficit = torch.relu(1 - forces / 2).clamp(0, 1).square().mean(-1)
@@ -84,6 +90,7 @@ def apply(env, scale_config):
         deficit=deficit,
         air=air,
         buffer=buffer,
+        transition=height_transition,
     )
     for key, value in columns.items():
         if key in result["fields"]:
@@ -122,8 +129,24 @@ def apply(env, scale_config):
     air_entry = 0.4 / (1 + ((desired_leg - 0.30) / 0.065).square())
     ground_speed = (1 / (1 + (vz / 0.45).square())) * support
     rebound = torch.relu(vz - 0.25).square()
-    shaping = torch.where(air, air_entry - 0.3 * angular, 0.0)
-    shaping += torch.where(buffer, 2.0 * compliance + ground_speed - 0.40 * angular - rebound, 0.0)
+    shaping = torch.where((axis == u.DROP) & air, air_entry - 0.3 * angular, 0.0)
+    shaping += torch.where(
+        (axis == u.DROP) & buffer,
+        2.0 * compliance + ground_speed - 0.40 * angular - rebound,
+        0.0,
+    )
+    if down is not None:
+        ids = down.ids
+        density, bonus = down.progress.reward_terms(
+            vz=vz[ids],
+            angular=data.root_ang_vel_w.torch[ids][:, :2],
+            leg_length=desired_leg[ids],
+            weight=runtime.weight[ids],
+        )
+        shaping[ids] += density
+        bonus = down.expand(bonus) * result["eligible"]
+        result["events"][:, 2] += bonus
+        result["total"] += bonus
     quick = (axis == u.DROP) & ~(air | buffer) & (now - t.touch_ms <= 1000)
     shaping += torch.where(quick, 1.0 * support / (1 + ((s[:, 6] - c[:, 2]) / 0.04).square()), 0.0)
     high_launch = (axis == u.LAUNCH) & (t.launch_tick >= 0)
@@ -139,4 +162,4 @@ def apply(env, scale_config):
     env.maneuver_swing_difference.copy_(
         result["symmetry_diagnostics"]["leg_swing_signed_difference_rad"].squeeze(-1)
     )
-    result["maneuver_reward_version"] = u.REWARD
+    result["maneuver_reward_version"] = u.REWARD if down is None else u.DOWNHILL_REWARD

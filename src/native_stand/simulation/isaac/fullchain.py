@@ -155,16 +155,17 @@ def subclass(
             super()._setup_scene()
             from slope_tiles import setup
 
-            from native_stand.tasks.motion.unified_level import PROGRAM
+            from native_stand.tasks.motion.downhill import AXIS, SCENE_KEY
+            from native_stand.tasks.motion.unified_level import PROGRAMS
 
             stage = self.stage_spec
-            if stage.get("command_program_version") == PROGRAM:
+            if stage.get("command_program_version") in PROGRAMS:
                 # The frozen ground factory interprets the purpose "motion"
                 # as native horizontal Plane, independently of parameter DR.
                 self.stage_spec = {
                     **stage,
                     "cohort_purposes": [
-                        "motion" if a == "drop_catch" else p
+                        "motion" if a in ("drop_catch", AXIS) else p
                         for a, p in zip(
                             stage["maneuver_tasks"], stage["cohort_purposes"], strict=True
                         )
@@ -174,7 +175,13 @@ def subclass(
                 setup(self, info)
             finally:
                 self.stage_spec = stage
-            if info.get("terrain_scene") is not None:
+            if info.get(SCENE_KEY) is not None:
+                from .motion_downhill_scene import setup as setup_downhill
+
+                # This recipe has only downhill/plane rows. Keep the inherited
+                # H1 asset declarations without building an unused heightfield.
+                setup_downhill(self, info[SCENE_KEY])
+            elif info.get("terrain_scene") is not None:
                 from .terrain_scene import setup as setup_terrain
 
                 setup_terrain(self, info["terrain_scene"])

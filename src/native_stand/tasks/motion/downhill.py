@@ -1,0 +1,390 @@
+"""Motion's ordered, real-contact downhill curriculum and policy-step rewards."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+AXIS = "downhill020"
+RISERS = (1, 3, 6, 10)
+MAX_RISERS = RISERS[-1]
+RISE_M = 0.20
+TREAD_M = 0.30
+WIDTH_M = 2.4
+APPROACH_M = 2.2
+RUNOUT_M = 4.0
+SPAWN_DISTANCE_M = (0.85, 1.30)
+SPEED_MPS = 1.0
+HEIGHT_M = 0.34
+SUPPORT_DWELL_MS = 20
+AIR_LIMIT_MS = 300
+BUFFER_MS = 180
+FINISH_DWELL_STEPS = 50
+FINISH_DEADLINE_MS = 1000
+SPEED_TOLERANCE_MPS = 0.20
+ANGLE_PEAK = math.radians(12)
+ANGLE_RMS = math.radians(5)
+FINAL_ANGLE_PEAK = math.radians(5)
+WHEEL_MIN_N = 2.0
+BODY_MIN_N = 2.0
+WEIGHT_FRACTION = 0.60
+SCENE_KEY = "motion_downhill_scene"
+EVIDENCE_KEY = "motion_downhill_physical_evidence"
+METRICS = (
+    "all_treads",
+    "body_contact",
+    "guide_contact",
+    "skipped",
+    "long_air",
+    "distance_m",
+    "observed_speed",
+    "speed_mps",
+    "speed_mae_mps",
+    "roll_rms_rad",
+    "pitch_rms_rad",
+    "roll_peak_rad",
+    "pitch_peak_rad",
+    "wheel_force_peak_N",
+    "settled",
+    "settle_s",
+    "final_speed_mps",
+    *(f"tread_{i}_confirmed" for i in range(1, MAX_RISERS + 1)),
+)
+
+
+def geometry_configuration():
+    return {
+        "version": "motion_downhill020x030_v1",
+        "risers": list(RISERS),
+        "rise_m": RISE_M,
+        "tread_m": TREAD_M,
+        "width_m": WIDTH_M,
+        "approach_m": APPROACH_M,
+        "runout_m": RUNOUT_M,
+        "spawn_distance_m": list(SPAWN_DISTANCE_M),
+    }
+
+
+def reward_configuration():
+    return {
+        "version": "motion_downhill_contact_catch_v1",
+        "speed_mps": SPEED_MPS,
+        "height_m": HEIGHT_M,
+        "support_wheel_min_N": WHEEL_MIN_N,
+        "support_weight_fraction": WEIGHT_FRACTION,
+        "support_dwell_ms": SUPPORT_DWELL_MS,
+        "absorption_ms": BUFFER_MS,
+        "unsupported_limit_ms": AIR_LIMIT_MS,
+        "finish_hold_ms": FINISH_DWELL_STEPS * 10,
+        "finish_deadline_ms": FINISH_DEADLINE_MS,
+        "speed_tolerance_mps": SPEED_TOLERANCE_MPS,
+        "descent_roll_pitch_rms_deg": 5,
+        "descent_roll_pitch_peak_deg": 12,
+        "finish_roll_pitch_peak_deg": 5,
+    }
+
+
+def tread_index(forward, risers):
+    # At the edge the height directly below is the lower tread. The tiny
+    # tolerance absorbs world-origin rounding; exact riser contact is separate.
+    return (torch.floor((forward + 1e-6) / TREAD_M).long() + 1).clamp_min(0).minimum(risers)
+
+
+class Progress:
+    """Rows are the fixed downhill cohort, updated on the existing 1 ms clock."""
+
+    def __init__(self, risers):
+        self.risers = risers
+        z = torch.zeros_like
+        self.started = z(risers, dtype=torch.bool)
+        self.fresh_tick = z(risers)
+        self.confirmed = z(risers)
+        self.rewarded = z(risers)
+        self.streak = z(risers)
+        self.touched = z(risers)
+        self.touch_tick = z(risers).fill_(-1)
+        self.final_touch_tick = self.touch_tick.clone()
+        self.final_tick = self.touch_tick.clone()
+        self.final_streak = z(risers)
+        self.final_support_ms = z(risers)
+        self.air_streak = z(risers)
+        self.long_air = self.started.clone()
+        self.body_hit = self.started.clone()
+        self.guide_hit = self.started.clone()
+        self.skipped = self.started.clone()
+        self.invalid = self.started.clone()
+        self.final_rewarded = self.started.clone()
+        self.air = self.started.clone()
+        self.buffer = self.started.clone()
+        self.height_transition = self.started.clone()
+        f = self.risers.new_zeros(self.risers.shape, dtype=torch.float32)
+        self.final_speed = f.clone()
+        self.guide = f.clone()
+        self.peak_force = f.clone()
+        self.step_peak_force = f.clone()
+        self.initial_y = f.clone()
+        self.forward_distance = f.clone()
+        self.speed_count = f.clone()
+        self.speed_sum = f.clone()
+        self.speed_error_sum = f.clone()
+        self.load = f.new_zeros(len(f), 2)
+        self.next_load = self.load.clone()
+        self.buffer_load = self.load.clone()
+        self.final_load = self.load.clone()
+        self.angle_sq_sum = self.load.clone()
+        self.angle_peak = self.load.clone()
+        self.columns = torch.arange(MAX_RISERS + 1, device=f.device)
+        self._time_fields = (self.touch_tick, self.final_touch_tick, self.final_tick)
+        self._reset_fields = (
+            self.started,
+            self.confirmed,
+            self.rewarded,
+            self.streak,
+            self.touched,
+            self.final_streak,
+            self.final_support_ms,
+            self.air_streak,
+            self.long_air,
+            self.body_hit,
+            self.guide_hit,
+            self.skipped,
+            self.invalid,
+            self.final_rewarded,
+            self.air,
+            self.buffer,
+            self.height_transition,
+            self.final_speed,
+            self.guide,
+            self.peak_force,
+            self.step_peak_force,
+            self.forward_distance,
+            self.speed_count,
+            self.speed_sum,
+            self.speed_error_sum,
+            self.load,
+            self.next_load,
+            self.buffer_load,
+            self.final_load,
+            self.angle_sq_sum,
+            self.angle_peak,
+        )
+
+    def reset(self, ids, tick, y):
+        for field in self._time_fields:
+            field[ids] = -1
+        for field in self._reset_fields:
+            field[ids] = 0
+        self.fresh_tick[ids] = tick
+        self.initial_y[ids] = y
+
+    def supported(self, loads, weight):
+        return (loads >= WHEEL_MIN_N).all(-1) & (loads.sum(-1) >= WEIGHT_FRACTION * weight)
+
+    def native(self, tick, *, loads, body, guide, invalid, base_y, wheel_y, weight):
+        fresh = tick > self.fresh_tick
+        self.invalid |= fresh & invalid
+        self.body_hit |= fresh & (body > BODY_MIN_N)
+        self.guide_hit |= fresh & (guide > BODY_MIN_N)
+        self.guide.copy_(torch.where(fresh, guide, 0.0))
+        loads = torch.where((fresh & ~invalid)[:, None, None], loads, 0.0)
+        self.load.copy_(loads.sum(-1))
+        combined = self.load.sum(-1)
+        self.peak_force.copy_(torch.maximum(self.peak_force, combined))
+        self.step_peak_force.copy_(torch.maximum(self.step_peak_force, combined))
+
+        next_tread = (self.confirmed + 1).minimum(self.risers)
+        pending = self.confirmed < self.risers
+        self.next_load.copy_(loads.gather(2, next_tread[:, None, None].expand(-1, 2, 1))[:, :, 0])
+        self.final_load.copy_(loads.gather(2, self.risers[:, None, None].expand(-1, 2, 1))[:, :, 0])
+        self.final_support_ms.copy_(
+            torch.where(self.supported(self.final_load, weight), self.final_support_ms + 1, 0)
+        )
+        supported = self.supported(loads.transpose(1, 2), weight[:, None])
+        jumped_over = (supported & (self.columns > next_tread[:, None])).any(-1)
+        self.skipped |= fresh & pending & jumped_over & ~self.failed()
+        ready = pending & self.supported(self.next_load, weight) & ~self.failed()
+        self.streak.copy_(torch.where(ready, self.streak + 1, 0))
+        advanced = self.streak >= SUPPORT_DWELL_MS
+        self.confirmed.add_(advanced)
+        self.streak.masked_fill_(advanced, 0)
+
+        # Each genuinely contacted lower surface can trigger the cushion once.
+        # Old tread contacts, contact chatter and reversals cannot extend it.
+        touched = torch.where((loads > WHEEL_MIN_N).any(1), self.columns, 0).amax(-1)
+        new_surface = touched > self.touched
+        self.touch_tick.copy_(torch.where(new_surface, tick, self.touch_tick))
+        self.touched.copy_(torch.maximum(touched, self.touched))
+        self.buffer_load.copy_(
+            loads.gather(2, self.touched[:, None, None].expand(-1, 2, 1))[:, :, 0]
+        )
+        final_landing = (touched == self.risers) & (self.final_touch_tick < 0)
+        self.final_touch_tick.copy_(torch.where(final_landing, tick, self.final_touch_tick))
+
+        earliest = torch.minimum(base_y, wheel_y.amin(-1))
+        furthest = torch.maximum(base_y, wheel_y.amax(-1))
+        self.started |= fresh & (furthest >= 0)
+        next_lip = (next_tread - 1) * TREAD_M
+        near_lip = (furthest >= next_lip - 0.10) & pending
+        unloaded = (self.load < WHEEL_MIN_N).all(-1)
+        self.air_streak.copy_(
+            torch.where(fresh & unloaded & (self.started | near_lip), self.air_streak + 1, 0)
+        )
+        self.long_air |= (self.air_streak > AIR_LIMIT_MS) & (self.final_tick < 0)
+        self.air.copy_(fresh & unloaded & near_lip & (self.air_streak <= AIR_LIMIT_MS))
+        self.buffer.copy_((self.touch_tick >= 0) & (tick - self.touch_tick < BUFFER_MS))
+        self.height_transition.copy_(
+            fresh & (tread_index(earliest, self.risers) != tread_index(furthest, self.risers))
+        )
+
+    def observe(self, tick, *, position, speed, lateral, height, posture, valid, weight):
+        active = self.started & valid
+        self.forward_distance.copy_(
+            torch.where(valid, position - self.initial_y, self.forward_distance)
+        )
+        self.speed_count.add_(active)
+        self.speed_sum.add_(torch.where(active, speed, 0))
+        self.speed_error_sum.add_(torch.where(active, (speed - SPEED_MPS).abs(), 0))
+        angles = torch.where(active[:, None], posture[:, :2], 0)
+        self.angle_peak.copy_(torch.maximum(self.angle_peak, angles.abs()))
+        self.angle_sq_sum.add_(angles.square())
+        stable = (
+            valid
+            & (self.confirmed == self.risers)
+            & self.supported(self.final_load, weight)
+            & ~self.failed()
+            & (posture[:, :2].abs() <= FINAL_ANGLE_PEAK).all(-1)
+            & (posture[:, 9] <= 0.55)
+            & ((speed - SPEED_MPS).abs() <= SPEED_TOLERANCE_MPS)
+            & (lateral.abs() <= 0.15)
+            & ((height - HEIGHT_M).abs() <= 0.02)
+        )
+        self.final_streak.copy_(torch.where(stable, self.final_streak + 1, 0))
+        just_settled = (
+            (self.final_streak >= FINISH_DWELL_STEPS)
+            & (self.final_support_ms >= 10 * FINISH_DWELL_STEPS)
+            & (self.final_tick < 0)
+        )
+        self.final_tick.copy_(torch.where(just_settled, tick, self.final_tick))
+        self.final_speed.copy_(torch.where(just_settled, speed, self.final_speed))
+
+    def failed(self):
+        return self.body_hit | self.long_air | self.invalid | self.skipped
+
+    def reward_terms(self, *, vz, angular, leg_length, weight):
+        # Each transient term has a small bounded contribution relative to the
+        # ordinary forward speed, posture and effort terms.
+        load = self.buffer_load
+        support = (load.amin(-1) / 8.0).clamp(0, 1) * (
+            load.sum(-1) / (WEIGHT_FRACTION * weight)
+        ).clamp(0, 1)
+        compress_error = torch.relu(0.19 - leg_length) + torch.relu(leg_length - 0.24)
+        compliant = support / (1 + (compress_error / 0.035).square())
+        quiet_load = support / (1 + (vz / 0.45).square())
+        rebound = torch.relu(vz - 0.25).square().clamp(max=2)
+        effort = (self.step_peak_force / weight - 4.0).clamp(0, 20) * 0.015
+        guide = (self.guide / weight).clamp(0, 1)
+        angular = angular.square().sum(-1).clamp(max=4)
+        density = torch.where(
+            self.buffer & ~self.skipped,
+            1.25 * compliant + 0.60 * quiet_load - 0.40 * rebound - 0.25 * angular - effort,
+            0.0,
+        )
+        density -= 0.5 * guide
+        settled = self.final_tick >= 0
+        time_s = (self.final_tick - self.final_touch_tick) * 0.001
+        quick = torch.exp(-((time_s - 0.50).clamp_min(0.0) / 0.35).square())
+        bonus = 0.25 * (self.confirmed - self.rewarded) + 0.75 * quick * (
+            settled & ~self.final_rewarded
+        )
+        self.rewarded.copy_(self.confirmed)
+        self.final_rewarded |= settled
+        self.step_peak_force.zero_()
+        return density, bonus
+
+    def summary(self, ids, *, terminated):
+        settled = (self.final_tick[ids] >= 0) & (self.final_touch_tick[ids] >= 0)
+        settle_time = torch.where(
+            settled, (self.final_tick[ids] - self.final_touch_tick[ids]) * 0.001, 0.0
+        )
+        peak = self.angle_peak[ids]
+        observed = self.speed_count[ids] > 0
+        samples = self.speed_count[ids].clamp_min(1)
+        rms = (self.angle_sq_sum[ids] / samples[:, None]).sqrt()
+        mae = self.speed_error_sum[ids] / samples
+        full_route = self.confirmed[ids] == self.risers[ids]
+        passed = (
+            ~terminated
+            & ~self.failed()[ids]
+            & full_route
+            & settled
+            & (settle_time <= FINISH_DEADLINE_MS * 0.001)
+            & observed
+            & (mae <= SPEED_TOLERANCE_MPS)
+            & (peak <= ANGLE_PEAK).all(-1)
+            & (rms <= ANGLE_RMS).all(-1)
+        )
+        packed = torch.cat(
+            (
+                torch.stack(
+                    (
+                        full_route,
+                        self.body_hit[ids],
+                        self.guide_hit[ids],
+                        self.skipped[ids],
+                        self.long_air[ids],
+                        self.forward_distance[ids],
+                        observed,
+                        self.speed_sum[ids] / samples,
+                        mae,
+                        rms[:, 1],
+                        rms[:, 0],
+                        peak[:, 1],
+                        peak[:, 0],
+                        self.peak_force[ids],
+                        settled,
+                        settle_time,
+                        self.final_speed[ids],
+                    ),
+                    -1,
+                ),
+                self.confirmed[ids, None] >= self.columns[1:],
+            ),
+            -1,
+        )
+        return passed, packed
+
+
+def report(episodes, values, risers):
+    sums = dict(zip(METRICS, values, strict=True))
+
+    def average(key, count):
+        return sums[key] / count if count else None
+
+    seen = int(sums["observed_speed"])
+    settled = int(sums["settled"])
+    return dict(
+        risers=risers,
+        rise_m=RISE_M,
+        tread_m=TREAD_M,
+        offered_episodes=episodes,
+        all_treads_supported_episodes=int(sums["all_treads"]),
+        body_contact_episodes=int(sums["body_contact"]),
+        guide_contact_episodes=int(sums["guide_contact"]),
+        skipped_tread_episodes=int(sums["skipped"]),
+        long_air_episodes=int(sums["long_air"]),
+        supported_episodes_per_tread=[
+            int(sums[f"tread_{i}_confirmed"]) for i in range(1, risers + 1)
+        ],
+        mean_forward_distance_m=average("distance_m", episodes),
+        mean_speed_mps=average("speed_mps", seen),
+        speed_MAE_mps=average("speed_mae_mps", seen),
+        roll_RMS_rad=average("roll_rms_rad", seen),
+        pitch_RMS_rad=average("pitch_rms_rad", seen),
+        mean_roll_peak_rad=average("roll_peak_rad", seen),
+        mean_pitch_peak_rad=average("pitch_peak_rad", seen),
+        mean_peak_main_wheel_load_N=average("wheel_force_peak_N", episodes),
+        final_settled_episodes=settled,
+        final_settle_time_s=average("settle_s", settled),
+        final_settled_speed_mps=average("final_speed_mps", settled),
+    )

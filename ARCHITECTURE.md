@@ -327,6 +327,10 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 `simulation.stair_cuda_control` 提供同一 C ABI 的设备张量视图；`simulation.isaac.stair_relay_feedback` 将现有 V4 编码器、理想安装位置 IMU 和电机报告代理转换为该 ABI。`FirmwareStairProbe` 只用于最多四环境的零 PPO 工程验证，仍经原环境和物理时钟。独立 Motion 的抬升和起步档位沿 `SplitCourse`、`maneuver_program`、原 Motion 装配和普通 PPO 窗口消费，不建立第二个生命周期。两条任务使用同一指令斜坡定义，Motion 的独立平地课程没有 Stair 接管。
 
+### Motion连续下台阶
+
+`motion040_relay_brake_drop_level_downhill_branch_v4` 复用 `SplitCourse`、同一 Motion050 Actor 和受控 PPO。原平地与跌落课程保留；`simulation.isaac.motion_downhill_scene` 仅给新课程行隔离出真实阶梯碰撞，复用原地面查询、闭链复位、V4与目标队列。`motion_downhill_contacts` 按现有1 ms时钟读取各行实际 PhysX 接触，`tasks.motion.downhill` 结算按顺序的承重、跟速、姿态与末级恢复，正常结束回合进入原窗口和检查点，不向Actor暴露地形真值。配置覆盖入口为 `configs/jobs/motion050_downhill_v4_overrides.json`；正式接续需绑定完整停止点、剩余账本和同源码条件下的物理证据。指标见[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md#m10连续下台阶)。
+
 ### 历史Motion单Actor台阶
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。

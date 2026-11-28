@@ -6,6 +6,7 @@ import copy
 
 import torch
 
+from . import downhill
 from . import unified_level as unified
 from .maneuver_program import (
     RELAY_RAISE_VERSION,
@@ -53,7 +54,11 @@ def episode_class(base_class, *, version=VERSION):
             self.relay_receive = (
                 env.stage_spec.get("command_program_version") == RELAY_RECEIVE_VERSION
             )
-            self.unified = env.stage_spec.get("command_program_version") == unified.PROGRAM
+            program = env.stage_spec.get("command_program_version")
+            self.unified = program in unified.PROGRAMS
+            self.downhill = program == unified.DOWNHILL_PROGRAM
+            if self.downhill:
+                self.downhill_groups = torch.zeros(k, len(downhill.METRICS), device=device)
             if self.unified:
                 from .unified_progress import METRICS, POSE_COLUMNS
 
@@ -91,6 +96,8 @@ def episode_class(base_class, *, version=VERSION):
                 names.append("receive_groups")
             if self.unified:
                 names.extend(("unified_groups", "unified_pose", "unified_pose_count"))
+            if self.downhill:
+                names.append("downhill_groups")
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -376,6 +383,15 @@ def episode_class(base_class, *, version=VERSION):
                 full = torch.where(transient, real_finish, full)
                 quality = torch.where(transient, real_finish & qualified, stable)
                 passed = torch.where(transient, real_finish & qualified, stable_pass)
+                if self.downhill:
+                    descending = axis == unified.DOWNHILL
+                    finished, descended, down_stats = u.downhill.outcomes(
+                        ids, e.rise_hold.episode.steps, result[0][ids]
+                    )
+                    self.downhill_groups.index_add_(0, index, down_stats * descending[:, None])
+                    full = torch.where(descending, finished, full)
+                    quality = torch.where(descending, descended, quality)
+                    passed = torch.where(descending, descended, passed)
             self.count.index_add_(0, index, torch.ones_like(count))
             self.complete.index_add_(0, index, full.float())
             self.quality.index_add_(0, index, quality.float())
@@ -450,6 +466,7 @@ def episode_class(base_class, *, version=VERSION):
             rows = []
             responses = self.response_groups.cpu().tolist() if response_checked else None
             fast = self.fast_groups.cpu().tolist() if self.fast_relay else None
+            downhill_values = self.downhill_groups.cpu().tolist() if self.downhill else None
             if self.relay_receive:
                 from .relay_receive import report as relay_report
 
@@ -551,6 +568,11 @@ def episode_class(base_class, *, version=VERSION):
                             unified.DROP_LEVELS[stage["unified_levels"][i]][:2]
                         )
                         rows[-1]["drop_forward_speed_mps"] = stage["commands"][i][0]
+                    if self.downhill and axis == downhill.AXIS:
+                        rows[-1]["unified_level"] = stage["unified_levels"][i]
+                        rows[-1]["downhill_response"] = downhill.report(
+                            int(n), downhill_values[i], stage["downhill_risers"][i]
+                        )
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
                     rows[-1].update(
@@ -580,6 +602,8 @@ def episode_class(base_class, *, version=VERSION):
                 self.unified_groups.zero_()
                 self.unified_pose.zero_()
                 self.unified_pose_count.zero_()
+            if self.downhill:
+                self.downhill_groups.zero_()
             result = dict(
                 version=version,
                 stage_revision=stage["id"],

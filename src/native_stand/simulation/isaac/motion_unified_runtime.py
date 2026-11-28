@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from native_stand.tasks.motion import downhill as d
 from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.unified_progress import Progress
 from native_stand.tasks.motion.unified_reward import drop_masks
@@ -40,6 +41,11 @@ class UnifiedRuntime:
         self.probe_capture = None
         self.last_native_tick = -1
         self.expected_height = self.weight.new_zeros(env.num_envs)
+        self.downhill = None
+        if stage.get("command_program_version") == u.DOWNHILL_PROGRAM:
+            from .motion_downhill_runtime import DownhillRuntime
+
+            self.downhill = DownhillRuntime(env)
 
     def _bank(self, bank):
         names = self.env.robot.joint_names
@@ -144,9 +150,52 @@ class UnifiedRuntime:
                 yaw=yaw,
                 slip=slip,
             )
-        return torch.cat((ids[receive], ids[drops]))
+        seeded = [ids[receive], ids[drops]]
+        if self.downhill is not None:
+            down = (self.axis[ids] == u.DOWNHILL).nonzero(as_tuple=True)[0]
+            stair_ids = ids[down]
+            if len(stair_ids):
+                low, high = d.SPAWN_DISTANCE_M
+                distance = low + (high - low) * (draw[down, 8] + 1) * 0.5
+                speed = d.SPEED_MPS + 0.10 * draw[down, 6]
+                zero = torch.zeros_like(speed)
+                neutral = torch.full_like(level[down], 5)  # 0.275 m level leg pose
+                self._seed(
+                    stair_ids,
+                    self.banks[1],
+                    level[down] * 0,
+                    neutral,
+                    forward=speed,
+                    lateral=0.03 * draw[down, 7],
+                    vertical=zero,
+                    extra_height=zero,
+                    yaw=0.035 * draw[down, 9],
+                    slip=0.025 * draw[down, 3],
+                    forward_offset=-distance,
+                )
+                self.downhill.progress.reset(
+                    self.downhill.local[stair_ids],
+                    e.motion_timing.tick,
+                    e.robot.data.root_pos_w.torch[stair_ids, 1],
+                )
+            seeded.append(stair_ids)
+        return torch.cat(seeded)
 
-    def _seed(self, ids, bank, level, row, *, forward, lateral, vertical, extra_height, yaw, slip):
+    def _seed(
+        self,
+        ids,
+        bank,
+        level,
+        row,
+        *,
+        forward,
+        lateral,
+        vertical,
+        extra_height,
+        yaw,
+        slip,
+        forward_offset=0.0,
+    ):
         from isaaclab.utils.math import quat_mul
 
         e = self.env
@@ -158,6 +207,7 @@ class UnifiedRuntime:
             -1,
         )
         root = torch.cat((e.scene.env_origins[ids].clone(), quat_mul(slope, nominal)), -1)
+        root[:, 1] += forward_offset
         root[:, 2] += z
         q = bank["q"][level, row]
         dq = bank["dq"][level, row]
@@ -211,15 +261,18 @@ class UnifiedRuntime:
         ids = self.drop_ids
         e = self.env
         tick = e.motion_timing.tick
-        if self.last_native_tick == tick or not len(ids):
+        if self.last_native_tick == tick:
             return
         self.last_native_tick = tick
-        force = e.sensor.data.net_forces_w.torch
-        loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
-        body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
-        self.progress.native(ids, tick, loads, body)
-        if self.probe_capture is not None:
-            self.probe_capture(e, tick, loads, body)
+        if len(ids):
+            force = e.sensor.data.net_forces_w.torch
+            loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
+            body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
+            self.progress.native(ids, tick, loads, body)
+            if self.probe_capture is not None:
+                self.probe_capture(e, tick, loads, body)
+        if self.downhill is not None:
+            self.downhill.sample(tick, self.weight)
 
     def modes(self, command):
         return u.modes(
@@ -231,12 +284,19 @@ class UnifiedRuntime:
 
     def exempt_height(self):
         air, buffer = drop_masks(self.axis, self.progress.touch_ms, self.env.motion_timing.tick)
-        return air | buffer
+        exempt = air | buffer
+        if self.downhill is not None:
+            down = self.downhill.progress
+            exempt |= self.downhill.expand(down.air | down.buffer | down.height_transition)
+        return exempt
 
     def loads(self):
         e = self.env
         ordinary = e.sensor.data.net_forces_w.torch[:, e.wheel_sensor_ids, 2].clamp_min(0)
-        return torch.where((self.axis == u.DROP)[:, None], self.progress.load, ordinary)
+        loads = torch.where((self.axis == u.DROP)[:, None], self.progress.load, ordinary)
+        if self.downhill is not None:
+            loads[self.downhill.ids] = self.downhill.progress.load
+        return loads
 
     def command(self, age, target, goals):
         r = self.progress
@@ -247,6 +307,8 @@ class UnifiedRuntime:
     def phase_flags(self, age, goals):
         r = self.progress
         settled = torch.where(self.axis == u.DROP, r.settle_ms >= 0, r.brake_tick >= 0)
+        if self.downhill is not None:
+            settled[self.downhill.ids] = self.downhill.progress.final_tick >= 0
         return u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
 
     def finish(self, result):
@@ -254,7 +316,14 @@ class UnifiedRuntime:
         short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
         terminal, truncated = result
         step = e.rise_hold.episode.steps
-        timeout = (truncated | (short & (step >= u.SHORT_STEPS))) & ~terminal
+        due = short & (step >= u.SHORT_STEPS)
+        if self.downhill is not None:
+            down = self.downhill
+            due[down.ids] = step[down.ids] >= down.horizon_steps
+            e.recovery_snapshot[down.ids, 4] = (
+                e.recovery_snapshot[down.ids, 4].bool() | down.progress.invalid
+            ).to(e.recovery_snapshot)
+        timeout = (truncated | due) & ~terminal
         e.rise_hold.normal_timeout.copy_(timeout)
         e.episode_result_snapshot[:, 1] = timeout
         e.episode_result_snapshot[:, 4] = terminal | timeout
@@ -283,11 +352,18 @@ class UnifiedRuntime:
             weight=self.weight,
             load=self.loads(),
         )
+        if self.downhill is not None:
+            self.downhill.observe(
+                e.motion_timing.tick,
+                valid=e.student_actor_valid & s[:, 29].bool() & ~result[0],
+                weight=self.weight,
+            )
 
     def readback(self):
         e = self.env
         r = self.progress
-        seeded = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
+        original_seeded = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
+        seeded = original_seeded | (self.axis == u.DOWNHILL)
         from ground_height import from_env
 
         entry = e.motion_timing.tick == 0
@@ -314,14 +390,18 @@ class UnifiedRuntime:
         )
         if entry and (not bool(seeded.any()) or not all(checks.values())):
             raise RuntimeError("Motion v3 physical reset/readback differs: " + str(checks))
-        return dict(
+        result = dict(
             checks=checks,
-            version=u.REWARD,
+            version=u.REWARD if self.downhill is None else u.DOWNHILL_REWARD,
             Actor=31,
             Critic=881,
-            simulated_receive_rows=int(seeded.sum()) - len(self.drop_ids),
+            simulated_receive_rows=int(original_seeded.sum()) - len(self.drop_ids),
             drop_rows=len(self.drop_ids),
             native_contact_sample_ms=1,
             observed_drop_touch_rows=int((r.touch_ms >= 0).sum()),
             peak_combined_main_wheel_load_N=float(r.impact_max.max()),
         )
+        if self.downhill is not None:
+            self.downhill.open_contacts()
+            result["downhill"] = e.motion_downhill_readback
+        return result

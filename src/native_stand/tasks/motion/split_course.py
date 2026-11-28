@@ -25,7 +25,7 @@ VERSIONS = {
     "motion48_turn_focus_branch_v3": "motion",
     RELAY_RAISE_COURSE: "motion",
     RELAY_RECEIVE_COURSE: "motion",
-    unified.COURSE: "motion",
+    **dict.fromkeys(unified.COURSE_REWARDS, "motion"),
 }
 TURN_FOCUS_VERSION = "motion48_turn_focus_branch_v3"
 STAIR_VERSION = "motion040_stair020_branch_v1"
@@ -47,7 +47,7 @@ FOCUS_VERSIONS = (
     TURN_FOCUS_VERSION,
     RELAY_RAISE_COURSE,
     RELAY_RECEIVE_COURSE,
-    unified.COURSE,
+    *unified.COURSE_REWARDS,
     *STAIR_VERSIONS,
 )
 MAX_COMMAND_MAGNITUDE = 3.4028234663852886e38  # Actual command tensors use float32.
@@ -67,7 +67,7 @@ def validate_configuration(value):
     if any(not 0 <= f <= 1 for f in value["fractions"].values()):
         raise ValueError("分支采样比例无效")
     program = value["command_program_version"]
-    if value["version"] == unified.COURSE:
+    if value["version"] in unified.COURSE_REWARDS:
         unified.validate_course(value)
     elif value["version"] in (RELAY_RAISE_COURSE, RELAY_RECEIVE_COURSE):
         receiving = value["version"] == RELAY_RECEIVE_COURSE
@@ -150,7 +150,9 @@ def validate_configuration(value):
         if (
             len(target) != 3
             or not all(_finite_number(x) and abs(x) <= MAX_COMMAND_MAGNITUDE for x in target)
-            or not (0.25 if value["version"] == unified.COURSE else 0.30) <= target[2] <= 0.40
+            or not (0.25 if value["version"] in unified.COURSE_REWARDS else 0.30)
+            <= target[2]
+            <= 0.40
         ):
             raise ValueError("复习锚点必须有限且在已有高度合同内")
         if branch == "spin" and (
@@ -296,6 +298,8 @@ class SplitCourse:
                     for r in chosen
                 ],
             )
+            if axis == unified.DOWNHILL_AXIS:
+                condition["descending_risers"] = unified.RISERS[state["levels"][axis]]
             result[axis] = dict(sha256=json_digest(condition), conditions=condition)
         return result
 
@@ -385,7 +389,7 @@ class SplitCourse:
                     target = self._target(state, axis)
                     if not all(math.isfinite(v) for v in target):
                         raise ValueError("实际自转端点必须有限")
-                    if self.VERSION == unified.COURSE:
+                    if self.VERSION in unified.COURSE_REWARDS:
                         variants = unified.variants(axis, target)
                         # Largest-remainder allocation keeps exact slots and prioritizes fractional misses.
                         count = [int(n * x[2]) for x in variants]
@@ -428,8 +432,15 @@ class SplitCourse:
             result["relay_receive_levels"] = [
                 state["levels"][r["axis"]] if r["axis"] in RELAY_RECEIVE_AXES else -1 for r in rows
             ]
-        if self.VERSION == unified.COURSE:
+        if self.VERSION in unified.COURSE_REWARDS:
             result["unified_levels"] = [state["levels"].get(r["axis"], -1) for r in rows]
+        if self.VERSION == unified.DOWNHILL_COURSE:
+            result["downhill_risers"] = [
+                unified.RISERS[state["levels"][r["axis"]]]
+                if r["axis"] == unified.DOWNHILL_AXIS
+                else 0
+                for r in rows
+            ]
         if self.VERSION in FOCUS_VERSIONS:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result

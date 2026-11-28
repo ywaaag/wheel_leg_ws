@@ -596,3 +596,91 @@ def test_explicit_model_index_allows_hdd_run_root_with_existing_registry(tmp_pat
     assert Path(record["model_index"]) == registry.resolve()
     assert run_dir.parent == hdd.resolve()
     assert not (hdd / "models.json").exists()
+
+
+def test_v4_downhill_layout_and_progression_keep_v3_anchors():
+    from native_stand.artifacts.io import read_json
+    from native_stand.tasks.motion import downhill
+
+    delta = read_json(
+        Path(__file__).resolve().parents[1] / "configs/jobs/motion050_downhill_v4_overrides.json"
+    )
+    cfg = _v3_course_cfg()
+    for key, value in delta["assets"]["branch_course"].items():
+        if isinstance(value, dict):
+            cfg[key].update(value)
+        else:
+            cfg[key] = value
+    assert delta["assets"][downhill.SCENE_KEY] == downhill.geometry_configuration()
+    assert delta["reward"]["fields"]["downhill"] == downhill.reward_configuration()
+    course = SplitCourse(u.DOWNHILL_COURSE)
+    state = course.initial_state(cfg)
+    stage = course.stage_config(0, 2048, state=state)
+    assert sum(stage["slot_counts"]) == 2048
+    assert sum(
+        n for n, riser in zip(stage["slot_counts"], stage["downhill_risers"], strict=True) if riser
+    ) / 2048 == pytest.approx(0.091, abs=0.001)
+    assert [step for step in stage["downhill_risers"] if step] == [1, 1]
+    assert [
+        (ax, cmd)
+        for ax, cmd, count in zip(
+            stage["maneuver_tasks"], stage["commands"], stage["downhill_risers"], strict=True
+        )
+        if count
+    ] == [(downhill.AXIS, [1, 0]), (downhill.AXIS, [1, 0])]
+    before = SplitCourse(u.COURSE).initial_state(_v3_course_cfg())
+    old_stage = SplitCourse(u.COURSE).stage_config(0, 2048, state=before)
+    for key, number in zip(old_stage["cohort_keys"], old_stage["slot_counts"], strict=True):
+        if "focus_drop_catch" not in key[-1]:
+            assert stage["slot_counts"][stage["cohort_keys"].index(key)] == number
+
+    from native_stand.tasks.motion.maneuver_statistics import RESPONSE_VERSION
+
+    def review():
+        rows = []
+        for key, slot, p, axis, purpose in zip(
+            stage["cohort_keys"],
+            stage["slot_counts"],
+            stage["identified_profiles"],
+            stage["maneuver_tasks"],
+            stage["cohort_purposes"],
+            strict=True,
+        ):
+            success = axis == downhill.AXIS or not purpose.startswith("focus_")
+            rows.append(
+                dict(
+                    key=key,
+                    slot_count=slot,
+                    profile=p,
+                    purpose=purpose,
+                    axis=axis,
+                    ended_episodes=32,
+                    completed_episodes=32,
+                    pass_fraction=1.0 if success else 0.45,
+                )
+            )
+        return dict(version=RESPONSE_VERSION, stage_revision=stage["id"], rows=rows)
+
+    state, first = course.advance(state, review(), 100, envs=2048)
+    state, second = course.advance(state, review(), 200, envs=2048)
+    assert not first["decisions"][downhill.AXIS]["promoted"]
+    assert second["decisions"][downhill.AXIS]["promoted"]
+    assert state["levels"]["drop_catch"] == 0
+    rebuilt = course.stage_config(state["stage"], 2048, state=state)
+    assert [riser for riser in rebuilt["downhill_risers"] if riser] == [3, 3]
+
+
+def test_v4_visible_command_does_not_change_with_descent_phase():
+    age = torch.tensor([0.0, 1.0, 1.3, 1.6, 4.3, 6.2])
+    n = len(age)
+    xy = torch.tensor([[1.0, 0]]).expand(n, -1)
+    height = torch.full((n,), 0.34)
+    axis = torch.full((n,), u.DOWNHILL)
+    scheduled, rate = u.schedule(
+        age, xy, height, axis, torch.full_like(age, -1), torch.full_like(age, -1), torch.zeros(n, 4)
+    )
+    assert torch.equal(scheduled, torch.cat((xy, height[:, None]), -1))
+    assert torch.equal(rate, torch.zeros_like(rate))
+    assert not u.modes(scheduled, axis, asymmetric=torch.zeros(n, dtype=torch.bool), is_flat=None)[
+        "symmetry_required"
+    ].any()

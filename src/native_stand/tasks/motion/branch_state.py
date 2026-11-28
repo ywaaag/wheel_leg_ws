@@ -67,6 +67,14 @@ def confirmation_execution_identity(job):
             ),
             **(
                 {
+                    "motion_downhill_scene": record["assets"]["motion_downhill_scene"],
+                    "downhill_reward": record["reward"]["fields"].get("downhill"),
+                }
+                if record["assets"].get("motion_downhill_scene")
+                else {}
+            ),
+            **(
+                {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),
                     "stair_reward": record["reward"].get("fields", {}).get("stair"),
                 }
