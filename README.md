@@ -253,7 +253,7 @@ MuJoCo接力默认`--robot-visuals collision`显示轻量碰撞外形；`--robot
 
 播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。
 
-MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，在(2,2)m平地区域出生，高度依据同源三角面射线计算，地面约0.110m。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载，普通RM地图播放仍使用MuJoCo；115D接力显式复用原Isaac场景，不另建循环。两引擎接触求解不宣称等价；摩擦0.5为地图原占位值，机器人全场通行及跳跃尚未实测。
+MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，默认出生点XY为(1.0,3.5)m，高度依据同源三角面射线计算。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载，普通RM地图播放仍使用MuJoCo；115D接力显式复用原Isaac场景，不另建循环。两引擎接触求解不宣称等价；摩擦0.5为地图原占位值，机器人全场通行及跳跃尚未实测。
 
 显式 `--scene source` 使用原run场景；`--terrain-map` 改用原H1地图。诊断、sim2sim和训练不继承此交互CLI默认，不改冻结spec或历史执行条件。以下u1500命令显式选择H1：
 
