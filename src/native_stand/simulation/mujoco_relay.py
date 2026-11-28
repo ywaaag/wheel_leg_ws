@@ -93,6 +93,7 @@ class MujocoWorld:
             motor_caps=list(self.job.control.effort_limits_nm),
             terrain=self.terrain,
             scene=SceneConfig(),
+            visual_asset=refs["asset"],
         )
         self.data = mujoco.MjData(self.model)
         self.root = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "robot")
@@ -315,7 +316,7 @@ class MujocoWorld:
             delta = rot.T @ (d.xpos[body] - (d.xpos[self.root] + rot @ hip))
             lengths.append(np.linalg.norm(delta[1:]))
             bottoms = []
-            for g in np.flatnonzero(m.geom_bodyid == body):
+            for g in np.flatnonzero((m.geom_bodyid == body) & (m.geom_contype != 0)):
                 axis = abs(d.geom_xmat[g].reshape(3, 3)[2, 2])
                 radius, half = m.geom_size[g, :2]
                 bottoms.append(

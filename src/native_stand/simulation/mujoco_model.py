@@ -26,6 +26,7 @@ def model_from_description(
     scene=None,
     terrain=None,
     motor_caps=None,
+    visual_asset=None,
 ):
     import mujoco
 
@@ -169,9 +170,20 @@ def model_from_description(
                         geom2="shape_" + str(j),
                         solref=".008 1",
                     )
+    if visual_asset is not None:
+        from .mujoco_visual import author_visuals
+
+        author_visuals(xml, bodies, visual_asset)
     model = mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
     if terrain is not None:
         terrain.install(model)
+    if visual_asset is not None:
+        for geom in range(model.ngeom):
+            name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or ""
+            if name.startswith("shape_"):
+                model.geom_group[geom] = 3
+            elif name.startswith("robot_visual_"):
+                model.geom_group[geom] = 2
     refs = {n: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in names}
     for n in CHANNELS:
         j = refs[n]

@@ -249,6 +249,8 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 平地有界自动回归去掉网页参数，使用`--scene source --steps 4000 --jump-at-ms 1770`；dry-run再追加`--dry-run --json`，不开引擎或端口。`--vx`直接设置命令，不暗加ramp。显式`--capture-dir NEW_DIR`保存该次真实播放的信号和位姿，之后沿原`record --trace NEW_DIR/trace.npz --capture NEW_DIR/capture.json --speed 1 --output VIDEO.mp4`生成1×视频。无capture参数不保存这些数据，网页会话拒绝capture。暂停不推进物理、历史或接力时钟；只有reset重建初态。
 
+MuJoCo接力默认加载SHA绑定机器人USD中的原始可视网格与材质基础色；碰撞原语隐藏但继续参与物理，视觉网格不参与碰撞或质量／惯量计算。原USD视觉提取与record共用；未导入纹理贴图，完整CAD视觉首次加载比碰撞体慢。
+
 播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。
 
 MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，在(2,2)m平地区域出生，高度依据同源三角面射线计算，地面约0.110m。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载，普通RM地图播放仍使用MuJoCo；115D接力显式复用原Isaac场景，不另建循环。两引擎接触求解不宣称等价；摩擦0.5为地图原占位值，机器人全场通行及跳跃尚未实测。

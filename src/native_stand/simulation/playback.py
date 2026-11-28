@@ -552,6 +552,11 @@ def _run_player(
                 plant.model, plant.data, key_callback=controls.key
             )
             try:
+                if (
+                    prepared.assets.get("relay_inputs")
+                    and prepared.assets.get("engine") == "mujoco"
+                ):
+                    viewer.opt.geomgroup[3] = 0
                 viewer.cam.distance = 2.5
                 viewer.cam.elevation = -20
                 viewer.cam.lookat[:] = plant.data.qpos[:3]
