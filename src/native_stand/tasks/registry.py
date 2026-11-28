@@ -98,9 +98,15 @@ TASKS: dict[str, dict] = {
         "supported_backends": ("mujoco", "isaac"),
         "supervision_contracts": {
             "jump_relay_centered_150_80_v2": "native_stand.tasks.jump.relay_supervision",
+            "jump_relay_history5_centered_150_80_v1": "native_stand.tasks.jump.relay_supervision",
         },
         "execution_contracts": {
             "jump_relay_centered_150_80_v2": {
+                "module": "native_stand.simulation.jump_relay_backend",
+                "backends": ("isaac",),
+                "training_only": True,
+            },
+            "jump_relay_history5_centered_150_80_v1": {
                 "module": "native_stand.simulation.jump_relay_backend",
                 "backends": ("isaac",),
                 "training_only": True,
@@ -119,6 +125,11 @@ TASKS: dict[str, dict] = {
                 "module": "native_stand.learning.ppo.jump_relay",
                 "symbol": "build_policy",
                 "interface": "jump_motion31_time33_v1",
+            },
+            "jump_relay_history5_centered_150_80_v1": {
+                "module": "native_stand.learning.ppo.jump_relay",
+                "symbol": "build_policy",
+                "interface": "jump_motion22_history5_time115_v1",
             },
             "jump_isaac_ABI4_raw37_wheel48_v1": {
                 "module": "native_stand.learning.ppo.jump_isaac",

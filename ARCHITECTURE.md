@@ -367,6 +367,10 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 定时接力合同由 registry 分派至 `jump_relay_backend`，再经公共 driver 和 GenericPPOAdapter 装配。`tasks.jump.relay` 定义绝对动作目标、接稳后结算的奖励、课程与 33D/580D 布局。Isaac 后端复用 Jump 的 PhysX 场景、硬止挡、CUDA 候选 C 和 V4；两次交接从采用目标插值 30 ms，不重置传感、目标或力矩历史。Actor 与定时路由均无接触输入。训练从实际关节及重力姿态读回算双腿对称与水平质量，其因果峰值只进 Critic。冻结 Motion 接稳步不进存储；其结果进入末个 Jump 策略步。适配器把每次正常 PPO 的结果和课程交给公共 MetricsWriter，JSONL 保留结构，TensorBoard 提取标量。仅支持该合同的 Isaac 训练。旧接力和原地 Jump 按各自冻结合同运行。
 
+可选的 Jump 收腿配方起点复用由 `IsaacRelay` 调度：同一环境池复用最后一个 Motion 控制帧前的运动学状态及 V4 环形队列，`IsaacScene` 通过原 reset 写入边界复位，随后推进一个 10 ms Motion 帧再交棒。物理 tick 保持累计；V4 恢复缓存帧的逻辑时钟。缓存与 DR 同期、仅存在进程 GPU 内；课程只消费完整新逼近回合，学习状态保存仍只记录课程和 RNG，不宣称恢复 PhysX 接触流形。
+
+热接力用上一回合的真实 Motion 接稳结果划分保留与复位行。接稳行的 PhysX 和 V4 历史连续推进；仅需复位的行以同批实测 Motion 帧初始化，并按全池设备时钟重定位其传输和传感队列。物理积分和两项硬门每毫秒都执行；批量力矩保留原通道顺序，Motion 段省略只在 Jump 奖励及策略边界使用的几何列。
+
 正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
 
 `jump_isaac_scene`拥有场景及物理读回，当前配方选择原Cylinder＋native Plane，不改源USD。net法向力只在无self/cross-env碰撞、无其他props的显式场景中作为地面接触，不做filtered matrix失败后的fallback。原薄盒、authored凸包与新的`wheel_convex30_cooked_v1`各自绑定独立物理身份；后者通过`jump_collision_readback`读取实际顶点/面/变换，不能将authored误差界或GPU dynamics标签当成窄相设备证明。旧凸包合同语义不变，cooked校验不进入native Plane默认。
@@ -385,7 +389,13 @@ Jump补教复用`simulation.collection`及`experiments.supervision_flow`；`jump
 
 Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1` 资料合同。`tasks.jump.relay_supervision` 校验 Actor、计时路由、目标包络、轨迹划分和示范来源；`experiments.supervision` 从任务注册表解析校验器，提交和实际拟合分别验证。仍用公共 `distill`、owner/worker、BC 预算、模型引用与保存，不在 Isaac 环境内训练 BC，也不把落地或接触状态编码进 Actor。
 
-接力收腿配方沿用 33D Actor 动作与定时控制。`learning.ppo.jump_relay` 通过已有策略工厂校验并只复制 BC 均值网络；585D 特权 Critic 与奖励、课程按新版本绑定。`tasks.jump.relay` 计算真实性能和晋级，`simulation.jump_relay_isaac` 收集 1 ms 设备读回与 GPU 结果统计。`IsaacScene` 的接力读回在设备合并锚点变换，保留所有物理门禁；`recovery_isaac.Execution` 默认保留原诊断和同步校验，接力显式选择设备故障行掩码。保存与异步写盘继续由公共 driver 管理。
+接力收腿配方沿用 33D Actor 动作与定时控制。`learning.ppo.jump_relay` 通过已有策略工厂校验并只复制同合同的均值网络。585D 与 586D 特权 Critic 各自绑定奖励版本；后者多一列飞行时实际采集的对齐净空纪录，原课程合同继续复用。`tasks.jump.relay` 计算真实性能和晋级，`simulation.jump_relay_isaac` 收集 1 ms 设备读回与 GPU 结果统计。`IsaacScene` 的接力读回在设备合并锚点变换，保留所有物理门禁；`recovery_isaac.Execution` 默认保留原诊断和同步校验，接力显式选择设备故障行掩码。保存与异步写盘继续由公共 driver 管理。
+
+五帧接力通过 registry 的独立 Actor 合同复用同一 `RelayAdapter`、`IsaacRelay`、V4 和公共 PPO。`tasks.jump.relay_history` 保存 10 ms 的部署可读帧，与 `relay_supervision` 的完整轨迹重叠校验共用编码；`MotionFrameBank` 恢复同一批物理随机化和 V4 历史，课程仍只消费完全新逼近。115D Actor 和 675D Critic 不与 33D 旧接力做全状态恢复。`jump_cuda_build` 读取选中设备能力和编译器目标列表，拒绝隐式跨架构回退。监督热启及轻量 Student 复用同一 `distill`，部署前仍需独立验收。
+
+v7 继续使用五帧 Actor、通用 PPO 与帧池。`tasks.jump.relay_height` 定义支撑电机作功、短／长接稳窗和高度晋级；`IsaacRelay` 把逐毫秒实际读回和接稳结果送入评分，687D Critic 增加蓄力记忆及接稳窗。`learning.ppo.jump_relay` 校验 v6 Actor 来源并换算归一化时钟权重；`GenericPPOAdapter` 区分完整文件供 Actor 初始化与同 run 完整恢复。短窗只用于复用更，完整逼近的同轨迹短窗用于诊断，晋级只看完整窗。详见 [v7 高跳课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v7-带速高跳课程)。
+
+同一五帧合同的主机预验通过 `wheel-leg export` 和 `artifacts.deployment` 发布。`simulation.jump_relay_deployment` 绑定 Motion050、验证以 SHA 指定的时序 golden，复用 `control_core` 编码、Motion 解码与 C 构建，以及共享 ELU／Tanh 网络生成器。专用 `rl_jump_relay` 维护历史、按键上升沿和两次定时插值，只返回采用前的请求，不进入旧 37D C/FSM 或板端发送链。接口和时序证据限度见 [Jump 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#五帧-teacher-与小模型部署路线)。
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。
 

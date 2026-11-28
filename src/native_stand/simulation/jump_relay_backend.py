@@ -40,7 +40,7 @@ def validate_job(job):
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Jump relay dependency SHA differs: " + name)
     from .jump_backend import validate_execution_sources
-    from .jump_isaac_scene import ORDERED_TENSOR_IO
+    from .jump_isaac_scene import IMPACT_SOLVER, ORDERED_TENSOR_IO
     from .jump_mechanical_stops import verify_geometry
 
     validate_execution_sources(job)
@@ -49,17 +49,20 @@ def validate_job(job):
     grant = allocation(job)
     validate_repaired_source(job, grant)
     if relay.tuck_course(job) and job.initialization.mode == "scratch":
-        raise ValueError("Jump tuck training requires its BC Actor or a complete learner")
+        raise ValueError("Jump tuck training requires a same-contract Actor or a complete learner")
     if job.initialization.mode == "actor_only":
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.ppo.jump_relay import bootstrap_actor
 
-        bootstrap_actor(job, load_actor_source(job.initialization.checkpoint))
+        source = load_actor_source(job.initialization.checkpoint)
+        bootstrap_actor(job, source)
+        if relay.height_course(job):
+            validate_height_source(job, grant, source)
     if (
         job.assets.get("jump_ground") != "native_plane_v1"
         or job.assets.get("jump_wheel_collision") is not None
         or r.get("tensor_io") != ORDERED_TENSOR_IO
-        or r.get("solver_profile") != "native_plane_tgs128_v2"
+        or r.get("solver_profile") != IMPACT_SOLVER
         or not job.assets.get("jump_mechanical_stops")
         or job.evaluation.conditions
     ):
@@ -136,11 +139,15 @@ def allocation(job):
             or record["total_PPO_updates"] != prior["total_PPO_updates"] - prior["used_PPO_updates"]
         ):
             raise ValueError("Jump relay predecessor and remaining allocation differ")
+        if relay.height_course(job) and any(
+            attempt["status"] == "RUNNING" for attempt in budget.get("attempts", {}).values()
+        ):
+            raise ValueError("Jump v7 predecessor still has an unsettled attempt")
     if job.initialization.mode == "actor_only" and (
         "prior_allocation" not in record
         or record.get("actor_initialization") != _bootstrap_ref(job)
     ):
-        raise ValueError("Jump relay BC Actor and predecessor must share one allocation")
+        raise ValueError("Jump relay Actor and predecessor must share one allocation")
     return record
 
 
@@ -154,6 +161,42 @@ def _read_binding(ref):
 def _bootstrap_ref(job):
     init = job.initialization
     return dict(path=str(init.checkpoint), sha256=init.sha256)
+
+
+def validate_height_source(job, grant, source):
+    """Prove that the selected v6 Actor is a paid checkpoint of the stopped run."""
+    from native_stand.experiments.config import job_from_record
+
+    prior = grant.get("prior_allocation", {})
+    if not {"run", "state", "budget", "run_id", "checkpoint"} <= prior.keys():
+        raise ValueError("Jump v7 must bind the stopped v6 run and selected baseline")
+    before, state = (_read_binding(prior[k]) for k in ("run", "state"))
+    previous = job_from_record(before["config"])
+    run = Path(prior["run"]["path"]).resolve().parent
+    p = source.payload
+    update = p["update"]
+    refs = job.assets["jump_bindings"]
+    old_refs = previous.assets["jump_bindings"]
+    if (
+        state.get("status") != "STOPPED_BOUNDED"
+        or state.get("failure") is not None
+        or state.get("run_id") != before.get("run_id")
+        or state["run_id"] != prior["run_id"]
+        or state["updates_used"] < update
+        or (state.get("latest_model") or {}).get("update") != state["updates_used"]
+        or Path(prior["state"]["path"]).resolve() != run / "state.json"
+        or Path(prior["budget"]["path"]).resolve() != run / "budget.json"
+        or prior["checkpoint"] != _bootstrap_ref(job)
+        or source.path != run / "checkpoints" / f"model_update_{update}.pt"
+        or Path(p.get("run_identity", "")).resolve() != run
+        or p.get("logical_run_id") != before.get("logical_run_id")
+        or p.get("source_identity") != before["source"]
+        or previous.reward.version != relay.TEACHER_REWARD
+        or previous.curriculum.version != relay.TEACHER_COURSE
+        or any(old_refs[key]["sha256"] != refs[key]["sha256"] for key in REQUIRED)
+        or p.get("relay_binding") != learner_binding(previous)
+    ):
+        raise ValueError("Jump v7 seed differs from the paid, stopped v6 execution lineage")
 
 
 def learner_binding(job):
@@ -238,7 +281,8 @@ def validate_repaired_source(job, grant):
 
 def available(job):
     return (
-        job.action.version == relay.ACTION and job.backend == "isaac",
+        (job.action.version == relay.ACTION or relay.history_teacher(job))
+        and job.backend == "isaac",
         "Explicit Isaac relay required",
     )
 
@@ -314,7 +358,7 @@ class RelayAdapter(GenericPPOAdapter):
         self.binding = learner_binding(job)
         if resume_from is not None and (
             resume_from.payload.get("relay_binding") != self.binding
-            or resume_from.payload.get("action_version") != relay.ACTION
+            or resume_from.payload.get("action_version") != job.action.version
             or resume_from.payload.get("runtime_state", {}).get("version") != relay.EXECUTION
             or resume_from.payload.get("runtime_state", {}).get("course", {}).get("version")
             != job.curriculum.version
@@ -354,7 +398,7 @@ class RelayAdapter(GenericPPOAdapter):
                         src["path"],
                         ("initialization",),
                         context.run_dir.name,
-                        reason="Only the Jump BC mean initializes the new PPO learner",
+                        reason="Only the Jump Actor mean initializes the new PPO learner",
                     )
                 )
             context.refs.register_many(refs_to_register)
@@ -373,6 +417,8 @@ class RelayAdapter(GenericPPOAdapter):
                 motion_hardware_verified=False,
                 physics=read_json(self.env.output / "construction.json"),
                 physical_resume=False,
+                training_start=job.assets.get("jump_relay_start", "fresh_motion"),
+                fast_tick=relay.fast_tick_options(job),
                 only_jump_optimizer_samples=True,
                 all_physics_ticks_counted=True,
                 source_release=job.assets.get("source_release"),
@@ -381,12 +427,29 @@ class RelayAdapter(GenericPPOAdapter):
 
     def update_once(self, context, index):
         started = monotonic()
+        if relay.history_teacher(self.job):
+            from native_stand.learning.ppo.jump_relay import setup_exploration
+
+            leg_std, wheel_std, lr = setup_exploration(self.ppo, self.job, self.env.course.level)
         self.env.prepare_rollout()
         metrics = super().update_once(context, index)
         metrics["seconds_per_update"] = monotonic() - started
         metrics["jump_relay"] = self.env.last
         metrics["jump_relay_course"] = self.env.course.state_dict()
         metrics["valid_actor_samples"] = self.ppo.mask_summary["valid_actor_samples"]
+        if relay.history_teacher(self.job):
+            from native_stand.learning.ppo.jump_relay import adjust_actor_rate
+
+            kl = self.ppo.mask_summary["kl_valid_mean"]
+            changed = metrics["actor_optimizer_steps"] > 0
+            next_lr = adjust_actor_rate(self.ppo, self.job, kl) if changed else lr
+            metrics.update(
+                kl=kl,
+                actor_lr=lr,
+                actor_next_lr=next_lr,
+                exploration_leg_rad=leg_std,
+                exploration_wheel_rad_s=wheel_std,
+            )
         return metrics
 
     def after_update(self, context, index, metrics):
@@ -403,8 +466,8 @@ class RelayAdapter(GenericPPOAdapter):
             refs = {**refs, "relay_bootstrap_actor": _bootstrap_ref(self.job)}
         state.update(
             relay_binding=self.binding,
-            action_version=relay.ACTION,
-            interface_version=relay.INTERFACE,
+            action_version=self.job.action.version,
+            interface_version=self.job.model.interface,
             critic_privileged_version=self.job.model.critic_privileged_version,
             output_contract=relay.contract(self.job),
             required_dependencies=refs,

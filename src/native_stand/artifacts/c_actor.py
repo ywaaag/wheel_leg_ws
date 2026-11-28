@@ -3,6 +3,56 @@
 from pathlib import Path
 
 
+def tanh_mean_source(actor, *, input_dim, symbol):
+    """Emit the shared float32 Linear/ELU/Tanh six-channel inference function."""
+    import numpy as np
+    import torch
+
+    layers = list(actor.mlp)
+    if (
+        not layers
+        or len(layers) % 2 != 1
+        or any(
+            not isinstance(m, torch.nn.Linear if i % 2 == 0 else torch.nn.ELU)
+            or isinstance(m, torch.nn.ELU)
+            and m.alpha != 1.0
+            for i, m in enumerate(layers)
+        )
+    ):
+        raise ValueError("C Actor export requires explicit Linear/ELU layers")
+    linear = [m for m in layers if isinstance(m, torch.nn.Linear)]
+    if len(linear) != len([m for m in layers if isinstance(m, torch.nn.ELU)]) + 1:
+        raise ValueError("C Actor requires ELU between every Linear layer")
+    if linear[0].in_features != input_dim or linear[-1].out_features != 6:
+        raise ValueError("C Actor input width or six-output contract differs")
+    width = max(max(m.in_features, m.out_features) for m in linear)
+
+    def constant(name, values):
+        flat = np.asarray(values, np.float32).reshape(-1)
+        if not np.isfinite(flat).all():
+            raise ValueError("Nonfinite C Actor weights")
+        # Hex floating literals reproduce every saved float32 weight exactly.
+        values = ",".join(float(v).hex() + "f" for v in flat)
+        return f"static const float {name}[{len(flat)}] = {{{values}}};\n"
+
+    code = "#include <math.h>\n"
+    for i, m in enumerate(linear):
+        code += constant(f"w{i}", m.weight.detach().cpu().numpy())
+        code += constant(f"b{i}", m.bias.detach().cpu().numpy())
+    code += f"int {symbol}(const float *input,float *mean) {{\nfloat a[{width}],b[{width}];\n"
+    code += "if(!input || !mean)return -1;\n"
+    code += f"for(int j=0;j<{input_dim};j++){{if(!isfinite(input[j]))return -1;a[j]=input[j];}}\n"
+    for i, m in enumerate(linear):
+        n, k = m.in_features, m.out_features
+        code += (
+            f"for(int j=0;j<{k};j++){{float s=b{i}[j];for(int k=0;k<{n};k++)s+=w{i}[j*{n}+k]*a[k];"
+        )
+        code += "b[j]=tanhf(s);}" if i == len(linear) - 1 else "b[j]=s>=0?s:expm1f(s); }"
+        code += f"\nfor(int j=0;j<{k};j++)a[j]=b[j];\n"
+    code += "for(int j=0;j<6;j++){if(!isfinite(a[j]))return -2;mean[j]=a[j];}return 0;}\n"
+    return code
+
+
 def export_recovery_actor(actor, directory, inputs, expected, *, core_source=None):
     return export_cubic_actor(
         actor, actor.contract, directory, inputs, expected, core_source=core_source
@@ -19,24 +69,7 @@ def export_cubic_actor(actor, contract, directory, inputs, expected, *, core_sou
     from native_stand.simulation.control_core import build
 
     directory = Path(directory)
-    layers = list(actor.mlp)
-    if (
-        not layers
-        or len(layers) % 2 != 1
-        or any(
-            not isinstance(m, torch.nn.Linear if i % 2 == 0 else torch.nn.ELU)
-            or isinstance(m, torch.nn.ELU)
-            and m.alpha != 1.0
-            for i, m in enumerate(layers)
-        )
-    ):
-        raise ValueError("C Actor export requires explicit Linear/ELU layers")
-    linear = [m for m in layers if isinstance(m, torch.nn.Linear)]
-    if len(linear) != len([m for m in layers if isinstance(m, torch.nn.ELU)]) + 1:
-        raise ValueError("C Actor requires ELU between every Linear layer")
-    if linear[0].in_features != 31 or linear[-1].out_features != 6:
-        raise ValueError("C Recovery Actor requires31 inputs and6 outputs")
-    width = max(max(m.in_features, m.out_features) for m in linear)
+    linear = [m for m in actor.mlp if isinstance(m, torch.nn.Linear)]
     stair = contract.get("action_version") == "stair_atomic_physical025_v1"
     prefix = "StairActor" if stair else "RecoveryActor"
     stem = "stair_actor" if stair else "recovery_actor"
@@ -47,16 +80,9 @@ def export_cubic_actor(actor, contract, directory, inputs, expected, *, core_sou
         dimensions = [linear[0].in_features, *(layer.out_features for layer in linear)]
         (directory / "stair_actor_weights.f32").write_bytes(weight_blob(actor, dimensions))
 
-    def constant(name, values):
-        flat = np.asarray(values, np.float32).reshape(-1)
-        # Hex floating literals reproduce every saved float32 weight exactly.
-        values = ",".join(float(v).hex() + "f" for v in flat)
-        return f"static const float {name}[{len(flat)}] = {{{values}}};\n"
-
-    code = '#include <math.h>\n#include "rl_policy_core.h"\n' + f'#include "{stem}.h"\n'
-    for i, m in enumerate(linear):
-        code += constant(f"w{i}", m.weight.detach().cpu().numpy())
-        code += constant(f"b{i}", m.bias.detach().cpu().numpy())
+    code = tanh_mean_source(actor, input_dim=31, symbol=f"{prefix}Mean")
+    code += '#include "rl_policy_core.h"\n' + f'#include "{stem}.h"\n'
+    width = max(max(m.in_features, m.out_features) for m in linear)
 
     def vector(values):
         return ",".join(format(float(x), ".17g") for x in values)
@@ -69,16 +95,6 @@ def export_cubic_actor(actor, contract, directory, inputs, expected, *, core_sou
         f".leg_lower={{{vector(contract['leg_lower_rad'])}}},"
         f".leg_upper={{{vector(contract['leg_upper_rad'])}}}" + "};\n"
     )
-    code += f"int {prefix}Mean(const float *input,float *mean) {{\nfloat a[{width}],b[{width}];\n"
-    code += "for(int j=0;j<31;j++){if(!isfinite(input[j]))return -1;a[j]=input[j];}\n"
-    for i, m in enumerate(linear):
-        n, k = m.in_features, m.out_features
-        code += (
-            f"for(int j=0;j<{k};j++){{float s=b{i}[j];for(int k=0;k<{n};k++)s+=w{i}[j*{n}+k]*a[k];"
-        )
-        code += "b[j]=tanhf(s);}" if i == len(linear) - 1 else "b[j]=s>=0?s:expm1f(s); }"
-        code += f"\nfor(int j=0;j<{k};j++)a[j]=b[j];\n"
-    code += "for(int j=0;j<6;j++){if(!isfinite(a[j]))return -2;mean[j]=a[j];}return 0;}\n"
     code += (
         f"int {prefix}Physical(const float *input,float *mean,float *physical){{"
         f"int r={prefix}Mean(input,mean);if(r)return r;"

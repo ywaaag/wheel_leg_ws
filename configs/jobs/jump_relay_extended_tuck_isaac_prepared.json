@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "name": "jump_relay_extended_tuck_isaac_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "jump",
+  "model": {
+    "interface": "jump_motion31_time33_v1",
+    "action_version": "jump_relay_centered_150_80_v2",
+    "actor_input": 33,
+    "critic_input": 586,
+    "actor_hidden_dims": [512, 512, 256],
+    "critic_hidden_dims": [512, 512, 256],
+    "critic_privileged_version": "jump_relay_v4_causal586_v5"
+  },
+  "observation": {"actor_dim": 33, "critic_dim": 586},
+  "action": {"version": "jump_relay_centered_150_80_v2", "leg_scale_rad": 1.5, "wheel_scale_rad_s": 80.0},
+  "reward": {
+    "version": "jump_relay_extended_tuck_catch_v5",
+    "weights": [0.5, 0.8, 0.6, 0.65, 0.75, -1.2, -4.5, -4.5, 20.0, -20.0, -0.8, 20.0, 16.0, -0.9, -1.0, 8.0, 12.0],
+    "fields": {}
+  },
+  "curriculum": {"version": "jump_relay_tuck_speed_dr_v4", "stage": 0, "stages": []},
+  "evaluation": {"protocol_version": "jump_relay_training_only_v3", "seconds": 3.7, "conditions": []},
+  "runtime": {"envs": 2048, "steps_per_env": 70, "seed": 2026112601},
+  "ppo": {
+    "learning_rate": 0.00005,
+    "critic_learning_rate": 0.00012,
+    "gamma": 0.997,
+    "lam": 0.97,
+    "epochs": 4,
+    "minibatches": 16,
+    "clip": 0.15,
+    "kl_limit": 0.015,
+    "critic_warmup_updates": 0,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.08,
+    "exploration_wheel_rad_s": 3.5
+  },
+  "limits": {"smoke_updates": 0, "formal_updates": 0, "chain_wall_s": null, "evaluation_wall_s": null},
+  "storage": {
+    "tensorboard": true,
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 3,
+    "metrics_every_updates": 1,
+    "background_checkpoints": true,
+    "max_output_bytes": 1073741824,
+    "terminal_reserve_bytes": 134217728
+  },
+  "assets": {
+    "preparation_only": true,
+    "jump_relay": {
+      "version": "jump_relay_timed_candidate_c_equivalent_v2",
+      "approach_min_ms": 800,
+      "approach_max_ms": 1200,
+      "jump_ms": 700,
+      "catch_ms": 1200
+    },
+    "jump_relay_start": {
+      "version": "measured_motion_frame_v1",
+      "max_reuses": 7,
+      "high_speed_approach_ms": [1800, 1800]
+    },
+    "jump_relay_fast_tick": {"version": "batched_relay_tick_v1"}
+  }
+}

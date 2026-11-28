@@ -266,6 +266,11 @@ def test_next_cohort_can_reset_derivatives_created_by_inference_rollout():
     scene.measured = lambda: {**packet(contact=True), "joint": torch.zeros(1, 3, 6)}
 
     env = IsaacRelay.__new__(IsaacRelay)
+    env._start_frame = None
+    env.max_approach_reuses = 0
+    env.fast_tick = None
+    env.start_rule = {}
+    env.rolling_start = False
     env.scene = scene
     env.scene_requests = [{"drop_m": 0.0}]
     env.pose = SimpleNamespace(q={}, root_support_height_m=0.34)
@@ -433,6 +438,7 @@ def test_catch_rejects_six_degree_tilt_and_keeps_the_new_upright_gate():
 )
 def test_return_skips_only_an_impossible_catch(takeoff, fall_at, expected_ms):
     env = IsaacRelay.__new__(IsaacRelay)
+    env.fast_tick = None
     env.drive = SimpleNamespace(jump_owned=True, adopted=torch.full((2, 6), 0.25))
     env.anchor = torch.zeros_like(env.drive.adopted)
     env.eligible = torch.tensor([True, True])
@@ -507,6 +513,8 @@ def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_
         marks,
         dict(
             COM_rise_m=(torch.tensor([0.25, 999.0, 0.15]), takeoff),
+            caught_aligned_clearance_m=(torch.tensor([0.20, 999.0, 0.10]), caught),
+            high_speed_entry_in_1p8_to_2p0=(torch.tensor([0.0, 0.0, 1.0]), ones),
             max_jump_roll_rad=(torch.tensor([0.10, 0.20, 0.05]), ones),
             impact_N=(torch.tensor([0.0, 1.0, 999.0]), zero),
         ),
@@ -528,6 +536,8 @@ def test_relay_metrics_keep_real_zeros_measured_populations_and_tensorboard(tmp_
     assert logged["jump_relay/rates/catch_rate"] == (1 / 3, 7)
     assert logged["jump_relay/course_level"] == (0.0, 7)
     assert logged["jump_relay/maxima/max_jump_roll_rad"] == (pytest.approx(0.20), 7)
+    assert logged["jump_relay/means/caught_aligned_clearance_m"] == (pytest.approx(0.10), 7)
+    assert logged["jump_relay/means/high_speed_entry_in_1p8_to_2p0"] == (1 / 3, 7)
     assert logged["jump_relay/counts/failed_positive_return"] == (0.0, 7)
     assert logged["valid_actor_samples"] == (123.0, 7)
 

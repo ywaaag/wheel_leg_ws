@@ -123,7 +123,13 @@ class GenericPPOAdapter:
         self.ppo = handle["ppo"]
         self.ppo.measurement = self.measurement
         self._policy_handle = handle if "capture" in handle else None
-        restored_payload = getattr(payload, "payload", payload)
+        # A complete file can be a weight source. Only an explicit full
+        # initialization or a same-run resume may import learner/runtime state.
+        restored_payload = (
+            getattr(payload, "payload", payload)
+            if resume_from is not None or job.initialization.mode == "full"
+            else None
+        )
         if restored_payload and "optimizer" in restored_payload:
             if self._policy_handle is not None:
                 self._policy_handle["restore"](restored_payload)

@@ -84,6 +84,8 @@ def spec_for_job(job, output_contract):
         "jump_isaac_ABI4_raw37_wheel48_v1",
     ):
         kind = "direct"
+    elif job.action.version == "jump_relay_history5_centered_150_80_v1":
+        kind = "tanh"
     else:
         from native_stand.tasks.motion.spec import SUPPORTED_OUTPUT_VERSIONS
 
