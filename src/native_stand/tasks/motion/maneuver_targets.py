@@ -104,6 +104,7 @@ def command_program(seconds, case):
             raise ValueError("Support-triggered Motion relay needs its recorded physical schedule")
         return extended_numpy_program(seconds, case["command"])
     from . import unified_level as unified
+    from . import unified_v4 as unified_v4
 
     if case.get("command_program_version") == unified.PROGRAM:
         if unified.axis_id(case.get("axis")) in (
@@ -113,6 +114,20 @@ def command_program(seconds, case):
             unified.MICRO,
         ):
             raise ValueError("Unified Motion v3 transient/micro-yaw needs its runtime schedule")
+        return extended_numpy_program(seconds, case["command"])
+    if case.get("command_program_version") == unified_v4.PROGRAM:
+        if unified_v4.axis_id(case.get("axis")) in (
+            unified_v4.BRAKE,
+            unified_v4.LAUNCH,
+            unified_v4.DROP,
+            unified_v4.MICRO,
+            unified_v4.DYNAMIC,
+            unified_v4.STAIR_DOWN,
+            unified_v4.ROUGH,
+        ):
+            raise ValueError(
+                "Unified Motion v4 dynamic/stair-down/transient needs its runtime schedule"
+            )
         return extended_numpy_program(seconds, case["command"])
     if case.get("command_program_version") is not None:
         raise ValueError("Unknown command timing version")

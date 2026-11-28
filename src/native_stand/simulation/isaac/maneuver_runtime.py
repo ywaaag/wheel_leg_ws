@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from native_stand.tasks.motion import unified_level as unified
+from native_stand.tasks.motion import unified_v4 as unified_v4
 from native_stand.tasks.motion.maneuver_course import CRITIC_VERSION, DIM
 from native_stand.tasks.motion.maneuver_program import (
     RELAY_RAISE_VERSION,
@@ -86,7 +87,10 @@ class QualityAdapter:
         decision["terminated"] |= hard
         self.original.sent |= hard
         if v3 is not None:
-            body = (v3.axis == unified.DROP) & v3.progress.body_hit & kw["controlled"] & kw["valid"]
+            hit_axes = v3.axis == unified.DROP
+            if getattr(v3, "is_v4", False):
+                hit_axes = hit_axes | (v3.axis == unified_v4.STAIR_DOWN)
+            body = hit_axes & v3.progress.body_hit & kw["controlled"] & kw["valid"]
             decision["terminated"] |= body
             self.original.sent |= body
             self.env.recovery_cause_snapshot[:, 4] |= body
@@ -191,9 +195,9 @@ def environment_class(base, config, *, reward_config=None):
 
                     result = v3.finish(result)
                     age = self.rise_hold.episode.steps.float() * 0.01
+                    start_fn = unified_v4.scoring_start if v3.is_v4 else unified.scoring_start
                     scoring = (
-                        age
-                        >= unified.scoring_start(self.target_xy, self.maneuver_goal_height, v3.axis)
+                        age >= start_fn(self.target_xy, self.maneuver_goal_height, v3.axis)
                     ) & (age <= 31.0)
                     v3.observe(result, scoring)
                     v3_reward(self, config)
@@ -258,6 +262,7 @@ def attach(
             RELAY_RAISE_VERSION,
             RELAY_RECEIVE_VERSION,
             unified.PROGRAM,
+            unified_v4.PROGRAM,
         ):
             raise ValueError("Unknown maneuver timing version")
         command_function = (
@@ -280,7 +285,7 @@ def attach(
 
         env.motion_relay_receive = RelayRuntime(env, relay_bank)
         command_function = env.motion_relay_receive.command
-    elif command_program_version == unified.PROGRAM:
+    elif command_program_version in (unified.PROGRAM, unified_v4.PROGRAM):
         from .motion_unified_runtime import UnifiedRuntime
 
         env.motion_unified = UnifiedRuntime(env, v3_banks)

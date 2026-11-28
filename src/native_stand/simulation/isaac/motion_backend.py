@@ -115,18 +115,26 @@ def validate_job(job):
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_bank(job, expected_asset_sha256=template["asset_sha256"])
         from native_stand.tasks.motion import unified_level as unified
+        from native_stand.tasks.motion import unified_v4 as unified_v4
 
-        if job.curriculum.version == unified.COURSE:
+        if job.curriculum.version in (unified.COURSE, unified_v4.COURSE):
             from native_stand.tasks.motion.unified_reward import configuration as unified_reward
+            from native_stand.tasks.motion.unified_reward import (
+                configuration_v4 as unified_v4_reward,
+            )
 
             from .motion_unified_assets import read_banks, require_physical_evidence
 
+            is_v4 = job.curriculum.version == unified_v4.COURSE
+            expected_ver = unified_v4.REWARD if is_v4 else unified.REWARD
+            field_key = "unified_v4" if is_v4 else "unified_level"
+            expected_cfg = unified_v4_reward() if is_v4 else unified_reward()
             if (
-                job.reward.version != unified.REWARD
+                job.reward.version != expected_ver
                 or "stair" in job.reward.fields
-                or job.reward.fields.get("unified_level") != unified_reward()
+                or job.reward.fields.get(field_key) != expected_cfg
             ):
-                raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
+                raise ValueError("Unified Motion requires its explicit versioned reward contract")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
             if job.limits.smoke_updates or job.limits.formal_updates:
@@ -295,11 +303,12 @@ def preflight(job):
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Motion依赖身份不同: " + key)
     from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+    from native_stand.tasks.motion.unified_v4 import ASSET_KEY as UNIFIED_V4_KEY
 
     from .motion_relay_assets import ASSET_KEY
 
     result = v4_resource_preflight(job)
-    if job.assets.get(ASSET_KEY) or job.assets.get(UNIFIED_KEY):
+    if job.assets.get(ASSET_KEY) or job.assets.get(UNIFIED_KEY) or job.assets.get(UNIFIED_V4_KEY):
         target_root = Path(allocation["run_path"]).parent
         if shutil.disk_usage(target_root).free < 2 * 1024**3:
             raise RuntimeError("Motion receive run filesystem has less than 2 GiB free")
@@ -748,7 +757,9 @@ class MotionProductionAdapter:
         branch = self.source.get("branch_initialization_record")
         if self.job.assets.get("motion_relay_receive_bank"):
             references["motion_relay_receive_bank"] = self.job.assets["motion_relay_receive_bank"]
-        unified_assets = self.job.assets.get("motion_unified_level")
+        unified_assets = self.job.assets.get("motion_unified_v4") or self.job.assets.get(
+            "motion_unified_level"
+        )
         if unified_assets:
             for key in ("receive", "drop", "physical_evidence"):
                 if unified_assets.get(key):
@@ -834,11 +845,12 @@ class MotionProductionAdapter:
         import signal
 
         from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+        from native_stand.tasks.motion.unified_v4 import ASSET_KEY as UNIFIED_V4_KEY
 
         from .motion_relay_assets import ASSET_KEY
 
         job = self.job
-        if ASSET_KEY in job.assets or UNIFIED_KEY in job.assets:
+        if ASSET_KEY in job.assets or UNIFIED_KEY in job.assets or UNIFIED_V4_KEY in job.assets:
             receipt = check_receive_compute_admission(job)
             write_json(self.context.output / "compute_admission.json", receipt)
         from .legacy_support import activate_view, loaded_legacy_sources
@@ -983,16 +995,17 @@ class MotionProductionAdapter:
             from .maneuver_planned import readback as planned_readback
 
             readback["planned_Critic"] = planned_readback(self.env, self.obs)
-        if job.assets.get("motion_unified_level"):
+        unified_cfg = job.assets.get("motion_unified_v4") or job.assets.get("motion_unified_level")
+        if unified_cfg:
             from .motion_unified_assets import solver_readback
 
-            readback["motion_unified_solver"] = solver_readback(
-                self.env, job.assets["motion_unified_level"]["solver"]
-            )
+            readback["motion_unified_solver"] = solver_readback(self.env, unified_cfg["solver"])
         if getattr(self.env, "motion_terrain_readback", None) is not None:
             readback["terrain"] = self.env.motion_terrain_readback
         if getattr(self.env, "motion_stair_readback", None) is not None:
             readback["stair"] = self.env.motion_stair_readback
+        if getattr(self.env, "motion_stair_down_readback", None) is not None:
+            readback["stair_down"] = self.env.motion_stair_down_readback
             readback["stair"]["reward_version"] = self.job.reward.fields["stair"]["version"]
             readback["stair"]["original_Actor31_and_Critic881"] = True
         readback["performance"] = performance_readback(self.env)

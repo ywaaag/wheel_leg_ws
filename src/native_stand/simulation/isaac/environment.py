@@ -57,11 +57,13 @@ def environment(
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
     from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+    from native_stand.tasks.motion.unified_v4 import ASSET_KEY as UNIFIED_V4_KEY
 
-    if job.assets.get(UNIFIED_KEY):
+    unified_cfg = job.assets.get(UNIFIED_V4_KEY) or job.assets.get(UNIFIED_KEY)
+    if unified_cfg:
         from .motion_unified_assets import configure_solver
 
-        configure_solver(cfg, job.assets[UNIFIED_KEY]["solver"])
+        configure_solver(cfg, unified_cfg["solver"])
     if skill is not None:
         skill.configure_plant(cfg)
     for key in ("effort_limit", "effort_limit_sim"):

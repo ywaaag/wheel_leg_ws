@@ -91,6 +91,7 @@ def readback(env, obs):
         )
         from native_stand.tasks.motion.maneuver_program import VERSION as PROGRAM
         from native_stand.tasks.motion.unified_level import PROGRAM as UNIFIED_PROGRAM
+        from native_stand.tasks.motion.unified_v4 import PROGRAM as UNIFIED_V4_PROGRAM
 
         age = env.rise_hold.episode.steps.float() * 0.01
         fn = (
@@ -111,13 +112,13 @@ def readback(env, obs):
                 age, env.target_xy, env.maneuver_goal_height
             )
             result["motion_receive"] = env.motion_relay_receive.readback()
-        if env.maneuver_command_program_version == UNIFIED_PROGRAM:
+        if env.maneuver_command_program_version in (UNIFIED_PROGRAM, UNIFIED_V4_PROGRAM):
             expected, rate = env.motion_unified.command(
                 age, env.target_xy, env.maneuver_goal_height
             )
             result["motion_unified"] = env.motion_unified.readback()
             if not torch.equal(value[:, 869], torch.zeros_like(value[:, 869])):
-                raise RuntimeError("Motion v3 Critic roll reference must be exactly zero")
+                raise RuntimeError("Unified Motion Critic roll reference must be exactly zero")
         if getattr(env, "stair_runtime", None) is not None:
             expected, rate = env.stair_runtime.commands(age, env.target_xy)
         if env.maneuver_command_program_version not in (
@@ -126,6 +127,7 @@ def readback(env, obs):
             RELAY_RAISE_VERSION,
             RELAY_RECEIVE_VERSION,
             UNIFIED_PROGRAM,
+            UNIFIED_V4_PROGRAM,
         ):
             raise RuntimeError("Shared command schedule did not reach actual environment")
         finite = bool(torch.isfinite(expected).all() and torch.isfinite(rate).all())

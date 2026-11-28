@@ -1,25 +1,48 @@
-"""Use the existing V4 reset, sensor and delay boundaries for Motion050 v3."""
+"""Use the existing V4 reset, sensor and delay boundaries for Motion050 v3/v4."""
 
 from __future__ import annotations
 
 import torch
 
 from native_stand.tasks.motion import unified_level as u
+from native_stand.tasks.motion import unified_v4 as v4
 from native_stand.tasks.motion.unified_progress import Progress
-from native_stand.tasks.motion.unified_reward import drop_masks
+from native_stand.tasks.motion.unified_reward import drop_masks, stair_down_masks
 
 
 class UnifiedRuntime:
     def __init__(self, env, banks):
         self.env = env
-        self.progress = Progress(env.num_envs, device=env.device)
         stage = env.stage_spec
+        self.is_v4 = stage.get("command_program_version") == v4.PROGRAM
+        self.progress = Progress(env.num_envs, device=env.device, is_v4=self.is_v4)
         make = self.progress.brake_tick.new_tensor
-        self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
+        resolver = v4.axis_id if self.is_v4 else u.axis_id
+        self.axis_table = make([resolver(a) for a in stage["maneuver_tasks"]])
         self.level_table = make(stage["unified_levels"])
+        self.profile_table = make(
+            stage.get("identified_profiles", [-1] * len(stage["maneuver_tasks"]))
+        )
         slots = make(stage["sampling_slots"])
         self.axis = self.axis_table[slots].clone()
+        self.is_dr = (self.profile_table[slots] >= 0).clone()
+        if self.is_v4:
+            self.dynamic_kind_table = make(stage["dynamic_kinds"])
+            self.dynamic_kind = self.dynamic_kind_table[slots].clone()
+        else:
+            self.dynamic_kind_table = None
+            self.dynamic_kind = None
         self.drop_ids = (self.axis == u.DROP).nonzero(as_tuple=True)[0]
+        if self.is_v4:
+            self.stair_down_ids = (self.axis == v4.STAIR_DOWN).nonzero(as_tuple=True)[0]
+            self.native_ids = ((self.axis == u.DROP) | (self.axis == v4.STAIR_DOWN)).nonzero(
+                as_tuple=True
+            )[0]
+            self.native_is_stair = self.axis[self.native_ids] == v4.STAIR_DOWN
+        else:
+            self.stair_down_ids = self.drop_ids.new_empty((0,))
+            self.native_ids = self.drop_ids
+            self.native_is_stair = None
         self.weight = torch.ones(env.num_envs, device=env.device)
         self.wave = self.weight.new_zeros(env.num_envs, 4)
         self.receive_limits = self.weight.new_tensor(u.RECEIVE_LEVELS)
@@ -45,7 +68,7 @@ class UnifiedRuntime:
         names = self.env.robot.joint_names
         order = [bank["joint_names"].index(n) for n in names]
         if len(order) != len(bank["joint_names"]):
-            raise ValueError("v3 release bank and instantiated articulation differ")
+            raise ValueError("Unified release bank and instantiated articulation differ")
         columns = ("height_m", "quaternion", "q", "dq", "wheel_gain", "angular_w")
         if "vertical_mps" in bank["levels"][0][0]:
             columns += ("vertical_mps",)
@@ -63,6 +86,9 @@ class UnifiedRuntime:
         e = self.env
         r = self.progress
         self.axis[ids] = self.axis_table[e.command_index[ids]]
+        self.is_dr[ids] = self.profile_table[e.command_index[ids]] >= 0
+        if self.is_v4:
+            self.dynamic_kind[ids] = self.dynamic_kind_table[e.command_index[ids]]
         r.reset(ids, e.motion_timing.tick, e.robot.data.root_pos_w.torch[ids, 1])
         counter = e.motion_timing.base.episodes[ids] + 1
         draw = noise(counter, ids, 10, 1477)
@@ -208,7 +234,7 @@ class UnifiedRuntime:
         self.weight[ids] = e.robot.data.body_mass.torch[ids].sum(-1) * 9.81
 
     def sample_native(self):
-        ids = self.drop_ids
+        ids = self.native_ids
         e = self.env
         tick = e.motion_timing.tick
         if self.last_native_tick == tick or not len(ids):
@@ -217,12 +243,13 @@ class UnifiedRuntime:
         force = e.sensor.data.net_forces_w.torch
         loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
         body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
-        self.progress.native(ids, tick, loads, body)
+        self.progress.native(ids, tick, loads, body, stair_down=self.native_is_stair)
         if self.probe_capture is not None:
             self.probe_capture(e, tick, loads, body)
 
     def modes(self, command):
-        return u.modes(
+        mod = v4 if self.is_v4 else u
+        return mod.modes(
             command,
             self.axis,
             asymmetric=self.progress.asymmetric(self.axis, self.env.motion_timing.tick),
@@ -230,16 +257,39 @@ class UnifiedRuntime:
         )
 
     def exempt_height(self):
-        air, buffer = drop_masks(self.axis, self.progress.touch_ms, self.env.motion_timing.tick)
+        tick = self.env.motion_timing.tick
+        air, buffer = drop_masks(self.axis, self.progress.touch_ms, tick)
+        if self.is_v4:
+            s_air, s_buf = stair_down_masks(
+                self.axis, self.progress.stair_was_air, self.progress.stair_touch_ms, tick
+            )
+            return air | buffer | s_air | s_buf
         return air | buffer
 
     def loads(self):
         e = self.env
         ordinary = e.sensor.data.net_forces_w.torch[:, e.wheel_sensor_ids, 2].clamp_min(0)
-        return torch.where((self.axis == u.DROP)[:, None], self.progress.load, ordinary)
+        native_mask = (
+            (self.axis == u.DROP) | (self.axis == v4.STAIR_DOWN)
+            if self.is_v4
+            else (self.axis == u.DROP)
+        )
+        return torch.where(native_mask[:, None], self.progress.load, ordinary)
 
     def command(self, age, target, goals):
         r = self.progress
+        if self.is_v4:
+            return v4.schedule(
+                age,
+                target,
+                goals,
+                self.axis,
+                r.rise_tick * 0.01,
+                r.launch_tick * 0.01,
+                self.wave,
+                self.dynamic_kind,
+                r.stair_done_tick * 0.01,
+            )
         return u.schedule(
             age, target, goals, self.axis, r.rise_tick * 0.01, r.launch_tick * 0.01, self.wave
         )
@@ -247,14 +297,22 @@ class UnifiedRuntime:
     def phase_flags(self, age, goals):
         r = self.progress
         settled = torch.where(self.axis == u.DROP, r.settle_ms >= 0, r.brake_tick >= 0)
+        if self.is_v4:
+            return v4.phase_flags(
+                age, goals, self.axis, r.launch_tick * 0.01, settled, r.stair_done_tick * 0.01
+            )
         return u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
 
     def finish(self, result):
         e = self.env
-        short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
         terminal, truncated = result
         step = e.rise_hold.episode.steps
-        timeout = (truncated | (short & (step >= u.SHORT_STEPS))) & ~terminal
+        if self.is_v4:
+            limit = v4.episode_step_limit(self.axis)
+            timeout = (truncated | (step >= limit)) & ~terminal
+        else:
+            short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
+            timeout = (truncated | (short & (step >= u.SHORT_STEPS))) & ~terminal
         e.rise_hold.normal_timeout.copy_(timeout)
         e.episode_result_snapshot[:, 1] = timeout
         e.episode_result_snapshot[:, 4] = terminal | timeout
@@ -264,6 +322,18 @@ class UnifiedRuntime:
         e = self.env
         s = e.recovery_snapshot
         data = e.robot.data
+        extra = {}
+        if self.is_v4:
+            surface = getattr(e, "motion_surface", None)
+            pos_y = data.root_pos_w.torch[:, 1]
+            if surface is not None and hasattr(surface, "step_index"):
+                extra["stair_step"] = surface.step_index(pos_y)
+                extra["stair_end_y"] = surface.edges + surface.steps * surface.tread
+            age = e.rise_hold.episode.steps.float() * 0.01
+            _, _, dyn_trans = v4.dynamic_profile(
+                age, e.target_xy, e.maneuver_goal_height, self.dynamic_kind
+            )
+            extra["dynamic_transient"] = dyn_trans
         self.progress.observe(
             tick=e.motion_timing.tick,
             step=e.rise_hold.episode.steps,
@@ -282,6 +352,7 @@ class UnifiedRuntime:
             position=data.root_pos_w.torch[:, 1],
             weight=self.weight,
             load=self.loads(),
+            **extra,
         )
 
     def readback(self):
@@ -312,11 +383,14 @@ class UnifiedRuntime:
             ),
             horizontal_drop_plane=bool((e.DR_static_ground_angle[self.drop_ids] == 0).all()),
         )
+        if self.is_v4:
+            checks["stair_down_nonflat"] = bool((~e.motion_flat_terrain[self.stair_down_ids]).all())
+            checks["rough_h1_nonflat"] = bool((~e.motion_flat_terrain[self.axis == v4.ROUGH]).all())
         if entry and (not bool(seeded.any()) or not all(checks.values())):
-            raise RuntimeError("Motion v3 physical reset/readback differs: " + str(checks))
-        return dict(
+            raise RuntimeError("Unified Motion physical reset/readback differs: " + str(checks))
+        out = dict(
             checks=checks,
-            version=u.REWARD,
+            version=v4.REWARD if self.is_v4 else u.REWARD,
             Actor=31,
             Critic=881,
             simulated_receive_rows=int(seeded.sum()) - len(self.drop_ids),
@@ -325,3 +399,12 @@ class UnifiedRuntime:
             observed_drop_touch_rows=int((r.touch_ms >= 0).sum()),
             peak_combined_main_wheel_load_N=float(r.impact_max.max()),
         )
+        if self.is_v4:
+            out.update(
+                dynamic_rows=int((self.axis == v4.DYNAMIC).sum()),
+                stair_down_rows=len(self.stair_down_ids),
+                rough_h1_rows=int((self.axis == v4.ROUGH).sum()),
+                multi_height_rows=int((self.axis == v4.MULTI_HEIGHT).sum()),
+                observed_stair_down_max_step=int(r.stair_max_step.max()),
+            )
+        return out

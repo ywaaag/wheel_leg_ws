@@ -1,10 +1,11 @@
-"""Causal v3 outcomes and ordinary PPO window reducers."""
+"""Causal v3/v4 outcomes and ordinary PPO window reducers."""
 
 from __future__ import annotations
 
 import torch
 
 from . import unified_level as u
+from . import unified_v4 as v4
 
 METRICS = (
     "brake_n",
@@ -48,6 +49,17 @@ METRICS = (
     "entry_15_m",
     "entry_20_m",
 )
+V4_EXTRA_METRICS = (
+    "dyn_mae_mps",
+    "dyn_stop_mae_mps",
+    "dyn_trans_peak_rad",
+    "stair_down_max_step",
+    "stair_down_all10",
+    "stair_down_settled",
+    "stair_down_no_body_hit",
+    "stair_down_done_s",
+    "stair_down_done_n",
+)
 POSE_COLUMNS = (
     "pitch_rms_rad",
     "roll_rms_rad",
@@ -61,7 +73,9 @@ POSE_COLUMNS = (
 
 
 class Progress:
-    def __init__(self, count, *, device):
+    def __init__(self, count, *, device, is_v4=False):
+        self.is_v4 = is_v4
+
         def f(*cols):
             return torch.zeros((count, *cols), device=device)
 
@@ -96,6 +110,21 @@ class Progress:
         self.tail_vx_sum = f()
         self.release_height = f()
         self.injected = f().bool()
+        # v4 dynamic tracking & 10-step descending stairs state
+        self.stair_max_step = self.brake_streak.clone()
+        self.stair_done_tick = self.brake_tick.clone()
+        self.stair_settle_streak = self.brake_streak.clone()
+        self.stair_settled = f().bool()
+        self.stair_was_air = f().bool()
+        self.stair_touch_ms = self.brake_tick.clone()
+        self.dyn_err_sum = f()
+        self.dyn_count = f()
+        self.dyn_stop_err_sum = f()
+        self.dyn_stop_count = f()
+        self.dyn_steady_pose_sum = f(4)
+        self.dyn_steady_count = f()
+        self.dyn_steady_peak = f(2)
+        self.dyn_trans_peak = f(2)
 
     def reset(self, ids, tick, position):
         for x in (
@@ -106,6 +135,8 @@ class Progress:
             self.touch_ms,
             self.settle_ms,
             self.hit_tick,
+            self.stair_done_tick,
+            self.stair_touch_ms,
         ):
             x[ids] = -1
         for x in (
@@ -129,26 +160,55 @@ class Progress:
             self.tail_vx_sum,
             self.release_height,
             self.injected,
+            self.stair_max_step,
+            self.stair_settle_streak,
+            self.stair_settled,
+            self.stair_was_air,
+            self.dyn_err_sum,
+            self.dyn_count,
+            self.dyn_stop_err_sum,
+            self.dyn_stop_count,
+            self.dyn_steady_pose_sum,
+            self.dyn_steady_count,
+            self.dyn_steady_peak,
+            self.dyn_trans_peak,
         ):
             x[ids] = 0
         self.leg_min[ids] = float("inf")
         self.start_tick[ids] = tick
         self.last_x[ids] = position
 
-    def native(self, ids, tick, load, body_hit):
+    def native(self, ids, tick, load, body_hit, *, stair_down=None):
         fresh = tick > self.start_tick[ids]
         self.load[ids] = torch.where(fresh[:, None], load, 0)
-        touched = (self.touch_ms[ids] < 0) & (load > 2).any(-1) & fresh
-        self.touch_ms[ids] = torch.where(touched, tick, self.touch_ms[ids])
         self.body_hit[ids] |= body_hit & fresh
         self.impact_max[ids] = torch.maximum(
             self.impact_max[ids], torch.where(fresh, load.sum(-1), 0)
         )
+        if stair_down is None:
+            touched = (self.touch_ms[ids] < 0) & (load > 2).any(-1) & fresh
+            self.touch_ms[ids] = torch.where(touched, tick, self.touch_ms[ids])
+        else:
+            drop_only = ~stair_down
+            touched = drop_only & (self.touch_ms[ids] < 0) & (load > 2).any(-1) & fresh
+            self.touch_ms[ids] = torch.where(touched, tick, self.touch_ms[ids])
+            # Per-step airborne -> touchdown cushion tracking for 10-step descending stairs.
+            air_now = stair_down & (load < 2.0).all(-1) & fresh
+            landed = stair_down & self.stair_was_air[ids] & (load > 2.0).any(-1) & fresh
+            self.stair_touch_ms[ids] = torch.where(landed, tick, self.stair_touch_ms[ids])
+            self.stair_was_air[ids] = torch.where(
+                air_now,
+                torch.ones_like(air_now),
+                torch.where(landed, torch.zeros_like(air_now), self.stair_was_air[ids]),
+            )
 
     def asymmetric(self, axis, tick):
         air, buffer = u.cushion_window(self.touch_ms, tick)
         brakes = ((axis == u.BRAKE) | (axis == u.LAUNCH)) & (self.brake_tick < 0)
-        return brakes | ((axis == u.DROP) & (air | buffer))
+        out = brakes | ((axis == u.DROP) & (air | buffer))
+        if self.is_v4:
+            out = out | (axis == v4.STAIR_DOWN) | (axis == v4.ROUGH)
+        return out
 
     def observe(
         self,
@@ -170,6 +230,9 @@ class Progress:
         position,
         weight,
         load,
+        stair_step=None,
+        stair_end_y=None,
+        dynamic_transient=None,
     ):
         brake, launch, drop = axis == u.BRAKE, axis == u.LAUNCH, axis == u.DROP
         short = brake | launch | drop
@@ -256,6 +319,66 @@ class Progress:
         settled = (self.drop_streak >= 6) & (self.settle_ms < 0)
         self.settle_ms.copy_(torch.where(settled, contact_age, self.settle_ms))
 
+        if self.is_v4:
+            stair = axis == v4.STAIR_DOWN
+            if stair_step is not None:
+                self.stair_max_step.copy_(
+                    torch.where(
+                        stair & valid,
+                        torch.maximum(self.stair_max_step, stair_step),
+                        self.stair_max_step,
+                    )
+                )
+            if stair_end_y is not None:
+                reached_lower = (
+                    stair
+                    & valid
+                    & (self.stair_done_tick < 0)
+                    & (self.stair_max_step >= v4.STAIR_DOWN_COUNT)
+                    & (position >= stair_end_y + 1.5)
+                )
+                self.stair_done_tick.copy_(torch.where(reached_lower, step, self.stair_done_tick))
+            stair_ok = (
+                stair
+                & good
+                & (self.stair_max_step >= v4.STAIR_DOWN_COUNT)
+                & (self.stair_done_tick >= 0)
+                & support
+                & ~self.body_hit
+                & (vx.abs() <= 0.25)
+                & (posture[:, :2].abs() <= v4.ROUGH_ANGLE_PEAK).all(-1)
+            )
+            self.stair_settle_streak.copy_(torch.where(stair_ok, self.stair_settle_streak + 1, 0))
+            self.stair_settled |= self.stair_settle_streak >= 25
+
+            dyn = axis == v4.DYNAMIC
+            dyn_win = dyn & score_window & valid
+            self.dyn_err_sum.add_(torch.where(dyn_win, (vx - command[:, 0]).abs(), 0))
+            self.dyn_count.add_(dyn_win.float())
+            trans = (
+                dynamic_transient if dynamic_transient is not None else torch.zeros_like(dyn_win)
+            )
+            dyn_steady = dyn_win & ~trans
+            dyn_stop = dyn_steady & (command[:, 0].abs() < 1e-5)
+            self.dyn_stop_err_sum.add_(torch.where(dyn_stop, vx.abs(), 0))
+            self.dyn_stop_count.add_(dyn_stop.float())
+            self.dyn_steady_pose_sum.add_(
+                torch.where(dyn_steady[:, None], posture[:, [0, 1, 4, 5]].square(), 0)
+            )
+            self.dyn_steady_count.add_(dyn_steady.float())
+            self.dyn_steady_peak.copy_(
+                torch.maximum(
+                    self.dyn_steady_peak,
+                    torch.where(dyn_steady[:, None], posture[:, :2].abs(), 0),
+                )
+            )
+            self.dyn_trans_peak.copy_(
+                torch.maximum(
+                    self.dyn_trans_peak,
+                    torch.where((dyn_win & trans)[:, None], posture[:, :2].abs(), 0),
+                )
+            )
+
         scoring = score_window & valid
         self.pose_sum.add_(torch.where(scoring[:, None], posture[:, [0, 1, 4, 5]].square(), 0))
         self.peak_pose.copy_(
@@ -269,10 +392,15 @@ class Progress:
             torch.maximum(self.drift_peak, torch.where(valid, linear.norm(dim=-1), 0))
         )
 
-    def summary(self, ids, axis, count, target, terminated):
+    def summary(self, ids, axis, count, target, terminated, *, is_dr=None):
         brake, launch, drop = axis == u.BRAKE, axis == u.LAUNCH, axis == u.DROP
         short = brake | launch | drop
-        low_qualified = (self.brake_tick[ids] >= 0) & (self.brake_tick[ids] <= 80)
+        brake_limit = (
+            torch.where(is_dr, 100, 80)
+            if (self.is_v4 and is_dr is not None)
+            else torch.full_like(axis, 80)
+        )
+        low_qualified = (self.brake_tick[ids] >= 0) & (self.brake_tick[ids] <= brake_limit)
         braked = self.brake_tick[ids] >= 0
         rise_ok = self.height_tick[ids] >= 0
         touched = self.touch_ms[ids] >= 0
@@ -280,6 +408,12 @@ class Progress:
         drop_time = self.settle_ms[ids]
         hit = self.hit_tick[ids] >= 0
         kept = (drop_time >= 0) & never_bottomed & ~terminated
+        drop_limit = (
+            torch.where(target[:, 0].abs() < 1e-5, 1400, 1000)
+            if self.is_v4
+            else torch.full_like(drop_time, 1000)
+        )
+        within_deadline = kept & (drop_time <= drop_limit)
         within_1s = kept & (drop_time <= 1000)
         launched = self.launch_tick[ids] >= 0
         hit_end = torch.where(
@@ -289,7 +423,7 @@ class Progress:
         passed = ~terminated & torch.where(
             brake,
             low_qualified & tail_ok & (self.travel[ids] <= 0.15),
-            torch.where(launch, low_qualified & launched & hit_end, within_1s),
+            torch.where(launch, low_qualified & launched & hit_end, within_deadline),
         )
         nominal_denoms = launch[:, None] & (target[:, :1] + 1e-5 >= self.speed_thresholds)
         gap_ok = torch.isfinite(self.leg_min[ids])
@@ -349,15 +483,75 @@ class Progress:
             ),
             -1,
         )
-        return passed, packed, pose_stats
+        if not self.is_v4:
+            return passed, packed, pose_stats
+
+        stair = axis == v4.STAIR_DOWN
+        dyn = axis == v4.DYNAMIC
+        stair_all10 = self.stair_max_step[ids] >= v4.STAIR_DOWN_COUNT
+        stair_done = self.stair_done_tick[ids] >= 0
+        stair_pass = ~terminated & never_bottomed & stair_all10 & self.stair_settled[ids]
+
+        dyn_mae = self.dyn_err_sum[ids] / self.dyn_count[ids].clamp_min(1)
+        dyn_stop_mae = self.dyn_stop_err_sum[ids] / self.dyn_stop_count[ids].clamp_min(1)
+        dyn_steady_rms = (
+            self.dyn_steady_pose_sum[ids] / self.dyn_steady_count[ids].clamp_min(1)[:, None]
+        ).sqrt()
+        dyn_tol = torch.maximum(target[:, 0].abs() * 0.22, target.new_tensor(0.28))
+        dyn_pose_ok = (
+            (dyn_steady_rms[:, :2] <= v4.ANGLE_RMS).all(-1)
+            & (self.dyn_steady_peak[ids] <= v4.ANGLE_PEAK).all(-1)
+            & (self.dyn_trans_peak[ids] <= v4.DYNAMIC_TRANSIENT_PEAK).all(-1)
+            & (dyn_steady_rms[:, 2:4] <= v4.MIRROR_RMS).all(-1)
+        )
+        dyn_pass = (
+            ~terminated
+            & (self.dyn_count[ids] >= 1200)
+            & (dyn_mae <= dyn_tol)
+            & (dyn_stop_mae <= 0.15)
+            & dyn_pose_ok
+        )
+        passed = torch.where(stair, stair_pass, torch.where(dyn, dyn_pass, passed))
+        extra = torch.stack(
+            (
+                dyn_mae * dyn,
+                dyn_stop_mae * dyn,
+                self.dyn_trans_peak[ids].amax(-1) * dyn,
+                self.stair_max_step[ids].float() * stair,
+                (stair & stair_all10).float(),
+                (stair & self.stair_settled[ids]).float(),
+                (stair & never_bottomed).float(),
+                torch.where(stair & stair_done, self.stair_done_tick[ids] * 0.01, 0),
+                (stair & stair_done).float(),
+            ),
+            -1,
+        )
+        return passed, torch.cat((packed, extra), -1), pose_stats
 
 
-def report(n, values, axis):
-    v = dict(zip(METRICS, values, strict=True))
+def report(n, values, axis, *, is_v4=False):
+    names = METRICS + V4_EXTRA_METRICS if is_v4 else METRICS
+    v = dict(zip(names, values, strict=True))
 
     def mean(name, count=n):
         return v[name] / count if count else None
 
+    if axis == "stair_down_10":
+        return dict(
+            offered_episodes=n,
+            mean_max_step_reached=mean("stair_down_max_step"),
+            all_10_steps_fraction=mean("stair_down_all10"),
+            settled_on_lower_platform_fraction=mean("stair_down_settled"),
+            no_body_contact_fraction=mean("stair_down_no_body_hit"),
+            mean_descent_time_s=mean("stair_down_done_s", v["stair_down_done_n"]),
+        )
+    if axis == "dynamic_speed":
+        return dict(
+            offered_episodes=n,
+            dynamic_vx_MAE_mps=mean("dyn_mae_mps"),
+            emergency_stop_vx_MAE_mps=mean("dyn_stop_mae_mps"),
+            mean_transient_attitude_peak_rad=mean("dyn_trans_peak_rad"),
+        )
     if axis == "drop_catch":
         return dict(
             offered_episodes=n,

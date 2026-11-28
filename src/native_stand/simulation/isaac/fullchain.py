@@ -156,9 +156,10 @@ def subclass(
             from slope_tiles import setup
 
             from native_stand.tasks.motion.unified_level import PROGRAM
+            from native_stand.tasks.motion.unified_v4 import PROGRAM as PROGRAM_V4
 
             stage = self.stage_spec
-            if stage.get("command_program_version") == PROGRAM:
+            if stage.get("command_program_version") in (PROGRAM, PROGRAM_V4):
                 # The frozen ground factory interprets the purpose "motion"
                 # as native horizontal Plane, independently of parameter DR.
                 self.stage_spec = {
@@ -182,6 +183,10 @@ def subclass(
                 from .stair_scene import setup as setup_stairs
 
                 setup_stairs(self, info["stair_scene"])
+            if stage.get("command_program_version") == PROGRAM_V4:
+                from .stair_down_scene import setup as setup_stair_down
+
+                setup_stair_down(self)
 
         def __init__(self, *args, **kwargs):
             self.measurement = measurement

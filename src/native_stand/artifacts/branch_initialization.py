@@ -296,16 +296,30 @@ def validate_source(job, loaded):
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
             if (
                 key == "reward"
-                and record["version"] in (PREPARATION, TRANSFERRED_MOTION_COURSE)
+                and record["version"] in (PREPARATION, TRANSFERRED_MOTION_COURSE, CONTINUED_COURSE)
                 and current["curriculum"]["version"]
                 in (
                     "motion040_relay_receive_branch_v2",
                     "motion040_relay_brake_drop_level_branch_v3",
+                    "motion040_unified_dynamic_terrain_stairdown_v4",
                 )
             ):
                 expected = copy.deepcopy(original["reward"])
                 expected["fields"].pop("stair", None)
-                if current["curriculum"]["version"] == "motion040_relay_brake_drop_level_branch_v3":
+                if (
+                    current["curriculum"]["version"]
+                    == "motion040_unified_dynamic_terrain_stairdown_v4"
+                ):
+                    expected["version"] = "motion_flat_dynamic_terrain_stairdown_v4"
+                    expected["fields"].pop("unified_level", None)
+                    if "unified_v4" not in current["reward"]["fields"]:
+                        raise ValueError(
+                            "Motion v4 continuation requires explicit unified_v4 reward"
+                        )
+                    expected["fields"]["unified_v4"] = current["reward"]["fields"]["unified_v4"]
+                elif (
+                    current["curriculum"]["version"] == "motion040_relay_brake_drop_level_branch_v3"
+                ):
                     expected["version"] = "motion_flat_relay_brake_drop_level_v3"
                     if "unified_level" not in current["reward"]["fields"]:
                         raise ValueError(

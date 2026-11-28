@@ -7,6 +7,7 @@ import copy
 import torch
 
 from . import unified_level as unified
+from . import unified_v4 as unified_v4
 from .maneuver_program import (
     RELAY_RAISE_VERSION,
     RELAY_RECEIVE_VERSION,
@@ -53,11 +54,15 @@ def episode_class(base_class, *, version=VERSION):
             self.relay_receive = (
                 env.stage_spec.get("command_program_version") == RELAY_RECEIVE_VERSION
             )
-            self.unified = env.stage_spec.get("command_program_version") == unified.PROGRAM
+            self.unified_v4 = env.stage_spec.get("command_program_version") == unified_v4.PROGRAM
+            self.unified = (
+                env.stage_spec.get("command_program_version") == unified.PROGRAM or self.unified_v4
+            )
             if self.unified:
-                from .unified_progress import METRICS, POSE_COLUMNS
+                from .unified_progress import METRICS, POSE_COLUMNS, V4_EXTRA_METRICS
 
-                self.unified_groups = torch.zeros(k, len(METRICS), device=device)
+                width = len(METRICS) + (len(V4_EXTRA_METRICS) if self.unified_v4 else 0)
+                self.unified_groups = torch.zeros(k, width, device=device)
                 self.unified_pose = torch.zeros(k, len(POSE_COLUMNS), device=device)
                 self.unified_pose_count = torch.zeros(k, device=device)
             if self.fast_relay:
@@ -196,7 +201,8 @@ def episode_class(base_class, *, version=VERSION):
                     e.target_xy, e.maneuver_goal_height, e.maneuver_relay_cohort[e.command_index]
                 )
             if u is not None:
-                start = unified.scoring_start(e.target_xy, e.maneuver_goal_height, u.axis)
+                start_fn = unified_v4.scoring_start if self.unified_v4 else unified.scoring_start
+                start = start_fn(e.target_xy, e.maneuver_goal_height, u.axis)
             window = valid & (age >= start) & (age <= 31.0)
             self.n.add_(valid.float())
             self.hold.add_(window.float())
@@ -341,7 +347,12 @@ def episode_class(base_class, *, version=VERSION):
                 axis = u.axis[ids]
                 transient = (axis >= unified.BRAKE) & (axis <= unified.DROP)
                 qualified, stats, posture = u.progress.summary(
-                    ids, axis, count, e.target_xy[ids], result[0][ids]
+                    ids,
+                    axis,
+                    count,
+                    e.target_xy[ids],
+                    result[0][ids],
+                    is_dr=u.is_dr[ids] if self.unified_v4 else None,
                 )
                 self.unified_groups.index_add_(0, index, stats)
                 observed = count > 0
@@ -353,7 +364,13 @@ def episode_class(base_class, *, version=VERSION):
                 mirror = ~mode["symmetry_required"][ids] | (
                     posture[:, 4:6] <= unified.MIRROR_RMS
                 ).all(-1)
-                # The v3 P0 flat gates use precise physical thresholds, not
+                if self.unified_v4:
+                    turn_or_micro = (axis == unified_v4.TURN) | (axis == unified_v4.MICRO)
+                    turn_full = (
+                        (self.n[ids] >= unified_v4.TURN_STEPS) & (count >= 1400) & ~result[0][ids]
+                    )
+                    full = torch.where(turn_or_micro, turn_full, full)
+                # The v3/v4 P0 flat gates use precise physical thresholds, not
                 # the old 5%-violations proxy used by banked turn curricula.
                 stable = full & leveled & mirror & support_ok & (mean[:, 3] <= 0.02)
                 stable &= mean[:, 8].sqrt() <= 0.30
@@ -376,6 +393,48 @@ def episode_class(base_class, *, version=VERSION):
                 full = torch.where(transient, real_finish, full)
                 quality = torch.where(transient, real_finish & qualified, stable)
                 passed = torch.where(transient, real_finish & qualified, stable_pass)
+                if self.unified_v4:
+                    dyn = axis == unified_v4.DYNAMIC
+                    dyn_full = (self.n[ids] >= unified_v4.DYNAMIC_STEPS) & ~result[0][ids]
+                    dyn_qual = (
+                        dyn_full
+                        & qualified
+                        & support_ok
+                        & (mean[:, 3] <= 0.025)
+                        & (mean[:, 8].sqrt() <= 0.30)
+                    )
+                    stair = axis == unified_v4.STAIR_DOWN
+                    stair_full = (self.n[ids] >= unified_v4.STAIR_DOWN_STEPS_MAX) & ~result[0][ids]
+                    stair_qual = stair_full & qualified
+                    rough = axis == unified_v4.ROUGH
+                    rough_full = (self.n[ids] >= unified_v4.ROUGH_STEPS) & ~result[0][ids]
+                    rough_leveled = (posture[:, :2] <= unified_v4.ROUGH_ANGLE_RMS).all(-1) & (
+                        posture[:, 2:4] <= unified_v4.ROUGH_ANGLE_PEAK
+                    ).all(-1)
+                    rough_tol = torch.maximum(c[ids, 0].abs() * 0.20, s.new_tensor(0.25))
+                    rough_qual = (
+                        rough_full
+                        & rough_leveled
+                        & support_ok
+                        & (mean[:, 3] <= 0.035)
+                        & (mean[:, 4] <= rough_tol)
+                        & (mean[:, 9] <= 0.35)
+                    )
+                    full = torch.where(
+                        dyn,
+                        dyn_full,
+                        torch.where(stair, stair_full, torch.where(rough, rough_full, full)),
+                    )
+                    quality = torch.where(
+                        dyn,
+                        dyn_qual,
+                        torch.where(stair, stair_qual, torch.where(rough, rough_qual, quality)),
+                    )
+                    passed = torch.where(
+                        dyn,
+                        dyn_qual,
+                        torch.where(stair, stair_qual, torch.where(rough, rough_qual, passed)),
+                    )
             self.count.index_add_(0, index, torch.ones_like(count))
             self.complete.index_add_(0, index, full.float())
             self.quality.index_add_(0, index, quality.float())
@@ -541,9 +600,14 @@ def episode_class(base_class, *, version=VERSION):
                         key: value / unified_count[i] if unified_count[i] else None
                         for key, value in zip(POSE_COLUMNS, unified_pose[i], strict=True)
                     }
-                    if axis in unified.AXES[:3]:
+                    reported_axes = (
+                        (*unified.AXES[:3], "dynamic_speed", "stair_down_10")
+                        if self.unified_v4
+                        else unified.AXES[:3]
+                    )
+                    if axis in reported_axes:
                         rows[-1]["unified_response"] = unified_report(
-                            int(n), unified_values[i], axis
+                            int(n), unified_values[i], axis, is_v4=self.unified_v4
                         )
                         rows[-1]["unified_level"] = stage["unified_levels"][i]
                     if axis == "drop_catch":
@@ -551,6 +615,9 @@ def episode_class(base_class, *, version=VERSION):
                             unified.DROP_LEVELS[stage["unified_levels"][i]][:2]
                         )
                         rows[-1]["drop_forward_speed_mps"] = stage["commands"][i][0]
+                    if self.unified_v4 and axis == "stair_down_10":
+                        rows[-1]["stair_down_drop_m"] = stage["stair_down_drop_m"]
+                        rows[-1]["stair_down_steps"] = unified_v4.STAIR_DOWN_COUNT
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
                     rows[-1].update(

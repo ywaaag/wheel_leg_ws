@@ -8,6 +8,7 @@ import math
 from native_stand.artifacts.io import json_digest
 
 from . import unified_level as unified
+from . import unified_v4 as unified_v4
 from .maneuver_program import (
     RELAY_AXES,
     RELAY_RAISE_VERSION,
@@ -26,6 +27,7 @@ VERSIONS = {
     RELAY_RAISE_COURSE: "motion",
     RELAY_RECEIVE_COURSE: "motion",
     unified.COURSE: "motion",
+    unified_v4.COURSE: "motion",
 }
 TURN_FOCUS_VERSION = "motion48_turn_focus_branch_v3"
 STAIR_VERSION = "motion040_stair020_branch_v1"
@@ -48,6 +50,7 @@ FOCUS_VERSIONS = (
     RELAY_RAISE_COURSE,
     RELAY_RECEIVE_COURSE,
     unified.COURSE,
+    unified_v4.COURSE,
     *STAIR_VERSIONS,
 )
 MAX_COMMAND_MAGNITUDE = 3.4028234663852886e38  # Actual command tensors use float32.
@@ -69,6 +72,8 @@ def validate_configuration(value):
     program = value["command_program_version"]
     if value["version"] == unified.COURSE:
         unified.validate_course(value)
+    elif value["version"] == unified_v4.COURSE:
+        unified_v4.validate_course(value)
     elif value["version"] in (RELAY_RAISE_COURSE, RELAY_RECEIVE_COURSE):
         receiving = value["version"] == RELAY_RECEIVE_COURSE
         axes = RELAY_RECEIVE_AXES if receiving else RELAY_AXES
@@ -150,7 +155,9 @@ def validate_configuration(value):
         if (
             len(target) != 3
             or not all(_finite_number(x) and abs(x) <= MAX_COMMAND_MAGNITUDE for x in target)
-            or not (0.25 if value["version"] == unified.COURSE else 0.30) <= target[2] <= 0.40
+            or not (0.25 if value["version"] in (unified.COURSE, unified_v4.COURSE) else 0.30)
+            <= target[2]
+            <= 0.40
         ):
             raise ValueError("复习锚点必须有限且在已有高度合同内")
         if branch == "spin" and (
@@ -316,7 +323,7 @@ class SplitCourse:
         amplitude = cfg["DR_amplitudes"][state["general_DR_frontier"]]
         rows = []
 
-        def add(count, target, profile, purpose, *, axis="standing", mode=-1, sign=0):
+        def add(count, target, profile, purpose, *, axis="standing", mode=-1, sign=0, terrain=None):
             vx, yaw, h = target
             rows.append(
                 dict(
@@ -332,6 +339,7 @@ class SplitCourse:
                     endpoint=True,
                     amplitude=amplitude if profile >= 0 else 0.0,
                     dq_amplitude=amplitude if profile in (0, 10, 11, 12) else 0.0,
+                    **(dict(terrain=terrain) if terrain is not None else {}),
                 )
             )
 
@@ -385,8 +393,9 @@ class SplitCourse:
                     target = self._target(state, axis)
                     if not all(math.isfinite(v) for v in target):
                         raise ValueError("实际自转端点必须有限")
-                    if self.VERSION == unified.COURSE:
-                        variants = unified.variants(axis, target)
+                    if self.VERSION in (unified.COURSE, unified_v4.COURSE):
+                        mod = unified_v4 if self.VERSION == unified_v4.COURSE else unified
+                        variants = mod.variants(axis, target)
                         # Largest-remainder allocation keeps exact slots and prioritizes fractional misses.
                         count = [int(n * x[2]) for x in variants]
                         order = sorted(
@@ -397,7 +406,19 @@ class SplitCourse:
                         for i in order[: n - sum(count)]:
                             count[i] += 1
                         for size, (tag, cmd, _) in zip(count, variants, strict=True):
-                            add(size, cmd, p, f"focus_{axis}_{level}_{tag}_{p}", axis=axis)
+                            terr = (
+                                unified_v4.terrain_family(axis, tag)
+                                if self.VERSION == unified_v4.COURSE
+                                else None
+                            )
+                            add(
+                                size,
+                                cmd,
+                                p,
+                                f"focus_{axis}_{level}_{tag}_{p}",
+                                axis=axis,
+                                terrain=terr,
+                            )
                     else:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
             else:
@@ -420,7 +441,10 @@ class SplitCourse:
             maneuver_tasks=[r["axis"] for r in rows],
             height_width_mix=[0.25] * len(rows),
             terrain_families=[
-                state["configuration"].get("terrain_by_axis", {}).get(r["axis"], "flat")
+                r.get(
+                    "terrain",
+                    state["configuration"].get("terrain_by_axis", {}).get(r["axis"], "flat"),
+                )
                 for r in rows
             ],
         )
@@ -428,8 +452,15 @@ class SplitCourse:
             result["relay_receive_levels"] = [
                 state["levels"][r["axis"]] if r["axis"] in RELAY_RECEIVE_AXES else -1 for r in rows
             ]
-        if self.VERSION == unified.COURSE:
+        if self.VERSION in (unified.COURSE, unified_v4.COURSE):
             result["unified_levels"] = [state["levels"].get(r["axis"], -1) for r in rows]
+        if self.VERSION == unified_v4.COURSE:
+            result["stair_down_drop_m"] = unified_v4.STAIR_DOWN_DROPS[
+                state["levels"]["stair_down_10"]
+            ]
+            result["dynamic_kinds"] = [
+                unified_v4.dynamic_kind_from_purpose(r["purpose"]) for r in rows
+            ]
         if self.VERSION in FOCUS_VERSIONS:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result

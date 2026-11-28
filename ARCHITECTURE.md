@@ -281,6 +281,8 @@ Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复
 
 统一水平与抗跌落 `Motion050 v3`（`motion040_relay_brake_drop_level_branch_v3`／`motion_flat_relay_brake_drop_level_v3`）复用同一 SplitCourse、V4 生产 adapter、881D Critic 和完整恢复边界，不改 31D 输入或 050/80 动作合同。`tasks/motion/unified_level.py`、`unified_progress.py` 与 `unified_reward.py` 定义五条平地重点轴（`relay_brake025`、`relay_brake_rise_launch`、`drop_catch`、`level_turn`、`straight_micro_yaw`）、零横滚参考、350 ms 跌落缓冲窗及因果统计；`simulation/isaac/motion_unified_{assets,poses,runtime}.py` 绑定离线闭链 `receive/drop` 姿态库、1 kHz 主轮触地与非轮体接触采样、可选 `TGS128` 求解器读回及零 PPO 25–35 cm 物理过门证据校验（`require_physical_evidence`）。`experiments/owner.py` 允许显式 `assets.model_index`，使机械盘新 run 继续复用本机唯一 `models.json`。
 
+扩展版本 `Motion050 v4`（`motion040_unified_dynamic_terrain_stairdown_v4`／`motion_flat_dynamic_terrain_stairdown_v4`）在保持同一 31D/881D、050/80 与 V4 植物合同不变的前提下，由 `tasks/motion/unified_v4.py` 扩展至九条重点轴（新增动态速度跟随 `dynamic_speed`、十级连续下台阶 `stair_down_10`、四种 H1 复杂地形 `rough_h1` 与 0.20–0.40 m 多高度 `multi_height`），并将共享 DR 强度封顶在 `[0.25, 0.50]`；`simulation/isaac/stair_down_scene.py` 为下台阶行构建水密静态十级三角网格与 `DescendingStairSurface`，与 `terrain_scene.py` 和 `fullchain.py` 的统一高度/间隙查询无缝集成，并保持旧 v3 配方与运行证据只读。
+
 ### 只读看板扩展
 
 `cli.dashboard → integrations.dashboard → artifacts.dashboard.Catalog`。HTTP服务仅绑定loopback，固定路由和opaque证据ID，不暴露文件目录、命令执行或训练控制。标准库读取不导入训练或物理依赖。领域通过纯计算展示适配器消费既有诊断，不重新评分；首个适配为 `tasks.motion.dashboard.training_windows`。新增领域提供目标说明、条件身份和已有判定；未提供的列保持UNKNOWN。不得从key猜测DR/地形或由部分指标推导已掌握。训练、固定模型和实机证据不得混排；后台采集/独立评估不属于看板。

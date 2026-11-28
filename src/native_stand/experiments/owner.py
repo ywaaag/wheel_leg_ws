@@ -643,7 +643,11 @@ def plan_initialization_retry(directory, record):
     directory = Path(directory).resolve()
     cfg = record["config"]
     assets = cfg.get("assets", {})
-    if not (assets.get("motion_relay_receive_bank") or assets.get("motion_unified_level")):
+    if not (
+        assets.get("motion_relay_receive_bank")
+        or assets.get("motion_unified_level")
+        or assets.get("motion_unified_v4")
+    ):
         return None
     state = RunStateStore(directory).read()
     if state.get("status") != "FAILED" or not (state.get("failure") or "").startswith(

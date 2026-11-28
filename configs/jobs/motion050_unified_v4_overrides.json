@@ -1,0 +1,74 @@
+{
+  "curriculum": {"version": "motion040_unified_dynamic_terrain_stairdown_v4"},
+  "reward": {
+    "version": "motion_flat_dynamic_terrain_stairdown_v4",
+    "fields": {
+      "unified_v4": {
+        "version": "motion_flat_dynamic_terrain_stairdown_v4",
+        "policy_dt_s": 0.01,
+        "roll_reference_rad": 0.0,
+        "pitch_reference_rad": 0.0,
+        "fullchain_roll_scale_rad": 0.05,
+        "stand_drift_deadband_mps": 0.03,
+        "zero_position_hold": false,
+        "drop_absorption_ms": 350,
+        "stair_down_steps": 10,
+        "stair_down_cushion_ms": 200,
+        "dynamic_full_zero_braking": true
+      }
+    }
+  },
+  "assets": {
+    "branch_course": {
+      "version": "motion040_unified_dynamic_terrain_stairdown_v4",
+      "command_program_version": "motion040_unified_dynamic_terrain_stairdown_schedule_v4",
+      "DR_amplitudes": [0.25, 0.5],
+      "initial_DR_level": 1,
+      "fractions": {"clean": 0.06, "combined": 0.06, "anchors": 0.18, "focus": 0.70},
+      "anchors": {
+        "forward": [3.6, 0, 0.34],
+        "backward": [-3.6, 0, 0.34],
+        "yaw_positive": [0, 2, 0.34],
+        "yaw_negative": [0, -2, 0.34],
+        "approach040": [2, 0, 0.40],
+        "low_stand025": [0, 0, 0.25]
+      },
+      "targets": {
+        "relay_brake025": [[0, 0, 0.25], [0, 0, 0.25], [0, 0, 0.25]],
+        "relay_brake_rise_launch": [[1.4, 0, 0.40], [1.7, 0, 0.40], [2.0, 0, 0.40]],
+        "drop_catch": [[2.0, 0, 0.34], [2.0, 0, 0.34], [2.0, 0, 0.34]],
+        "level_turn": [[1.5, 0.40, 0.34], [2.2, 0.60, 0.34], [3.0, 0.80, 0.34], [3.0, 1.0, 0.34]],
+        "straight_micro_yaw": [[1.0, 0.0, 0.34], [2.0, 0.0, 0.34], [3.0, 0.0, 0.34]],
+        "dynamic_speed": [[1.5, 0.0, 0.34], [2.2, 0.0, 0.34], [3.0, 0.0, 0.34], [3.6, 0.0, 0.34]],
+        "stair_down_10": [[1.0, 0.0, 0.34], [1.2, 0.0, 0.34], [1.5, 0.0, 0.34]],
+        "rough_h1": [[0.8, 0.0, 0.34], [1.4, 0.0, 0.34], [2.0, 0.0, 0.34], [2.6, 0.0, 0.34]],
+        "multi_height": [[0.8, 0.35, 0.25], [1.2, 0.50, 0.25], [1.8, 0.65, 0.25]]
+      },
+      "initial_levels": {
+        "relay_brake025": 0,
+        "relay_brake_rise_launch": 1,
+        "drop_catch": 0,
+        "level_turn": 1,
+        "straight_micro_yaw": 1,
+        "dynamic_speed": 0,
+        "stair_down_10": 0,
+        "rough_h1": 0,
+        "multi_height": 0
+      },
+      "focus_weights": {
+        "relay_brake025": 0.08,
+        "relay_brake_rise_launch": 0.08,
+        "drop_catch": 0.12,
+        "level_turn": 0.06,
+        "straight_micro_yaw": 0.04,
+        "dynamic_speed": 0.18,
+        "stair_down_10": 0.18,
+        "rough_h1": 0.14,
+        "multi_height": 0.12
+      },
+      "minimum_signed_yaw_gain": 0.75,
+      "terrain_by_axis": {"stair_down_10": "stair_down_10"},
+      "basis": "Unified Motion050 v4: moderate DR [0.25, 0.50], dynamic step/ramp/burst velocity tracking & braking, 10-step descending stairs, 4 H1 rough terrains, 0.20-0.40 m multi-height, level turns, low-posture brake/launch, and 5-35 cm drop_catch"
+    }
+  }
+}

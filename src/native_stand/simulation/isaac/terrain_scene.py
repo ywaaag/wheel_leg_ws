@@ -13,6 +13,10 @@ def align_reset_height(env, ids):
         from .stair_scene import reset_position
 
         reset_position(env, ids)
+    if hasattr(env, "motion_stair_down_rows"):
+        from .stair_down_scene import reset_position as reset_stair_down
+
+        reset_stair_down(env, ids)
     selected = ids[~env.motion_flat_terrain[ids]]
     if len(selected):
         xy = data.root_pos_w.torch[:, :2]
@@ -36,7 +40,8 @@ def setup(env, config):
     families = config["families"]
     rows = env.stage_spec["terrain_families"]
     ids = torch.tensor(
-        [0 if x in ("flat", "stair020") else families.index(x) + 1 for x in rows], device=env.device
+        [0 if x in ("flat", "stair020", "stair_down_10") else families.index(x) + 1 for x in rows],
+        device=env.device,
     )[slots]
     arrays = []
     for row in config["assets"]:
