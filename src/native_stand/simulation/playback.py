@@ -48,6 +48,12 @@ class PlaybackPlan:
             backend_differences=self.assets.get("backend_differences", []),
             capability_accepted=False,
         )
+        if scene := self.assets.get("arena_scene"):
+            result["rm_collision"] = scene["collision"]
+            if scene["collision"] == "static-cache":
+                from .rmuc_scene import STATIC_CACHE_RUNTIME
+
+                result["mujoco_runtime_required"] = STATIC_CACHE_RUNTIME
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -89,8 +95,15 @@ def plan(
     engine=None,
     arena_directory=None,
     arena=False,
+    rm_collision="original",
     solver_profile=None,
 ):
+    from .rmuc_scene import COLLISION_MODES
+
+    if rm_collision not in COLLISION_MODES:
+        raise ValueError("未知RM碰撞模式")
+    if rm_collision == "static-cache" and (not arena or terrain_map or engine == "isaac"):
+        raise ValueError("RM static-cache仅可用于MuJoCo的--scene rmuc2027")
     if relay_inputs is not None:
         from .relay_playback import prepare
 
@@ -104,6 +117,7 @@ def plan(
             arena=arena,
             engine=engine,
             arena_directory=arena_directory,
+            rm_collision=rm_collision,
             solver_profile=solver_profile,
             robot_visuals=robot_visuals,
         )
@@ -152,7 +166,7 @@ def plan(
     if arena:
         from .rmuc_scene import scene_config
 
-        model_assets["arena_scene"] = scene_config(arena_directory)
+        model_assets["arena_scene"] = scene_config(arena_directory, collision=rm_collision)
     if terrain_map:
         if job.task != "motion":
             raise ValueError("H1交互地图只支持Motion")
@@ -305,13 +319,13 @@ class Controls:
             self.yaw -= 0.25
 
 
-def run_loop(plant, controls, *, steps, viewer=None):
+def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
     """暂停不推进任何时钟；切模保持现场；只有显式reset重建物理初态。"""
     import time
 
     completed = 0
     render_at = 0.0
-    next_tick_at = time.monotonic()
+    started_at = next_tick_at = time.monotonic()
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
             break
@@ -337,7 +351,10 @@ def run_loop(plant, controls, *, steps, viewer=None):
                     getattr(plant, "web_owner", False) or getattr(plant, "follow_camera", False)
                 ) and hasattr(plant, "data"):
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
-                viewer.sync()
+                if viewer_state_only:
+                    viewer.sync(state_only=True)
+                else:
+                    viewer.sync()
                 render_at = now + 1 / 60
             if controls.paused:
                 time.sleep(1 / 60)
@@ -355,7 +372,10 @@ def run_loop(plant, controls, *, steps, viewer=None):
             else:
                 raise ValueError("headless暂停需要外部输入源，拒绝无界空转")
     return dict(
-        physics_steps=completed, control_tick=plant.execution.tick, capability_accepted=False
+        physics_steps=completed,
+        control_tick=plant.execution.tick,
+        loop_wall_s=time.monotonic() - started_at,
+        capability_accepted=False,
     )
 
 
@@ -521,6 +541,7 @@ def _run_player(
 ):
     server = None
     try:
+        arena = prepared.assets.get("arena_scene")
         controls = Controls(vx=vx, yaw=yaw)
         if (
             not headless
@@ -564,19 +585,33 @@ def _run_player(
                 plant.model, plant.data, key_callback=controls.key
             )
             try:
-                if (
-                    prepared.assets.get("relay_inputs")
-                    and prepared.assets.get("engine") == "mujoco"
-                ):
-                    cad = prepared.assets.get("robot_visuals") == "cad"
-                    viewer.opt.geomgroup[3] = not cad
-                    viewer.opt.geomgroup[2] = cad
-                    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
-                    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
-                viewer.cam.distance = 2.5
-                viewer.cam.elevation = -20
-                viewer.cam.lookat[:] = plant.data.qpos[:3]
-                result = run_loop(plant, controls, steps=steps, viewer=viewer)
+                with viewer.lock():
+                    if prepared.assets.get("relay_inputs"):
+                        cad = prepared.assets.get("robot_visuals") == "cad"
+                        viewer.opt.geomgroup[3] = not cad
+                        viewer.opt.geomgroup[2] = cad
+                        viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
+                        viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
+                    if arena and plant.model.nflex == 1:
+                        # The static OBJ already renders the full arena. Avoid rebuilding
+                        # the same surface from the physics flex on every rendered frame.
+                        for flag in (
+                            mujoco.mjtVisFlag.mjVIS_FLEXVERT,
+                            mujoco.mjtVisFlag.mjVIS_FLEXEDGE,
+                            mujoco.mjtVisFlag.mjVIS_FLEXFACE,
+                            mujoco.mjtVisFlag.mjVIS_FLEXSKIN,
+                        ):
+                            viewer.opt.flags[flag] = False
+                    viewer.cam.distance = 2.5
+                    viewer.cam.elevation = -20
+                    viewer.cam.lookat[:] = plant.data.qpos[:3]
+                result = run_loop(
+                    plant,
+                    controls,
+                    steps=steps,
+                    viewer=viewer,
+                    viewer_state_only=bool(arena and arena["collision"] == "static-cache"),
+                )
             finally:
                 # Ctrl+C must take the same render teardown path as normal exit.
                 viewer.close()
@@ -588,6 +623,14 @@ def _run_player(
         result.update(
             checkpoint=str(source.path), sha256=source.sha256, C_core=binding, saved=not no_save
         )
+        elapsed = result["loop_wall_s"]
+        simulated = result["physics_steps"] * plant.physics_dt
+        result.update(
+            simulated_s=simulated,
+            real_time_factor=simulated / elapsed if elapsed > 0 else None,
+        )
+        if arena:
+            result["rm_collision"] = plant.terrain.collision_record
         if capture_dir is not None:
             result["capture"] = plant.save_capture(capture_dir)
             result["saved"] = True

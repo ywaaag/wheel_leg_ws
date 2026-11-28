@@ -9,8 +9,14 @@ import numpy as np
 
 from native_stand.artifacts.io import file_sha256, read_json
 
+COLLISION_MODES = ("original", "static-cache")
+STATIC_CACHE_RUNTIME = "3.8.0+wheelleg.rm1"
+_CACHE_MARKER = "wheel_leg_rm_static_flex_v1"
 
-def scene_config(directory=None):
+
+def scene_config(directory=None, *, collision="original"):
+    if collision not in COLLISION_MODES:
+        raise ValueError("未知RM碰撞模式")
     config = read_json(Path(__file__).with_suffix(".json"))
     folder = (
         Path(directory)
@@ -20,7 +26,7 @@ def scene_config(directory=None):
         )
         / config["relative_directory"]
     )
-    result = dict(config, directory=str(folder.resolve()))
+    result = dict(config, directory=str(folder.resolve()), collision=collision)
     for name, sha in config["files"].items():
         if file_sha256(folder / name) != sha:
             raise ValueError("RM地图资产SHA不同: " + name)
@@ -30,6 +36,16 @@ def scene_config(directory=None):
 class Arena:
     def __init__(self, config):
         self.config = config
+        self.collision_mode = config.get("collision", "original")
+        if self.collision_mode == "static-cache":
+            import mujoco
+
+            version = mujoco.mj_versionString()
+            if version != STATIC_CACHE_RUNTIME:
+                raise ValueError(
+                    f"RM static-cache需要{STATIC_CACHE_RUNTIME}，当前为{version}；"
+                    "请在启动命令上设置专用LD_LIBRARY_PATH，或使用--rm-collision original"
+                )
         self.folder = Path(config["directory"])
         for name, sha in config["files"].items():
             if file_sha256(self.folder / name) != sha:
@@ -40,6 +56,9 @@ class Arena:
             raise ValueError("RM地图需要原始world固定三角flex")
         vertices = np.fromstring(flex.get("vertex"), sep=" ").reshape(-1, 3)
         self.low, self.high = vertices.min(axis=0), vertices.max(axis=0)
+        self.ray_top = float(self.high[2] + 1)
+        self.ray_down = np.array([0.0, 0.0, -1.0])
+        self.ray_groups = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
         self.spawns = {"flat": config["spawn_xy"]}
         self.model = None
 
@@ -57,20 +76,37 @@ class Arena:
             node = copy.deepcopy(node)
             node.set("group", "0")  # ray-only visual triangles; collision stays flex
             world.append(node)
-        xml.append(copy.deepcopy(self.tree.find("deformable")))
+        deformable = copy.deepcopy(self.tree.find("deformable"))
+        deformable.find("flex").set(
+            "group", "5"
+        )  # Hide duplicate surface, including initial frame.
+        xml.append(deformable)
         ET.SubElement(world, "light", pos="2 2 8", dir="0 0 -1", directional="true")
+        if self.collision_mode == "static-cache":
+            custom = xml.find("custom")
+            if custom is None:
+                custom = ET.SubElement(xml, "custom")
+            ET.SubElement(custom, "numeric", name=_CACHE_MARKER, data="1")
 
     def install(self, model):
         import mujoco
 
-        self.model = model
-        model.geom_group[model.geom_bodyid != 0] = 1
-        self.data = mujoco.MjData(model)
-        mujoco.mj_forward(model, self.data)
         self.ground_ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "arena_visual")]
         self.flex_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, "arena_collision")
         if min(*self.ground_ids, self.flex_id) < 0:
             raise ValueError("RM地图缺少实际碰撞或同源射线几何")
+        if self.collision_mode == "static-cache":
+            _require_static_cache(mujoco, model, self.flex_id)
+        self.model = model
+        model.geom_group[model.geom_bodyid != 0] = 1
+        self.data = mujoco.MjData(model)
+        mujoco.mj_forward(model, self.data)
+        self.collision_record = dict(
+            mode=self.collision_mode,
+            runtime=mujoco.mj_versionString(),
+            triangles=int(model.flex_elemnum[self.flex_id]),
+            scene_sha256=self.config["files"]["rmuc_2027.mjcf.xml"],
+        )
 
     def height(self, xy):
         import mujoco
@@ -79,23 +115,24 @@ class Arena:
         self.check_bounds(xy)
         if self.model is None:
             raise ValueError("RM地图尚未安装碰撞模型")
-        top = float(self.high[2] + 1)
+        origin = np.array([0.0, 0.0, self.ray_top])
+        geom = np.empty(1, dtype=np.int32)
         values = []
         for point in xy.reshape(-1, 2):
-            geom = np.array([-1], dtype=np.int32)
+            origin[:2] = point
             distance = mujoco.mj_ray(
                 self.model,
                 self.data,
-                np.r_[point, top],
-                np.array([0.0, 0.0, -1.0]),
-                np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8),
+                origin,
+                self.ray_down,
+                self.ray_groups,
                 True,
                 -1,
                 geom,
             )
             if distance < 0 or geom[0] not in self.ground_ids:
                 raise ValueError("RM地图此处无碰撞表面；不外推平面")
-            values.append(top - distance)
+            values.append(self.ray_top - distance)
         return np.asarray(values).reshape(xy.shape[:-1])
 
     def check_bounds(self, xy):
@@ -111,3 +148,26 @@ class Arena:
             if contact.flex[side] == self.flex_id and contact.geom[1 - side] >= 0:
                 return int(contact.geom[1 - side])
         return None
+
+
+def _require_static_cache(mj, model, flex):
+    marker = mj.mj_name2id(model, mj.mjtObj.mjOBJ_NUMERIC, _CACHE_MARKER)
+    # Match the native cache's fixed-world eligibility before going live.
+    if (
+        model.nflex != 1
+        or model.flex_dim[flex] != 2
+        or not model.flex_rigid[flex]
+        or model.flex_interp[flex]
+        or model.flex_edgeequality[flex]
+        or model.flex_radius[flex] != 0
+        or model.nJfe
+        or model.nJfv
+        or model.flex_vertnum[flex] < 4
+        or model.flex_vertbodyid[model.flex_vertadr[flex]] != 0
+        or model.flex_bvhadr[flex] < model.nbvhstatic
+        or model.opt.disableflags & mj.mjtDisableBit.mjDSBL_MIDPHASE
+        or marker < 0
+        or model.numeric_size[marker] != 1
+        or model.numeric_data[model.numeric_adr[marker]] != 1
+    ):
+        raise ValueError("RM地图不满足原生静态碰撞缓存条件")

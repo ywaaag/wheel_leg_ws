@@ -716,6 +716,7 @@ def cmd_play(args):
         robot_visuals=args.robot_visuals,
         engine=args.engine,
         arena_directory=args.map_assets_dir,
+        rm_collision=args.rm_collision,
         solver_profile=args.solver_profile,
     )
     if args.headless and (args.steps is None or args.steps < 1):
@@ -1050,6 +1051,12 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument(
         "--map-assets-dir",
         help="RM地图资产目录；默认数据根assets/terrains/RM/flat_base_v4，逐SHA校验USD/XML/OBJ",
+    )
+    play.add_argument(
+        "--rm-collision",
+        choices=("original", "static-cache"),
+        default="original",
+        help="RM原三角碰撞；static-cache需专用MuJoCo库，保留相同碰撞面及求解器",
     )
     play.add_argument("--terrain-map", action="store_true", help="Motion平地＋四种H1真实碰撞地图")
     play.add_argument(

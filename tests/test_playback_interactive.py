@@ -64,7 +64,7 @@ def test_invalid_commands_are_atomic(payload):
 def test_no_save_uses_memory_build_and_cleans_on_exit(monkeypatch):
     from native_stand.artifacts import io
 
-    p = NS(recording=True, close=lambda: None)
+    p = NS(recording=True, physics_dt=0.001, close=lambda: None)
     folders = []
 
     def create(prepared, *, directory):
@@ -73,10 +73,13 @@ def test_no_save_uses_memory_build_and_cleans_on_exit(monkeypatch):
         return NS(path=Path("model.pt"), sha256="a" * 64), p, {}, directory
 
     monkeypatch.setattr(playback, "create_player", create)
-    monkeypatch.setattr(playback, "run_loop", lambda *a, **k: {"physics_steps": 2})
+    monkeypatch.setattr(
+        playback, "run_loop", lambda *a, **k: {"physics_steps": 2, "loop_wall_s": 0.0025}
+    )
     monkeypatch.setattr(io, "write_npz", lambda *a: pytest.fail("unexpected trace write"))
     monkeypatch.setattr(io, "write_json", lambda *a: pytest.fail("unexpected result write"))
     result = playback.run(NS(assets={}), headless=True, steps=2, no_save=True)
+    assert result["real_time_factor"] == pytest.approx(0.8)
     assert not result["saved"] and not p.recording
     assert folders[0].parent == Path("/dev/shm") and not folders[0].exists()
 

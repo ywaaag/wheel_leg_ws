@@ -1,0 +1,175 @@
+--- a/src/engine/engine_core_smooth.c
++++ b/src/engine/engine_core_smooth.c
+@@ -11,6 +11,8 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++
++#include "engine/engine_wheel_leg_static_flex.h"
+ 
+ #include "engine/engine_core_smooth.h"
+ 
+@@ -546,6 +548,10 @@
+ 
+ // compute flex-related quantities
+ void mj_flex(const mjModel* m, mjData* d) {
++  if (wl_flex_ready(m, d)) {
++    return;
++  }
++
+   int nv = m->nv;
+   int* rowadr = m->flexedge_J_rowadr;
+   int* vrowadr = m->flexvert_J_rowadr, *vrownnz = m->flexvert_J_rownnz;
+--- a/src/engine/engine_forward.c
++++ b/src/engine/engine_forward.c
+@@ -11,6 +11,8 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++
++#include "engine/engine_wheel_leg_static_flex.h"
+ 
+ #include "engine/engine_forward.h"
+ 
+@@ -228,8 +230,10 @@
+   d->flg_energyvel = 0;
+ 
+   // flexedge velocity: always sparse
+-  mju_mulMatVecSparse(d->flexedge_velocity, d->flexedge_J, d->qvel, m->nflexedge,
+-                      m->flexedge_J_rownnz, m->flexedge_J_rowadr, m->flexedge_J_colind, NULL);
++  if (!wl_world_flex(m)) {
++    mju_mulMatVecSparse(d->flexedge_velocity, d->flexedge_J, d->qvel, m->nflexedge,
++                        m->flexedge_J_rownnz, m->flexedge_J_rowadr, m->flexedge_J_colind, NULL);
++  }
+ 
+   // tendon velocity: always sparse
+   mju_mulMatVecSparse(d->ten_velocity, d->ten_J, d->qvel, m->ntendon,
+--- a/src/engine/engine_collision_driver.c
++++ b/src/engine/engine_collision_driver.c
+@@ -11,6 +11,8 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++
++#include "engine/engine_wheel_leg_static_flex.h"
+ 
+ #include "engine/engine_collision_driver.h"
+ 
+@@ -1104,21 +1106,35 @@
+     int flex_vertnum = m->flex_vertnum[f];
+     const mjtNum* vbase = d->flexvert_xpos + 3*m->flex_vertadr[f];
+ 
+-    // process flex vertices
+-    for (int i=0; i < flex_vertnum; i++) {
+-      mjtNum v[3];
+-
+-      // compute vertex coordinates in given frame
+-      mju_mulMatVec(v, frame, vbase+3*i, 3, 3);
+-
+-      // update aamm
+-      if (i == 0) {
+-        mju_copy3(aamm, v);
+-        mju_copy3(aamm+3, v);
+-      } else {
+-        for (int j=0; j < 3; j++) {
+-          aamm[j]   = mju_min(aamm[j], v[j]);
+-          aamm[j+3] = mju_max(aamm[j+3], v[j]);
++    if (wl_flex_ready(m, d)) {
++      // Project the cached world AABB: conservative bounds only. Unchanged
++      // midphase and triangle narrowphase still decide actual contacts.
++      const mjtNum* box = wl_flex_box(m, d);
++      for (int j=0; j < 3; ++j) {
++        const mjtNum* axis = frame + 3*j;
++        mjtNum center = mju_dot3(box, axis);
++        mjtNum half = mju_abs(axis[0])*box[3] + mju_abs(axis[1])*box[4] +
++                      mju_abs(axis[2])*box[5] + 1e-9;
++        aamm[j] = center - half;
++        aamm[j+3] = center + half;
++      }
++    } else {
++      // process flex vertices
++      for (int i=0; i < flex_vertnum; i++) {
++        mjtNum v[3];
++
++        // compute vertex coordinates in given frame
++        mju_mulMatVec(v, frame, vbase+3*i, 3, 3);
++
++        // update aamm
++        if (i == 0) {
++          mju_copy3(aamm, v);
++          mju_copy3(aamm+3, v);
++        } else {
++          for (int j=0; j < 3; j++) {
++            aamm[j]   = mju_min(aamm[j], v[j]);
++            aamm[j+3] = mju_max(aamm[j+3], v[j]);
++          }
+         }
+       }
+     }
+@@ -1365,7 +1381,8 @@
+ // broadphase collision detector
+ int mj_broadphase(const mjModel* m, mjData* d, int* bfpair, int maxpair) {
+   int npair = 0, nbody = m->nbody, ngeom = m->ngeom;
+-  int nvert = m->nflexvert, nflex = m->nflex, nbodyflex = m->nbody + m->nflex;
++  int nvert = wl_world_flex(m) ? 0 : m->nflexvert;
++  int nflex = m->nflex, nbodyflex = m->nbody + m->nflex;
+   int dsbl_filterparent = mjDISABLED(mjDSBL_FILTERPARENT);
+   int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->nbody_awake < nbody;
+   mjtNum cov[9], cen[3], eigval[3], frame[9], quat[4];
+--- a/src/engine/engine_support.c
++++ b/src/engine/engine_support.c
+@@ -813,8 +813,7 @@
+ 
+ // current version of MuJoCo as a null-terminated string
+ const char* mj_versionString(void) {
+-  static const char versionstring[] = mjVERSIONSTRING;
+-  return versionstring;
++  return "3.8.0+wheelleg.rm1";
+ }
+ 
+ 
+--- /dev/null
++++ b/src/engine/engine_wheel_leg_static_flex.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: Apache-2.0
++// Wheel-leg playback: cache the geometry of the one immutable, world-fixed RM flex.
++#ifndef MUJOCO_SRC_ENGINE_ENGINE_WHEEL_LEG_STATIC_FLEX_H_
++#define MUJOCO_SRC_ENGINE_ENGINE_WHEEL_LEG_STATIC_FLEX_H_
++
++#include <mujoco/mujoco.h>
++#include <string.h>
++
++static inline int wl_world_flex(const mjModel* m) {
++  if (m->nflex != 1 || m->flex_dim[0] != 2 || !m->flex_rigid[0] ||
++      m->flex_interp[0] || m->flex_edgeequality[0] || m->flex_radius[0] != 0 || m->nJfe || m->nJfv ||
++      m->flex_vertnum[0] < 4 || m->flex_vertbodyid[m->flex_vertadr[0]] != 0 ||
++      m->flex_bvhadr[0] < m->nbvhstatic || (m->opt.disableflags & mjDSBL_MIDPHASE)) {
++    return 0;
++  }
++  const char* marker = "wheel_leg_rm_static_flex_v1";
++  for (int i=0; i < m->nnumeric; ++i) {
++    if (m->numeric_size[i] == 1 && !strcmp(m->names + m->name_numericadr[i], marker)) {
++      return m->numeric_data[m->numeric_adr[i]] == 1;
++    }
++  }
++  return 0;
++}
++
++static inline const mjtNum* wl_flex_box(const mjModel* m, const mjData* d) {
++  return d->bvh_aabb_dyn + 6*(m->flex_bvhadr[0] - m->nbvhstatic);
++}
++
++static inline int wl_flex_ready(const mjModel* m, const mjData* d) {
++  if (!wl_world_flex(m)) {
++    return 0;
++  }
++  const mjtNum* box = wl_flex_box(m, d);
++  // mj_resetData zeroes the derived arrays. A nonempty BVH and matching
++  // anchor distinguish a populated cache, with no hidden process-wide state.
++  return box[3] > 0 && box[4] > 0 &&
++         d->flexvert_xpos[0] == m->flex_vert[0] &&
++         d->flexvert_xpos[1] == m->flex_vert[1] &&
++         d->flexvert_xpos[2] == m->flex_vert[2];
++}
++
++#endif  // MUJOCO_SRC_ENGINE_ENGINE_WHEEL_LEG_STATIC_FLEX_H_

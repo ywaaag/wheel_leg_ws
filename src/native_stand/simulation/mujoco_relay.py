@@ -100,6 +100,17 @@ class MujocoWorld:
             self_collision=not (self.diagnostic or profile == FLAT_CONTACT_SOLVER),
         )
         self.data = mujoco.MjData(self.model)
+        self.loop_sites = np.asarray(
+            [
+                [
+                    mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, f"loop{i}{end}")
+                    for end in ("a", "b")
+                ]
+                for i in range(self.model.neq)
+            ],
+            dtype=np.intp,
+        ).reshape(-1, 2)
+        self.loop_sites = self.loop_sites[(self.loop_sites >= 0).all(axis=1)]
         self.root = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "robot")
         self.ids = np.array([self.refs[n] for n in CHANNELS])
         self.qids = self.model.jnt_qposadr[self.ids]
@@ -228,6 +239,14 @@ class MujocoWorld:
         self.normal = np.zeros(2)
         self.actual_ticks = 0
         self.sample = None
+        self.kinematic_readback = (
+            self.terrain is not None
+            and self.terrain.collision_mode == "static-cache"
+            and not self.diagnostic
+            and not (self.model.nsensor or self.model.nplugin or self.model.ntendon)
+            and not (self.model.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+            and mujoco.get_mjcb_control() is None
+        )
         if self.diagnostic:
             if self.terrain is not None or not len(self.guide_geoms):
                 raise ValueError("Relay diagnostics require the authored guide wheels on a plane")
@@ -243,9 +262,8 @@ class MujocoWorld:
                 ]
                 for spring in springs
             ]
-            self.loop_sites = np.asarray(
-                [[self.model.site(f"loop{i}{end}").id for end in ("a", "b")] for i in range(4)]
-            )
+            if len(self.loop_sites) != 4:
+                raise ValueError("Relay diagnostics require four closure site pairs")
             self.collision_readback["flat_diagnostics"] = self.flat_readback()
 
     def flat_readback(self):
@@ -351,14 +369,20 @@ class MujocoWorld:
                 if self.diagnostic:
                     direction = 1 if c.geom1 in self.ground_ids else -1
                     self.ground_force[body] += direction * (c.frame.reshape(3, 3).T @ force[:3])
-        mj.mj_forward(m, d)
+        if self.kinematic_readback and not (m.opt.enableflags & mj.mjtEnableBit.mjENBL_SLEEP):
+            # Keep the actual mj_step/solver and its warmstart. Refresh only the
+            # integrated pose and velocity for observation; normal forces above
+            # are from the solved interval. The next mj_step does a full forward.
+            mj.mj_kinematics(m, d)
+            mj.mj_comPos(m, d)
+            mj.mj_comVel(m, d)
+        else:
+            mj.mj_forward(m, d)
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("MuJoCo relay nonfinite physical state")
-        for k in range(m.neq):
-            a = mj.mj_name2id(m, mj.mjtObj.mjOBJ_SITE, f"loop{k}a")
-            b = mj.mj_name2id(m, mj.mjtObj.mjOBJ_SITE, f"loop{k}b")
-            if min(a, b) >= 0 and np.linalg.norm(d.site_xpos[a] - d.site_xpos[b]) > 0.005:
-                raise ValueError("MuJoCo relay closure residual >5mm; no state projection")
+        sites = d.site_xpos[self.loop_sites]
+        if (np.linalg.norm(sites[:, 0] - sites[:, 1], axis=1) > 0.005).any():
+            raise ValueError("MuJoCo relay closure residual >5mm; no state projection")
         if self.terrain:
             self.terrain.check_bounds(d.qpos[None, :2])
 
@@ -372,27 +396,28 @@ class MujocoWorld:
         omega = rot.T @ velocity[:3]
         mj.mj_subtreeVel(m, d)
         comv = d.subtree_linvel[self.root].copy()
+        surfaces = (
+            [0.0, 0.0, 0.0]
+            if self.terrain is None
+            else self.terrain.height(np.vstack((d.xpos[self.wheels, :2], d.qpos[:2])))
+        )
         lengths = []
         clearance, swings = [], []
-        for body, hip, geoms in zip(self.wheels, self.hips, self.wheel_geoms, strict=True):
+        for body, hip, geoms, ground in zip(
+            self.wheels, self.hips, self.wheel_geoms, surfaces[:2], strict=True
+        ):
             delta = rot.T @ (d.xpos[body] - (d.xpos[self.root] + rot @ hip))
             lengths.append(np.linalg.norm(delta[1:]))
             if self.diagnostic:
                 swings.append(np.arctan2(-delta[2], -delta[1]))
             bottoms = self._cylinder_bottom(geoms)
-            ground = (
-                0.0
-                if self.terrain is None
-                else float(self.terrain.height(d.xpos[body][None, :2])[0])
-            )
             clearance.append(min(bottoms) - ground)
 
         def row(x):
             return torch.tensor(np.asarray(x)[None], dtype=torch.float32)
 
-        ground_z = 0.0 if self.terrain is None else float(self.terrain.height(d.qpos[None, :2])[0])
         result = dict(
-            ground_z=torch.tensor([ground_z], dtype=torch.float32),
+            ground_z=torch.tensor([surfaces[2]], dtype=torch.float32),
             root=row(root),
             COMv=row(comv),
             gravity=row(gravity),

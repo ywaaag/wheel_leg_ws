@@ -1,11 +1,14 @@
 """Scene consumer contracts without MuJoCo integration or workstation assets."""
 
+import sys
 import xml.etree.ElementTree as ET
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from native_stand.artifacts.io import file_sha256
+from native_stand.cli import main
 from native_stand.simulation import rmuc_scene
 
 FROZEN_TEST_SCOPE = "PORTABLE"
@@ -55,3 +58,47 @@ def test_arena_rejects_changed_assets_and_identifies_flex_contact(tmp_path):
     (tmp_path / "rmuc_2027.obj").write_text("changed")
     with pytest.raises(ValueError, match="计划后"):
         rmuc_scene.Arena(config)
+
+
+def test_cache_marks_same_geometry_and_retains_custom_numerics(tmp_path, monkeypatch):
+    config = fixture_scene(tmp_path)
+    runtime = SimpleNamespace(mj_versionString=lambda: rmuc_scene.STATIC_CACHE_RUNTIME)
+    monkeypatch.setitem(sys.modules, "mujoco", runtime)
+    trees = {}
+    for mode in rmuc_scene.COLLISION_MODES:
+        tree = ET.fromstring(
+            '<mujoco><worldbody/><custom><numeric name="existing" data="9"/></custom></mujoco>'
+        )
+        terrain = rmuc_scene.Arena(dict(config, collision=mode))
+        terrain.author(tree, tree.find("worldbody"), None)
+        trees[mode] = tree
+    original, cached = (trees[mode] for mode in rmuc_scene.COLLISION_MODES)
+    for tag in ("deformable", "asset", "worldbody"):
+        assert ET.tostring(original.find(tag)) == ET.tostring(cached.find(tag))
+    assert original.find('custom/numeric[@name="wheel_leg_rm_static_flex_v1"]') is None
+    assert cached.find('custom/numeric[@name="wheel_leg_rm_static_flex_v1"]').get("data") == "1"
+    assert cached.find('custom/numeric[@name="existing"]').get("data") == "9"
+    runtime.mj_versionString = lambda: "3.8.0"
+    with pytest.raises(ValueError, match="LD_LIBRARY_PATH"):
+        rmuc_scene.Arena(dict(config, collision="static-cache"))
+
+
+@pytest.mark.parametrize(
+    "options", [("--scene", "source"), ("--terrain-map",), ("--engine", "isaac")]
+)
+def test_cache_rejected_outside_mujoco_rm(options, capsys):
+    assert (
+        main(
+            [
+                "play",
+                "--checkpoint",
+                "missing.pt",
+                "--dry-run",
+                "--rm-collision",
+                "static-cache",
+                *options,
+            ]
+        )
+        != 0
+    )
+    assert "static-cache仅可用于MuJoCo" in capsys.readouterr().err

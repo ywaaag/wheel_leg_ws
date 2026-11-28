@@ -1,5 +1,6 @@
 """Live relay timing consumers: zero simulator, optimizer or contact routing."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
 import pytest
@@ -166,6 +167,7 @@ def test_keyboard_interrupt_closes_viewer_before_plant(monkeypatch, tmp_path):
     events = []
     viewer = NS(
         cam=NS(distance=0, elevation=0, lookat=torch.zeros(3).numpy()),
+        lock=nullcontext,
         m=None,
         close=lambda: events.append("viewer"),
     )
@@ -231,3 +233,13 @@ def test_gui_pacing_does_not_add_dt_after_slow_physics(monkeypatch):
     viewer = NS(is_running=lambda: True, sync=lambda: None)
     playback.run_loop(p, playback.Controls(), steps=2, viewer=viewer)
     assert slept == []
+
+
+def test_static_arena_can_sync_viewer_using_integration_state():
+    from native_stand.simulation import playback
+
+    synced = []
+    p = NS(physics_dt=0.0, execution=NS(tick=0), step=lambda _: None)
+    viewer = NS(is_running=lambda: True, sync=lambda **kw: synced.append(kw))
+    playback.run_loop(p, playback.Controls(), steps=1, viewer=viewer, viewer_state_only=True)
+    assert synced == [{"state_only": True}]

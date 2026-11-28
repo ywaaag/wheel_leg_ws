@@ -33,6 +33,7 @@ def prepare(
     arena=False,
     engine=None,
     arena_directory=None,
+    rm_collision="original",
     solver_profile=None,
     robot_visuals="collision",
 ):
@@ -184,7 +185,7 @@ def prepare(
         if arena:
             from .rmuc_scene import scene_config
 
-            assets["arena_scene"] = scene_config(arena_directory)
+            assets["arena_scene"] = scene_config(arena_directory, collision=rm_collision)
     if not arena:
         assets["relay_diagnostic_readback"] = READBACK
     return PlaybackPlan(
@@ -345,6 +346,7 @@ class RelayPlayer:
             self.diagnostic = RelayTrace(self)
         self.resets += 1
 
+    @torch.inference_mode()
     def step(self, controls):
         e, v = self.env, self.execution
         t = v.tick
@@ -405,6 +407,7 @@ class RelayPlayer:
     def _record(self):
         e = self.env
         m = e.sample
+        ground = m.get("ground_z")
         row = dict(
             tick=self.execution.tick,
             owner=self.handover.owner,
@@ -413,7 +416,7 @@ class RelayPlayer:
             normal=m["normal"][0].detach().cpu().numpy().copy(),
             clearance=m["clearance"][0].detach().cpu().numpy().copy(),
             root=m["root"][0].detach().cpu().numpy().copy(),
-            height=float(m["root"][0, 2] - m.get("ground_z", torch.zeros(1))[0]),
+            height=float(m["root"][0, 2]) if ground is None else float(m["root"][0, 2] - ground[0]),
             adopted=self.execution.adopted[0].detach().cpu().numpy().copy(),
         )
         self.rows.append(row)
