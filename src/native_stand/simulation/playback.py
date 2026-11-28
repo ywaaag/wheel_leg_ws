@@ -45,6 +45,7 @@ class PlaybackPlan:
             scene=self.assets.get("arena_scene", {}).get(
                 "version", "H1" if self.assets.get("terrain_map") else "source"
             ),
+            backend_differences=self.assets.get("backend_differences", []),
             capability_accepted=False,
         )
         if self.job.task == "jump":
@@ -87,7 +88,7 @@ def plan(
     engine=None,
     arena_directory=None,
     arena=False,
-    solver_profile="legacy_xml_v1",
+    solver_profile=None,
 ):
     if relay_inputs is not None:
         from .relay_playback import prepare
@@ -96,9 +97,17 @@ def plan(
             raise ValueError("播放checkpoint SHA不同")
         if terrain_map:
             raise ValueError("115D relay reference requires native Plane, not H1")
-        return prepare(checkpoint, relay_inputs, arena=arena, engine=engine)
+        return prepare(
+            checkpoint,
+            relay_inputs,
+            arena=arena,
+            engine=engine,
+            arena_directory=arena_directory,
+            solver_profile=solver_profile,
+        )
     if engine not in (None, "mujoco"):
         raise ValueError("Isaac play currently requires explicit --relay-inputs")
+    solver_profile = solver_profile or "legacy_xml_v1"
     deployment = None
     if run is None:
         run, checkpoint, deployment = resolve_model_run(checkpoint)
@@ -321,7 +330,9 @@ def run_loop(plant, controls, *, steps, viewer=None):
         if viewer is not None:
             now = time.monotonic()
             if controls.paused or now >= render_at:
-                if getattr(plant, "web_owner", False) and hasattr(plant, "data"):
+                if (
+                    getattr(plant, "web_owner", False) or getattr(plant, "follow_camera", False)
+                ) and hasattr(plant, "data"):
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
                 viewer.sync()
                 render_at = now + 1 / 60
@@ -499,6 +510,15 @@ def _run_player(
     server = None
     try:
         controls = Controls(vx=vx, yaw=yaw)
+        if (
+            not headless
+            and prepared.assets.get("relay_inputs")
+            and prepared.assets.get("engine") == "mujoco"
+            and panel_port is None
+        ):
+            from .mujoco_relay import NativeControls
+
+            controls = NativeControls(vx=vx, yaw=yaw)
         if jump_at_ms is not None:
             from .relay_playback import ScheduledControls
 
@@ -517,7 +537,7 @@ def _run_player(
             )
         if hasattr(plant, "bind_controls"):
             plant.bind_controls(controls)
-        if not headless and prepared.assets.get("relay_inputs"):
+        if not headless and prepared.assets.get("engine") == "isaac":
             from .relay_playback import IsaacViewer
 
             result = run_loop(plant, controls, steps=steps, viewer=IsaacViewer(plant))
@@ -535,6 +555,13 @@ def _run_player(
                 viewer.cam.elevation = -20
                 viewer.cam.lookat[:] = plant.data.qpos[:3]
                 result = run_loop(plant, controls, steps=steps, viewer=viewer)
+            # Handle.close requests exit asynchronously. Let the render thread
+            # finish before GLFW's process-exit cleanup can destroy its context.
+            import time
+
+            deadline = time.monotonic() + 5.0
+            while viewer.m is not None and time.monotonic() < deadline:
+                time.sleep(0.01)
         result.update(
             checkpoint=str(source.path), sha256=source.sha256, C_core=binding, saved=not no_save
         )
@@ -550,9 +577,23 @@ def _run_player(
             result["trace_output"] = str(folder / "trace.npz")
             write_json(folder / "result.json", result)
         return result
+    except Exception as error:
+        if capture_dir is not None and hasattr(plant, "rows") and plant.rows:
+            from native_stand.artifacts.io import write_json
+
+            plant.save_capture(capture_dir)
+            write_json(
+                Path(capture_dir) / "failure.json",
+                dict(
+                    error=type(error).__name__, message=str(error), actual_tick=plant.execution.tick
+                ),
+            )
+        raise
     finally:
         if server is not None:
             from native_stand.students.motion_panel import stop
 
             stop(server)
+        if hasattr(controls, "close"):
+            controls.close()
         plant.close()

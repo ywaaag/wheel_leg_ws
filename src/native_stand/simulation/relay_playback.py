@@ -1,4 +1,4 @@
-"""Live inference adapter: existing Isaac relay scene/drive and public play loop."""
+"""Shared live relay policy, input and capture for Isaac and MuJoCo physical I/O."""
 
 from collections import deque
 from dataclasses import replace
@@ -25,10 +25,13 @@ def _verified(ref):
     return Path(ref["path"])
 
 
-def prepare(checkpoint, inputs, *, arena=False, engine=None):
-    if arena or engine not in (None, "isaac"):
+def prepare(
+    checkpoint, inputs, *, arena=False, engine=None, arena_directory=None, solver_profile=None
+):
+    engine = engine or "mujoco"
+    if engine not in ("isaac", "mujoco") or (engine == "isaac" and arena):
         raise ValueError(
-            "115D relay requires --scene source --engine isaac; MuJoCo adaptation NOT_SUPPORTED"
+            "Isaac relay reference needs --scene source; MuJoCo supports source or RM arena"
         )
     inputs = Path(inputs).resolve()
     packet = read_json(inputs)
@@ -92,7 +95,18 @@ def prepare(checkpoint, inputs, *, arena=False, engine=None):
         or packet["execution"]["solver"] != "native_plane_tgs128_v2"
     ):
         raise ValueError("Relay requires the native Plane TGS128/8 reference")
-    if output["schedule"]["jump_ms"] != 700 or output["schedule"]["blend_ms"] != 30:
+    schedule, rule = output["schedule"], job.assets["jump_relay"]
+    jump_ms = schedule["jump_ms"]
+    if (
+        type(jump_ms) is not int
+        or jump_ms not in (700, 800, 850)
+        or jump_ms != rule["jump_ms"]
+        or schedule["blend_ms"] != relay.BLEND_MS
+        or schedule["training_catch_ms"] != rule["catch_ms"]
+        or schedule["training_approach_ms"] != [rule["approach_min_ms"], rule["approach_max_ms"]]
+        or rule["version"] != relay.EXECUTION
+        or output["equivalent_exec"] != relay.EXECUTION
+    ):
         raise ValueError("Relay timed handoff differs")
     if (
         output["motion_actor_sha256"] != packet["motion"]["sha256"]
@@ -117,18 +131,43 @@ def prepare(checkpoint, inputs, *, arena=False, engine=None):
     # Check current execution consumers against frozen bytes, not merely tensor width.
     source = Path(__file__).parent
     frozen = Path(release["path"]).parent / "src/native_stand/simulation"
-    for name in ("jump_relay_execution.py", "jump_response.py", "recovery_isaac/execution.py"):
+    for name in ("jump_response.py", "recovery_isaac/execution.py"):
         if file_sha256(source / name) != file_sha256(frozen / name):
             raise ValueError("Unverified relay execution implementation: " + name)
+    if (
+        file_sha256(source / "jump_control_source/manifest.json")
+        != packet["playback_dependencies"]["execution_manifest"]["sha256"]
+    ):
+        raise ValueError("Local relay firmware source manifest differs from frozen execution")
     assets = dict(
-        engine="isaac",
+        engine=engine,
+        execution_adapter=dict(
+            version="relay_host_or_cuda_v1", sha256=file_sha256(source / "jump_relay_execution.py")
+        ),
         relay_inputs=str(inputs),
         relay_packet=packet,
         checkpoint_sha256=packet["jump"]["sha256"],
         bindings=packet["playback_dependencies"],
         asset_sha256=packet["playback_dependencies"]["asset"]["sha256"],
-        solver_profile="native_plane_tgs128_v2",
+        solver_profile="native_plane_tgs128_v2"
+        if engine == "isaac"
+        else (solver_profile or "closure_contact_tight_v1"),
     )
+    if engine == "mujoco":
+        from native_stand.students.mujoco_solver import PROFILES
+
+        if assets["solver_profile"] not in (*PROFILES, "relay_contact_stop_guard_v1"):
+            raise ValueError("Unknown MuJoCo relay solver profile")
+        assets["backend_differences"] = [
+            "MuJoCo Newton closure/contact constraints are not PhysX TGS128/8",
+            "USD primitives, limits, inertia and nominal V4 retained; collision solver differs",
+            "Generalized NET/equivalent joint torques replace equal-and-opposite body wrenches",
+            "Source reference uses plane; RM arena is a separate explicit collision scene",
+        ]
+        if arena:
+            from .rmuc_scene import scene_config
+
+            assets["arena_scene"] = scene_config(arena_directory)
     return PlaybackPlan(
         inputs.parent,
         Path(checkpoint).resolve(),
@@ -139,7 +178,7 @@ def prepare(checkpoint, inputs, *, arena=False, engine=None):
             physics_ms=1,
             PD_ms=5,
             Actor_ms=10,
-            jump_ms=700,
+            jump_ms=jump_ms,
             blend_ms=30,
             previous="actual adopted target",
             observation_history="five real 10ms frames, oldest first",
@@ -170,11 +209,16 @@ def create(prepared, source, *, directory=None):
     )
     # No Critic, optimizer, curriculum restore, resource allocation, owner or training worker.
     folder = Path(directory or tempfile.mkdtemp(prefix="relay-player-"))
-    plant = IsaacPlayer(prepared, jump, motion, folder)
+    if prepared.assets["engine"] == "mujoco":
+        from .mujoco_relay import MujocoPlayer
+
+        plant = MujocoPlayer(prepared, jump, motion, folder)
+    else:
+        plant = IsaacPlayer(prepared, jump, motion, folder)
     return source, plant, plant.env.board, folder
 
 
-class IsaacPlayer:
+class RelayPlayer:
     physics_dt = 0.001
 
     def __init__(self, prepared, jump, motion, folder):
@@ -214,13 +258,17 @@ class IsaacPlayer:
             folder,
             Measurement(False, "cuda:0"),
         )
-        self.execution = self.env.drive
+        self._initialize(prepared, jump, self.env)
+        self.env.scene.sim.set_camera_view(eye=(2.0, -2.0, 1.2), target=(0.0, 0.5, 0.3))
+
+    def _initialize(self, prepared, jump, world):
+        self.plan = prepared
+        self.env = world
+        self.execution = world.drive
         self.jump = jump
-        e = self.env
-        e.scene.sim.set_camera_view(eye=(2.0, -2.0, 1.2), target=(0.0, 0.5, 0.3))
-        jump.actor.to(self.env.device)
+        jump.actor.to(world.device)
         self.recording = False
-        self.terrain = None
+        self.terrain = getattr(world, "terrain", None)
         self.spawn = "flat"
         self.resets = 0
         self.pose_rows = []
@@ -322,20 +370,21 @@ class IsaacPlayer:
             normal=m["normal"][0].detach().cpu().numpy().copy(),
             clearance=m["clearance"][0].detach().cpu().numpy().copy(),
             root=m["root"][0].detach().cpu().numpy().copy(),
+            height=float(m["root"][0, 2] - m.get("ground_z", torch.zeros(1))[0]),
             adopted=self.execution.adopted[0].detach().cpu().numpy().copy(),
         )
         self.rows.append(row)
         if self.capture_enabled and self.execution.tick % 10 == 0:
-            from .jump_isaac_scene import tensor
+            positions, quaternions = self.pose_sample()
+            self.pose_rows.append((self.execution.tick, positions, quaternions))
 
-            d = e.scene.robot.data
-            self.pose_rows.append(
-                (
-                    self.execution.tick,
-                    tensor(d.body_link_pos_w)[0].cpu().numpy().copy(),
-                    tensor(d.body_link_quat_w)[0].cpu().numpy().copy(),
-                )
-            )
+    def pose_sample(self):
+        from .jump_isaac_scene import tensor
+
+        data = self.env.scene.robot.data
+        return tensor(data.body_link_pos_w)[0].cpu().numpy().copy(), tensor(data.body_link_quat_w)[
+            0
+        ].cpu().numpy().copy()
 
     def telemetry(self):
         m = self.env.sample
@@ -349,13 +398,15 @@ class IsaacPlayer:
             vy_world=float(m["COMv"][0, 1]),
             vx=float(m["COMv"][0, 1]),
             yaw=float(r[12]),
-            yaw_rate_world=float(m["omega"][0, 2]),
-            height=float(r[2]),
+            yaw_rate_world=float(r[12]),
+            height=float(r[2] - m.get("ground_z", torch.zeros(1))[0]),
+            root_z=float(r[2]),
+            ground_z=float(m.get("ground_z", torch.zeros(1))[0]),
             roll=float(m["tilt"][0, 0]),
             pitch=float(m["tilt"][0, 1]),
             contact_geometric_left=bool(m["normal"][0, 1] > 2),
             contact_geometric_right=bool(m["normal"][0, 0] > 2),
-            terrain="native_plane_v1",
+            terrain="rmuc_2027_flat_base_v4" if self.terrain else "flat",
             owner=self.handover.owner,
             events=self.handover.events,
             actual_target=self.execution.adopted[0].cpu().tolist(),
@@ -366,13 +417,18 @@ class IsaacPlayer:
             normal_force_geometric_left_N=float(m["normal"][0, 1]),
             normal_force_geometric_right_N=float(m["normal"][0, 0]),
             position_xy=r[:2].cpu().tolist(),
-            solver_profile="native_plane_tgs128_v2",
+            solver_profile=self.plan.assets["solver_profile"],
             recording=self.recording,
         )
 
     def summary(self):
         events = self.handover.events
-        result = dict(events=events, backend="isaac", PPO_updates=0, capability_accepted=False)
+        result = dict(
+            events=events,
+            backend=self.plan.assets["engine"],
+            PPO_updates=0,
+            capability_accepted=False,
+        )
         if not self.rows:
             return result
         jump = next((x["tick"] for x in events if x["owner"] == "jump"), None)
@@ -407,7 +463,7 @@ class IsaacPlayer:
             else dict(
                 tick=post[0]["tick"],
                 forward_m_s=post[0]["forward"],
-                height_m=float(post[0]["root"][2]),
+                height_m=float(post[0].get("height", post[0]["root"][2])),
             )
         )
         return result
@@ -470,6 +526,10 @@ class IsaacPlayer:
 
     def close(self):
         self.env.close()
+
+
+class IsaacPlayer(RelayPlayer):
+    """Isaac keeps its existing constructor and native input adapter."""
 
 
 class IsaacViewer:

@@ -234,26 +234,28 @@ Motion的`motion_multiheight020_support_center_050_80_v1`是独立±0.50rad/±80
 网页仅复用已有`students.motion_panel.Plan`锁与HTTP命令/遥测服务，不创建第二个物理循环。
 Motion／Recovery播放器只接受轮限矩4.8 N·m，旧轮限矩合同明确拒绝，不静默覆盖。
 
-115D Jump 接力通过同一 `play` 入口，须显式 `--relay-inputs HANDOFF/playback_inputs.json --scene source --engine isaac`。它消费已核验的 Jump Actor 与冻结 Motion050，按显式输入／动作合同派发，不使用37D ABI4 JumpPlayer，不恢复Critic、优化器、课程或训练预算。当前接力参考为同源Isaac原生Plane、机械止挡和TGS128/8；MuJoCo接力尚未实现，明确拒绝，不继承交互RM地图默认。
+Jump v7 u400 使用 `history/jump_relay_v7_u400_sim2sim_handoff_20261128/playback_inputs.json`，模型SHA为 `413d1062…`，不同于v6 u400的`4d1f72a7…`。v7从冻结合同读取800ms接管时间；不能按同115D沿用v6的700ms。平地可视化选择 `--scene source`；显式 `--solver-profile relay_contact_stop_guard_v1`复用sim2sim原型的主轮／导轮4mm margin与膝止挡2ms solref，其余沿closure_contact_tight_v1，不声称与Isaac等价或模型通过全部门槛。名义profile保留，guard不默认启用。
 
-接力在Motion期间每10ms积累22D实际传感器／实际采用目标，五帧真实历史齐全后，J上升沿触发Jump。Jump固定700ms后回切Motion，两次交棒从当时实际目标插值30ms；物理世界、V4、观测及运输队列不中断，接触力不参与控制权切换。GUI中上下键调整前进命令、左右键调整yaw，J按下／释放触发一次，空格暂停、R重置。网页可显式加`--panel-port 8765`，GUI键盘让出归属；网页启用键盘后按J，按住不连跳，失焦释放J。网页退出仍保持最后运动命令，应先停止或暂停。
+115D Jump 接力通过同一 `play` 入口，显式提供 `--relay-inputs HANDOFF/playback_inputs.json`，默认同样使用MuJoCo及RM地图；`--scene source`改用平地，`--engine isaac --scene source`选择原生Isaac参考。它消费已核验的 Jump Actor 与冻结 Motion050，按显式输入／动作合同派发，不使用37D ABI4 JumpPlayer，不恢复Critic、优化器、课程或训练预算。Isaac参考为同源原生Plane、机械止挡和TGS128/8；MuJoCo适配复用USD几何、止挡、惯量、完整V4和C电机算式，默认`closure_contact_tight_v1`。MuJoCo闭链与接触求解不能等价为PhysX TGS，两者结果分别记录。
+
+接力在Motion期间每10ms积累22D实际传感器／实际采用目标，五帧真实历史齐全后，J上升沿触发Jump。Jump按冻结合同700／800／850ms后回切Motion，两次交棒从当时实际目标插值30ms；物理世界、V4、观测及运输队列不中断，接触力不参与控制权切换。GUI中上下键调整前进命令、左右键调整yaw，J按下／释放触发一次，空格暂停、R重置。网页可显式加`--panel-port 8765`，GUI键盘让出归属；网页启用键盘后按J，按住不连跳，失焦释放J。网页退出仍保持最后运动命令，应先停止或暂停。
 
 ```bash
 cd /home/kellen/wheel_leg_worktrees/playback
 PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand play \
   --checkpoint /home/kellen/wheel_leg_training_data/history/jump_relay_u400_playback_handoff_20261127/checkpoints/model_update_400.pt \
   --relay-inputs /home/kellen/wheel_leg_training_data/history/jump_relay_u400_playback_handoff_20261127/playback_inputs.json \
-  --scene source --engine isaac --vx 2.00 --yaw 0 --no-save \
+  --vx 2.00 --yaw 0 --no-save \
   --headless --steps 60000 --panel-port 8765
 ```
 
-网页访问`http://127.0.0.1:8765/`，先继续，再启用键盘并按J；保持初始2m/s命令不需要按W。跨机访问须显式指定`--panel-host 本机IP`。原生Isaac GUI去掉headless/steps/panel参数，在实际可用X11会话启动；不自动创建DISPLAY会话。本轮主机未发现`:2`套接字，GUI尚未实测。
+网页访问`http://127.0.0.1:8765/`，先继续，再启用键盘并按J；保持初始2m/s命令不需要按W。跨机访问须显式指定`--panel-host 本机IP`。MuJoCo GUI去掉headless/steps/panel参数，在实际可用X11会话启动。物理桌面已确认`DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority`；不自动创建显示会话。MuJoCo回调只提供按下事件，原生J的松键沿通过同一X11会话读取，焦点离开后需松键重新按下；Wayland可使用网页键盘。Isaac原生GUI须另加`--engine isaac --scene source`。
 
-有界自动回归去掉网页参数，将步数改为`--steps 3300`并追加`--jump-at-ms 1200`；dry-run再追加`--dry-run --json`，不开引擎或端口。`--vx`直接设置命令，不暗加ramp。显式`--capture-dir NEW_DIR`保存该次真实播放的信号和位姿，之后沿原`record --trace NEW_DIR/trace.npz --capture NEW_DIR/capture.json --speed 1 --output VIDEO.mp4`生成1×视频。无capture参数不保存这些数据，网页会话拒绝capture。暂停不推进物理、历史或接力时钟；只有reset重建初态。
+平地有界自动回归去掉网页参数，使用`--scene source --steps 4000 --jump-at-ms 1770`；dry-run再追加`--dry-run --json`，不开引擎或端口。`--vx`直接设置命令，不暗加ramp。显式`--capture-dir NEW_DIR`保存该次真实播放的信号和位姿，之后沿原`record --trace NEW_DIR/trace.npz --capture NEW_DIR/capture.json --speed 1 --output VIDEO.mp4`生成1×视频。无capture参数不保存这些数据，网页会话拒绝capture。暂停不推进物理、历史或接力时钟；只有reset重建初态。
 
 播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。
 
-MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，在(2,2)m平地区域出生，高度依据同源三角面射线计算，地面约0.110m。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载，普通RM地图播放仍使用MuJoCo；115D接力显式复用原Isaac场景，不另建循环。两引擎接触求解不宣称等价；摩擦0.5为地图原占位值，机器人全场通行及跳跃尚未实测。
+MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，默认出生点XY为(1.0,3.5)m，高度依据同源三角面射线计算。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载，普通RM地图播放仍使用MuJoCo；115D接力显式复用原Isaac场景，不另建循环。两引擎接触求解不宣称等价；摩擦0.5为地图原占位值，机器人全场通行及跳跃尚未实测。
 
 显式 `--scene source` 使用原run场景；`--terrain-map` 改用原H1地图。诊断、sim2sim和训练不继承此交互CLI默认，不改冻结spec或历史执行条件。以下u1500命令显式选择H1：
 

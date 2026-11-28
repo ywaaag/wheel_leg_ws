@@ -1014,10 +1014,12 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
     play.add_argument("--checkpoint", required=True)
     play.add_argument(
-        "--relay-inputs", type=Path, help="只读115D Jump/Motion接力交接清单；须--scene source"
+        "--relay-inputs",
+        type=Path,
+        help="只读115D Jump/Motion接力清单；默认MuJoCo，Isaac参考须--scene source",
     )
     play.add_argument(
-        "--engine", choices=("isaac", "mujoco"), help="接力参考仅isaac；普通播放为mujoco"
+        "--engine", choices=("isaac", "mujoco"), help="默认mujoco；isaac为显式接力参考"
     )
     play.add_argument("--vx", type=float, default=0.0, help="初始前进命令m/s；不暗加ramp")
     play.add_argument("--yaw", type=float, default=0.0)
@@ -1056,7 +1058,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument(
         "--solver-profile",
-        default="legacy_xml_v1",
+        default=None,
         help="显式MuJoCo求解器profile；closure_tight_v1改变闭链柔度，不是PhysX标定",
     )
     play.set_defaults(func=cmd_play)

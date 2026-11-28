@@ -1,0 +1,424 @@
+"""MuJoCo physical I/O for the common live relay policy and V4 execution.
+
+No second control loop: RelayPlayer.step and playback.run_loop own all ticks.
+"""
+
+import ctypes as C
+import ctypes.util
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from native_stand.artifacts.io import read_json
+from native_stand.tasks.jump import relay
+from native_stand.tasks.jump.geometry import CHANNELS, ClosedChain
+from native_stand.tasks.motion.action_contract import ActionDecoder
+from native_stand.tasks.motion.encoding import encode_frame, encode_task
+
+from .jump_cuda_control import CudaControl
+from .jump_shared_c import Frame, Input
+from .playback import Controls
+from .relay_playback import RelayPlayer
+
+
+class HostControl:
+    """The same stateless firmware op5 and ABI, on CPU with no CUDA allocation."""
+
+    def __init__(self, host, output, device):
+        if torch.device(device).type != "cpu":
+            raise ValueError("Host relay execution requires CPU")
+        self.host, self.device, self.n = host, torch.device(device), host.n
+        self.inputs = torch.zeros((host.n, C.sizeof(Input) // 4), dtype=torch.int32)
+        self.frames = torch.from_numpy(
+            np.frombuffer(host.frames, dtype=np.int32).reshape(host.n, -1)
+        )
+        self.rc = torch.zeros(host.n, dtype=torch.int32)
+
+    def set_input(self, name, value):
+        CudaControl.write(self.inputs, Input, name, value)
+
+    def launch(self, op, tick=0):
+        if op != 5:
+            raise ValueError("Relay host adapter exposes only stateless motor op5, never ABI4 FSM")
+        for row in range(self.n):
+            packet = self.host.inputs[row]
+            C.memmove(C.byref(packet), self.inputs[row].numpy().ctypes.data, C.sizeof(Input))
+            frame = self.host.frames[row]
+            C.memset(C.byref(frame), 0, C.sizeof(Frame))
+            self.rc[row] = self.host.lib.RLJumpMotorCommand(
+                C.byref(packet), packet.upstream_target, C.byref(frame)
+            )
+
+
+class MujocoWorld:
+    """Existing USD-derived plant with actual measurements and one effort step."""
+
+    device = "cpu"
+    num_envs = 1
+
+    def __init__(self, prepared, motion, folder):
+        import mujoco
+
+        from native_stand.students.mujoco_solver import apply
+
+        from .jump_build import build
+        from .jump_relay_execution import RelayDrive
+        from .mujoco_model import model_from_description
+        from .scenes import SceneConfig
+
+        self.mj = mujoco
+        self.job = prepared.job
+        self.jump_ms = prepared.timing["jump_ms"]
+        self.motion = motion.actor
+        self.decoder = ActionDecoder.from_contract(motion.spec.output_contract)
+        refs = prepared.assets["bindings"]
+        description = read_json(refs["description"]["path"])
+        springs = read_json(refs["spring_geometry"]["path"])["springs"]
+        mechanics = read_json(refs["mechanics"]["path"])["mechanics"]
+        fit = read_json(refs["V4"]["path"])
+        self.geometry = ClosedChain(description, springs)
+        self.pose = self.geometry.solve(0.28)
+        self.terrain = None
+        if prepared.assets.get("arena_scene"):
+            from .rmuc_scene import Arena
+
+            self.terrain = Arena(prepared.assets["arena_scene"])
+        self.model, self.refs = model_from_description(
+            description,
+            physical_probe=True,
+            V4_contract=fit,
+            mechanics=mechanics,
+            motor_caps=list(self.job.control.effort_limits_nm),
+            terrain=self.terrain,
+            scene=SceneConfig(),
+        )
+        self.data = mujoco.MjData(self.model)
+        self.root = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "robot")
+        self.ids = np.array([self.refs[n] for n in CHANNELS])
+        self.qids = self.model.jnt_qposadr[self.ids]
+        self.vids = self.model.jnt_dofadr[self.ids]
+        self.aids = np.array(
+            [
+                mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, n + "_motor")
+                for n in CHANNELS
+            ]
+        )
+        self.wheels = [
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, s + "_wheel")
+            for s in ("left", "right")
+        ]
+        self.body_ids = np.arange(1, self.model.nbody)
+        self.body_names = [
+            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i) for i in self.body_ids
+        ]
+        self.robot = SimpleNamespace(body_names=self.body_names)
+        self.hips = [
+            np.asarray(
+                next(j for j in description["joints"] if j["name"] == s + "_hip_pitch")[
+                    "frame0_local_position"
+                ]
+            )
+            for s in ("left", "right")
+        ]
+        self.ground_ids = (
+            self.terrain.ground_ids
+            if self.terrain
+            else [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")]
+        )
+        profile = prepared.assets["solver_profile"]
+        self.solver = apply(
+            self.model,
+            dict(ground=self.ground_ids, wheels=self.wheels),
+            "closure_contact_tight_v1" if profile == "relay_contact_stop_guard_v1" else profile,
+        )
+        if profile == "relay_contact_stop_guard_v1":
+            # Explicit sim2sim prototype delta. Never alter the nominal source profile.
+            geoms = [
+                i
+                for i in range(self.model.ngeom)
+                if self.model.geom_bodyid[i] in self.wheels
+                or (
+                    mujoco.mj_id2name(
+                        self.model, mujoco.mjtObj.mjOBJ_BODY, int(self.model.geom_bodyid[i])
+                    )
+                    or ""
+                ).startswith("guide_wheel_")
+            ]
+            knees = [
+                self.refs[n]
+                for n in prepared.assets["relay_packet"]["execution"]["mechanical_stops"][
+                    "joint_limits_rad"
+                ]
+            ]
+            self.model.geom_margin[geoms] = 0.004
+            self.model.jnt_solref[knees] = [0.002, 1.0]
+            self.solver.update(
+                version=profile,
+                base="closure_contact_tight_v1",
+                explicit_delta=dict(main_and_guide_margin_m=0.004, knee_stop_solref_s=0.002),
+                physical_equivalence=False,
+            )
+
+        self.physical_contract = dict(
+            backend="mujoco",
+            solver=self.solver,
+            source_reference="Isaac Plane TGS128/8",
+            differences=prepared.assets["backend_differences"],
+            effort_caps_nm=list(self.job.control.effort_limits_nm),
+            physics_dt_s=self.model.opt.timestep,
+            mechanical_stop_limits={
+                name: self.model.jnt_range[self.refs[name]].tolist()
+                for name in prepared.assets["relay_packet"]["execution"]["mechanical_stops"][
+                    "joint_limits_rad"
+                ]
+            },
+        )
+        self.collision_readback = dict(
+            geoms=self.model.ngeom, flexes=self.model.nflex, default_plane=self.terrain is None
+        )
+        self.collision_readback["flex_contact"] = {
+            name: getattr(self.model, name).tolist()
+            for name in (
+                "flex_solref",
+                "flex_solimp",
+                "flex_friction",
+                "flex_margin",
+                "flex_contype",
+                "flex_conaffinity",
+            )
+            if hasattr(self.model, name)
+        }
+        self.collision_readback["surface_profile_scope"] = (
+            "ground/wheel geom parameters; authored RM flex contact retained separately"
+        )
+        self.board = build(folder / "jump_abi4.so")
+        self.drive = RelayDrive(
+            fit,
+            self.board,
+            folder / "host_firmware",
+            1,
+            "cpu",
+            self.job.control.effort_limits_nm,
+            track_hp10=False,
+            control_factory=HostControl,
+        )
+        self.height = torch.tensor([0.34])
+        self.leg_center = self.decoder.center.centers(self.height)
+        self.motion_center = relay.jump_reference(self.leg_center, torch.zeros_like(self.height))
+        self.motion_scale = torch.tensor(
+            [self.decoder.leg_scale, self.decoder.leg_scale, self.decoder.wheel_scale] * 2
+        )
+        self.action_scale, self.action_cap = relay.jump_action_bounds(self.height)
+        self.command = torch.tensor([[0.0, 0.0, 0.34]])
+        self.reference_q = torch.zeros(1, 6)
+        self.control_fault = torch.zeros(1, dtype=torch.bool)
+        self.sensor = None
+        self.scene = self
+        self.normal = np.zeros(2)
+        self.sample = None
+
+    def _begin(self, *, nominal=True):
+        m, d = self.model, self.data
+        self.mj.mj_resetData(m, d)
+        if self.terrain:
+            d.qpos[:2] = self.terrain.spawns["flat"]
+        d.qpos[2] = self.pose.root_support_height_m
+        if self.terrain:
+            d.qpos[2] += float(self.terrain.height(d.qpos[None, :2])[0])
+        for name, joint in self.refs.items():
+            d.qpos[m.jnt_qposadr[joint]] = self.pose.q[name]
+        self.mj.mj_forward(m, d)
+        self.drive.tick = self.drive.leg.tick = 0
+        self.drive.fresh_episode(*self._binding_packet(), torch.ones(1, 1))
+        self.control_fault.zero_()
+        self.normal.fill(0)
+        self.sample = self.measured()
+        self.sensor = None
+
+    def _binding_packet(self):
+        return torch.tensor(self.data.qpos[self.qids][None], dtype=torch.float32), torch.tensor(
+            self.data.qvel[self.vids][None], dtype=torch.float32
+        )
+
+    def _motion_obs(self):
+        v = self.drive
+        if self.sensor is not None and self.sensor[0] == v.tick:
+            return self.sensor[1:]
+        q, dq = self._binding_packet()
+        true = encode_frame(
+            self.sample["omega"],
+            self.sample["gravity"],
+            q,
+            dq,
+            v.adopted[:, [0, 1, 3, 4]],
+            v.adopted[:, [2, 5]],
+            self.reference_q,
+        )[:, :16]
+        sensed = v.report(true, q, dq)[:, :22]
+        obs = torch.cat((sensed, encode_task(self.command)), -1)
+        self.sensor = (v.tick, obs, true)
+        return obs, true
+
+    def _motion_target(self):
+        obs, _ = self._motion_obs()
+        with torch.inference_mode():
+            raw = self.motion.mean(obs)
+        return self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
+
+    def apply_effort(self, motor, NET):
+        m, d, mj = self.model, self.data, self.mj
+        d.ctrl[self.aids] = motor[0].numpy()
+        d.qfrc_applied[:] = 0
+        d.qfrc_applied[self.vids] = NET[0].numpy()
+        mj.mj_step(m, d)
+        # Preserve solved contact forces before forward refreshes pose/constraints.
+        self.normal.fill(0)
+        for index, c in enumerate(d.contact):
+            if self.terrain:
+                robot = self.terrain.robot_geom(c)
+            else:
+                a, b = c.geom
+                robot = b if a in self.ground_ids else a if b in self.ground_ids else None
+            if robot is None or robot < 0:
+                continue
+            body = m.geom_bodyid[robot]
+            if body in self.wheels:
+                force = np.zeros(6)
+                mj.mj_contactForce(m, d, index, force)
+                self.normal[self.wheels.index(body)] += max(0.0, float(force[0]))
+        mj.mj_forward(m, d)
+        if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
+            raise FloatingPointError("MuJoCo relay nonfinite physical state")
+        for k in range(m.neq):
+            a = mj.mj_name2id(m, mj.mjtObj.mjOBJ_SITE, f"loop{k}a")
+            b = mj.mj_name2id(m, mj.mjtObj.mjOBJ_SITE, f"loop{k}b")
+            if min(a, b) >= 0 and np.linalg.norm(d.site_xpos[a] - d.site_xpos[b]) > 0.005:
+                raise ValueError("MuJoCo relay closure residual >5mm; no state projection")
+        if self.terrain:
+            self.terrain.check_bounds(d.qpos[None, :2])
+
+    def measured(self):
+        m, d, mj = self.model, self.data, self.mj
+        rot = d.xmat[self.root].reshape(3, 3)
+        velocity = np.zeros(6)
+        mj.mj_objectVelocity(m, d, mj.mjtObj.mjOBJ_BODY, self.root, velocity, 0)
+        root = np.r_[d.qpos[:3], d.qpos[[4, 5, 6, 3]], velocity[3:], velocity[:3]]
+        gravity = rot.T @ np.array([0.0, 0.0, -1.0])
+        omega = rot.T @ velocity[:3]
+        mj.mj_subtreeVel(m, d)
+        comv = d.subtree_linvel[self.root].copy()
+        lengths = []
+        clearance = []
+        for body, hip in zip(self.wheels, self.hips, strict=True):
+            delta = rot.T @ (d.xpos[body] - (d.xpos[self.root] + rot @ hip))
+            lengths.append(np.linalg.norm(delta[1:]))
+            bottoms = []
+            for g in np.flatnonzero(m.geom_bodyid == body):
+                axis = abs(d.geom_xmat[g].reshape(3, 3)[2, 2])
+                radius, half = m.geom_size[g, :2]
+                bottoms.append(
+                    d.geom_xpos[g, 2] - (half * axis + radius * np.sqrt(max(0.0, 1 - axis * axis)))
+                )
+            ground = (
+                0.0
+                if self.terrain is None
+                else float(self.terrain.height(d.xpos[body][None, :2])[0])
+            )
+            clearance.append(min(bottoms) - ground)
+
+        def row(x):
+            return torch.tensor(np.asarray(x)[None], dtype=torch.float32)
+
+        ground_z = 0.0 if self.terrain is None else float(self.terrain.height(d.qpos[None, :2])[0])
+        return dict(
+            ground_z=torch.tensor([ground_z], dtype=torch.float32),
+            root=row(root),
+            COMv=row(comv),
+            gravity=row(gravity),
+            omega=row(omega),
+            tilt=row([np.arctan2(gravity[2], -gravity[1]), np.arctan2(gravity[0], -gravity[1])]),
+            length=row(lengths),
+            normal=row(self.normal),
+            clearance=row(clearance),
+        )
+
+    def close(self):
+        pass
+
+
+class MujocoPlayer(RelayPlayer):
+    follow_camera = True
+
+    def __init__(self, prepared, jump, motion, folder):
+        world = MujocoWorld(prepared, motion, folder)
+        self.model, self.data = world.model, world.data
+        self._initialize(prepared, jump, world)
+
+    def bind_controls(self, controls):
+        pass  # Existing MuJoCo viewer callback / NativeControls own input.
+
+    def pose_sample(self):
+        return self.data.xpos[self.env.body_ids].copy(), self.data.xquat[self.env.body_ids][
+            :, [1, 2, 3, 0]
+        ].copy()
+
+
+class NativeControls(Controls):
+    """Read J release on X11; MuJoCo callbacks alone expose only key presses.
+
+    A key callback arms the viewer's focused window. Other windows never own J.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.x = C.CDLL(ctypes.util.find_library("X11"))
+        self.x.XOpenDisplay.argtypes = [C.c_char_p]
+        self.x.XOpenDisplay.restype = C.c_void_p
+        self.display = self.x.XOpenDisplay(os.environ.get("DISPLAY", "").encode())
+        if not self.display:
+            raise ValueError(
+                "Native relay keyboard needs a usable X11 DISPLAY; use web controls otherwise"
+            )
+        self.x.XStringToKeysym.argtypes = [C.c_char_p]
+        self.x.XStringToKeysym.restype = C.c_ulong
+        self.x.XKeysymToKeycode.argtypes = [C.c_void_p, C.c_ulong]
+        self.x.XKeysymToKeycode.restype = C.c_uint
+        self.x.XQueryKeymap.argtypes = [C.c_void_p, C.c_void_p]
+        self.x.XGetInputFocus.argtypes = [C.c_void_p, C.POINTER(C.c_ulong), C.POINTER(C.c_int)]
+        self.x.XCloseDisplay.argtypes = [C.c_void_p]
+        self.code = self.x.XKeysymToKeycode(self.display, self.x.XStringToKeysym(b"j"))
+        self.keys = C.create_string_buffer(32)
+        self.pending = False
+        self.window = 0
+        self.require_release = False
+        self.jump_key = False
+
+    def key(self, keycode):
+        if keycode in (ord("j"), ord("J")):
+            if not self.require_release:
+                self.pending = True
+        else:
+            super().key(keycode)
+
+    def sync(self, plant):
+        focus = C.c_ulong()
+        revert = C.c_int()
+        self.x.XGetInputFocus(self.display, C.byref(focus), C.byref(revert))
+        if self.pending:
+            self.window = focus.value
+        self.x.XQueryKeymap(self.display, self.keys)
+        held = bool(self.keys.raw[self.code // 8] & (1 << (self.code % 8)))
+        if self.window and focus.value != self.window:
+            self.window = 0
+            self.require_release = held
+        if not held:
+            self.require_release = False
+        self.jump_key = bool(self.window and focus.value == self.window and (held or self.pending))
+        self.pending = False
+
+    def close(self):
+        if self.display:
+            self.x.XCloseDisplay(self.display)
+            self.display = None

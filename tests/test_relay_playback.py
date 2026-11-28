@@ -145,3 +145,15 @@ def test_headless_web_pause_waits_for_input_without_advancing_tick():
     c = External(paused=True)
     run_loop(p, c, steps=1)
     assert p.execution.tick == 1 and c.reads == 2
+
+
+def test_v7_800ms_contract_does_not_reuse_v6_700ms_turnback():
+    h = Handover(torch.zeros(1, 6), jump_ms=800)
+    for tick in range(0, 50, 10):
+        h.observe(torch.zeros(1, 22), tick, False, torch.zeros(1, 6))
+    assert h.observe(torch.zeros(1, 22), 50, True, torch.zeros(1, 6)) == "jump"
+    for tick in range(60, 850, 10):
+        assert h.observe(torch.zeros(1, 22), tick, False, torch.zeros(1, 6)) is None
+    obs = h.jump_observation(torch.tensor([[2.0, 0.0, 0.34]]), 840)
+    torch.testing.assert_close(obs[0, -2:], torch.tensor([0.79, 0.9875]))
+    assert h.observe(torch.zeros(1, 22), 850, False, torch.zeros(1, 6)) == "motion"
