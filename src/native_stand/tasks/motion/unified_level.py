@@ -1,0 +1,186 @@
+"""Versioned Motion050 levels, measured phase semantics, and visible commands."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
+
+COURSE = "motion040_relay_brake_drop_level_branch_v3"
+PROGRAM = "motion040_relay_brake_drop_level_schedule_v3"
+REWARD = "motion_flat_relay_brake_drop_level_v3"
+ASSET_KEY = "motion_unified_level"
+
+AXES = (
+    "relay_brake025",
+    "relay_brake_rise_launch",
+    "drop_catch",
+    "level_turn",
+    "straight_micro_yaw",
+)
+BRAKE, LAUNCH, DROP, TURN, MICRO = range(1, 6)
+SHORT_STEPS = 300
+BUFFER_MS = 350
+ANGLE_PEAK = math.radians(5)
+ANGLE_RMS = math.radians(3)
+MIRROR_RMS = 0.06
+DEADBAND = 0.03
+RECEIVE_HEIGHTS = (0.20, 0.22, 0.24, 0.25, 0.26, 0.28)
+DROP_LENGTHS = (0.24, 0.275, 0.30, 0.325, 0.35)
+# roll, pitch, forward wheel offset, angular speed, vertical speed, speed interval
+RECEIVE_LEVELS = (
+    (0.07, 0.12, 0.05, 0.8, 0.12, -0.20, 0.55),
+    (0.12, 0.19, 0.08, 1.5, 0.20, -0.25, 0.75),
+    (0.175, 0.26, 0.10, 2.2, 0.28, -0.25, 0.90),
+)
+# total energy fall height, roll, pitch, angular velocity max
+DROP_LEVELS = (
+    (0.05, 0.15, math.radians(3), math.radians(3), 0.25),
+    (0.15, 0.25, math.radians(6), math.radians(6), 0.50),
+    (0.25, 0.35, math.radians(8), math.radians(10), 0.80),
+)
+FRACTIONS = dict(clean=0.08, combined=0.07, anchors=0.20, focus=0.65)
+WEIGHTS = dict(zip(AXES, (0.26, 0.18, 0.26, 0.16, 0.14), strict=True))
+TARGETS = dict(
+    zip(
+        AXES,
+        (
+            [[0, 0, 0.25]] * 3,
+            [[1.4, 0, 0.40], [1.7, 0, 0.40], [2.0, 0, 0.40]],
+            [[2.0, 0, 0.34]] * 3,  # the named speed/height strata expand this endpoint
+            [[1.5, 0.40, 0.34], [2.2, 0.60, 0.34], [3.0, 0.80, 0.34], [3.0, 1.0, 0.34]],
+            [[1.0, 0.0, 0.34], [2.0, 0.0, 0.34], [3.0, 0.0, 0.34]],
+        ),
+        strict=True,
+    )
+)
+ANCHORS = dict(
+    forward=[3.6, 0, 0.34],
+    backward=[-3.6, 0, 0.34],
+    yaw_positive=[0, 2, 0.34],
+    yaw_negative=[0, -2, 0.34],
+    approach040=[2, 0, 0.40],
+    low_stand025=[0, 0, 0.25],
+)
+
+
+def validate_course(config):
+    if (
+        config["command_program_version"] != PROGRAM
+        or config["targets"] != TARGETS
+        or config["fractions"] != FRACTIONS
+        or config["focus_weights"] != WEIGHTS
+        or config["anchors"] != ANCHORS
+        or config["minimum_signed_yaw_gain"] != 0.75
+        or config["terrain_by_axis"]
+    ):
+        raise ValueError("Unified Motion v3 must use its five explicit flat focus axes")
+
+
+def axis_id(name):
+    return AXES.index(name) + 1 if name in AXES else 0
+
+
+def variants(axis, target):
+    """Fixed cohort keys for both DR profiles; coverage never inferred from commands alone."""
+    vx, yaw, height = target
+    if axis == "level_turn":
+        return [(f"{i}_{j}", (i * vx, j * yaw, height), 0.25) for i in (-1, 1) for j in (-1, 1)]
+    if axis == "straight_micro_yaw":
+        return [
+            (f"{i}_{h}", (i * vx, 0.25, h), weight * 0.5)
+            for i in (-1, 1)
+            for h, weight in ((0.34, 0.76), (0.25, 0.12), (0.40, 0.12))
+        ]
+    if axis == "drop_catch":
+        return [
+            (f"{speed}_{h}", (speed, 0, h), weight * sample)
+            for h, weight in ((0.34, 0.8), (0.40, 0.2))
+            for speed, sample in ((0.0, 0.17), (1.0, 0.23), (2.0, 0.36), (2.5, 0.24))
+        ]
+    return [("base", target, 1.0)]
+
+
+def roll_target(command):
+    return torch.zeros_like(command[:, 1])
+
+
+def modes(command, axis, *, asymmetric, is_flat):
+    moving = command[:, 0].abs() > 0.05
+    turning = command[:, 1].abs() > 0.05
+    micro = (axis == MICRO) | ((axis != TURN) & (command[:, 1].abs() <= 0.25)) & moving
+    travel = moving & turning & ~micro
+    spin = ~moving & turning & (axis != MICRO)
+    straight = moving & ~travel
+    standing = ~moving & ~spin
+    symmetry = (straight | standing) & ~asymmetric
+    if is_flat is not None:
+        symmetry &= is_flat
+    return dict(
+        standing=standing,
+        straight=straight,
+        spin=spin,
+        travel_turn=travel,
+        straight_micro_yaw=(axis == MICRO) & moving,
+        symmetry_required=symmetry,
+    )
+
+
+def cushion_window(touch_ms, now_ms):
+    air = touch_ms < 0
+    return air, ~air & (now_ms - touch_ms < BUFFER_MS)
+
+
+def drop_release(h, gap, injected):
+    """Split the same mechanical energy between low-clearance release and vertical speed."""
+    clearance = torch.where(injected, gap.minimum(h), h)
+    vertical = -(2 * 9.81 * (h - clearance).clamp_min(0)).sqrt()
+    return clearance, vertical
+
+
+def schedule(age, target, goals, axis, rise, launch, wave):
+    # For the ordinary 0.34/0.40/0.25 m anchors and real curves, use the
+    # existing verified height-first ramp. Micro-yaw starts with translation.
+    micro = axis == MICRO
+    ordinary_xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
+    cmd, rate = extended_tensor_program(age, ordinary_xy, goals)
+    micro_yaw = wave[:, 0] * torch.where(
+        wave[:, 3] > 0,
+        torch.sin(age * wave[:, 1] + wave[:, 2]),
+        torch.ones_like(age),
+    )
+    cmd[:, 1] = torch.where(micro, micro_yaw * (cmd[:, 0].abs() > 0.05), cmd[:, 1])
+    halt = (axis == BRAKE) | (axis == LAUNCH)
+    climbing = (axis == LAUNCH) & (rise >= 0)
+    h = 0.25 + 0.15 * ((age - rise) / 0.40).clamp(0, 1)
+    h = torch.where(climbing & (age - rise >= 0.40 - 1e-5), 0.40, h)
+    cmd[:, 2] = torch.where(halt, torch.where(climbing, h, 0.25), cmd[:, 2])
+    v = torch.where(launch >= 0, ((age - launch) / 0.28).clamp(0, 1), 0)
+    cmd[:, 0] = torch.where(halt, torch.where(axis == LAUNCH, v * target[:, 0], 0), cmd[:, 0])
+    cmd[:, 1] = torch.where(halt | (axis == DROP), 0, cmd[:, 1])
+    cmd[:, 0] = torch.where(axis == DROP, target[:, 0], cmd[:, 0])
+    cmd[:, 2] = torch.where(axis == DROP, goals, cmd[:, 2])
+    changing = climbing & (age - rise < 0.40 - 1e-5)
+    rate = torch.where(halt | (axis == DROP), torch.where(changing, 0.375, 0), rate)
+    return cmd, rate
+
+
+def phase_flags(age, goals, axis, launch, special_settled):
+    quiet, ramp = extended_phase_flags(age, goals)
+    halt = (axis == BRAKE) | (axis == LAUNCH)
+    return (
+        torch.where(halt | (axis == DROP), special_settled, quiet),
+        torch.where(halt | (axis == DROP), (launch >= 0) & (age - launch < 0.28), ramp),
+    )
+
+
+def scoring_start(target, goals, axis):
+    micro = axis == MICRO
+    xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
+    return torch.where(
+        (axis >= BRAKE) & (axis <= DROP),
+        torch.full_like(goals, 2.25),
+        extended_scored_start(xy, goals),
+    )

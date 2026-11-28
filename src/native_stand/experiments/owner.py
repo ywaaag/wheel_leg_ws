@@ -261,6 +261,15 @@ def create_run(
     model_index_path = resolve_model_index(runs_root)
     identifier = run_id or experiment_run_id(purpose or job.name)
     directory = Path(runs_root) / identifier
+    explicit_index = job.assets.get("model_index")
+    if explicit_index:
+        index = Path(explicit_index)
+        if not index.is_absolute() or not index.is_file():
+            raise ValueError("Explicit model_index must be the existing absolute registry file")
+        index = index.resolve()
+        if os.environ.get("WHEEL_LEG_MODEL_INDEX", "").strip() and index != model_index_path:
+            raise ValueError("Explicit model_index differs from WHEEL_LEG_MODEL_INDEX")
+        model_index_path = index
     if job.assets.get("path_mapping"):
         from native_stand.artifacts.model_refs import ModelIndex, initialize_fixed
         from native_stand.artifacts.runtime_paths import RuntimePaths
@@ -713,6 +722,80 @@ def _next_attempt_suffix(directory: Path, stage: str) -> str:
     return f"{stage}_r{time.time_ns() % 10_000_000:07d}_{uuid.uuid4().hex[:6]}"
 
 
+def plan_initialization_retry(directory, record):
+    """Recognize only a Motion receive resource refusal before any Isaac work."""
+    from native_stand.artifacts.motion_relay_transfer import RESOURCE_FAILURE_PREFIX
+
+    directory = Path(directory).resolve()
+    cfg = record["config"]
+    assets = cfg.get("assets", {})
+    if not (assets.get("motion_relay_receive_bank") or assets.get("motion_unified_level")):
+        return None
+    state = RunStateStore(directory).read()
+    if state.get("status") != "FAILED" or not (state.get("failure") or "").startswith(
+        RESOURCE_FAILURE_PREFIX
+    ):
+        return None
+    book = read_json(directory / "budget.json")
+    previous = book["attempts"].get(state.get("attempt_id"), {})
+    output = Path(previous.get("output_dir", "")).resolve()
+    if (
+        (cfg["task"], cfg["backend"], cfg["algorithm"]) != ("motion", "isaac", "ppo")
+        or state["stage"] != "formal"
+        or state["updates_used"] != 0
+        or state["samples_used"] != 0
+        or any(
+            state.get(k)
+            for k in ("latest_model", "continuation_model", "best_model", "selected_model")
+        )
+        or book["authorized"] is not True
+        or book["used"] != {"smoke": 0, "formal": 0}
+        or previous.get("status") != "FAILED"
+        or previous.get("reason") != state["failure"]
+        or any(
+            a["status"] != "FAILED" or a["stage"] != "formal" or a["updates"] != 0
+            for a in book["attempts"].values()
+        )
+        or output.parent != directory
+        or not output.is_dir()
+        or read_inventory(directory)
+        or any((directory / "checkpoints").glob("*.pt"))
+        or (directory / "source/restoration.json").exists()
+        or process_state(int(state.get("worker_pid") or 0)).get("alive")
+        or cfg["initialization"]["mode"] != "full"
+    ):
+        raise ValueError("Refusing initialization retry with live work, saves, or charged credit")
+    from native_stand.artifacts.checkpoint import load_complete_state
+
+    checkpoint = load_complete_state(cfg["initialization"]["checkpoint"])
+    if checkpoint.sha256 != cfg["initialization"]["sha256"]:
+        raise ValueError("Frozen initialization SHA differs")
+    return {
+        "state": state,
+        "book": book,
+        "output": output,
+        "checkpoint": checkpoint.path,
+        "checkpoint_sha256": checkpoint.sha256,
+    }
+
+
+def _arm_initialization_retry(directory, retry, stage):
+    import fcntl
+
+    # Serialize against the same attempt ledger even before the child has a PID.
+    with (directory / "budget.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = RunStateStore(directory)
+        if retry["book"] != read_json(directory / "budget.json") or retry["state"] != store.read():
+            raise ValueError("Initial retry lost the settled state/ledger boundary")
+        archived = write_json_new(
+            retry["output"] / "terminal_before_initialization_retry.json", retry["state"]
+        )
+        store.reopen_for_initialization_retry(
+            state=retry["state"], stage=stage, archived_state=archived
+        )
+
+
 def resume_run(
     run_dir: str | Path,
     *,
@@ -729,6 +812,9 @@ def resume_run(
     record = read_json(directory / "run.json")
     if record is None:
         raise FileNotFoundError(f"不是新结构run目录: {directory}")
+    from native_stand.artifacts.motion_relay_transfer import check_paired_resume
+
+    check_paired_resume(directory, record)
     state = RunStateStore(directory).read()
     if state.get("status") in ("RUNNING", "SUBMITTED"):
         raise ValueError("该run仍有未结束的attempt；先确认原进程已退出")
@@ -781,17 +867,21 @@ def resume_run(
         module = __import__(service["module"], fromlist=["preflight"])
         module.preflight(job)
     selected = Path(checkpoint).resolve() if checkpoint else None
+    init_retry = None
     if selected is None and stage != "distill":
         rows = [row for row in read_inventory(directory) if Path(row["checkpoint"]).is_file()]
         if not rows:
+            init_retry = plan_initialization_retry(directory, record)
+        if not rows and init_retry is None:
             return {
                 "run": str(directory),
                 "resumed": False,
                 "status": "NOT_RESUMABLE",
                 "reason": "没有可用的完整恢复状态；best与selected不作为默认续训回退点",
             }
-        selected = Path(max(rows, key=lambda row: int(row.get("update") or -1))["checkpoint"])
-    if stage != "distill":
+        if rows:
+            selected = Path(max(rows, key=lambda row: int(row.get("update") or -1))["checkpoint"])
+    if stage != "distill" and init_retry is None:
         # BC的恢复点由worker从state登记的latest加载，不走inventory校验。
         from native_stand.artifacts.checkpoint import load_full
 
@@ -834,11 +924,17 @@ def resume_run(
         suffix,
     ]
     if stage != "distill":
-        command += ["--stage", stage, "--resume-checkpoint", str(selected)]
+        command += ["--stage", stage]
+        if init_retry is None:
+            command += ["--resume-checkpoint", str(selected)]
     if max_updates is not None:
         command += ["--max-updates", str(max_updates)]
     log = (directory / f"worker_{suffix}.log").open("x")
+    retry_armed = False
     try:
+        if init_retry is not None:
+            _arm_initialization_retry(directory, init_retry, stage)
+            retry_armed = True
         child = subprocess.Popen(
             command,
             env=environment,
@@ -853,6 +949,12 @@ def resume_run(
         os.close(reader)
         os.close(writer)
         log.close()
+        if retry_armed:
+            RunStateStore(directory).terminal(
+                "FAILED",
+                failure=f"initialization retry spawn failed: {exc!r}",
+                writer_pid=os.getpid(),
+            )
         raise RuntimeError(f"worker spawn failed: {exc!r}") from exc
     os.close(writer)
     log.close()
@@ -903,6 +1005,14 @@ def resume_run(
         "attempt_suffix": suffix,
         "checkpoint": str(selected) if selected else None,
         "checkpoint_sha256": file_sha256(selected) if selected else None,
+        **(
+            {
+                "retry_from_frozen_initialization": True,
+                "initialization_sha256": init_retry["checkpoint_sha256"],
+            }
+            if init_retry is not None
+            else {}
+        ),
         "worker_pid": child.pid,
         "worker_start_ticks": identity.get("start_ticks"),
         "worker_identity": process_identity(

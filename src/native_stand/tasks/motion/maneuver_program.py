@@ -5,16 +5,18 @@ from __future__ import annotations
 VERSION = "motion48_height_travel_turn_schedule_v2"
 EXTENDED_VERSION = "motion48_height020_rate_limited_schedule_v3"
 RELAY_RAISE_VERSION = "motion040_stair_relay_fast_raise_v1"
+RELAY_RECEIVE_VERSION = "motion040_stair_relay_supported_receive_v2"
 RELAY_HEIGHT_RAMP_MS = 250
 RELAY_SUPPORT_READY_MS = 60
 RELAY_SPEED_RAMP_MS = 300
 # Only these explicit flat cohorts use the fast command. Other Motion
 # rehearsal consumes the existing rate-limited program.
 RELAY_AXES = ("relay_raise025", "relay_raise034", "relay_accel040")
+RELAY_RECEIVE_AXES = (*RELAY_AXES, "relay_receive")
 
 
 def relay_cohort_id(axis):
-    return RELAY_AXES.index(axis) + 1 if axis in RELAY_AXES else 0
+    return RELAY_RECEIVE_AXES.index(axis) + 1 if axis in RELAY_RECEIVE_AXES else 0
 
 
 def relay_times(cohort, like):
@@ -85,6 +87,29 @@ def relay_phase_flags(age, goals, cohort):
         torch.where(cohort > 0, (age >= high) & (age < accel), quiet),
         torch.where(cohort > 0, (age >= accel) & (age < accel + RELAY_SPEED_RAMP_MS / 1000), ramp),
     )
+
+
+def receive_tensor_program(age, target_xy, goals, cohort, initial, carry, rise, launch):
+    """Training command based on actual support. No new policy input columns."""
+    import torch
+
+    normal, rate = relay_tensor_program(age, target_xy, goals, cohort)
+    low = cohort == 4
+    since_rise = age - rise
+    rise_time = RELAY_HEIGHT_RAMP_MS / 1000
+    rise_fraction = (since_rise / rise_time).clamp(0, 1)
+    height = initial + (0.40 - initial) * rise_fraction
+    height = torch.where((rise >= 0) & (since_rise >= rise_time), 0.40, height)
+    height = torch.where(rise < 0, initial, height)
+    factor = torch.where(
+        launch < 0, 0.0, ((age - launch) / (RELAY_SPEED_RAMP_MS / 1000)).clamp(0, 1)
+    )
+    start_v = torch.where(low, carry, 0.0)
+    vx = start_v + (target_xy[:, 0] - start_v) * factor
+    cmd = torch.stack((vx, normal[:, 1], torch.where(low, height, normal[:, 2])), -1)
+    rising = (rise >= 0) & (since_rise >= 0) & (since_rise < rise_time)
+    rate = torch.where(low, torch.where(rising, (0.40 - initial) / rise_time, 0.0), rate)
+    return torch.where((cohort > 0)[:, None], cmd, normal), rate
 
 
 def extended_tensor_program(age, target_xy, goals):

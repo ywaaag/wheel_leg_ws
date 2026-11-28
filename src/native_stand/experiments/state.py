@@ -138,6 +138,34 @@ class RunStateStore:
         self._write(updated, {}, writer_pid=os.getpid(), allow_foreign=True)
         return updated
 
+    def reopen_for_initialization_retry(self, *, state, stage, archived_state):
+        """Arm a new owner handoff after a verified zero-update admission failure."""
+        current = self._require()
+        if current != state or current["status"] != "FAILED":
+            raise StateError("Initial retry needs the unchanged failed attempt")
+        if current["updates_used"] or current["samples_used"] or current["latest_model"]:
+            raise StateError("Initial retry cannot replace a learning or save boundary")
+        previous = {
+            "attempt_id": current["attempt_id"],
+            "failure": current["failure"],
+            "terminal_record": str(archived_state),
+        }
+        return self._write(
+            {
+                **current,
+                "status": STATUS_SUBMITTED,
+                "stage": stage,
+                "owner": {"pid": os.getpid(), "module": "owner.py"},
+                "worker_pid": None,
+                "attempt_id": None,
+                "failure": None,
+                "previous_failures": [*current.get("previous_failures", []), previous],
+            },
+            {},
+            writer_pid=os.getpid(),
+            allow_foreign=True,
+        )
+
     def terminal(
         self,
         status: str,

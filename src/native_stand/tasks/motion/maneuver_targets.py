@@ -78,6 +78,7 @@ def command_program(seconds, case):
     from .maneuver_program import (
         EXTENDED_VERSION,
         RELAY_RAISE_VERSION,
+        RELAY_RECEIVE_VERSION,
         extended_numpy_program,
         numpy_program,
         relay_cohort_id,
@@ -98,6 +99,21 @@ def command_program(seconds, case):
             torch.tensor([relay_cohort_id(case.get("axis"))]),
         )
         return command[0].numpy()
+    if case.get("command_program_version") == RELAY_RECEIVE_VERSION:
+        if relay_cohort_id(case.get("axis")):
+            raise ValueError("Support-triggered Motion relay needs its recorded physical schedule")
+        return extended_numpy_program(seconds, case["command"])
+    from . import unified_level as unified
+
+    if case.get("command_program_version") == unified.PROGRAM:
+        if unified.axis_id(case.get("axis")) in (
+            unified.BRAKE,
+            unified.LAUNCH,
+            unified.DROP,
+            unified.MICRO,
+        ):
+            raise ValueError("Unified Motion v3 transient/micro-yaw needs its runtime schedule")
+        return extended_numpy_program(seconds, case["command"])
     if case.get("command_program_version") is not None:
         raise ValueError("Unknown command timing version")
     import numpy as np

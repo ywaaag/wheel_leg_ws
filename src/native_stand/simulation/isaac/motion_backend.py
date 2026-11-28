@@ -103,6 +103,34 @@ def validate_job(job):
                 from native_stand.artifacts.branch_initialization import require_allocated
 
                 require_allocated(job)
+        from native_stand.tasks.motion.split_course import RELAY_RECEIVE_COURSE
+
+        if job.curriculum.version == RELAY_RECEIVE_COURSE:
+            from native_stand.tasks.motion.relay_receive import VERSION
+
+            from .motion_relay_assets import read_bank
+
+            if job.reward.version != VERSION or "stair" in job.reward.fields:
+                raise ValueError("Motion receive needs its independent reward version")
+            template = execution_json(job.assets["runtime_template"], job.assets)
+            read_bank(job, expected_asset_sha256=template["asset_sha256"])
+        from native_stand.tasks.motion import unified_level as unified
+
+        if job.curriculum.version == unified.COURSE:
+            from native_stand.tasks.motion.unified_reward import configuration as unified_reward
+
+            from .motion_unified_assets import read_banks, require_physical_evidence
+
+            if (
+                job.reward.version != unified.REWARD
+                or "stair" in job.reward.fields
+                or job.reward.fields.get("unified_level") != unified_reward()
+            ):
+                raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
+            template = execution_json(job.assets["runtime_template"], job.assets)
+            read_banks(job, expected_asset_sha256=template["asset_sha256"])
+            if job.limits.smoke_updates or job.limits.formal_updates:
+                require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
 
@@ -206,11 +234,28 @@ def unavailable_reason(job):
     return available(job)[1]
 
 
+def validate_submission_target(job, runs_root, run_id):
+    from native_stand.artifacts.branch_initialization import require_allocated
+
+    allocation = require_allocated(job)
+    if (
+        allocation
+        and "run_path" in allocation
+        and (
+            not run_id
+            or (Path(runs_root) / run_id).resolve() != Path(allocation["run_path"]).resolve()
+        )
+    ):
+        raise ValueError(
+            "Independent Motion allocation requires the exact --runs-root and --run-id"
+        )
+
+
 def preflight(job):
     validate_job(job)
     from native_stand.artifacts.branch_initialization import require_allocated
 
-    require_allocated(job)
+    allocation = require_allocated(job)
     if file_sha256(job.initialization.checkpoint) != job.initialization.sha256:
         raise ValueError("最新完整来源SHA不匹配")
     for name in ("runtime_template", "prefix_onnx"):
@@ -249,7 +294,116 @@ def preflight(job):
     for key, ref in references.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Motion依赖身份不同: " + key)
-    return v4_resource_preflight(job)
+    from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+
+    from .motion_relay_assets import ASSET_KEY
+
+    result = v4_resource_preflight(job)
+    if job.assets.get(ASSET_KEY) or job.assets.get(UNIFIED_KEY):
+        target_root = Path(allocation["run_path"]).parent
+        if shutil.disk_usage(target_root).free < 2 * 1024**3:
+            raise RuntimeError("Motion receive run filesystem has less than 2 GiB free")
+        result["compute_admission"] = check_receive_compute_admission(job)
+    return result
+
+
+def check_receive_compute_admission(job):
+    """One snapshot; shared compute still excludes designated simulation sessions."""
+    gpu = job.assets["physical_gpu_uuid"]
+    sharing = job.assets.get("motion_relay_gpu_sharing")
+    excluded_sessions = {s.encode() for s in sharing["excluded_sessions"]} if sharing else set()
+    query = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-compute-apps=gpu_uuid,pid,process_name",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    )
+    blockers, allowed = [], []
+    display = {"Xorg", "Xwayland", "gnome-shell", "nxnode.bin"}
+    for row in query.splitlines():
+        if not row.strip():
+            continue
+        uuid, pid, process = (value.strip() for value in row.split(",", 2))
+        if uuid != gpu or int(pid) == os.getpid() or Path(process).name in display:
+            continue
+        if sharing:
+            proc = Path("/proc") / pid
+            try:
+                argv = (proc / "cmdline").read_bytes()
+            except FileNotFoundError:
+                continue
+            try:
+                env = (proc / "environ").read_bytes().split(b"\0")
+            except FileNotFoundError:
+                continue
+            except PermissionError as exc:
+                # Privileged viewer processes may hide environ. Admit only a
+                # user-approved executable and entrypoint pair in this case.
+                args = argv.decode(errors="replace").split("\0")
+                if len(args) < 2 or not any(
+                    args[0] == v["executable"] and Path(args[1]).name == v["entrypoint"]
+                    for v in sharing.get("approved_viewers", [])
+                ):
+                    raise RuntimeError(f"Cannot identify RTX 4080 compute owner PID {pid}") from exc
+                env = []
+            session = next(
+                (
+                    v.removeprefix(b"HAPI_SESSION_ID=")
+                    for v in env
+                    if v.startswith(b"HAPI_SESSION_ID=")
+                ),
+                None,
+            )
+            reserved = session in excluded_sessions or any(
+                name in argv
+                for name in (b"calibrate_stair_firmware.py", b"replay_stair_calibration.py")
+            )
+            if reserved and _approved_stair_training(argv, session, pid, sharing):
+                reserved = False
+            if not reserved:
+                allowed.append({"pid": int(pid), "process": process})
+                continue
+        blockers.append(f"{pid}: {process}")
+    if blockers:
+        reason = (
+            "Motion receive conflicts with reserved simulation on RTX 4080: "
+            if sharing
+            else "Motion receive requires an idle RTX 4080: "
+        )
+        raise RuntimeError(reason + "; ".join(blockers))
+    return {"gpu_uuid": gpu, "sharing": bool(sharing), "compute_blockers": [], "allowed": allowed}
+
+
+def _approved_stair_training(argv, session, pid, sharing):
+    """An explicit exception for a real independent PPO worker, never a zero-PPO probe."""
+    args = argv.decode(errors="replace").rstrip("\0").split("\0")
+    if (
+        args[1:3] != ["-m", "native_stand.experiments.worker"]
+        or "--run-dir" not in args
+        or args.index("--run-dir") + 1 >= len(args)
+    ):
+        return False
+    path = Path(args[args.index("--run-dir") + 1]).resolve()
+    for entry in sharing.get("approved_stair_runs", []):
+        if session != entry["session"].encode() or path != Path(entry["path"]).resolve():
+            continue
+        spec = path / "run.json"
+        if not spec.is_file() or file_sha256(spec) != entry["run_sha256"]:
+            return False
+        run = read_json(spec)
+        config = run["config"]
+        state = read_json(path / "state.json") or {}
+        return (
+            (config["task"], config["backend"], config["algorithm"]) == ("stair", "isaac", "ppo")
+            and not config["assets"].get("stair_firmware_runtime", {}).get("paired")
+            and state.get("run_id") == run["run_id"] == path.name
+            and state.get("status") == "RUNNING"
+            and int(state.get("worker_pid") or 0) == int(pid)
+            and state.get("stage") == "formal"
+        )
+    return False
 
 
 def v4_resource_preflight(job):
@@ -337,6 +491,12 @@ class MotionProductionAdapter:
         )
         if allocation is not None and context.run_dir.name != allocation["run_id"]:
             raise ValueError("有界分配只能由唯一声明的run消费")
+        if (
+            allocation is not None
+            and allocation.get("run_path")
+            and context.run_dir.resolve() != Path(allocation["run_path"]).resolve()
+        ):
+            raise ValueError("Independent Motion worker allocation path differs")
         job = context.job
         validate_job(job)
         self.context = context
@@ -586,15 +746,21 @@ class MotionProductionAdapter:
         if self.job.assets.get("motor_limits") or "contract" in response:
             references["V4"] = dict(path=response["contract"], sha256=response["contract_sha256"])
         branch = self.source.get("branch_initialization_record")
+        if self.job.assets.get("motion_relay_receive_bank"):
+            references["motion_relay_receive_bank"] = self.job.assets["motion_relay_receive_bank"]
+        unified_assets = self.job.assets.get("motion_unified_level")
+        if unified_assets:
+            for key in ("receive", "drop", "physical_evidence"):
+                if unified_assets.get(key):
+                    references["motion_unified_" + key] = unified_assets[key]
         if branch is not None:
             paths = RuntimePaths.from_assets(self.job.assets)
             references["branch_initialization"] = paths.view(
                 self.job.assets["branch_initialization"]
             )
             from native_stand.artifacts.branch_initialization import (
-                CONTINUED_COURSE,
                 COURSE_RECORDS,
-                NEW_COURSE_GRANTS,
+                TRAINING_COURSE_RECORDS,
             )
             from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
 
@@ -610,13 +776,15 @@ class MotionProductionAdapter:
             elif branch["version"] in COURSE_RECORDS:
                 for key in ("source_run", "observed_state", "observed_budget", "output_contract"):
                     references["branch_" + key] = paths.view(branch[key])
-                if branch["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE):
+                if branch["version"] in TRAINING_COURSE_RECORDS:
                     for key in (
                         "allocation",
                         "settlement",
                         *(("new_authorization",) if branch.get("new_authorization") else ()),
                     ):
                         references["branch_" + key] = paths.view(branch[key])
+                for key, ref in branch.get("paired_credit", {}).items():
+                    references["paired_credit_" + key] = paths.view(ref)
             else:
                 for key in ("selection", "settlement"):
                     references["branch_" + key] = paths.view(branch[key])
@@ -665,7 +833,14 @@ class MotionProductionAdapter:
     def _open_environment(self):
         import signal
 
+        from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+
+        from .motion_relay_assets import ASSET_KEY
+
         job = self.job
+        if ASSET_KEY in job.assets or UNIFIED_KEY in job.assets:
+            receipt = check_receive_compute_admission(job)
+            write_json(self.context.output / "compute_admission.json", receipt)
         from .legacy_support import activate_view, loaded_legacy_sources
 
         activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
@@ -808,6 +983,12 @@ class MotionProductionAdapter:
             from .maneuver_planned import readback as planned_readback
 
             readback["planned_Critic"] = planned_readback(self.env, self.obs)
+        if job.assets.get("motion_unified_level"):
+            from .motion_unified_assets import solver_readback
+
+            readback["motion_unified_solver"] = solver_readback(
+                self.env, job.assets["motion_unified_level"]["solver"]
+            )
         if getattr(self.env, "motion_terrain_readback", None) is not None:
             readback["terrain"] = self.env.motion_terrain_readback
         if getattr(self.env, "motion_stair_readback", None) is not None:
@@ -1102,6 +1283,8 @@ class MotionProductionAdapter:
             )
         scope = getattr(self, "_update_scope", {})
         if index == 1 and not (self.context.run_dir / "source/first_update.json").is_file():
+            relay = getattr(self.env, "motion_relay_receive", None)
+            unified_rt = getattr(self.env, "motion_unified", None)
             write_json(
                 self.context.run_dir / "source/first_update.json",
                 {
@@ -1112,6 +1295,8 @@ class MotionProductionAdapter:
                     "PPO": scope.get("detail"),
                     "physical_ticks": self.env.motion_timing.tick,
                     "physical_control": self.physical_readback(),
+                    **({"motion_receive": relay.readback()} if relay is not None else {}),
+                    **({"motion_unified": unified_rt.readback()} if unified_rt is not None else {}),
                 },
             )
         if (
@@ -1957,6 +2142,11 @@ def annotate_retention(value, env, job):
             wheel_support=env.recovery_snapshot[:, 10:12],
         )
     valid &= (env.command[:, 2] - 0.34).abs() < 1e-6
+    unified_rt = getattr(env, "motion_unified", None)
+    if unified_rt is not None:
+        # Dynamic drop_catch rows share the 0.34 m nominal command; never pull
+        # impact absorption back toward nominal flat standing Teacher actions.
+        valid &= unified_rt.axis == 0
     if job.assets.get("terrain_scene") is not None:
         # Same command on rough terrain is a NEW dynamic state; the nominal
         # flat Teacher bank is not a label for that state.

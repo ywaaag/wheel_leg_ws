@@ -6,7 +6,13 @@ import copy
 
 import torch
 
-from .maneuver_program import RELAY_RAISE_VERSION, RELAY_SPEED_RAMP_MS, relay_times
+from . import unified_level as unified
+from .maneuver_program import (
+    RELAY_RAISE_VERSION,
+    RELAY_RECEIVE_VERSION,
+    RELAY_SPEED_RAMP_MS,
+    relay_times,
+)
 from .maneuver_targets import MINIMUM_SIGNED_YAW_GAIN, mode_masks
 from .sample_accounting import SampleAccounting
 
@@ -44,11 +50,25 @@ def episode_class(base_class, *, version=VERSION):
             self.samples_by_cohort = self.sample_accounting.cohort[0]
             self._last_export_identity = self._last_export_report = None
             self.fast_relay = env.stage_spec.get("command_program_version") == RELAY_RAISE_VERSION
+            self.relay_receive = (
+                env.stage_spec.get("command_program_version") == RELAY_RECEIVE_VERSION
+            )
+            self.unified = env.stage_spec.get("command_program_version") == unified.PROGRAM
+            if self.unified:
+                from .unified_progress import METRICS, POSE_COLUMNS
+
+                self.unified_groups = torch.zeros(k, len(METRICS), device=device)
+                self.unified_pose = torch.zeros(k, len(POSE_COLUMNS), device=device)
+                self.unified_pose_count = torch.zeros(k, device=device)
             if self.fast_relay:
                 # Raise samples/error, speed-ramp samples/error, offered and
                 # physically eligible launches, transient passes.
                 self.fast_response = torch.zeros(n, 7, device=device)
                 self.fast_groups = torch.zeros(k, 7, device=device)
+            if self.relay_receive:
+                from .relay_receive import WINDOW_COLUMNS
+
+                self.receive_groups = torch.zeros(k, WINDOW_COLUMNS, device=device)
             if response_checked:
                 self.response_sums = torch.zeros(n, 4, device=device)
                 self.response_groups = torch.zeros(k, 6, device=device)
@@ -67,6 +87,10 @@ def episode_class(base_class, *, version=VERSION):
                 names.append("response_groups")
             if self.fast_relay:
                 names.append("fast_groups")
+            if self.relay_receive:
+                names.append("receive_groups")
+            if self.unified:
+                names.extend(("unified_groups", "unified_pose", "unified_pose_count"))
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -146,7 +170,12 @@ def episode_class(base_class, *, version=VERSION):
             c = e.motion_action_command
             s = e.recovery_snapshot
             p = e.standing_snapshot
-            mode = mode_masks(c, is_flat=getattr(e, "motion_flat_terrain", None))
+            u = e.motion_unified if self.unified else None
+            mode = (
+                u.modes(c)
+                if u is not None
+                else mode_masks(c, is_flat=getattr(e, "motion_flat_terrain", None))
+            )
             changing = (e.maneuver_goal_height - 0.34).abs() > 1e-6
             start = torch.where(
                 changing,
@@ -166,6 +195,8 @@ def episode_class(base_class, *, version=VERSION):
                 start = relay_scored_start(
                     e.target_xy, e.maneuver_goal_height, e.maneuver_relay_cohort[e.command_index]
                 )
+            if u is not None:
+                start = unified.scoring_start(e.target_xy, e.maneuver_goal_height, u.axis)
             window = valid & (age >= start) & (age <= 31.0)
             self.n.add_(valid.float())
             self.hold.add_(window.float())
@@ -200,13 +231,17 @@ def episode_class(base_class, *, version=VERSION):
             if response_checked:
                 from .maneuver_targets import roll_target
 
-                command_bank = roll_target(c)
+                command_bank = roll_target(c) if u is None else unified.roll_target(c)
                 # Signed physical roll and measured-motion reference are diagnostics,
                 # not a new reward or a claim of centripetal-force identification.
-                actual_bank = torch.where(
-                    mode["travel_turn"],
-                    -torch.atan(s[:, 7] * s[:, 9] / 9.81).clamp(-0.30, 0.30),
-                    torch.zeros_like(s[:, 7]),
+                actual_bank = (
+                    torch.where(
+                        mode["travel_turn"],
+                        -torch.atan(s[:, 7] * s[:, 9] / 9.81).clamp(-0.30, 0.30),
+                        torch.zeros_like(s[:, 7]),
+                    )
+                    if u is None
+                    else command_bank
                 )
                 diagnostic = torch.stack(
                     (p[:, 1], command_bank, actual_bank, (p[:, 1] - actual_bank).abs()), -1
@@ -265,6 +300,11 @@ def episode_class(base_class, *, version=VERSION):
                     ),
                     s.new_tensor(MINIMUM_SIGNED_YAW_GAIN),
                 )
+                if u is not None:
+                    signal = u.progress.yaw_signal[ids]
+                    gain = signal[:, 0] / signal[:, 1].clamp_min(1e-6)
+                    required = signal[:, 1] > 0.01
+                    minimum_gain = torch.where(u.axis[ids] == unified.MICRO, 0.35, minimum_gain)
                 response_ok = ~required | (gain >= minimum_gain)
                 passed &= response_ok
                 extra = torch.cat(
@@ -290,6 +330,52 @@ def episode_class(base_class, *, version=VERSION):
                 data[:, 6] = response_ok.float()
                 self.fast_groups.index_add_(0, index, data)
                 passed &= (e.maneuver_relay_cohort[index] == 0) | response_ok
+            if self.relay_receive:
+                cohort = e.maneuver_relay_cohort[index]
+                response_ok, values = e.motion_relay_receive.response.end(
+                    ids, cohort, e.target_xy[ids, 0]
+                )
+                self.receive_groups.index_add_(0, index, values * (cohort > 0)[:, None])
+                passed &= (cohort == 0) | response_ok
+            if u is not None:
+                axis = u.axis[ids]
+                transient = (axis >= unified.BRAKE) & (axis <= unified.DROP)
+                qualified, stats, posture = u.progress.summary(
+                    ids, axis, count, e.target_xy[ids], result[0][ids]
+                )
+                self.unified_groups.index_add_(0, index, stats)
+                observed = count > 0
+                self.unified_pose.index_add_(0, index, posture * observed[:, None])
+                self.unified_pose_count.index_add_(0, index, observed.float())
+                leveled = (posture[:, :2] <= unified.ANGLE_RMS).all(-1) & (
+                    posture[:, 2:4] <= unified.ANGLE_PEAK
+                ).all(-1)
+                mirror = ~mode["symmetry_required"][ids] | (
+                    posture[:, 4:6] <= unified.MIRROR_RMS
+                ).all(-1)
+                # The v3 P0 flat gates use precise physical thresholds, not
+                # the old 5%-violations proxy used by banked turn curricula.
+                stable = full & leveled & mirror & support_ok & (mean[:, 3] <= 0.02)
+                stable &= mean[:, 8].sqrt() <= 0.30
+                velocity_tol = torch.maximum(c[ids, 0].abs() * 0.15, s.new_tensor(0.20))
+                velocity_tol = torch.where(mode["standing"][ids], 0.08, velocity_tol)
+                yaw_ok = (
+                    response_ok & (mean[:, 5] <= yaw_tol)
+                    if response_checked
+                    else mean[:, 5] <= yaw_tol
+                )
+                stable_pass = (
+                    stable
+                    & (mean[:, 4] <= velocity_tol)
+                    & yaw_ok
+                    & (mean[:, 9] <= 0.30)
+                    & spin_ok
+                    & (~mode["spin"][ids] | (posture[:, 7] <= 1.0))
+                )
+                real_finish = (self.n[ids] >= unified.SHORT_STEPS) & ~result[0][ids]
+                full = torch.where(transient, real_finish, full)
+                quality = torch.where(transient, real_finish & qualified, stable)
+                passed = torch.where(transient, real_finish & qualified, stable_pass)
             self.count.index_add_(0, index, torch.ones_like(count))
             self.complete.index_add_(0, index, full.float())
             self.quality.index_add_(0, index, quality.float())
@@ -364,6 +450,17 @@ def episode_class(base_class, *, version=VERSION):
             rows = []
             responses = self.response_groups.cpu().tolist() if response_checked else None
             fast = self.fast_groups.cpu().tolist() if self.fast_relay else None
+            if self.relay_receive:
+                from .relay_receive import report as relay_report
+
+                receive = self.receive_groups.cpu().tolist()
+            if self.unified:
+                from .unified_progress import POSE_COLUMNS
+                from .unified_progress import report as unified_report
+
+                unified_values = self.unified_groups.cpu().tolist()
+                unified_pose = self.unified_pose.cpu().tolist()
+                unified_count = self.unified_pose_count.cpu().tolist()
             for i, a in enumerate(all_values):
                 n = a[0]
                 v = [x / n if n else None for x in a[4:]]
@@ -406,9 +503,13 @@ def episode_class(base_class, *, version=VERSION):
                     extra = [x / n if n else None for x in responses[i]]
                     required = abs(stage["commands"][i][1]) > 0.05
                     minimum_gain = (
-                        stage.get("minimum_signed_yaw_gain", MINIMUM_SIGNED_YAW_GAIN)
-                        if abs(stage["commands"][i][0]) > 0.05
-                        else MINIMUM_SIGNED_YAW_GAIN
+                        0.35
+                        if self.unified and stage["maneuver_tasks"][i] == "straight_micro_yaw"
+                        else (
+                            stage.get("minimum_signed_yaw_gain", MINIMUM_SIGNED_YAW_GAIN)
+                            if abs(stage["commands"][i][0]) > 0.05
+                            else MINIMUM_SIGNED_YAW_GAIN
+                        )
                     )
                     rows[-1].update(
                         yaw_response_required=required,
@@ -421,7 +522,8 @@ def episode_class(base_class, *, version=VERSION):
                         measured_motion_bank_MAE_rad=extra[3],
                         bank_diagnostic="measured vx*yaw projection; not independent force/curve certification",
                     )
-                if fast is not None and stage["maneuver_tasks"][i].startswith("relay_"):
+                axis = stage["maneuver_tasks"][i]
+                if fast is not None and axis.startswith("relay_"):
                     nh, eh, nv, ev, offered, ready, transient_pass = fast[i]
                     rows[-1].update(
                         raise_command_MAE_m=eh / nh if nh else None,
@@ -430,6 +532,25 @@ def episode_class(base_class, *, version=VERSION):
                         true_support_launch_fraction=ready / n if n else None,
                         timed_response_pass_fraction=transient_pass / n if n else None,
                     )
+                if self.relay_receive and axis.startswith("relay_"):
+                    rows[-1]["relay_response"] = relay_report(
+                        n, receive[i], receive=axis == "relay_receive"
+                    )
+                if self.unified:
+                    rows[-1]["level_motion"] = {
+                        key: value / unified_count[i] if unified_count[i] else None
+                        for key, value in zip(POSE_COLUMNS, unified_pose[i], strict=True)
+                    }
+                    if axis in unified.AXES[:3]:
+                        rows[-1]["unified_response"] = unified_report(
+                            int(n), unified_values[i], axis
+                        )
+                        rows[-1]["unified_level"] = stage["unified_levels"][i]
+                    if axis == "drop_catch":
+                        rows[-1]["equivalent_drop_range_m"] = list(
+                            unified.DROP_LEVELS[stage["unified_levels"][i]][:2]
+                        )
+                        rows[-1]["drop_forward_speed_mps"] = stage["commands"][i][0]
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
                     rows[-1].update(
@@ -453,6 +574,12 @@ def episode_class(base_class, *, version=VERSION):
                 self.response_groups.zero_()
             if self.fast_relay:
                 self.fast_groups.zero_()
+            if self.relay_receive:
+                self.receive_groups.zero_()
+            if self.unified:
+                self.unified_groups.zero_()
+                self.unified_pose.zero_()
+                self.unified_pose_count.zero_()
             result = dict(
                 version=version,
                 stage_revision=stage["id"],

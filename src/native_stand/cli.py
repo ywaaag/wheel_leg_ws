@@ -264,6 +264,10 @@ def cmd_resume(args) -> int:
     record = read_json(source / "run.json")
     if record is None:
         raise CommandError(f"不是新结构run目录: {source}", EXIT_INVALID)
+    if args.dry_run:
+        from native_stand.artifacts.motion_relay_transfer import check_paired_resume
+
+        check_paired_resume(source, record)
     # 只认run内保存的有效配置；原始config_path仅作来源说明，文件即使删除也不影响恢复。
     job = job_from_record(record["config"])
     if job.algorithm == "distillation":
@@ -299,26 +303,46 @@ def cmd_resume(args) -> int:
         return EXIT_OK
     checkpoint = Path(args.checkpoint) if args.checkpoint else _latest_checkpoint(source)
     if checkpoint is None:
-        raise CommandError("该run没有选中或最新的完整checkpoint，无法恢复", EXIT_INVALID)
-    resumed = with_initialization(job, checkpoint)
-    if not resumed.initialization.sha256:
-        raise CommandError("恢复checkpoint缺少SHA", EXIT_INVALID)
-    load_full(resumed.initialization.checkpoint)
-    if args.dry_run:
-        _emit(
-            args,
-            {
-                "action": "resume-plan",
-                "from": str(source),
-                "checkpoint": str(resumed.initialization.checkpoint),
-                "sha256": resumed.initialization.sha256,
-                "updates_used_in_source": (read_json(source / "state.json", {}) or {}).get(
-                    "updates_used"
-                ),
-            },
-            text="恢复计划已核对完整checkpoint；dry-run未创建run",
-        )
-        return EXIT_OK
+        from native_stand.experiments.owner import plan_initialization_retry
+
+        retry = plan_initialization_retry(source, record)
+        if retry is None:
+            raise CommandError("该run没有选中或最新的完整checkpoint，无法恢复", EXIT_INVALID)
+        if args.dry_run:
+            _emit(
+                args,
+                {
+                    "action": "retry-frozen-initialization-plan",
+                    "run": str(source),
+                    "previous_attempt": retry["state"]["attempt_id"],
+                    "checkpoint": str(retry["checkpoint"]),
+                    "sha256": retry["checkpoint_sha256"],
+                    "budget_refreshed": False,
+                    "writes": False,
+                },
+                text="零更新资源拒绝可在同一run重试冻结初始化；dry-run不写状态",
+            )
+            return EXIT_OK
+    else:
+        resumed = with_initialization(job, checkpoint)
+        if not resumed.initialization.sha256:
+            raise CommandError("恢复checkpoint缺少SHA", EXIT_INVALID)
+        load_full(resumed.initialization.checkpoint)
+        if args.dry_run:
+            _emit(
+                args,
+                {
+                    "action": "resume-plan",
+                    "from": str(source),
+                    "checkpoint": str(resumed.initialization.checkpoint),
+                    "sha256": resumed.initialization.sha256,
+                    "updates_used_in_source": (read_json(source / "state.json", {}) or {}).get(
+                        "updates_used"
+                    ),
+                },
+                text="恢复计划已核对完整checkpoint；dry-run未创建run",
+            )
+            return EXIT_OK
     from native_stand.experiments.owner import resume_run
 
     # Resume retains the immutable run recipe/allocation. The checkpoint is

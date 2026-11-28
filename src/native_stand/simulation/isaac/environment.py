@@ -56,6 +56,12 @@ def environment(
     maneuver = strategy is not None and strategy.maneuver
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
+    from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
+
+    if job.assets.get(UNIFIED_KEY):
+        from .motion_unified_assets import configure_solver
+
+        configure_solver(cfg, job.assets[UNIFIED_KEY]["solver"])
     if skill is not None:
         skill.configure_plant(cfg)
     for key in ("effort_limit", "effort_limit_sim"):
@@ -208,12 +214,16 @@ def environment(
     )
     if maneuver:
         from .maneuver_runtime import attach
+        from .motion_relay_assets import read_bank
+        from .motion_unified_assets import read_banks
 
         attach(
             env,
             corrections,
             reward_config=job.reward.fields["maneuver"],
             command_program_version=stage.get("command_program_version"),
+            relay_bank=read_bank(job, expected_asset_sha256=spec["asset_sha256"]),
+            v3_banks=read_banks(job, expected_asset_sha256=spec["asset_sha256"]),
         )
         env.planned_value_ready = job.model.critic_input in (877, 881)
         env.extended_height_quality = job.action.version in (

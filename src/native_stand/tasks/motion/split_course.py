@@ -7,16 +7,25 @@ import math
 
 from native_stand.artifacts.io import json_digest
 
-from .maneuver_program import RELAY_AXES, RELAY_RAISE_VERSION
+from . import unified_level as unified
+from .maneuver_program import (
+    RELAY_AXES,
+    RELAY_RAISE_VERSION,
+    RELAY_RECEIVE_AXES,
+    RELAY_RECEIVE_VERSION,
+)
 from .progressive_course import FAMILIES, mixtures, split, stage_from_rows
 
 RELAY_RAISE_COURSE = "motion040_relay_approach_branch_v1"
+RELAY_RECEIVE_COURSE = "motion040_relay_receive_branch_v2"
 VERSIONS = {
     "motion48_travel_branch_v1": "motion",
     "motion48_spin_branch_v1": "spin",
     "motion48_height020_roughH1_branch_v2": "motion",
     "motion48_turn_focus_branch_v3": "motion",
     RELAY_RAISE_COURSE: "motion",
+    RELAY_RECEIVE_COURSE: "motion",
+    unified.COURSE: "motion",
 }
 TURN_FOCUS_VERSION = "motion48_turn_focus_branch_v3"
 STAIR_VERSION = "motion040_stair020_branch_v1"
@@ -34,7 +43,13 @@ STAIR_VERSIONS = (
     STAIR_CONTACT_TUCK_VERSION,
 )
 VERSIONS.update(dict.fromkeys(STAIR_VERSIONS, "motion"))
-FOCUS_VERSIONS = (TURN_FOCUS_VERSION, RELAY_RAISE_COURSE, *STAIR_VERSIONS)
+FOCUS_VERSIONS = (
+    TURN_FOCUS_VERSION,
+    RELAY_RAISE_COURSE,
+    RELAY_RECEIVE_COURSE,
+    unified.COURSE,
+    *STAIR_VERSIONS,
+)
 MAX_COMMAND_MAGNITUDE = 3.4028234663852886e38  # Actual command tensors use float32.
 DR_PROGRESSION = "shared_strength_independent_of_task_axes"
 
@@ -52,18 +67,22 @@ def validate_configuration(value):
     if any(not 0 <= f <= 1 for f in value["fractions"].values()):
         raise ValueError("分支采样比例无效")
     program = value["command_program_version"]
-    if value["version"] == RELAY_RAISE_COURSE:
+    if value["version"] == unified.COURSE:
+        unified.validate_course(value)
+    elif value["version"] in (RELAY_RAISE_COURSE, RELAY_RECEIVE_COURSE):
+        receiving = value["version"] == RELAY_RECEIVE_COURSE
+        axes = RELAY_RECEIVE_AXES if receiving else RELAY_AXES
+        timing = RELAY_RECEIVE_VERSION if receiving else RELAY_RAISE_VERSION
         if (
-            program != RELAY_RAISE_VERSION
-            or set(value["targets"]) != set(RELAY_AXES)
+            program != timing
+            or set(value["targets"]) != set(axes)
             or any(
                 not 1.6 <= vx <= 2.2 or yaw != 0 or h != 0.40
                 for targets in value["targets"].values()
                 for vx, yaw, h in targets
             )
-            or any(
-                value.get("terrain_by_axis", {}).get(axis, "flat") != "flat" for axis in RELAY_AXES
-            )
+            or any(value.get("terrain_by_axis", {}).get(axis, "flat") != "flat" for axis in axes)
+            or (receiving and value["anchors"].get("approach040") != [2.0, 0, 0.40])
         ):
             raise ValueError("Motion relay approach requires explicit .40 m flat straight cohorts")
     elif program not in (
@@ -131,7 +150,7 @@ def validate_configuration(value):
         if (
             len(target) != 3
             or not all(_finite_number(x) and abs(x) <= MAX_COMMAND_MAGNITUDE for x in target)
-            or not 0.30 <= target[2] <= 0.40
+            or not (0.25 if value["version"] == unified.COURSE else 0.30) <= target[2] <= 0.40
         ):
             raise ValueError("复习锚点必须有限且在已有高度合同内")
         if branch == "spin" and (
@@ -366,7 +385,21 @@ class SplitCourse:
                     target = self._target(state, axis)
                     if not all(math.isfinite(v) for v in target):
                         raise ValueError("实际自转端点必须有限")
-                    add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
+                    if self.VERSION == unified.COURSE:
+                        variants = unified.variants(axis, target)
+                        # Largest-remainder allocation keeps exact slots and prioritizes fractional misses.
+                        count = [int(n * x[2]) for x in variants]
+                        order = sorted(
+                            range(len(variants)),
+                            key=lambda i: n * variants[i][2] - count[i],
+                            reverse=True,
+                        )
+                        for i in order[: n - sum(count)]:
+                            count[i] += 1
+                        for size, (tag, cmd, _) in zip(count, variants, strict=True):
+                            add(size, cmd, p, f"focus_{axis}_{level}_{tag}_{p}", axis=axis)
+                    else:
+                        add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
             else:
                 raise ValueError("未知分支采样类别: " + name)
         if sum(r["count"] for r in rows) != envs or len(rows) > 128:
@@ -391,6 +424,12 @@ class SplitCourse:
                 for r in rows
             ],
         )
+        if self.VERSION == RELAY_RECEIVE_COURSE:
+            result["relay_receive_levels"] = [
+                state["levels"][r["axis"]] if r["axis"] in RELAY_RECEIVE_AXES else -1 for r in rows
+            ]
+        if self.VERSION == unified.COURSE:
+            result["unified_levels"] = [state["levels"].get(r["axis"], -1) for r in rows]
         if self.VERSION in FOCUS_VERSIONS:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result

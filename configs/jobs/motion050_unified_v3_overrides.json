@@ -1,0 +1,57 @@
+{
+  "curriculum": {"version": "motion040_relay_brake_drop_level_branch_v3"},
+  "reward": {
+    "version": "motion_flat_relay_brake_drop_level_v3",
+    "fields": {
+      "unified_level": {
+        "version": "motion_flat_relay_brake_drop_level_v3",
+        "policy_dt_s": 0.01,
+        "roll_reference_rad": 0.0,
+        "pitch_reference_rad": 0.0,
+        "fullchain_roll_scale_rad": 0.05,
+        "stand_drift_deadband_mps": 0.03,
+        "zero_position_hold": false,
+        "drop_absorption_ms": 350
+      }
+    }
+  },
+  "assets": {
+    "branch_course": {
+      "version": "motion040_relay_brake_drop_level_branch_v3",
+      "command_program_version": "motion040_relay_brake_drop_level_schedule_v3",
+      "fractions": {"clean": 0.08, "combined": 0.07, "anchors": 0.20, "focus": 0.65},
+      "anchors": {
+        "forward": [3.6, 0, 0.34],
+        "backward": [-3.6, 0, 0.34],
+        "yaw_positive": [0, 2, 0.34],
+        "yaw_negative": [0, -2, 0.34],
+        "approach040": [2, 0, 0.40],
+        "low_stand025": [0, 0, 0.25]
+      },
+      "targets": {
+        "relay_brake025": [[0, 0, 0.25], [0, 0, 0.25], [0, 0, 0.25]],
+        "relay_brake_rise_launch": [[1.4, 0, 0.40], [1.7, 0, 0.40], [2.0, 0, 0.40]],
+        "drop_catch": [[2.0, 0, 0.34], [2.0, 0, 0.34], [2.0, 0, 0.34]],
+        "level_turn": [[1.5, 0.40, 0.34], [2.2, 0.60, 0.34], [3.0, 0.80, 0.34], [3.0, 1.0, 0.34]],
+        "straight_micro_yaw": [[1.0, 0.0, 0.34], [2.0, 0.0, 0.34], [3.0, 0.0, 0.34]]
+      },
+      "initial_levels": {
+        "relay_brake025": 0,
+        "relay_brake_rise_launch": 0,
+        "drop_catch": 0,
+        "level_turn": 0,
+        "straight_micro_yaw": 0
+      },
+      "focus_weights": {
+        "relay_brake025": 0.26,
+        "relay_brake_rise_launch": 0.18,
+        "drop_catch": 0.26,
+        "level_turn": 0.16,
+        "straight_micro_yaw": 0.14
+      },
+      "minimum_signed_yaw_gain": 0.75,
+      "terrain_by_axis": {},
+      "basis": "Unified Motion050 v3: zero-roll level turns and micro-yaw straight travel, 0.25 m low-posture relay brake and rise-launch, and 5-35 cm moving drop_catch absorption on native horizontal planes"
+    }
+  }
+}
