@@ -355,6 +355,10 @@ def preflight(job):
         from .iterative_supervision import preflight as iteration_preflight
 
         iteration_preflight(job)
+    if job.assets.get("stair_distillation"):
+        from .stair_supervision import validate
+
+        validate(job)
     return dict(status="CPU_SUPERVISION_PREFLIGHT", physical_preflight=False)
 
 

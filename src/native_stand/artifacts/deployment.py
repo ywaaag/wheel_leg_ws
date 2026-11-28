@@ -5,6 +5,7 @@ from pathlib import Path
 from .io import file_sha256, read_json, write_json, write_npz
 
 VERSION = "wheel_leg_deployment_v1"
+CUBIC_ACTORS = ("recovery_physical", "stair_atomic_physical")
 
 
 def export_package(
@@ -81,14 +82,14 @@ def check_output_golden(actual, expected, kind):
     """Compare in declared physical supervision units, not mixed rad/rad_s."""
     import numpy as np
 
-    scale = np.array([0.05, 0.05, 10.0, 0.05, 0.05, 10.0]) if kind == "recovery_physical" else 1.0
+    scale = np.array([0.05, 0.05, 10.0, 0.05, 0.05, 10.0]) if kind in CUBIC_ACTORS else 1.0
     np.testing.assert_allclose(actual / scale, expected / scale, rtol=1e-5, atol=1e-5)
     error = np.abs(actual - expected)
     return dict(
         max_abs_error=float(error.max()),
         per_channel_max_abs_error=error.max(0).tolist(),
         tolerance="rtol=1e-5,atol=1e-5 after physical supervision scaling"
-        if kind == "recovery_physical"
+        if kind in CUBIC_ACTORS
         else "rtol=1e-5,atol=1e-5",
     )
 
@@ -136,9 +137,9 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         actor,
     )
     write_npz(output / "golden.npz", dict(inputs=x.numpy(), outputs=y.numpy()))
-    if spec.kind == "recovery_physical":
+    if spec.kind in CUBIC_ACTORS:
         with torch.no_grad():
-            mean = model.actor.mean(x)
+            mean = model.actor.mlp(x).tanh()
         write_npz(
             output / "golden.npz", dict(inputs=x.numpy(), mean=mean.numpy(), outputs=y.numpy())
         )
@@ -156,6 +157,7 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         shutil.copyfile(path, dest)
         copied.append(dict(**ref, package_path=str(dest.relative_to(output))))
     if onnx:
+        output_name = "physical_target" if spec.kind == "stair_atomic_physical" else "mean"
 
         class Mean(torch.nn.Module):
             def __init__(self):
@@ -170,8 +172,8 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             (x,),
             str(output / "actor.onnx"),
             input_names=["observation"],
-            output_names=["mean"],
-            dynamic_axes={"observation": {0: "batch"}, "mean": {0: "batch"}},
+            output_names=[output_name],
+            dynamic_axes={"observation": {0: "batch"}, output_name: {0: "batch"}},
             opset_version=17,
             dynamo=False,
         )
@@ -203,7 +205,7 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             options["source"] = output / "control_core_source"
         c_build = build(output / "control.so", **options)
     C_decoder_error = None
-    if c_build and execution["C_core"] == "rl_policy_core_v1" and spec.kind == "recovery_physical":
+    if c_build and execution["C_core"] == "rl_policy_core_v1" and spec.kind in CUBIC_ACTORS:
         import numpy as np
 
         from native_stand.simulation.control_core import ControlCore
@@ -217,12 +219,22 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         )
         np.testing.assert_allclose(decoded, y.numpy(), atol=2e-5, rtol=1e-6)
         C_decoder_error = float(np.abs(decoded - y.numpy()).max())
-    C_actor = None
-    if c_build and execution["C_core"] == "rl_policy_core_v1" and spec.kind == "recovery_physical":
-        from .c_actor import export_recovery_actor
+    C_stair = None
+    if spec.kind == "stair_atomic_physical":
+        if not c_build or execution["C_core"] != "rl_policy_core_v1" or not golden or not onnx:
+            raise ValueError("Stair requires the physical C ABI, ONNX and real golden")
+        from .stair_deployment import check_execution
 
-        C_actor = export_recovery_actor(
+        C_stair = check_execution(
+            output, core, x.numpy(), y.numpy(), golden, execution["control"]["effort_limits_nm"]
+        )
+    C_actor = None
+    if c_build and execution["C_core"] == "rl_policy_core_v1" and spec.kind in CUBIC_ACTORS:
+        from .c_actor import export_cubic_actor
+
+        C_actor = export_cubic_actor(
             model.actor,
+            spec.output_contract,
             output,
             x.numpy(),
             y.numpy(),
@@ -235,17 +247,17 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         version=VERSION,
         source=dict(path=str(source.path), sha256=source.sha256),
         inference_spec=spec.record(),
-        actor_output_space="physical_target" if spec.kind == "recovery_physical" else "policy_raw",
-        decoder_in_actor=spec.kind == "recovery_physical",
+        actor_output_space="physical_target" if spec.kind in CUBIC_ACTORS else "policy_raw",
+        decoder_in_actor=spec.kind in CUBIC_ACTORS,
         execution=execution,
         golden_source=golden,
         golden_contract=dict(
             origin="source_dataset_rows" if golden is not None else "synthetic_numeric_probe",
             input_space="normalized_actor_observation",
-            output_space="physical_target" if spec.kind == "recovery_physical" else "policy_raw",
+            output_space="physical_target" if spec.kind in CUBIC_ACTORS else "policy_raw",
             channel_order="model_left_hip_active_wheel_right_hip_active_wheel",
             physical_units=["rad", "rad", "rad/s", "rad", "rad", "rad/s"]
-            if spec.kind == "recovery_physical"
+            if spec.kind in CUBIC_ACTORS
             else None,
             provenance="SHA-bound dataset reference; producer qualification remains external",
         ),
@@ -255,6 +267,7 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             torch_golden=True,
             C_decoder_max_abs_error=C_decoder_error,
             C_actor=C_actor,
+            **({"stair_execution": C_stair} if C_stair is not None else {}),
             ONNX_reference=True if onnx else "NOT_RUN",
             ONNX_error=ONNX_error,
             ORT="NOT_RUN",
@@ -295,7 +308,7 @@ def verify_package(directory):
     )
     with np.load(directory / "golden.npz") as data:
         actual = model.mean(torch.from_numpy(data["inputs"])).numpy()
-        if spec.kind == "recovery_physical":
+        if spec.kind in CUBIC_ACTORS:
             check_output_golden(actual, data["outputs"], spec.kind)
         else:
             np.testing.assert_allclose(actual, data["outputs"], atol=1e-6, rtol=1e-6)

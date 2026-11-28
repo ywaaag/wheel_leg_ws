@@ -151,3 +151,14 @@ Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34
 `max_blocks=null`和`continuation.max_adaptations=null`允许持续补教，直到开发合格项全部保真通过、用户停止、资源边界或工程故障。连续未晋级不再直接结项，也不保证有限时间内达到能力目标。通过开发门槛后仍先冻结、再做独立最终检查；最终失败保留NOT_ACCEPTED，不把最终反馈送回这一候选训练。可用盘低于配方的8GiB下限时正常保存停止，不自动删数据或重新提交。
 
 后继任务可以SHA绑定`motion_replication_development_reuse_v1`证据。原run、已结算budget、Teacher资格回执、完整开发比较和物理/评分消费者源码清单必须一致。只复用相同seed/角色/场景/动作/物理/门槛的开发参考；最终seed与0/30ms应力重新独立执行。旧回执保持原identity，新run保存显式来源链；原消耗记录为prior_consumption，复用的物理结果不重新计费。源合同、源码或trace SHA变化立即拒绝复用。这个导入不是完整BC恢复，也不是将旧最终结果改名为开发数据。
+
+
+## Stair 电控 Actor
+
+`stair_atomic_isaac_replay_v1` 经 `wheel-leg diagnose --config PROTOCOL --dry-run --json` 只读核对。实际执行用 SHA 绑定的 Stair Isaac 源码发布、同一个 Motion 接近 Actor 和 20 cm 台阶。每组固定复位编号和课程扰动，逐个比较完整 checkpoint 的首次结束回合；安全终止、越棱、支撑、带速确认、1 秒达成率和承重次序分别记录。排名先看安全和带速完成，再看确认耗时。历史录像与训练窗不参与评分。
+
+`stair_atomic_distill_v1` 经 `wheel-leg distill --config CONFIG --dry-run --json` 检查后提交。原 owner／worker 和公共 `supervision_flow` 负责采样、六路物理标签、BC、DAgger、保存和停止恢复。训练使用单一合格 Teacher。真实学生状态进入补教，超出训练锚的可见输入包络标 UNKNOWN；仅用真实过棱与承重事件给训练行分层采样，这些信息不进入 Actor。按完整回合分区，固定开发比较用来选留最佳；连续停滞或用完配方后冻结最佳，再独立跑最终留出。Teacher 不通过项作为来源缺口，不能由 Student 单独通过抵消。
+
+Actor 为 `31→256→128→64→6`、ELU/Tanh 与固定 0.25 m 三次物理解码。闭环选中 Actor、latest 完整 BC 恢复、PPO Teacher 和固件候选是四种不同身份。`wheel-leg inspect --run RUN --json` 查看已用轮次和恢复点；`wheel-leg resume --run RUN` 继续原账本。结果保存于 `supervision/` 的各阶段、`candidate_freeze.json` 和 `independent_final.json`。
+
+`wheel-leg export --run RUN --checkpoint FROZEN --output PACKAGE --onnx --golden GOLDEN.json` 仅接受冻结 Student 和其独立留出真实观测。包包含 PT、ONNX、C99、FP32 权重与 golden，验证单次解码、限位、实际 previous 与既有 30 ms 交接的首帧。未通过 Isaac 仅作为工程候选。实机触阶、交回 Motion、ARM 实测时延与整机内存单列。可选 `wheel-leg sim2sim` 的 `stair_atomic_mujoco_handoff_v1` 使用原 vM1 播放器和 C Actor 做有界交接开发核对，不继承 Isaac 或硬件成绩。

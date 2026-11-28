@@ -306,7 +306,7 @@ def run_distillation_worker(
         elif job.supervision is not None and not stop_requested():
             from .supervision_flow import execute
 
-            _, flow_complete = execute(
+            flow_state, flow_complete = execute(
                 job,
                 directory / "supervision",
                 stop_requested=stop_requested,
@@ -317,7 +317,33 @@ def run_distillation_worker(
                 on_physical_steps=lambda count: budget.charge_resources(
                     attempt_id, output, physical_steps=count
                 ),
+                account_physics=lambda receipt, count: budget.account_resources(
+                    attempt_id, output, receipt, physical_steps=count
+                ),
             )
+            if job.assets.get("stair_distillation") and flow_state.get("closed_loop_candidate"):
+                from native_stand.artifacts.model_refs import ModelReference
+
+                actor = flow_state["closed_loop_candidate"]
+                final = flow_state.get("stair_final")
+                accepted = final is not None and (
+                    read_json(final["path"])["capability"] == "ACCEPTED_LIMITED_ISAAC"
+                )
+                context.refs.register_output(
+                    ModelReference(
+                        actor["sha256"],
+                        actor["path"],
+                        ("distillation", "selected"),
+                        run=directory.name,
+                        kind="bc_actor",
+                        owner=directory.name,
+                    ),
+                    consumer=directory.name,
+                )
+                store.update(
+                    selected_model=dict(checkpoint=actor["path"], sha256=actor["sha256"]),
+                    capability_accepted=accepted,
+                )
         elif remaining is not None and remaining > 0 and not stop_requested():
             run_distillation(
                 job,
@@ -348,7 +374,9 @@ def run_distillation_worker(
         if rounds_done > 0 and state.get("latest_model"):
             selected = state.get("selected_model") or {}
             best_file = (
-                Path(selected["checkpoint"]) if iterative and selected else _newest_best(directory)
+                Path(selected["checkpoint"])
+                if (iterative or job.assets.get("stair_distillation")) and selected
+                else _newest_best(directory)
             )
             store.update(
                 rounds_used=rounds_done,

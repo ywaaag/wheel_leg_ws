@@ -27,9 +27,11 @@ def unfinished_process(config):
     return (
         record.get("pid")
         and not record.get("finished")
-        and process_identity(record["pid"], "spawn_main", start_ticks=record["start_ticks"])[
-            "status"
-        ]
+        and process_identity(
+            record["pid"],
+            record.get("command_token", "spawn_main"),
+            start_ticks=record["start_ticks"],
+        )["status"]
         == "OK"
     )
 

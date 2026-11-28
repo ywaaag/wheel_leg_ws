@@ -36,6 +36,10 @@ def plan(config):
         from .jump_relay_sim2sim import plan as relay_plan
 
         return relay_plan(config)
+    if config.get("version") == "stair_atomic_mujoco_handoff_v1":
+        from .stair_mujoco_handoff import plan as stair_plan
+
+        return stair_plan(config)
     if config.get("version") == "recovery_motion_handoff_v1":
         from .recovery_motion_handoff import plan as handoff_plan
 
@@ -213,6 +217,10 @@ def from_file(path, output=None, *, dry_run=False):
         from .jump_relay_sim2sim import run as relay_run
 
         return relay_run(config, output)
+    if config.get("version") == "stair_atomic_mujoco_handoff_v1":
+        from .stair_mujoco_handoff import run as stair_run
+
+        return stair_run(config, output)
     if config.get("version") == "recovery_motion_handoff_v1":
         from .recovery_motion_handoff import run
 

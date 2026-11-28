@@ -157,6 +157,87 @@ def process_identity(pid: int, token: str, *, start_ticks: str | None = None) ->
     return {"status": "OK", "pid": pid, "start_ticks": state["start_ticks"]}
 
 
+def run_frozen_diagnostic(
+    program, consumer, config, output, *, env, wall_s, stop_requested, identity_file=None
+):
+    """One fixed-policy child with an isolated source import root and stop receipt."""
+    from contextlib import suppress
+
+    if consumer != "execute_frozen_replay":
+        raise ValueError("Unregistered frozen diagnostic consumer")
+    script = "import runpy,sys; runpy.run_path(sys.argv[1])[sys.argv[2]](sys.argv[3])"
+    process_path = identity_file or config.with_suffix(".process.json")
+    deadline = time.monotonic() + wall_s
+    stop_at = None
+    with (
+        (output / "isaac.log").open("xb") as log,
+        subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(program), consumer, str(config)],
+            env=env,
+            cwd=output,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        ) as process,
+    ):
+        record = dict(
+            pid=process.pid,
+            start_ticks=process_state(process.pid).get("start_ticks"),
+            command_token=str(config),
+            finished=False,
+        )
+        write_json(process_path, record)
+        try:
+            while process.poll() is None:
+                now = time.monotonic()
+                if stop_at is None and (
+                    now >= deadline or (stop_requested is not None and stop_requested())
+                ):
+                    reason = "wall_limit" if now >= deadline else "stop_requested"
+                    write_json(output / "stop.json", dict(reason=reason))
+                    stop_at = now
+                if stop_at is not None and now - stop_at > 45:
+                    raise TimeoutError(
+                        "Frozen diagnostic did not stop; physical counters need audit"
+                    )
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1.0)
+        except BaseException:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+    receipt_path = output / "result.json"
+    receipt = read_json(receipt_path)
+    # Kit can fail during teardown after the bounded probe has committed all
+    # physics and trace counters. Keep that exit distinct from physics faults.
+    post_result_segfault = (
+        process.returncode == -signal.SIGSEGV
+        and receipt
+        and receipt["protocol_sha256"] == file_sha256(config)
+        and receipt["all_cases_executed"]
+        and sum(g["physics_steps"] for model in receipt["results"] for g in model["groups"])
+        == receipt["physics_steps"]
+        and all(
+            file_sha256(g["trace"]["path"]) == g["trace"]["sha256"]
+            for model in receipt["results"]
+            for g in model["groups"]
+        )
+    )
+    if not receipt or (process.returncode and not post_result_segfault):
+        raise RuntimeError(
+            f"Frozen diagnostic failed ({process.returncode}); see {output / 'isaac.log'}"
+        )
+    write_json(
+        process_path,
+        {
+            **record,
+            "finished": True,
+            "exit_code": process.returncode,
+            "post_result_segfault": bool(post_result_segfault),
+        },
+    )
+
+
 def run_paths(run_dir: str | Path) -> dict[str, Path]:
     directory = Path(run_dir)
     return {

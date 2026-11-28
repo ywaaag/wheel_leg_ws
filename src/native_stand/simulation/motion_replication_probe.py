@@ -307,7 +307,7 @@ def prepare(cfg):
     return prepared, model
 
 
-def from_file(path, *, dry_run=False, stop_requested=None):
+def from_file(path, *, dry_run=False, stop_requested=None, diagnostic_controller_factory=None):
     from native_stand.simulation.control_core import ControlCore, build
     from native_stand.simulation.mujoco_playback import MotionPlayer
 
@@ -364,7 +364,16 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                     prepared, job=terrain_job, assets={**prepared.assets, "terrain_map": True}
                 )
             core = ControlCore(binding, prepared.output_contract)
-            plant = MotionPlayer(case_plan, model.source.payload, core, actor=model.actor)
+            controller = (
+                diagnostic_controller_factory(case) if diagnostic_controller_factory else None
+            )
+            plant = MotionPlayer(
+                case_plan,
+                model.source.payload,
+                core,
+                actor=model.actor,
+                diagnostic_controller=controller,
+            )
             plant.recording = False
             if "terrain" in case:
                 plant.spawn = case["terrain"]
@@ -494,7 +503,7 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                         NET=e.NET.copy(),
                         external=external.copy(),
                         root_velocity_delta_world=pushes,
-                        control_owner=2,
+                        control_owner=(2 if r["owner"] == "Stair" else 1) if controller else 2,
                         policy_sample=(tick % 10 == 0),
                         actor_input_tick_ms=tick // 10 * 10,
                         physical_observation_age_ms=prepared.timing["actor_packet_nominal_ms"],
@@ -563,7 +572,7 @@ def from_file(path, *, dry_run=False, stop_requested=None):
                     physical_episode_keys=np.full(mask.sum(), key),
                     roles=np.full(mask.sum(), case["role"]),
                     sample_ids=np.array([f"{key}:{i}" for i in np.flatnonzero(mask)]),
-                    control_owner=np.full(mask.sum(), 2),
+                    control_owner=trace["control_owner"][mask].copy(),
                     transition_valid=np.full(mask.sum(), termination is None),
                     condition_scenario=np.full(mask.sum(), case["scenario"]),
                 ),

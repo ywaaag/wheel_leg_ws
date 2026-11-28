@@ -4,6 +4,12 @@ from pathlib import Path
 
 
 def export_recovery_actor(actor, directory, inputs, expected, *, core_source=None):
+    return export_cubic_actor(
+        actor, actor.contract, directory, inputs, expected, core_source=core_source
+    )
+
+
+def export_cubic_actor(actor, contract, directory, inputs, expected, *, core_source=None):
     import ctypes
     import time
 
@@ -31,6 +37,15 @@ def export_recovery_actor(actor, directory, inputs, expected, *, core_source=Non
     if linear[0].in_features != 31 or linear[-1].out_features != 6:
         raise ValueError("C Recovery Actor requires31 inputs and6 outputs")
     width = max(max(m.in_features, m.out_features) for m in linear)
+    stair = contract.get("action_version") == "stair_atomic_physical025_v1"
+    prefix = "StairActor" if stair else "RecoveryActor"
+    stem = "stair_actor" if stair else "recovery_actor"
+    height_bounds = ".25,.height_max=.25" if stair else ".30,.height_max=.40"
+    if stair:
+        from .c_weights import weight_blob
+
+        dimensions = [linear[0].in_features, *(layer.out_features for layer in linear)]
+        (directory / "stair_actor_weights.f32").write_bytes(weight_blob(actor, dimensions))
 
     def constant(name, values):
         flat = np.asarray(values, np.float32).reshape(-1)
@@ -38,11 +53,10 @@ def export_recovery_actor(actor, directory, inputs, expected, *, core_source=Non
         values = ",".join(float(v).hex() + "f" for v in flat)
         return f"static const float {name}[{len(flat)}] = {{{values}}};\n"
 
-    code = '#include <math.h>\n#include "rl_policy_core.h"\n#include "recovery_actor.h"\n'
+    code = '#include <math.h>\n#include "rl_policy_core.h"\n' + f'#include "{stem}.h"\n'
     for i, m in enumerate(linear):
         code += constant(f"w{i}", m.weight.detach().cpu().numpy())
         code += constant(f"b{i}", m.bias.detach().cpu().numpy())
-    contract = actor.contract
 
     def vector(values):
         return ",".join(format(float(x), ".17g") for x in values)
@@ -50,14 +64,12 @@ def export_recovery_actor(actor, directory, inputs, expected, *, core_source=Non
     code += (
         "static const RLPolicyDecodeConfig config = {"
         ".abi=RL_POLICY_CORE_ABI,.center_kind=RL_POLICY_RECOVERY_CUBIC,"
-        ".leg_scale=.15f,.wheel_scale=100.f,.height_min=.30,.height_max=.40,"
+        f".leg_scale=.15f,.wheel_scale=100.f,.height_min={height_bounds},"
         f".offset={{{vector(contract['center_rad'])}}},"
         f".leg_lower={{{vector(contract['leg_lower_rad'])}}},"
         f".leg_upper={{{vector(contract['leg_upper_rad'])}}}" + "};\n"
     )
-    code += (
-        f"int RecoveryActorMean(const float *input,float *mean) {{\nfloat a[{width}],b[{width}];\n"
-    )
+    code += f"int {prefix}Mean(const float *input,float *mean) {{\nfloat a[{width}],b[{width}];\n"
     code += "for(int j=0;j<31;j++){if(!isfinite(input[j]))return -1;a[j]=input[j];}\n"
     for i, m in enumerate(linear):
         n, k = m.in_features, m.out_features
@@ -67,7 +79,11 @@ def export_recovery_actor(actor, directory, inputs, expected, *, core_source=Non
         code += "b[j]=tanhf(s);}" if i == len(linear) - 1 else "b[j]=s>=0?s:expm1f(s); }"
         code += f"\nfor(int j=0;j<{k};j++)a[j]=b[j];\n"
     code += "for(int j=0;j<6;j++){if(!isfinite(a[j]))return -2;mean[j]=a[j];}return 0;}\n"
-    code += "int RecoveryActorPhysical(const float *input,float *mean,float *physical){int r=RecoveryActorMean(input,mean);if(r)return r;return RLPolicyDecode(&config,mean,input[24]*.5f,physical);}\n"
+    code += (
+        f"int {prefix}Physical(const float *input,float *mean,float *physical){{"
+        f"int r={prefix}Mean(input,mean);if(r)return r;"
+        "return RLPolicyDecode(&config,mean,input[24]*.5f,physical);}\n"
+    )
     header = """#ifndef RECOVERY_ACTOR_H
 #define RECOVERY_ACTOR_H
 /* Same normalized31D observation; actual adopted previous; CAD/model order.
@@ -77,29 +93,34 @@ int RecoveryActorMean(const float *input, float *mean);
 int RecoveryActorPhysical(const float *input, float *mean, float *physical);
 #endif
 """
-    (directory / "recovery_actor.c").write_text(code)
-    (directory / "recovery_actor.h").write_text(header)
-    library = directory / "recovery_actor_host.so"
+    if stair:
+        header = header.replace("RECOVERY_ACTOR_H", "STAIR_ACTOR_H").replace(
+            "RecoveryActor", prefix
+        )
+    (directory / f"{stem}.c").write_text(code)
+    (directory / f"{stem}.h").write_text(header)
+    library = directory / f"{stem}_host.so"
     build(
         library,
-        additional_sources=(directory / "recovery_actor.c",),
+        additional_sources=(directory / f"{stem}.c",),
         **({"source": core_source} if core_source is not None else {}),
     )
     lib = ctypes.CDLL(str(library))
     array = np.ctypeslib.ndpointer(dtype=np.float32, ndim=1, flags="C_CONTIGUOUS")
-    lib.RecoveryActorPhysical.argtypes = [array, array, array]
-    lib.RecoveryActorPhysical.restype = ctypes.c_int
+    run = getattr(lib, f"{prefix}Physical")
+    run.argtypes = [array, array, array]
+    run.restype = ctypes.c_int
     x = np.ascontiguousarray(inputs, np.float32)
     means, physical = [], []
     for row in x:
         mean = np.empty(6, np.float32)
         target = np.empty(6, np.float32)
-        if lib.RecoveryActorPhysical(row, mean, target):
+        if run(row, mean, target):
             raise ValueError("C Actor rejected real golden observation")
         means.append(mean)
         physical.append(target)
     with torch.inference_mode():
-        expected_mean = actor.mean(torch.from_numpy(x)).numpy()
+        expected_mean = actor.mlp(torch.from_numpy(x)).tanh().numpy()
     means, physical = np.stack(means), np.stack(physical)
     np.testing.assert_allclose(means, expected_mean, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(
@@ -111,14 +132,14 @@ int RecoveryActorPhysical(const float *input, float *mean, float *physical);
     mean = np.empty(6, np.float32)
     target = np.empty(6, np.float32)
     for _ in range(100):
-        lib.RecoveryActorPhysical(row, mean, target)
+        run(row, mean, target)
     durations = []
     for _ in range(1000):
         start = time.perf_counter_ns()
-        lib.RecoveryActorPhysical(row, mean, target)
+        run(row, mean, target)
         durations.append(time.perf_counter_ns() - start)
     return dict(
-        version="Recovery_ELU_Tanh_C99_v1",
+        version="Stair_ELU_Tanh_C99_v1" if stair else "Recovery_ELU_Tanh_C99_v1",
         decoder="shared RLPolicyDecode exactly once",
         mean_max_abs_error=float(abs(means - expected_mean).max()),
         leg_max_abs_error_rad=float(

@@ -192,6 +192,7 @@ def physical_snapshot(player):
     bottom = data.geom_xpos[ids, 2] - extent(2)
     wheel_columns = [int(np.flatnonzero(ids == wheel)[0]) for wheel in wheels]
     upper = np.zeros(2)
+    main_riser = 0.0
     riser = guide = forbidden = chassis = self_penetration = terrain_penetration = 0.0
     for index, contact in enumerate(data.contact):
         a, b = map(int, contact.geom)
@@ -209,6 +210,8 @@ def physical_snapshot(player):
         ground_name = mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, ground)
         if ground_name == "motion_stair020" and normal[1] > 0.7:
             riser += load
+            if robot in wheels:
+                main_riser += load
         if robot in wheels:
             if ground_name == "motion_stair020" and normal[2] > 0.7 and contact.pos[2] > 0.18:
                 upper[int(np.flatnonzero(wheels == robot)[0])] += load
@@ -224,6 +227,7 @@ def physical_snapshot(player):
         whole_robot_rear_forward_m=float(rear.min()),
         upper_support_N=upper,
         riser_contact_N=riser,
+        main_wheel_riser_contact_N=main_riser,
         guide_contact_N=guide,
         chassis_contact_N=chassis,
         forbidden_contact_N=forbidden,

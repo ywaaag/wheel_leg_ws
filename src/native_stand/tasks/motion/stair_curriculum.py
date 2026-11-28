@@ -152,7 +152,7 @@ def score(trace, case, termination, config):
         and np.sqrt(np.mean(trace["roll"][-hold_ticks:] ** 2)) <= gates["final_roll_rms_rad"]
         and np.sqrt(np.mean(trace["pitch"][-hold_ticks:] ** 2)) <= gates["final_pitch_rms_rad"]
     )
-    complete = termination is None and t[-1] >= case["duration_s"] - 0.002
+    complete = bool(termination is None and t[-1] >= case["duration_s"] - 0.002)
     contact = trace["riser_contact_N"] > 2
     approach = {}
     if config["version"] == SPEED2_VERSION:

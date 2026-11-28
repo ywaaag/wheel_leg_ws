@@ -366,7 +366,11 @@ def cmd_export(args) -> int:
     run_dir = _run_dir(args.run)
     record = read_json(run_dir / "run.json", {}) or {}
     cfg = record.get("config") or {}
-    if cfg.get("task") == "stair":
+    stair_export = cfg.get("task") == "stair" and (
+        cfg.get("algorithm") == "distillation"
+        and (cfg.get("assets") or {}).get("stair_distillation")
+    )
+    if cfg.get("task") == "stair" and not stair_export:
         raise CommandError("Stair 当前仅接入训练，未实现双策略部署", EXIT_INVALID)
     if cfg.get("task") == "jump" and (cfg.get("assets") or {}).get("jump_contact_feedback"):
         raise CommandError("该Jump控制合同依赖Isaac轮接触反馈，不能导出为实机部署包", EXIT_INVALID)
@@ -442,6 +446,13 @@ def cmd_export(args) -> int:
 
         if enabled(job):
             jump_controller = controller_record(job)
+    dependencies = job_dependencies(job)
+    stair_execution = None
+    if stair_export:
+        from native_stand.artifacts.stair_deployment import binding
+
+        stair_execution, evidence = binding(run_dir, checkpoint, golden, onnx=args.onnx)
+        dependencies.extend(evidence)
     result = export_package(
         source,
         spec,
@@ -453,8 +464,9 @@ def cmd_export(args) -> int:
             "hardware_output": "OFF",
             "C_core": "jump_ABI4" if job.task == "jump" else "rl_policy_core_v1",
             "jump_controller": jump_controller,
+            **({"stair": stair_execution} if stair_execution else {}),
         },
-        dependencies=job_dependencies(job),
+        dependencies=dependencies,
         onnx=args.onnx,
         index=index,
         golden=golden,
@@ -578,9 +590,16 @@ def cmd_distill(args) -> int:
         ):
             raise CommandError("--max-rounds必须在本配方监督额度内", EXIT_INVALID)
         if args.dry_run:
+            plan = job.supervision.plan()
+            if job.assets.get("stair_distillation"):
+                plan.update(
+                    stair_replay=job.assets["stair_distillation"],
+                    collection_policy_steps=None,
+                    physical_row_steps_cap=sum(p.steps for p in job.supervision.phases),
+                )
             _emit(
                 args,
-                {"action": "distill-plan", **job.supervision.plan()},
+                {"action": "distill-plan", **plan},
                 text="监督流程计划；未加载模型或启动引擎",
             )
             return EXIT_OK
@@ -672,6 +691,11 @@ def cmd_diagnose(args) -> int:
 
         result = from_file(args.config, dry_run=args.dry_run)
         _emit(args, result, text="Motion有界复刻诊断；逐条件结果与真实1ms证据")
+        return EXIT_OK
+    if args.config and read_json(args.config).get("version") == "stair_atomic_isaac_replay_v1":
+        from native_stand.experiments.stair_supervision import replay_from_file
+
+        _emit(args, replay_from_file(args.config, dry_run=args.dry_run))
         return EXIT_OK
     if args.config and read_json(args.config).get("version") == "motion_support_probe_v1":
         from native_stand.simulation.motion_support_probe import from_file

@@ -101,12 +101,13 @@ def decoder_configuration(contract):
     c = DecodeConfig()
     c.abi = ABI
     version = contract["action_version"]
-    if version == "recovery_cubic_physical_Gaussian_v2":
+    if version in ("recovery_cubic_physical_Gaussian_v2", "stair_atomic_physical025_v1"):
         c.center_kind = 4
         c.leg_scale = 0.15
         c.wheel_scale = 100.0
-        c.height_min = 0.30
-        c.height_max = 0.40
+        c.height_min, c.height_max = (
+            (0.25, 0.25) if version == "stair_atomic_physical025_v1" else (0.30, 0.40)
+        )
         c.offset[:] = contract["center_rad"]
         c.leg_lower[:] = contract["leg_lower_rad"]
         c.leg_upper[:] = contract["leg_upper_rad"]
