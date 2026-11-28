@@ -14,7 +14,7 @@ STATIC_CACHE_RUNTIME = "3.8.0+wheelleg.rm1"
 _CACHE_MARKER = "wheel_leg_rm_static_flex_v1"
 
 
-def scene_config(directory=None, *, collision="original"):
+def scene_config(directory=None, *, collision="original", relay=False):
     if collision not in COLLISION_MODES:
         raise ValueError("未知RM碰撞模式")
     config = read_json(Path(__file__).with_suffix(".json"))
@@ -26,7 +26,12 @@ def scene_config(directory=None, *, collision="original"):
         )
         / config["relative_directory"]
     )
-    result = dict(config, directory=str(folder.resolve()), collision=collision)
+    result = dict(
+        config,
+        directory=str(folder.resolve()),
+        collision=collision,
+        default_spawn=config["relay_default_spawn"] if relay else "flat",
+    )
     for name, sha in config["files"].items():
         if file_sha256(folder / name) != sha:
             raise ValueError("RM地图资产SHA不同: " + name)
@@ -59,7 +64,8 @@ class Arena:
         self.ray_top = float(self.high[2] + 1)
         self.ray_down = np.array([0.0, 0.0, -1.0])
         self.ray_groups = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
-        self.spawns = {"flat": config["spawn_xy"]}
+        self.default_spawn = config["default_spawn"]
+        self.spawns = {self.default_spawn: config["spawns"][self.default_spawn], **config["spawns"]}
         self.model = None
 
     def author(self, xml, world, scene, *, flat_approaches=False):

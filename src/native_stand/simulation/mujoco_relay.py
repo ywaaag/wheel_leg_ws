@@ -295,11 +295,11 @@ class MujocoWorld:
             normal_sampling="solved contact over preceding 1ms; poses are post-integration",
         )
 
-    def _begin(self, *, nominal=True):
+    def _begin(self, *, nominal=True, spawn=None):
         m, d = self.model, self.data
         self.mj.mj_resetData(m, d)
         if self.terrain:
-            d.qpos[:2] = self.terrain.spawns["flat"]
+            d.qpos[:2] = self.terrain.spawns[spawn or self.terrain.default_spawn]
         d.qpos[2] = self.pose.root_support_height_m
         if self.terrain:
             d.qpos[2] += float(self.terrain.height(d.qpos[None, :2])[0])

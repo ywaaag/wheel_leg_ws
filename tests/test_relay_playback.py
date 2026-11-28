@@ -91,6 +91,36 @@ def test_web_jump_key_is_a_level_and_gui_cannot_steal_owner():
     assert not controls.jump_key
 
 
+def test_web_spawn_selection_is_applied_by_relay_reset():
+    from native_stand.simulation.playback_panel import WebControls
+    from native_stand.simulation.relay_playback import RelayPlayer
+
+    visited = []
+    p = RelayPlayer.__new__(RelayPlayer)
+    p.telemetry = lambda: {"spawn": p.spawn}
+    arena = NS(default_spawn="platform_drop", spawns={"platform_drop": [3, 4], "flat": [1, 2]})
+    world = NS(
+        drive=NS(adopted=torch.zeros(1, 6)),
+        terrain=arena,
+        command=torch.zeros(1, 3),
+        jump_ms=800,
+        device="cpu",
+        _begin=lambda *, nominal, spawn: visited.append(spawn),
+    )
+    prepared = NS(assets={}, job=NS(control=NS(height_command_m=0.34)), output_contract={})
+    p._initialize(prepared, NS(actor=torch.nn.Identity()), world)
+    previous = p.handover
+
+    controls = WebControls(p)
+    controls.plan.apply({"vx": 0.8, "yaw": 0.2})
+    controls.plan.apply({"scene": "flat"})
+    controls.sync(p)
+    assert controls.paused and controls.reset_requested and (controls.vx, controls.yaw) == (0, 0)
+    p.reset()
+    assert visited == ["platform_drop", "flat"]
+    assert p.handover is not previous and p.handover.count == 0
+
+
 def test_isaac_gui_j_press_repeat_release_uses_same_edge_contract(monkeypatch):
     import sys
 
@@ -162,6 +192,7 @@ def test_v7_800ms_contract_does_not_reuse_v6_700ms_turnback():
 
 def test_keyboard_interrupt_closes_viewer_before_plant(monkeypatch, tmp_path):
     import mujoco.viewer
+
     from native_stand.simulation import playback
 
     events = []
@@ -216,8 +247,9 @@ def test_visible_jump_button_command_is_consumed_once_without_losing_a_click():
 
 
 def test_gui_pacing_does_not_add_dt_after_slow_physics(monkeypatch):
-    from native_stand.simulation import playback
     import time
+
+    from native_stand.simulation import playback
 
     clock = [0.0]
     slept = []

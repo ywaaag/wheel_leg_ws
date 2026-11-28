@@ -27,9 +27,22 @@ def fixture_scene(tmp_path):
     return dict(
         version="fixture",
         directory=str(tmp_path),
-        spawn_xy=[2.0, 2.0],
+        spawns={"flat": [2.0, 2.0], "platform_drop": [1.0, 2.5]},
+        default_spawn="flat",
+        relay_default_spawn="platform_drop",
         files={p.name: file_sha256(p) for p in tmp_path.iterdir()},
     )
+
+
+def test_rm_relay_defaults_to_platform_and_keeps_original_flat_spawn(tmp_path, monkeypatch):
+    config = fixture_scene(tmp_path)
+    monkeypatch.setattr(rmuc_scene, "read_json", lambda _: config)
+    standard = rmuc_scene.Arena(rmuc_scene.scene_config(tmp_path))
+    relay = rmuc_scene.Arena(rmuc_scene.scene_config(tmp_path, relay=True))
+    assert standard.default_spawn == "flat"
+    assert relay.default_spawn == "platform_drop"
+    assert relay.spawns["flat"] == standard.spawns["flat"] == [2.0, 2.0]
+    assert list(relay.spawns)[0] == "platform_drop"
 
 
 def test_arena_geometry_import_preserves_clock_and_has_no_plane(tmp_path):

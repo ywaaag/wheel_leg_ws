@@ -49,6 +49,8 @@ class PlaybackPlan:
             capability_accepted=False,
         )
         if scene := self.assets.get("arena_scene"):
+            spawn = scene["default_spawn"]
+            result["spawn"] = dict(name=spawn, xy_m=scene["spawns"][spawn])
             result["rm_collision"] = scene["collision"]
             if scene["collision"] == "static-cache":
                 from .rmuc_scene import STATIC_CACHE_RUNTIME

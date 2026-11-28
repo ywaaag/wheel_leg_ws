@@ -6,8 +6,9 @@
     "rmuc_2027.mjcf.xml": "3cf12c2e17d106cc4254dd746e4aca5bc0768011b450c40fc9e59bc5b5a5166a",
     "rmuc_2027.obj": "a509e8e48f6698496dd014acdf0c9b0b8449cfb984485c1e30c7069f2e2477a6"
   },
-  "spawn_xy": [
-    1.0,
-    3.5
-  ]
+  "spawns": {
+    "flat": [1.0, 3.5],
+    "platform_drop": [13.66, 9.20]
+  },
+  "relay_default_spawn": "platform_drop"
 }

@@ -143,7 +143,13 @@ function render(data) {
   $('posture').textContent=fmt([t.roll,t.pitch]);$('terrain').textContent=t.terrain??'不可用';
   $('contacts').textContent=[t.contact_geometric_left,t.contact_geometric_right].map(v=>v===true?'接触':v===false?'离地':'不可用').join(' / ');
   const sceneKey=JSON.stringify(data.scenes);
-  if(sceneKey!==state.scenes){$('scene').replaceChildren(...data.scenes.map(s=>{let o=document.createElement('option');o.value=s;o.textContent=s;return o;}));state.scenes=sceneKey;}
+  if(sceneKey!==state.scenes){
+    const labels={flat:'平地',platform_drop:'平台下坡'};
+    const options=data.scenes.map(s=>{const o=document.createElement('option');o.value=s;o.textContent=labels[s]??s;return o;});
+    $('scene').replaceChildren(...options);
+    if(data.scenes.includes(t.spawn))$('scene').value=t.spawn;
+    state.scenes=sceneKey;
+  }
   if(Array.isArray(data.height_bounds)){ $('height').min=data.height_bounds[0];$('height').max=data.height_bounds[1]; }
   const rows=[['待采用 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
     ['位置 X / Y m',t.position_xy],['当前地形',t.terrain],['最近重置区域',t.spawn],['仿真时间 s / 步数 / reset',[t.simulation_time_s,t.steps,t.resets]],

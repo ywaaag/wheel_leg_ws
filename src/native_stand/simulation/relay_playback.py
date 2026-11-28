@@ -185,7 +185,9 @@ def prepare(
         if arena:
             from .rmuc_scene import scene_config
 
-            assets["arena_scene"] = scene_config(arena_directory, collision=rm_collision)
+            assets["arena_scene"] = scene_config(
+                arena_directory, collision=rm_collision, relay=True
+            )
     if not arena:
         assets["relay_diagnostic_readback"] = READBACK
     return PlaybackPlan(
@@ -290,7 +292,7 @@ class RelayPlayer:
         jump.actor.to(world.device)
         self.recording = False
         self.terrain = getattr(world, "terrain", None)
-        self.spawn = "flat"
+        self.spawn = self.terrain.default_spawn if self.terrain is not None else "flat"
         self.resets = 0
         self.pose_rows = []
         self.capture_enabled = bool(prepared.assets.get("capture_dir"))
@@ -334,7 +336,10 @@ class RelayPlayer:
         diagnostic = getattr(self, "diagnostic_enabled", False)
         if diagnostic:
             e.drive.tick = e.drive.leg.tick = 0
-        e._begin(nominal=True)
+        if self.terrain is None:
+            e._begin(nominal=True)
+        else:
+            e._begin(nominal=True, spawn=self.spawn)
         e.drive.command = e.command
         e.drive.jump_owned = False
         self.handover = Handover(e.drive.adopted, e.jump_ms)
@@ -453,6 +458,7 @@ class RelayPlayer:
             contact_geometric_left=bool(m["normal"][0, 1] > 2),
             contact_geometric_right=bool(m["normal"][0, 0] > 2),
             terrain="rmuc_2027_flat_base_v4" if self.terrain else "flat",
+            spawn=self.spawn,
             owner=self.handover.owner,
             events=self.handover.events,
             actual_target=self.execution.adopted[0].cpu().tolist(),
