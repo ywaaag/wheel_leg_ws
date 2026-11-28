@@ -1,9 +1,3 @@
-## Stair 31D 电控蒸馏
-
-负责人：`distill-deploy`（本轮 [HAPI 会话](/sessions/92a2290d-297d-4fab-ab6f-dfd02ae7c477)）；开发 `dev/deployment`。固定 v5 Isaac 选中 u2900。公共 BC／DAgger 实际 76 轮，开发选中第 63 轮 `a997d362…6005c`，独立留出 16/16 带速接稳、0 安全终止、P90 1.374 秒；1 秒内确认有来源缺口。运行和原始结果见数据根 `stair_mcu31_bc_dagger_20261124`。
-
-数据根 `stair_mcu31_delivery_20261123/DELIVERY.md` 索引 PT／ONNX／C、真实 golden、BC 完整恢复、选优及交接证据。MuJoCo 工程回放实测接管、越棱和双轮承重，连续双轮承重未到 0.50 秒。ARM 静态对象编译通过，板上延迟、整机内存、触阶检测和交回 Motion 未测。未操作活动 Stair PPO 或实机。
-
 ## 公共固定领域开发与源码发布
 
 负责人：公共集成。后续开发长期复用dev领域分支；公共工作区为`/home/kellen/wheel_leg_worktrees/core`，播放器已原历史移至同根playback。后续新train/distill统一由owner发布已提交源码，再从不可变发布目录运行；已有run恢复与活动冻结目录不变。机械盘沿原冷热分层、唯一ModelIndex与RuntimePaths，不搬活动工作集。原公共临时目录已安全退役；旧Motion/Jump/Recovery恢复目录与未合入实现保留。发布与集成CPU验证、工作区清单和退出条件见数据根`history/source_release_core_20261118/verification.json`，不代表GPU、PhysX或模型能力验收。本轮未启动或操作真实任务。
