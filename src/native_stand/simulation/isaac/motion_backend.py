@@ -1004,10 +1004,10 @@ class MotionProductionAdapter:
             readback["terrain"] = self.env.motion_terrain_readback
         if getattr(self.env, "motion_stair_readback", None) is not None:
             readback["stair"] = self.env.motion_stair_readback
-        if getattr(self.env, "motion_stair_down_readback", None) is not None:
-            readback["stair_down"] = self.env.motion_stair_down_readback
             readback["stair"]["reward_version"] = self.job.reward.fields["stair"]["version"]
             readback["stair"]["original_Actor31_and_Critic881"] = True
+        if getattr(self.env, "motion_stair_down_readback", None) is not None:
+            readback["stair_down"] = self.env.motion_stair_down_readback
         readback["performance"] = performance_readback(self.env)
         model_reset = getattr(self.env.identified_dr, "model_property_reset", None)
         if model_reset is not None:
