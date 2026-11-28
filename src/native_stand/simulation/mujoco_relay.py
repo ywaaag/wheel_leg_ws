@@ -53,6 +53,11 @@ class HostControl:
             )
 
 
+def _contact_geoms(model, bodies):
+    enabled = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
+    return np.flatnonzero(enabled & np.isin(model.geom_bodyid, bodies))
+
+
 class MujocoWorld:
     """Existing USD-derived plant with actual measurements and one effort step."""
 
@@ -130,7 +135,7 @@ class MujocoWorld:
             mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i) for i in self.body_ids
         ]
         self.robot = SimpleNamespace(body_names=self.body_names)
-        self.wheel_geoms = [np.flatnonzero(self.model.geom_bodyid == b) for b in self.wheels]
+        self.wheel_geoms = [_contact_geoms(self.model, [body]) for body in self.wheels]
         self.knees = {
             name: self.refs[name]
             for name in prepared.assets["relay_packet"]["execution"]["mechanical_stops"][
@@ -142,7 +147,7 @@ class MujocoWorld:
             for i, name in zip(self.body_ids, self.body_names, strict=True)
             if name.startswith("guide_wheel_")
         ]
-        self.guide_geoms = np.flatnonzero(np.isin(self.model.geom_bodyid, guide_bodies))
+        self.guide_geoms = _contact_geoms(self.model, guide_bodies)
         self.hips = [
             np.asarray(
                 next(j for j in description["joints"] if j["name"] == s + "_hip_pitch")[
@@ -157,10 +162,12 @@ class MujocoWorld:
             else [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")]
         )
         resolved = profile in ("relay_contact_stop_guard_v1", FLAT_CONTACT_SOLVER)
-        solver_refs = dict(ground=self.ground_ids, wheels=self.wheels)
+        self.solver_refs = dict(
+            ground=self.ground_ids, wheel_geoms=np.concatenate(self.wheel_geoms)
+        )
         self.solver = apply(
             self.model,
-            solver_refs,
+            self.solver_refs,
             "closure_contact_tight_v1" if resolved else profile,
         )
         if resolved:
@@ -176,7 +183,7 @@ class MujocoWorld:
             self.solver.update(
                 version=profile,
                 base="closure_contact_tight_v1",
-                effective=readback(self.model, solver_refs),
+                effective=readback(self.model, self.solver_refs),
                 explicit_delta=dict(main_and_guide_margin_m=margin, knee_stop_solref_s=0.002),
                 physical_equivalence=False,
             )
@@ -271,7 +278,7 @@ class MujocoWorld:
 
         m = self.model
         return dict(
-            solver=readback(m, dict(ground=self.ground_ids, wheels=self.wheels)),
+            solver=readback(m, self.solver_refs),
             guide_margin_m=m.geom_margin[self.guide_geoms].tolist(),
             guide_solref=m.geom_solref[self.guide_geoms].tolist(),
             guide_solimp=m.geom_solimp[self.guide_geoms].tolist(),

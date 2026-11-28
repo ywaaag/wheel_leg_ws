@@ -37,7 +37,9 @@ def resolve(spec, requested=None):
 
 
 def surface_ids(model, refs):
-    wheels = np.flatnonzero(np.isin(model.geom_bodyid, refs['wheels']))
+    wheels = refs.get('wheel_geoms')
+    if wheels is None:
+        wheels = np.flatnonzero(np.isin(model.geom_bodyid, refs['wheels']))
     return np.unique(np.r_[np.asarray(refs['ground']).ravel(), wheels]).astype(int)
 
 
