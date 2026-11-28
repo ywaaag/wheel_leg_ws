@@ -370,6 +370,9 @@ def submit(
         and job.backend != "cpu"
     ):
         module = __import__(service["module"], fromlist=["preflight"])
+        validate_target = getattr(module, "validate_submission_target", None)
+        if validate_target is not None:
+            validate_target(job, runs_root, run_id)
         module.preflight(job)
     from native_stand.artifacts.source_release import prepare
 

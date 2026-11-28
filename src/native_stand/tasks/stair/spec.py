@@ -27,16 +27,29 @@ ATOMIC_FAST_COURSE = "stair020_impact_to_stand025_v2"
 ATOMIC_ROLLING_REWARD = "stair020_rolling_rise025_v3"
 POST_CLEAR_REWARD = "stair020_rolling_recenter025_v4"
 ATOMIC_ROLLING_COURSE = "stair020_impact_to_rolling025_v3"
+EDGE_CATCH_REWARD = "stair020_rolling_edge_catch025_v5"
+EDGE_CATCH_COURSE = "stair020_impact_to_rolling_catch025_v4"
 CONTINUATION_KEY = "stair_tread_continuation"
 SERIAL_CONTINUATION = "stair_rolling_full_execution_v1"
 POST_CLEAR_CONTINUATION = "stair_rolling_recenter_full_v1"
+EDGE_CATCH_CONTINUATION = "stair_rolling_edge_catch_full_v1"
 GRANT_CONTINUATION = "stair_rolling_full_new_grant_v1"
-ROLLING_FULL_CONTINUATIONS = (SERIAL_CONTINUATION, POST_CLEAR_CONTINUATION, GRANT_CONTINUATION)
+FAULT_CONTINUATION = "stair_rolling_full_after_fault_v1"
+ROLLING_REWARD_TRANSITIONS = {
+    POST_CLEAR_CONTINUATION: (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD),
+    EDGE_CATCH_CONTINUATION: (POST_CLEAR_REWARD, EDGE_CATCH_REWARD),
+}
+ROLLING_FULL_CONTINUATIONS = (
+    SERIAL_CONTINUATION,
+    *ROLLING_REWARD_TRANSITIONS,
+    GRANT_CONTINUATION,
+    FAULT_CONTINUATION,
+)
 SERIAL_EXECUTION_KEY = "stair_execution_optimization"
 SERIAL_EXECUTION = "stair_serial_compact_v1"
 PIPELINED_EXECUTION = "stair_pipelined_geometry_v2"
 ROLLING_EXECUTIONS = (SERIAL_EXECUTION, PIPELINED_EXECUTION)
-ROLLING_REWARDS = (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD)
+ROLLING_REWARDS = (ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD, EDGE_CATCH_REWARD)
 ATOMIC_TIMED_REWARDS = (ATOMIC_FAST_REWARD, *ROLLING_REWARDS)
 ATOMIC_REWARDS = (ATOMIC_REWARD, *ATOMIC_TIMED_REWARDS)
 CONTINUOUS_REWARDS = (NEW_REWARD, *ATOMIC_REWARDS)
@@ -86,6 +99,7 @@ REWARD_CONTRACTS = {
     ATOMIC_FAST_REWARD: (ATOMIC_FAST_COURSE, ATOMIC_WEIGHTS),
     ATOMIC_ROLLING_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
     POST_CLEAR_REWARD: (ATOMIC_ROLLING_COURSE, ATOMIC_WEIGHTS),
+    EDGE_CATCH_REWARD: (EDGE_CATCH_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -131,10 +145,35 @@ def build_task(job):
         )
         contract.validate_job(job)
         return StairTask(job)
+    from . import firmware_relay
+
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
+    relay = (
+        job.curriculum.version == firmware_relay.COURSE
+        or job.reward.version == firmware_relay.REWARD
+        or firmware_relay.ASSET in job.assets
+    )
+    if relay:
+        if (
+            job.limits.smoke_updates
+            or job.reward.version != firmware_relay.REWARD
+            or job.assets.get(firmware_relay.ASSET) != firmware_relay.recipe()
+            or (
+                not prepared
+                and job.assets.get(firmware_relay.RUNTIME, {}).get("paired")
+                not in tuple(
+                    firmware_relay.paired_recipe(v) for v in firmware_relay.PAIRED_VERSIONS
+                )
+            )
+        ):
+            raise ValueError(
+                "Stair firmware relay requires the declared live paired execution contract"
+            )
+        course, weights = firmware_relay.COURSE, firmware_relay.WEIGHTS
     new = job.reward.version in CONTINUOUS_REWARDS
     atomic = job.reward.version in ATOMIC_REWARDS
+    new, atomic = new or relay, atomic or relay
     interface, actor_dim, action, leg, wheel = INTERFACE, ACTOR_DIM, ACTION, 0.50, 80.0
     if new:
         from .autonomous_supervision import DIM, INPUT
@@ -149,16 +188,14 @@ def build_task(job):
     continuation_mode = job.assets.get(CONTINUATION_KEY, {}).get("mode")
     rolling_full = job.assets.get(SERIAL_EXECUTION_KEY) in ROLLING_EXECUTIONS and (
         (
-            continuation_mode in (SERIAL_CONTINUATION, GRANT_CONTINUATION)
+            continuation_mode in (SERIAL_CONTINUATION, GRANT_CONTINUATION, FAULT_CONTINUATION)
             and job.reward.version in ROLLING_REWARDS
         )
-        or (
-            continuation_mode == POST_CLEAR_CONTINUATION and job.reward.version == POST_CLEAR_REWARD
-        )
+        or ROLLING_REWARD_TRANSITIONS.get(continuation_mode, (None, None))[1] == job.reward.version
     )
     init_mode = "scratch"
     if not prepared:
-        if rolling_full or job.reward.version in (TREAD_REWARD, RECENTER_REWARD):
+        if relay or rolling_full or job.reward.version in (TREAD_REWARD, RECENTER_REWARD):
             init_mode = "full"
         elif new:
             init_mode = "actor_only"
@@ -208,10 +245,17 @@ def build_task(job):
             ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT,
         )
         or job.reward.weights != weights
-        or job.reward.fields
-        or (job.reward.version == POST_CLEAR_REWARD and not (prepared or rolling_full))
+        or (job.reward.fields != firmware_relay.reward_fields() if relay else job.reward.fields)
+        or (
+            job.reward.version in (POST_CLEAR_REWARD, EDGE_CATCH_REWARD)
+            and not (prepared or rolling_full)
+        )
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
-        or job.curriculum.stages
+        or (
+            tuple(job.curriculum.stages) != firmware_relay.stages()
+            if relay
+            else job.curriculum.stages
+        )
         or job.initialization.mode != init_mode
         or job.ppo.critic_warmup_updates != (2 if new else 0)
         or job.ppo.dq_gain_coefficient != 0

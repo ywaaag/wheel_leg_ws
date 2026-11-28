@@ -86,7 +86,7 @@ Stair Actor为25D：原22列本体感知与实际采用的previous，加接管�
 
 `wheel-leg train --config configs/jobs/stair020_tread_support_prepared.json --dry-run`只解析零额度配方。正式接续需要SHA绑定的Motion接近模型、V4模板与冻结数值依赖、台阶、SDK、当次GPU声明，以及上一版run、终态、账本和最后一个完整保存点。新版接续Actor/Critic、Adam、std和RNG，保留原输入含义，只换奖励和课程；不继承旧课程窗口和碰撞姿态，formal上限使用旧run的余额。首轮GPU smoke用该账本的`--max-updates`串行限界；同run恢复新版完整checkpoint时保留新版课程，仍重新构造合法物理回合。旧`stair020_handoff_prepared.json`及其运行结果按冻结v1解释。GPU首更、固定checkpoint验证和实机能力分别留证。
 
-独立Stair的工程故障在自动复位前截取触发行，保存在当次attempt的`runtime_fault_detail.json`。台阶和下层净空分开保存：倾斜底盘盒对台阶使用完整分离轴，避免包围盒在棱边重叠时误报；Capsule保留线段与台阶盒的最近特征；原5mm保护和实体接触不变。几何净空不能代替PhysX实测接触深度。同配方修复经新run显式绑定前一run终态、账本和登记的最新完整保存点，按真实更新数结算，模型回退不退款。物理回合和课程窗口重新开始。
+独立Stair的工程故障在自动复位前截取触发行，保存在当次attempt的`runtime_fault_detail.json`，分别列出闭链、几何净空和关节越限检查。倾斜底盘盒对台阶使用完整分离轴；Capsule保留线段与台阶盒的最近特征；有限圆柱轮补测近侧棱边平面的分离方向，使用实际有限宽度与圆盘半径。台阶和下层净空分开保存，原5mm保护和实体接触不变；几何净空不能代替PhysX实测接触深度。同配方修复经新run显式绑定前一run终态、账本和登记的最新完整保存点，按真实更新数结算，模型回退不退款。物理回合和课程窗口重新开始。
 
 用户授权后，可在运行配方设置`notifications.enabled=true`和明确的HAPI `target`。公共worker结算并写出终态后发送一次，attempt中保留`terminal_notification.json`；通知失败不改变训练终态。不轮询日志，也不从通知自动提交一个新worker。
 
@@ -130,6 +130,50 @@ Stair 固定标签补教可使用 `stair_wheel_logit_huber_v1`：保留六路物
 
 v3切换到v4须用 `assets.stair_tread_continuation.mode=stair_rolling_recenter_full_v1` 从正常停存的最新完整检查点接续，仅允许奖励版本变化。保留达到的课程档位、原学习状态和预算余额；不同奖励的确认及未完成窗口从新run重新累计。预备配置为零额度，可用 `wheel-leg train --config configs/jobs/stair_atomic025_recenter_prepared.json --dry-run` 查看。实际接续仍须绑定任务的冻结依赖、停存终态和结算账本。
 
+预备配方 `stair_atomic025_edge_catch_prepared.json` 的 `stair020_rolling_edge_catch025_v5` 将回正奖励前移到双轮接近过棱时：两轮后缘进入棱前 3 cm、最低点进入台面下 1 cm，且不再顶住立面，即开始给轮心回位、抬升到 0.25 m、俯仰和横滚回正的宽窄核奖励。只奖励回合内首次刷新的质量，真实轮载逐步提高该信号。接重可以早于整机过棱：双主轮各≥2 N、合计≥60%车重且占向上支撑≥70%，连续 60 ms 后在撞阶时钟上给一次奖励。撞阶 0.50 s 仍是开始稳定支撑的目标；新奖励不会重置这个时钟。
+
+v5 在同一 1 ms 时刻用 PhysX 的实际刚体与本环境台阶配对，分开归约两主轮、导轮、底盘及其他刚体的向上台面力，排除进场地面和立面。正常 PPO 回合和课程窗记录各组向上冲量、主轮及辅助托重起点和先后；顺序比较经连续确认的承重起点。底盘与导轮合计载荷达到 20% 车重连续 40 ms 后，对超额部分给软成本，短暂接触仍可自救。0.25 m 带速接稳和 0.50 s 确认门槛、31D Actor、562D Critic、动作合同及唯一一次 Motion→Stair 接管不变。
+
+v4 切到 v5 使用 `stair_rolling_edge_catch_full_v1`，从正常停存的最新完整检查点接续原学习状态和未用额度。场景、课程难度与晋级门槛沿用；新版统计窗与课程确认重新累计，旧 checkpoint 的统计字段保留原格式。预备配置零额度；开训前仍要核验实际 PhysX 配对、载荷、更新耗时和保存恢复。对照看主轮先接重比例、底盘与导轮承重、稳定支撑入窗时刻、1 秒确认率及带速站稳率。
+
+#### 固件交接与短踏面课程
+
+`wheel-leg train --config configs/jobs/stair020_firmware_relay_prepared.json --dry-run` 查看零额度预备配方。目标是两级各高 20 cm、第一层踏面长 0.50 m，在原 C 检测和交接下完成 `Motion → Stair → Motion 抬高并起步 → Stair → Motion`。五档依次为 5 m 单阶交回并抬升，随后两阶首踏面 5.00、1.50、0.90、0.50 m，末踏面保留 5 m，后两档才扩展到 0.25 DR 强度。距离在下层 reset 时随机；平地对照与首阶使用同一升高及接近命令。目标速度指令为 1.60～2.20 m/s；撞击实速单列。固件的 `>1.50 m/s` 是进入检测的指令门槛。
+
+检测、控制权请求、epoch、动作包因果校验、三包融合和实际采用均使用固件 `021139c8bc2c7478c144572f0057180a5955d829` 中的 C。C 只读编码器、IMU、CAN 接收时序、驱动报告或显式 V4 电机读数代理，以及操作命令。车速由原五连杆速度和 `WorldXSpeedKF` 估算；每环境独立保存估算和动作包历史。主机参考从上游 Motion 已采用目标开始，不复现 LQR 启动、RTOS 或 CAN 总线。Stair 保留一份 31D 权重和 0.25 m 固定任务向量；Motion 按自己的中心解码。保护或包被拒绝时，不以仿真接触强行接管。实际采用目标决定 `previous`；开启 C 接管时，训练不得再套用旧按触阶切换的融合及同一段目标延迟。V4 仍负责实际仿真响应；用于重建驱动反馈的弹簧项不向物理再施加一次。
+
+首阶保留卸载、双腿收短后摆、提轮及过棱进展，随后重点奖励同一台面的双主轮尽早接重、轮位回到机身下、回正及收住前冲。支撑参考每轮 ≥2 N、总和 ≥60% 车重、占实际向上支撑 ≥70%，首次接重确认 60 ms。用仿真实际前后净空和接重后的前冲距离计分；减速需要轮子已接住重量才有正收益。底盘和导轮允许短暂接触，持续托重有软成本。固件回切仍要求最近 500 ms 内至少 475 ms **估算**承重与当下的接收条件。实际采用第一份 Motion 包后立刻开始抬升：前向指令为 0，用 250 ms 将高度指令从 0.25 m 升至 0.40 m。确认 Motion 已采用 0.40 m，且双侧腿几何、估算轮载、姿态和车速连续合格 60 ms 后，立刻用 300 ms 加到本回合目标速度指令。两段斜坡是指令时间；验收分别计实际抬升、放行及撞阶实速。真实高度、双轮载荷和前后至少 2 cm 净空另作评分，不能触发放行。末阶要求实际交回和连续 500 ms **真实**双轮支撑并稳定，允许带速接稳。
+
+每 50 更新消费正常结束回合。每窗至少 64 个真实首阶碰撞、台阶组覆盖率 ≥50%，并至少 32 个平地同命令对照；连续两窗满足首档完整交回抬升率 ≥75% 或后续全链路通过率 ≥70%、安全终止 ≤5%、平地误检 ≤1% 才晋级。单列实测碰撞、匹配的 C 检测、实际采用、交回抬升、两级通过、安全终止和误检。晋级先完整保存，再在同一个 Isaac 应用内重建碰撞场景。现行单级 v5 是回归基准，0.50 m 的完整通过须单独验证。
+
+固定权重的固件标定用 `scripts/calibrate_stair_firmware.py --help`。它读取完整 paired checkpoint 的两套 Actor，使用匹配的台阶／平地批次；固件候选以基线后的独立 Git SHA 构建到新目录，训练仍使用原绑定。真实接触与越棱只进记录和评分；原 V4 和 C 保护继续终止故障行。用 `scripts/score_stair_calibration.py` 分开检查实际撞阶、检测、请求与包采用；用 `scripts/replay_stair_calibration.py` 筛查反馈并核对 host/CUDA。1 ms 接触、5 ms C 反馈和 10 ms 快照／动作分别保留，留出按完整回合的种子固定。该入口不签发实机资格。
+
+`--pairs deploy --suite pilot20 --level 0` 使用编入 021139c8 的 Motion050 与 Stair r63 两份独立 31→256→128→64→6 权重。此诊断的操杆、初始距离、松杆和可选再次推杆预先给定；不调用 RaiseGate，也不因真实接触、估计站稳或 C 回切而改命令。候选的 C 用实际 `changeL=+2` 条件；`--off-rows` 保留未使能的碰撞与平地对照。第一组回切目标仍用 0.25 m 高度，下一帧恢复飞手的高度和方向指令。它与上面使用 RaiseGate 的训练课程和历史大模型校准分别计分。
+
+#### 单世界 Motion 与 Stair 双策略训练
+
+`stair_motion_paired_v1` 在同一个 PhysX 场景里采样。约 70% 台阶、10% 同指令平地对照，余下复习 0.34 m 站立、直线 ±3.6 m/s 和原地 ±2 rad/s。两套 Actor 都用各自的 31D 与原输出合同。C 的实际动作包序号和控制权决定哪套 PPO 可采用此样本；上一动作来自 C 实际采用目标。两套 PPO 分别保存原始动作、log-prob、价值和奖励；GAE 仍穿过对方控车的时段，Actor 和 Critic 损失只使用本策略实际被采用的行。
+
+Motion 奖励看当前指令下的实际高度、前向速度、yaw、姿态和双主轮承重；平地直线与站立另计腿对称。Motion 复用 Stair 已计算的 511 列因果物理前缀，继承 Motion Actor、固定探索和来源 bank KL，新建 Critic 与优化器，旧 881D 的完整状态保留作独立恢复。Stair 从完整 562D 学习状态接续，保留原 Actor、Critic、Adam 和固定探索，短踏面课程从第 0 档重新评估。
+
+实际执行由 `wheel-leg train --config CONFIG --run-id ID --runs-root DATA` 进入原 owner；正式配置须 SHA 绑定两份已经结算的源 run、各自的完整保存、新双策略额度及 CUDA C 读回。公开预备配置仍为零额度。一次共享更新代表两套优化器各完成一次；双方样本量和实际推进的物理步另列。一方完成、另一方异常时，账本单列已完成方的消耗，不能发布成对的恢复点。完整 checkpoint 原子保存两套学习状态与课程，普通 `wheel-leg stop --request-only` 和 `wheel-leg resume` 复用原账本。
+
+`stair_motion_paired_approach_coverage_v2` 让非复习环境中每四行有一行使用同一冻结 Motion 来源做首阶接近，其中保留同指令平地对照。Stair 仍只能在 C 真实采用其动作包后产生 PPO 样本；冻结 Motion 动作不进 Motion 损失，冻结接近行也不进入课程晋级统计。C 真正交回后仍由正在训练的 Motion 接重、抬高和再加速。实时策略的接近评分持续计速度、高度和姿态误差；真实匹配接管给 Motion 一次成就奖励，并结束该接近段的 GAE，避免把 Stair 接管之后的失败当作 Motion 应当延迟撞阶的信号。真实地形与接触只用于学习和统计。
+
+样本不足时记录实时与冻结接近的采用数、结束回合和缺样本的策略。24 个采样窗仍不足且没有开始优化时，保存上一成对更新的完整学习状态后报告失败。显式修复接续只消费旧授权剩额，按 SHA 绑定旧 run、故障终态、双策略账本和完整保存：保留双方权重、Adam、RNG、Motion 来源 bank 游标和达到的地形档位；新采样配方重新积累课程窗口。
+
+`stair_motion_paired_native_rehearsal_plane_v4` 让纯 Motion 平地复习行保留原 Motion 的水平原生 Plane 和碰撞组，取消这些行的三角网格底板。台阶和同指令平地接近对照保留原网格，平地复习的回合边界也保持原值。构建时核对实际 Plane、材质及双向碰撞过滤。单行超过原 5 mm 几何门槛仍停训；如果故障只发生在采样且优化尚未开始，则丢弃半段采样、保全最近完成的两套学习状态。净空记录的是碰撞体投影距离，和 PhysX 接触读回分开存证。
+
+旧 `stair_motion_paired_flat_projection_isolation_v3` 只在平地自转、正常 Motion 控制时允许每次更新隔离一个特定单轮异常。其复位前记录 `isolated_runtime_rows.jsonl` 及原模型、账本供历史复核；Plane 版不启用这条隔离规则。
+
+`stair_motion_paired_terminal_flat_detection_v5` 保留上述场景与 5 mm 保护。平地对照的目标是全程不触发 Stair。真实 C 首次报出触阶后，本回合记为平地误检，在下一策略边界结束并正常复位；原有的 Motion −0.5 惩罚从首次采用 Stair 动作移到首次误检时，避免在平地继续训练爬阶。台阶场景原接管与评分照常；地形真值只定义训练终止和评分，不进入 C 或 Actor。该规则不会压低误检计数，也不会掩盖同一步的物理故障。
+
+#### Motion 快速抬升与 0.40 m 起步
+
+`configs/jobs/motion040_relay_approach_overrides.json` 为独立 Motion 配方的课程覆盖项，沿用 31D Actor、881D Critic、原 050 解码和 V4。70% 的采样用于平地快速响应，其中一半从闭环建立的 0.25 m 低姿态抬升，其余分别从 0.34 m 抬升、在 0.40 m 已站稳时起步。快抬升和加速共用 Stair 的 250 ms／300 ms 斜坡；独立的平地练习按命令时钟开始，实际多阶交接仍由 C 的反馈门决定。前向指令分 1.6、2.0、2.2 m/s 档；其余 30% 保留 0.34 m 站立、直线高速、自转与 DR 复习。Actor 不获得当前是哪一档的隐藏标签。
+
+正常 PPO 窗口单列抬升高度 MAE、加速段速度 MAE 和加速起点的真实双轮支撑与姿态。越到更快档需同时满足快速段资格和原稳态资格，单凭后来跟上指令不能晋级。这段描述独立 Motion 配方；共享版在上节定义，不把独立训练窗口当作对共享策略的验收。
+
 动中接稳的短训结束后，若回到原来通过固定权重验证的 Actor，需要用原 Actor SHA 和前一 run 的终态、账本、完整保存点建立 `stair_atomic_budget_transfer`。新 run 固定同一物理和执行合同，允许减小 Actor 学习率；Critic 与 Adam 重新初始化。只承接前一 run 未用额度，前一 run 作为已结算记录保留。使用前一 run 最新完整点时走原 run 的 `resume`，保留原学习状态。
 
 滚动 Stair 的执行优化使用 `assets.stair_execution_optimization=stair_serial_compact_v1`。在同一物理循环内筛选仍由 Motion 接近及可能直接复位回 Motion 的行，行索引和张量留在设备端，行数与终止检查一起读回。动作下发前合并校验当前观测和目标，rollout 最后一个观测在回报计算前单独检查。1 ms 台阶评分融合执行，原接触、时钟、门槛、奖励及请求目标不变。指标 `motion_controller_rows` 与 `motion_controller_dense_baseline_rows` 统计实际与全批 Motion 推理行数，包含合法接近段。
@@ -141,6 +185,8 @@ Stair 可在该执行合同下启用 `assets.motion_model_property_reset=motion_
 换冻结源码时用 `initialization.mode=full` 和 `assets.stair_tread_continuation.mode=stair_rolling_full_execution_v1` 绑定唯一目标 run、上一 run 正常终态、账本与最新完整保存点。完整恢复 Actor、Critic、两组 Adam、探索标准差、RNG、原课程档位和完成窗确认，不重复 warmup。新 run 从合法物理 reset 开始，丢弃上一 run 未完成的统计窗；原消耗保留，新额度只用旧余额。接续保持相同采样规模和模型合同，按 `diagnostics.performance_measurement` 显式记录分段计时。
 
 用户明确刷新 Stair 额度时，使用 `stair_rolling_full_new_grant_v1` 在唯一新 run 完整接续。`new_authorization` 绑定授权记录的路径和 SHA256；记录须与已结算的来源 run、终态、账本、最新完整检查点及目标 run 一致，分别列出旧消耗、退役余额和此次正式上限。新额度不叠加旧余额；旧账本原样保留。奖励、课程、物理、采样规模和学习状态沿用原合同。此后暂停和恢复使用新 run 的原账本。
+
+滚动 Stair 工程修复使用 `stair_rolling_full_after_fault_v1`。仅接受已结算的失败 run 和该 run 登记的最新完整保存点，沿用原奖励、课程、执行合同与采样规模。保留保存点内的学习和课程状态，未保存的更新按旧账本扣除；新 run 只有原授权剩余量。
 
 以下是旧26D实验接口，保留用于解释此前的固定权重及录像：
 

@@ -144,6 +144,61 @@ def test_formal_stair_scene_authors_closed_exact_triangle_boxes_and_isolated_gro
     assert e.motion_stair_readback["version"] == "motion040_isaac_stair_triangle_boxes_v2"
 
 
+def test_only_paired_motion_rehearsal_keeps_the_native_plane(tmp_path, monkeypatch):
+    import pxr
+    from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
+    from test_motion_stair_curriculum import scene
+
+    from native_stand.simulation.isaac.stair_scene import setup
+
+    # CPU USD fixture: the live GPU probe reads the actual PhysX attribute.
+    monkeypatch.setattr(
+        pxr, "PhysxSchema",
+        NS(PhysxSceneAPI=lambda _: NS(GetInvertCollisionGroupFilterAttr=lambda: NS(Get=lambda: True))),
+        raising=False,
+    )
+    stage = Usd.Stage.CreateInMemory()
+    UsdPhysics.Scene.Define(stage, "/physicsScene")
+    material = UsdShade.Material.Define(stage, "/World/material")
+    plane = UsdGeom.Plane.Define(stage, "/World/DRPlanes/plane_0")
+    plane.CreateAxisAttr("Z")
+    UsdPhysics.CollisionAPI.Apply(plane.GetPrim())
+    UsdShade.MaterialBindingAPI.Apply(plane.GetPrim()).Bind(material, materialPurpose="physics")
+    plane_group = UsdPhysics.CollisionGroup.Define(stage, "/World/collisions/plane_0")
+    Usd.CollectionAPI.Apply(plane_group.GetPrim(), "colliders").CreateIncludesRel().AddTarget(
+        plane.GetPath()
+    )
+    groups = [UsdPhysics.CollisionGroup.Define(stage, f"/World/collisions/env_{i}") for i in range(3)]
+    for group in groups:
+        plane_group.CreateFilteredGroupsRel().AddTarget(group.GetPath())
+        group.CreateFilteredGroupsRel().AddTarget(plane_group.GetPath())
+    e = NS(
+        device="cpu", num_envs=3,
+        sim=NS(stage=stage, cfg=NS(physics_prim_path="/physicsScene")),
+        cfg=NS(ground_material_path="/World/material"),
+        stage_spec=dict(
+            sampling_slots=[0, 1, 2], terrain_families=["stair020", "flat", "flat"],
+            stair_rise_m=0.2,
+            stair_relay_geometry=dict(level=1, risers=2, first_tread_m=1.5,
+                                      rehearsal_ground="native_plane"),
+        ),
+        scene=NS(env_origins=torch.zeros(3, 3)),
+        DR_static_ground_angle=torch.zeros(3),
+        DR_static_ground_normal=torch.tensor([[0.0, 0.0, 1.0]] * 3),
+    )
+    setup(e, scene(tmp_path))
+    assert plane_group.GetFilteredGroupsRel().GetTargets() == [groups[2].GetPath()]
+    assert groups[2].GetFilteredGroupsRel().GetTargets() == [plane_group.GetPath()]
+    for path in ("row_0/approach", "row_0/step", "row_0/step_2", "row_1/approach"):
+        assert stage.GetPrimAtPath("/World/MotionStairs/" + path).IsA(UsdGeom.Mesh)
+    assert not stage.GetPrimAtPath("/World/MotionStairs/row_2").IsValid()
+    assert e.motion_stair_readback["rehearsal_ground"]["rows"] == 1
+    positions = torch.tensor([[0.0, 6.1], [0.0, 6.1], [0.0, 6.1]])
+    torch.testing.assert_close(e.motion_surface.sample(positions)[0], torch.tensor([0.4, 0.0, 0.0]))
+    positions[2, 1] = 34.01
+    assert e.motion_surface.contains(positions).tolist() == [True, True, False]
+
+
 def test_same_clock_approach_lift_rocking_does_not_fake_success_and_progress_is_bounded():
     model = StairLearning(2, "cpu", configuration())
     x = physical()
@@ -1473,6 +1528,7 @@ def test_stair_pair_kernel_separates_riser_from_real_tread_support():
             array([(0, 0, 0)], wp.vec3),
             array([4.5], wp.float32),
             array([0.2], wp.float32),
+            5.0,
             0.7,
             0.008,
             0.005,

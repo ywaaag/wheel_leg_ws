@@ -130,6 +130,7 @@ class StairSkill(StairGeometry):
                 "compiled_cuda": torch.device(env.device).type == "cuda",
                 "reuses_bounds_same_physics_tick_and_reset_epoch": True,
                 "full_capsule_and_box_separation": True,
+                "cylinder_edge_projections": True,
             }
         if self.progress.recenter is not None or self.progress.continuous is not None:
             self.non_main_contact = torch.tensor(
@@ -137,6 +138,28 @@ class StairSkill(StairGeometry):
                 dtype=torch.long,
                 device=env.device,
             )
+        if self.progress.edge_catch:
+            names = list(env.sensor.body_names)
+            guides = [name for name in env.robot.body_names if name.startswith("guide_wheel_")]
+            if not guides or not {"robot", *guides}.issubset(names):
+                raise RuntimeError(
+                    "Stair edge catch requires the chassis and guide contact sensors"
+                )
+            guide_ids = [names.index(name) for name in guides]
+            self.chassis_sensor_id = names.index("robot")
+            other_ids = sorted(
+                set(range(len(names))) - {*env.wheel_sensor_ids, *guide_ids, self.chassis_sensor_id}
+            )
+            self.guide_sensor_ids = torch.tensor(guide_ids, device=env.device, dtype=torch.long)
+            self.other_tread_sensor_ids = torch.tensor(
+                other_ids, device=env.device, dtype=torch.long
+            )
+            env.motion_stair_readback["tread_contact_body_groups"] = {
+                "main_wheels_model_order": [names[i] for i in env.wheel_sensor_ids],
+                "guides": guides,
+                "chassis": "robot",
+                "other": [names[i] for i in other_ids],
+            }
         self.set_level(self.level)
 
     def set_level(self, level):
@@ -322,8 +345,7 @@ class StairSkill(StairGeometry):
         )
         speed = data.root_lin_vel_w.torch
         wheels = self.wheel_shapes
-        edge = env.motion_stair_edges
-        tread_height = env.scene.env_origins[:, 2] + env.motion_stair_rise
+        edge, tread_height = self.step_surface()
         forces = env.sensor.data.net_forces_w.torch
         wheel_up = forces[:, env.wheel_sensor_ids, 2].clamp_min(0)
         timing = env.motion_timing
@@ -332,6 +354,7 @@ class StairSkill(StairGeometry):
             "wheel_rear_rel_edge_m": low[:, wheels, 1] - edge[:, None],
             "wheel_front_rel_edge_m": high[:, wheels, 1] - edge[:, None],
             "whole_rear_rel_edge_m": low[..., 1].amin(-1) - edge,
+            "whole_front_rel_edge_m": high[..., 1].amax(-1) - edge,
             "leg_length_m": leg.norm(dim=-1),
             "leg_rear_m": leg[..., 2],  # Native +Z points rearward.
             "leg_up_m": leg[..., 1],  # Native +Y points up.
@@ -361,6 +384,13 @@ class StairSkill(StairGeometry):
         self.geometry_cache = (tick, epoch, result)
         return result
 
+    def step_surface(self):
+        env = self.env
+        return env.motion_stair_edges, env.scene.env_origins[:, 2] + env.motion_stair_rise
+
+    def read_step_pairs(self):
+        return self.contact_pairs.read()
+
     def sample(self):
         env = self.env
         tick = env.motion_timing.base.tick
@@ -372,24 +402,34 @@ class StairSkill(StairGeometry):
         if self.contact_pairs is None:
             from .stair_contacts import StairContactPairs
 
-            self.contact_pairs = StairContactPairs(env, CONTACT_PATCH, wheels_only=True)
+            self.contact_pairs = StairContactPairs(
+                env, CONTACT_PATCH, wheels_only=not self.progress.edge_catch
+            )
         measurement = getattr(env, "measurement", None)
         with section(measurement, "stair.contact_pairs"):
-            top, wall, pair = self.contact_pairs.read()
+            top, wall, pair = self.read_step_pairs()
         self.wheel_top.copy_(top[:, env.wheel_sensor_ids])
         self.wheel_wall.copy_(wall[:, env.wheel_sensor_ids])
+        invalid = (pair < 0).any(-1)
+        sample = {
+            **self._measure(),
+            "wheel_top_N": self.wheel_top,
+            "wheel_riser_N": self.wheel_wall,
+        }
+        if self.progress.edge_catch:
+            invalid |= (~torch.isfinite(pair) | ~torch.isfinite(top)).any(-1)
+            sample.update(
+                guide_top_N=top.index_select(1, self.guide_sensor_ids).sum(-1),
+                chassis_top_N=top[:, self.chassis_sensor_id],
+                other_tread_top_N=top.index_select(1, self.other_tread_sensor_ids).sum(-1),
+            )
+        sample["invalid_pairs"] = invalid
         observe = self.compiled_progress or self.progress.observe
         with section(measurement, "stair.measure_and_score"):
             observe(
-                {
-                    **self._measure(),
-                    "wheel_top_N": self.wheel_top,
-                    "wheel_riser_N": self.wheel_wall,
-                    "invalid_pairs": (pair < 0).any(-1),
-                },
-                approach=self.motion_owned & ~self.progress.impact,
-                stair=self.stair_owned,
+                sample, approach=self.motion_owned & ~self.progress.impact, stair=self.stair_owned
             )
+        return sample
 
     def actor_input(self, motion_obs):
         age = self.stair_age
@@ -408,6 +448,8 @@ class StairSkill(StairGeometry):
         data = env.robot.data
         velocity = quat_apply_inverse(data.root_quat_w.torch, data.root_lin_vel_w.torch)
         causal = base511_critic(env, motion_obs, body_velocity=velocity)
+        if getattr(self, "paired", False):
+            self.motion_value = causal
         return observations.critic_input(
             causal,
             self.actor_input(motion_obs),
@@ -461,8 +503,9 @@ class StairSkill(StairGeometry):
         gaps = env._stair_geometry_values
         q = data.joint_pos.torch
         margins = torch.minimum(q - env.joint_limits[:, 0], env.joint_limits[:, 1] - q)
+        penetration_limit = env.recovery_config["initialization"]["severe_penetration_m"]
         summary.update(
-            severe_penetration_m=env.recovery_config["initialization"]["severe_penetration_m"],
+            severe_penetration_m=penetration_limit,
             closure_limit_m=env.cfg.closure_fault_m,
             closure_each_m=selected(env.closure_each),
             joint_limit_margin_rad=selected(margins),
@@ -472,6 +515,11 @@ class StairSkill(StairGeometry):
             effort_nm=selected(env.effort),
             root_state=selected(data.root_state_w.torch),
             causes={name: selected(value) for name, value in env.terminal_causes.items()},
+            runtime_fault_components={
+                "closed_chain_error": selected(env.closure_each.amax(-1) > env.cfg.closure_fault_m),
+                "geometry_clearance": selected(gaps["gaps_m"].amin(-1) < -penetration_limit),
+                "joint_outside": selected((margins < -1e-3).any(-1)),
+            },
             geometry={name: selected(value) for name, value in gaps.items()},
             colliders=[{**shape, "body_index": body} for shape, body, _ in env.geometry],
             body_names=list(env.robot.body_names),

@@ -75,13 +75,29 @@ def banked_yaw_limit(vx, *, roll_limit_rad=0.30, gravity_mps2=9.81):
 
 def command_program(seconds, case):
     """Change height first, then move; combined yaw starts during travel."""
-    from .maneuver_program import EXTENDED_VERSION, extended_numpy_program, numpy_program
+    from .maneuver_program import (
+        EXTENDED_VERSION,
+        RELAY_RAISE_VERSION,
+        extended_numpy_program,
+        numpy_program,
+        relay_cohort_id,
+        relay_tensor_program,
+    )
     from .maneuver_program import VERSION as SHARED_PROGRAM
 
     if case.get("command_program_version") == EXTENDED_VERSION:
         return extended_numpy_program(seconds, case["command"])
     if case.get("command_program_version") == SHARED_PROGRAM:
         return numpy_program(seconds, case["command"])
+    if case.get("command_program_version") == RELAY_RAISE_VERSION:
+        vx, yaw, height = case["command"]
+        command, _ = relay_tensor_program(
+            torch.tensor([seconds], dtype=torch.float64),
+            torch.tensor([[vx, yaw]], dtype=torch.float64),
+            torch.tensor([height], dtype=torch.float64),
+            torch.tensor([relay_cohort_id(case.get("axis"))]),
+        )
+        return command[0].numpy()
     if case.get("command_program_version") is not None:
         raise ValueError("Unknown command timing version")
     import numpy as np

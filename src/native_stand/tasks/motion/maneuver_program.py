@@ -4,6 +4,87 @@ from __future__ import annotations
 
 VERSION = "motion48_height_travel_turn_schedule_v2"
 EXTENDED_VERSION = "motion48_height020_rate_limited_schedule_v3"
+RELAY_RAISE_VERSION = "motion040_stair_relay_fast_raise_v1"
+RELAY_HEIGHT_RAMP_MS = 250
+RELAY_SUPPORT_READY_MS = 60
+RELAY_SPEED_RAMP_MS = 300
+# Only these explicit flat cohorts use the fast command. Other Motion
+# rehearsal consumes the existing rate-limited program.
+RELAY_AXES = ("relay_raise025", "relay_raise034", "relay_accel040")
+
+
+def relay_cohort_id(axis):
+    return RELAY_AXES.index(axis) + 1 if axis in RELAY_AXES else 0
+
+
+def relay_times(cohort, like):
+    """Command events after ordinary Motion ownership; negative offsets are not used."""
+    import torch
+
+    low = cohort == 1
+    direct_accel = cohort == 3
+    rise_from = torch.where(
+        low,
+        like.new_tensor(0.25),
+        torch.where(direct_accel, like.new_tensor(0.40), like.new_tensor(0.34)),
+    )
+    # The low cohort first lowers on closed-loop flat ground and settles there.
+    start = torch.where(
+        low,
+        like.new_tensor(2.50),
+        torch.where(direct_accel, like.new_tensor(1.50), like.new_tensor(0.50)),
+    )
+    high = start + (cohort != 3).to(like) * (RELAY_HEIGHT_RAMP_MS / 1000)
+    accel = high + RELAY_SUPPORT_READY_MS / 1000
+    return rise_from, start, high, accel
+
+
+def relay_tensor_program(age, target_xy, goals, cohort):
+    import torch
+
+    ordinary, ordinary_rate = extended_tensor_program(age, target_xy, goals)
+    begin, start, high, accel = relay_times(cohort, age)
+    phase = ((age - start) * (1000 / RELAY_HEIGHT_RAMP_MS)).clamp(0, 1)
+    height = begin + (0.40 - begin) * phase
+    height = torch.where(age >= high, 0.40, height)
+    # Precondition from the existing legal .34 m reset with no state injection.
+    prepare_slope = (begin - 0.34) / 1.5
+    prepare = 0.34 + (begin - 0.34) * ((age - 0.50) / 1.5).clamp(0, 1)
+    height = torch.where(age < start, prepare, height)
+    settled_high = 0.34 + 0.06 * ((age - 0.50) / 0.50).clamp(0, 1)
+    height = torch.where(cohort == 3, settled_high, height)
+    factor = ((age - accel) * (1000 / RELAY_SPEED_RAMP_MS)).clamp(0, 1)
+    values = torch.stack((target_xy[:, 0] * factor, torch.zeros_like(age), height), -1)
+    rate = torch.where(
+        (age >= start) & (age < high), (0.40 - begin) * (1000 / RELAY_HEIGHT_RAMP_MS), 0.0
+    )
+    rate = torch.where((cohort == 1) & (age >= 0.50) & (age < 2.0), prepare_slope, rate)
+    rate = torch.where((cohort == 3) & (age >= 0.50) & (age < 1.0), 0.12, rate)
+    return torch.where((cohort > 0)[:, None], values, ordinary), torch.where(
+        cohort > 0, rate, ordinary_rate
+    )
+
+
+def relay_scored_start(target_xy, goals, cohort):
+    import torch
+
+    *_, accel = relay_times(cohort, goals)
+    return torch.where(
+        cohort > 0,
+        accel + RELAY_SPEED_RAMP_MS / 1000 + 1.0,
+        extended_scored_start(target_xy, goals),
+    )
+
+
+def relay_phase_flags(age, goals, cohort):
+    import torch
+
+    quiet, ramp = extended_phase_flags(age, goals)
+    _, _, high, accel = relay_times(cohort, age)
+    return (
+        torch.where(cohort > 0, (age >= high) & (age < accel), quiet),
+        torch.where(cohort > 0, (age >= accel) & (age < accel + RELAY_SPEED_RAMP_MS / 1000), ramp),
+    )
 
 
 def extended_tensor_program(age, target_xy, goals):

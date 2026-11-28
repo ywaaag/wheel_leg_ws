@@ -85,6 +85,9 @@ def run_stage(
 ) -> StageResult:
     """执行一个阶段；所有任务的计费、保存与边界都由这里执行。"""
     stage_limit = context.stage_remaining(stage)
+    learners = getattr(adapter, "learner_names", lambda _: ())(context.job)
+    if learners:
+        stage_limit = min(stage_limit, context.budget.learner_remaining(stage, learners))
     if stage_limit <= 0:
         raise LimitReached("budget", f"{stage}阶段预算已耗尽")
 
@@ -132,7 +135,7 @@ def run_stage(
             context.checkpoint_error(update, exc)
             raise SaveFailed(f"后台checkpoint失败: update={update} stage={stage}") from exc
 
-    def save_now(update: int, actor_steps: int, *, defer=False) -> None:
+    def save_now(update: int, actor_steps: int, *, defer=False, after_save=True) -> None:
         nonlocal last_saved_update, save_failed, writer, pending
         counters = {
             "stage_updates": completed,
@@ -172,7 +175,7 @@ def run_stage(
             raise SaveFailed(f"必需checkpoint保存失败: update={update} stage={stage}")
         last_saved_update = update
         published = getattr(adapter, "after_save", None)
-        if callable(published):
+        if after_save and callable(published):
             with timer.section("after_save_total"):
                 published(context, reference)
         prune = getattr(context, "prune_checkpoints", None)
@@ -213,6 +216,19 @@ def run_stage(
                 # may already contain partial rollout state and is not certified.
                 # Completed updates remain charged, even if that point is older.
                 finish_checkpoint(wait=True)
+                failure = outcome.get("rollout_failure")
+                if (
+                    learners
+                    and outcome.get("learner_state_checkpoint_safe") is True
+                    and (completed or context.latest_reference() is None)
+                ):
+                    if failure is not None:
+                        if last_saved_update != context.updates_used:
+                            save_now(context.updates_used, 0, after_save=False)
+                    else:
+                        _final(adapter, context, save_now, last_saved_update)
+                if failure is not None:
+                    raise failure
                 return _result(
                     context,
                     completed,
@@ -229,7 +245,12 @@ def run_stage(
                 critic_only += 1
 
             # 计费只在真实优化完成后发生；未完成的rollout不计入。
-            context.charge(updates=1)
+            if learners:
+                if adapter.completed_learners(update_baseline + 1) != learners:
+                    raise RuntimeError("Paired PPO reported an incomplete optimizer receipt")
+                context.charge(updates=1, learners=learners)
+            else:
+                context.charge(updates=1)
             completed += 1
             update = context.updates_used
             reward_total += float(outcome.get("reward_mean") or 0.0)
@@ -334,6 +355,15 @@ def run_stage(
         _final(adapter, context, save_now, last_saved_update)
         return _result(context, completed, actor_updates, critic_only, reward_total)
     except BaseException as primary:
+        if learners and context.updates_used == update_baseline:
+            earned = adapter.completed_learners(update_baseline + 1)
+            if earned:
+                try:
+                    # Charge any actually completed learner, even if its peer
+                    # failed or the paired telemetry could not be serialized.
+                    context.charge(updates=int(earned == learners), learners=earned)
+                except BaseException as charging:
+                    primary.add_note("Paired PPO needs ledger reconciliation: " + repr(charging))
         receipt = getattr(adapter, "completed_optimization", None)
         if receipt == {"update": update_baseline + 1} and context.updates_used == update_baseline:
             try:

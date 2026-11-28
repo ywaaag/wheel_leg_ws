@@ -44,6 +44,10 @@ from native_stand.tasks.stair.spec import (
     ATOMIC_ROLLING_REWARD,
     ATOMIC_STAND_HEIGHT,
     CRITIC_DIM,
+    EDGE_CATCH_CONTINUATION,
+    EDGE_CATCH_COURSE,
+    EDGE_CATCH_REWARD,
+    FAULT_CONTINUATION,
     GRANT_CONTINUATION,
     NEW_COURSE,
     NEW_REWARD,
@@ -68,6 +72,7 @@ RECENTER_RECIPE = RECIPE.with_name("stair020_recenter_prepared.json")
 NEW_RECIPE = RECIPE.with_name("new_stair_ppo_prepared.json")
 ATOMIC_RECIPE = RECIPE.with_name("stair_atomic025_prepared.json")
 POST_CLEAR_RECIPE = RECIPE.with_name("stair_atomic025_recenter_prepared.json")
+EDGE_CATCH_RECIPE = RECIPE.with_name("stair_atomic025_edge_catch_prepared.json")
 
 
 def physical(n=2):
@@ -93,16 +98,33 @@ def physical(n=2):
         wheel_motor_fraction=torch.zeros(n, 2),
         wheel_fore_offset_m=torch.full((n, 2), -0.31),
         other_up_N=empty + 120,
+        guide_top_N=empty.clone(),
+        chassis_top_N=empty.clone(),
+        other_tread_top_N=empty.clone(),
     )
 
 
 @pytest.mark.parametrize(
-    "recipe", [RECIPE, TREAD_RECIPE, RECENTER_RECIPE, NEW_RECIPE, ATOMIC_RECIPE, POST_CLEAR_RECIPE]
+    "recipe",
+    [
+        RECIPE,
+        TREAD_RECIPE,
+        RECENTER_RECIPE,
+        NEW_RECIPE,
+        ATOMIC_RECIPE,
+        POST_CLEAR_RECIPE,
+        EDGE_CATCH_RECIPE,
+    ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
     job = load_job_config(recipe)
     validate_job(job)
-    expected = {NEW_RECIPE: 49, ATOMIC_RECIPE: 31, POST_CLEAR_RECIPE: 31}.get(recipe, ACTOR_DIM)
+    expected = {
+        NEW_RECIPE: 49,
+        ATOMIC_RECIPE: 31,
+        POST_CLEAR_RECIPE: 31,
+        EDGE_CATCH_RECIPE: 31,
+    }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
     worker_job = job_from_record(json.loads(json.dumps(job.as_run_record())))
@@ -587,6 +609,82 @@ def test_post_clear_time_credit_requires_real_support_and_rewards_earlier_alignm
     assert old.drain_counts() == new.drain_counts()
 
 
+def test_edge_catch_rewards_aligned_main_wheel_catch_and_tracks_who_supported_first():
+    # Main first, guide first, simultaneous onsets, still pressing the riser,
+    # light/brief chassis touch, recurring wheel taps, no Motion->Stair handoff.
+    n = 7
+    new = Progress(n, "cpu", reward_version=EDGE_CATCH_REWARD)
+    old = Progress(n, "cpu", reward_version=POST_CLEAR_REWARD)
+    sample = physical(n)
+    everyone = torch.ones(n, dtype=torch.bool)
+    owned = everyone.clone()
+    owned[-1] = False
+    sample["body_weight_N"] = torch.full((n,), 200.0)
+    sample["other_up_N"].zero_()  # Deliberately cannot certify the support by a net vector alone.
+    sample["wheel_riser_N"][owned] = 6
+    for p in (new, old):
+        p.observe(sample, approach=everyone, stair=~everyone)
+        assert not p.reward.any()
+
+    sample["wheel_riser_N"].zero_()
+    sample["wheel_riser_N"][3, 0] = 12
+    sample["wheel_bottom_rel_tread_m"].fill_(-0.004)
+    sample["wheel_rear_rel_edge_m"].fill_(-0.018)
+    sample["wheel_fore_offset_m"].fill_(0.06)
+    sample["body_height_rel_tread_m"].fill_(0.19)
+    sample["angles_rad"][:, 0] = 0.16
+    for p in (new, old):
+        p.observe(sample, approach=~owned, stair=owned)
+    delta = new.reward - old.reward
+    assert delta[0] > 0  # Before a wheel has crossed or supported any weight.
+    assert not new.crossed.any()
+    assert delta[3] == 0 and not new.reward[-1]
+
+    new.begin_policy_step()
+    totals = torch.zeros(n)
+    for tick in range(2, 171):
+        if tick == 50:
+            sample["wheel_rear_rel_edge_m"][[0, 1, 2, 4, 5, 6]] = 0
+            sample["wheel_bottom_rel_tread_m"].zero_()
+            sample["body_height_rel_tread_m"].fill_(0.25)
+            sample["angles_rad"].zero_()
+        sample["guide_top_N"][1] = 80 if 20 <= tick < 90 else 0
+        sample["guide_top_N"][2] = 40 if tick >= 50 else 0
+        sample["chassis_top_N"][4] = 50 if tick <= 20 else 0
+        sample["wheel_top_N"][[0, 1, 2, 4, 6]] = 90 if tick >= 50 else 0
+        sample["wheel_top_N"][5] = 90 if tick >= 50 and tick % 30 < 20 else 0
+        new.observe(sample, approach=~owned, stair=owned)
+        totals += new.reward
+        new.begin_policy_step()
+    assert totals[0] > totals[1] and totals[0] > totals[5]
+    assert totals[0] == totals[4] and totals[-1] == 0
+
+    catch = new.continuous.edge_catch
+    assert catch.main_onset.tolist() == [50, 90, 50, -1, 50, -1, -1]
+    assert catch.aux_onset.tolist() == [-1, 20, 50, -1, -1, -1, -1]
+    new.finish(everyone, controlled=owned)
+    course = Course(EDGE_CATCH_COURSE)
+    course.record(new.drain_counts())
+    course.restore(course.state_dict())
+    row = dict(zip(course.fields, course.window[0], strict=True))
+    assert row["main_tread_load_held"] == 4
+    assert row["aux_tread_load_held"] == 2
+    assert row["main_tread_load_first"] == 2
+    assert row["aux_tread_load_first"] == row["simultaneous_tread_load"] == 1
+    assert row["impact_to_main_tread_load_sum_s"] == pytest.approx(0.24)
+    assert row["impact_to_aux_tread_load_sum_s"] == pytest.approx(0.07)
+    assert row["aux_tread_load_after_grace_sum_s"] == pytest.approx(0.113)
+    assert row["chassis_tread_impulse_sum_Ns"] == pytest.approx(0.95)
+    assert row["guide_tread_impulse_sum_Ns"] == pytest.approx(10.44, abs=1e-4)
+    assert row["left_main_tread_impulse_sum_Ns"] == row["right_main_tread_impulse_sum_Ns"]
+
+    retained_impulse = catch.impulse[1].clone()
+    new.reset(torch.tensor([0]), level=2)
+    assert catch.main_onset[:2].tolist() == [-1, 90]
+    assert catch.wheel_clear[0] == -1 and not catch.impulse[0].any()
+    assert torch.equal(retained_impulse, catch.impulse[1])
+
+
 @pytest.mark.parametrize("reseed", [False, True])
 def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, reseed):
     from native_stand.simulation.isaac.stair_backend import ATOMIC_BUDGET_KEY, atomic_dependencies
@@ -710,9 +808,22 @@ class Core:
         self.motion_timing = NS(base=NS(adopted=torch.zeros(n, 6), tick=0))
         self.wheel_sensor_ids = [0, 1]
         self.sensor = NS(body_names=["left_wheel", "right_wheel", "robot"])
+        if skill.reward_version == EDGE_CATCH_REWARD:
+            self.wheel_sensor_ids = [3, 1]
+            self.sensor.body_names = [
+                "guide_wheel_lower_right_01",
+                "right_wheel",
+                "robot",
+                "left_wheel",
+                "guide_wheel_lower_left_01",
+                "left_lower_leg",
+            ]
         if skill.action_version == ATOMIC_ACTION:
             self.cfg = NS(sim=NS(gravity=(0, 0, -9.81)))
-            self.robot = NS(data=NS(body_mass=NS(torch=torch.full((n, 3), 7.0))))
+            self.robot = NS(
+                data=NS(body_mass=NS(torch=torch.full((n, 3), 7.0))),
+                body_names=list(reversed(self.sensor.body_names)),
+            )
         self.recovery_snapshot = torch.zeros(n, 31)
         self.motion_road_exit = torch.zeros(n, dtype=torch.bool)
         self.last_request = torch.zeros(n, 6)
@@ -725,14 +836,26 @@ class Core:
             self.sample["body_weight_N"] = skill.body_weight_N
             self.sample["tilt_speed_rad_s"] = torch.zeros(n)
         self.skill._measure = lambda: self.sample
-        self.skill.contact_pairs = NS(
-            read=lambda: (
-                self.sample["wheel_top_N"],
-                self.sample["wheel_riser_N"],
-                torch.zeros(n, 2),
-            )
-        )
+        self.skill.contact_pairs = NS(read=self.pairs)
         self.turn = 0
+
+    def pairs(self):
+        top, riser = self.sample["wheel_top_N"], self.sample["wheel_riser_N"]
+        if self.skill.progress.edge_catch:
+            zero = torch.zeros_like(top[:, 0])
+            top = torch.stack(
+                (
+                    self.sample["guide_top_N"] * 0.4,
+                    top[:, 1],
+                    self.sample["chassis_top_N"],
+                    top[:, 0],
+                    self.sample["guide_top_N"] * 0.6,
+                    self.sample["other_tread_top_N"],
+                ),
+                -1,
+            )
+            riser = torch.stack((zero, riser[:, 1], zero, riser[:, 0], zero, zero), -1)
+        return top, riser, torch.zeros_like(top)
 
     def select_initial_family(self, *_):
         pass
@@ -936,7 +1059,9 @@ def test_compact_stair_checks_before_actuation_and_before_final_observation_retu
         env.step(torch.zeros(2, 6))
 
 
-@pytest.mark.parametrize("reward_version", [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD])
+@pytest.mark.parametrize(
+    "reward_version", [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD, EDGE_CATCH_REWARD]
+)
 def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(reward_version):
     original = Progress(2, "cpu", reward_version=reward_version)
     candidate = Progress(2, "cpu", reward_version=reward_version)
@@ -959,6 +1084,17 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         "wheel_fore_offset_m",
     ):
         sample[name].fill_(0.01)
+    if reward_version == EDGE_CATCH_REWARD:
+        # A real chassis-supported landing is recoverable, but it can never
+        # confirm the main-wheel catch while the chassis carries this much.
+        sample["chassis_top_N"][0] = 135
+        sample["angles_rad"][0, 0] = 0.35
+        for _ in range(65):
+            original.observe(sample, approach=empty, stair=motion)
+            graph(sample, approach=empty, stair=motion)
+        assert candidate.continuous.edge_catch.main_onset[0] == -1
+        sample["chassis_top_N"].zero_()
+        sample["angles_rad"].zero_()
     for _ in range(STAND_TICKS):
         original.observe(sample, approach=empty, stair=motion)
         graph(sample, approach=empty, stair=motion)
@@ -974,6 +1110,8 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         ("stair_atomic025_fast_prepared.json", SERIAL_CONTINUATION),
         (POST_CLEAR_RECIPE.name, POST_CLEAR_CONTINUATION),
         (POST_CLEAR_RECIPE.name, GRANT_CONTINUATION),
+        (POST_CLEAR_RECIPE.name, FAULT_CONTINUATION),
+        (EDGE_CATCH_RECIPE.name, EDGE_CATCH_CONTINUATION),
     ],
 )
 def test_registry_admits_rolling_full_only_with_the_execution_continuation(tmp_path, recipe, mode):
@@ -1050,6 +1188,43 @@ def test_broken_contact_pairs_raise_instead_of_triggering_or_counting_task_failu
     assert caught.value.detail["contact_buffer_fault"] == [True]
     assert not core.skill.progress.impact.any()
     assert not core.skill.progress.ended.any()
+
+
+def test_edge_catch_filters_tread_load_by_body_identity_during_handoff_transport():
+    d = decoder()
+    skill = StairSkill(
+        FrozenActor(), d, d, reward_version=EDGE_CATCH_REWARD, action_version=ATOMIC_ACTION
+    )
+    core = skill.environment_class(Core)(skill)
+    skill.reset(core, core.ids)
+    skill.motion_owned[:] = True
+    groups = core.motion_stair_readback["tread_contact_body_groups"]
+    assert groups["main_wheels_model_order"] == ["left_wheel", "right_wheel"]
+    assert groups["chassis"] == "robot" and groups["other"] == ["left_lower_leg"]
+    core.sample["wheel_riser_N"][0, 1] = 6
+    core.sample["wheel_top_N"][:] = torch.tensor([20, 31])
+    core.sample["guide_top_N"].fill_(45)
+    core.sample["chassis_top_N"].fill_(56)
+    core.sample["other_tread_top_N"].fill_(73)
+    core.motion_timing.base.tick += 1
+    skill.sample()
+    catch = skill.progress.continuous.edge_catch
+    assert skill.progress.impact.tolist() == [True, False]
+    assert not skill.progress.reward.any()
+    assert not skill.stair_owned.any()
+    torch.testing.assert_close(catch.impulse[0], torch.tensor([20, 31, 45, 56, 73]) * PHYSICS_DT)
+    assert not catch.impulse[1].any()
+    # The same tick is sampled again before the actor adopts the targets.
+    impulse = catch.impulse.clone()
+    skill.sample()
+    assert torch.equal(impulse, catch.impulse)
+    top, riser, validity = core.pairs()
+    validity[0, 0] = -1  # A guide pair is invalid while the impact is already latched.
+    skill.contact_pairs.read = lambda: (top, riser, validity)
+    core.motion_timing.base.tick += 1
+    skill.sample()
+    assert skill.progress.contact_fault.tolist() == [True, False]
+    assert torch.equal(impulse, catch.impulse)
 
 
 def test_course_training_windows_do_not_advance_without_contact_coverage():
@@ -1657,6 +1832,156 @@ def test_formal_worker_adapter_reuses_ppo_masks_and_saves_full_stair_state(tmp_p
     receipt = read_json(grant_target / "source/stair_semantics.json")["reward_continuation"]
     assert receipt["source_course_restored"] and receipt["allocated_updates"] == 10_000
     assert receipt["new_authorization"] == grant_lineage["new_authorization"]
+
+    # The repair inherits the old learner, including its saved course, but the
+    # completed updates after that save have already spent their authorization.
+    repair_target = tmp_path / "atomic_after_fault"
+    write_json(
+        grant_target / "state.json",
+        {
+            **normal_state,
+            "run_id": grant_target.name,
+            "latest_model": newborn.saved,
+            "updates_used": 3,
+            "samples_used": 3 * refresh.runtime.samples_per_update,
+            "status": "FAILED",
+            "failure": "step safety fixture",
+        },
+    )
+    write_json(
+        grant_target / "budget.json",
+        {
+            **normal_budget,
+            "limits": {"smoke": 0, "formal": 10_000},
+            "used": {"smoke": 0, "formal": 3},
+            "attempts": {"failed": {"status": "FAILED", "updates": 3}},
+        },
+    )
+    fault_refs = {
+        f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+        for path in (grant_target / name for name in ("run.json", "state.json", "budget.json"))
+    }
+    repair_lineage = {**fault_refs, "mode": FAULT_CONTINUATION, "target_run": str(repair_target)}
+    repair = replace(
+        refresh,
+        name=repair_target.name,
+        initialization=InitializationConfig(
+            "full", Path(newborn.saved["checkpoint"]), newborn.saved["sha256"]
+        ),
+        limits=replace(refresh.limits, formal_updates=9_997),
+        assets={**refresh.assets, stair_backend.CONTINUATION_KEY: repair_lineage},
+    )
+    with pytest.raises(ValueError, match="exact unspent budget"):
+        stair_backend.tread_continuation(
+            replace(repair, limits=replace(repair.limits, formal_updates=9_999))
+        )
+    with pytest.raises(ValueError, match="exact unspent budget"):
+        stair_backend.tread_continuation(
+            replace(
+                repair,
+                assets={
+                    **repair.assets,
+                    stair_backend.CONTINUATION_KEY: {**repair_lineage, "mode": SERIAL_CONTINUATION},
+                },
+            )
+        )
+    repaired = Context(repair, repair_target)
+    assert _execute_stage(repaired, "formal", None).updates == 1
+    repaired_payload = load_source(repaired.saved["checkpoint"]).payload
+    assert repaired_payload["stair_contract_sha256"] == renewed["stair_contract_sha256"]
+    assert (
+        repaired_payload["runtime_state"]["course"]["level"]
+        == renewed["runtime_state"]["course"]["level"]
+    )
+    for parameter, item in renewed["optimizer"]["state"].items():
+        assert repaired_payload["optimizer"]["state"][parameter]["step"] == item["step"] + 1
+    receipt = read_json(repair_target / "source/stair_semantics.json")["reward_continuation"]
+    assert receipt["previous_updates_charged"] == 3 and receipt["charged_without_checkpoint"] == 2
+    assert receipt["source_course_restored"] and receipt["allocated_updates"] == 9_997
+    for ref in fault_refs.values():
+        assert file_sha256(ref["path"]) == ref["sha256"]
+
+    # A settled v4 checkpoint has the old row layout and an unfinished
+    # confirmation. V5 takes the full learner and level, not those counts.
+    old_course = Course(ATOMIC_ROLLING_COURSE)
+    old_course.restore(repaired_payload["runtime_state"]["course"])
+    old_course.level, old_course.streak = 2, 1
+    old_course.window[2][0] = 23
+    newer_save = save_full(
+        repair_target / "checkpoints" / "u1_with_course.pt",
+        {
+            **repaired_payload,
+            "runtime_state": {
+                **repaired_payload["runtime_state"],
+                "course": old_course.state_dict(),
+            },
+        },
+    )
+    latest = load_source(newer_save)
+    normal_state.update(
+        run_id=repair_target.name,
+        latest_model={
+            **repaired.saved,
+            "checkpoint": str(latest.path),
+            "sha256": latest.sha256,
+            "bytes": latest.path.stat().st_size,
+        },
+    )
+    normal_budget["limits"]["formal"] = 9_997
+    write_json(repair_target / "state.json", normal_state)
+    write_json(repair_target / "budget.json", normal_budget)
+    catch_target = tmp_path / "atomic_edge_catch"
+    catch_recipe = load_job_config(EDGE_CATCH_RECIPE)
+    catch_job = replace(
+        repair,
+        name=catch_target.name,
+        initialization=InitializationConfig("full", latest.path, latest.sha256),
+        limits=replace(repair.limits, formal_updates=9_996),
+        reward=catch_recipe.reward,
+        curriculum=catch_recipe.curriculum,
+        assets={
+            **repair.assets,
+            stair_backend.CONTINUATION_KEY: {
+                "mode": EDGE_CATCH_CONTINUATION,
+                "target_run": str(catch_target),
+                **{
+                    f"source_{path.stem}": {"path": str(path), "sha256": file_sha256(path)}
+                    for path in (
+                        repair_target / name for name in ("run.json", "state.json", "budget.json")
+                    )
+                },
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="v4 to v5 reward and statistics"):
+        stair_backend.tread_continuation(replace(catch_job, curriculum=repair.curriculum))
+    with pytest.raises(ValueError, match="exact unspent budget"):
+        stair_backend.tread_continuation(replace(catch_job, limits=repair.limits))
+    caught = Context(catch_job, catch_target)
+    assert _execute_stage(caught, "formal", None).updates == 1
+    catch_save = load_source(caught.saved["checkpoint"])
+    payload = catch_save.payload
+    assert payload["stair_contract_sha256"] == repaired_payload["stair_contract_sha256"]
+    assert payload["warmup_updates_done"] == repaired_payload["warmup_updates_done"]
+    assert torch.equal(payload["std"], repaired_payload["std"])
+    for key, item in payload["optimizer"]["state"].items():
+        assert item["step"] == repaired_payload["optimizer"]["state"][key]["step"] + 1
+    course = payload["runtime_state"]["course"]
+    assert course["version"] == EDGE_CATCH_COURSE and course["level"] == 2
+    assert course["window_start"] == 1 and course["streak"] == 0 and not course["confirmed"]
+    assert course["window"][2][0] != 23
+    fields = caught.metrics[0]["stair_ended_episodes"][2]
+    assert "main_tread_load_first" in fields and "chassis_tread_impulse_sum_Ns" in fields
+    receipt = read_json(catch_target / "source/stair_semantics.json")["reward_continuation"]
+    assert receipt["source_course_restored"] and not receipt["source_course_confirmation_carried"]
+    assert receipt["allocated_updates"] == 9_996
+    adapter = StairAdapter(dispatch.backend_for(catch_job))
+    adapter.build(caught, "formal", catch_save)
+    try:
+        assert caught.runtime_restored
+        assert adapter.env.course.state_dict() == course and adapter.env.skill.level == 2
+    finally:
+        adapter.close()
 
     # The release switch uses the same v4 reward; only execution and the
     # checkpoint queue are allowed to change. No device execution is needed

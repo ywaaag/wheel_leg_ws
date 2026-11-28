@@ -1,0 +1,23 @@
+{
+  "curriculum": {"version": "motion040_relay_approach_branch_v1"},
+  "assets": {
+    "branch_course": {
+      "version": "motion040_relay_approach_branch_v1",
+      "command_program_version": "motion040_stair_relay_fast_raise_v1",
+      "fractions": {"clean": 0.10, "combined": 0.05, "anchors": 0.15, "focus": 0.70},
+      "anchors": {
+        "forward": [3.6, 0, 0.34], "backward": [-3.6, 0, 0.34],
+        "yaw_positive": [0, 2, 0.34], "yaw_negative": [0, -2, 0.34]
+      },
+      "targets": {
+        "relay_raise025": [[1.6, 0, 0.40], [2.0, 0, 0.40], [2.2, 0, 0.40]],
+        "relay_raise034": [[1.6, 0, 0.40], [2.0, 0, 0.40], [2.2, 0, 0.40]],
+        "relay_accel040": [[1.6, 0, 0.40], [2.0, 0, 0.40], [2.2, 0, 0.40]]
+      },
+      "initial_levels": {"relay_raise025": 0, "relay_raise034": 0, "relay_accel040": 0},
+      "focus_weights": {"relay_raise025": 0.50, "relay_raise034": 0.25, "relay_accel040": 0.25},
+      "terrain_by_axis": {},
+      "basis": "Learn supported rapid rise from .25/.34m and flat .40m forward acceleration; retain .34m anchors"
+    }
+  }
+}

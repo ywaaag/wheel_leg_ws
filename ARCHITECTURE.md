@@ -143,6 +143,8 @@ PPO 后台保存沿用同一 `simulation/driver` 和 `experiments/worker`。周�
 
 `check_architecture.py`为纯标准库静态检查，不执行目标脚本：无参数维持全量正式源码依赖/入口/全局替换检查；`--base refactor-migration-v1`额外审查tag之后的Python/shell脚本（含已提交、暂存、工作树和未忽略新增文件）。Git使用NUL列表，删除跳过、重命名检查目标。无效/缺失基点退出2；确定违规退出1；动态命令/进程target及未支持脚本语言输出REVIEW供人工核对，不声称理解任意动态行为、跨文件间接调用或所有代码重复。编译器、pytest和打包subprocess不是一律违规。公开入口/声明变化输出PUBLIC-REVIEW，不因任意文档被修改就自动认证内容正确。
 
+`calibrate_stair_firmware.py` 是固定配对权重的有界 Isaac 测量工具，调用已有 Stair 环境和 C 执行链，仅为诊断注入配对场景、固定策略和原始记录；不调用训练入口或更新账本。`score_stair_calibration.py` 从 PhysX 接触对和 C/包序号重建事件，`replay_stair_calibration.py` 复用同一 Git blob 构建的 host/CUDA C 检查反馈、包与采用；控制权分叉后的反馈不用于预测闭环成绩。
+
 ## 已提交源码发布边界
 
 正式新run路径：CLI解析与只读plan → owner原任务preflight → `artifacts.source_release.prepare` → 内容寻址发布 → create_run与唯一ModelIndex登记 → worker。PPO与BC复用同一次准备，不增加launcher。`RuntimeConfig`的发布根、挂载点和可选UUID属于执行配置；缺失或设备不符拒绝实际写入，plan只报告状态。
@@ -316,6 +318,10 @@ Stair与Recovery的合并补教复用`wheel-leg distill`、原owner/worker、`su
 Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重 Isaac 重放通过 `diagnose` 和 owner 的有界诊断子进程引用原不可变物理源码，采集只读观测和首个终态。Stair 适配器向公共标签和 BC 提供分区与物理证据，闭环选优及冻结后留出使用同一重放协议。仅此来源允许从公共 `export` 生成 Stair 物理目标包；其他 Stair 的训练与导出限制保留。MuJoCo 交接工程验证用原播放器注入外部所有权选择，复用 V4、共享 C 和真实碰撞采样。
 
 `stair_atomic_physical025_v1`复用同一 `StairSkill` 与受控PPO。任务层沿用MCU 31D布局，单个 `StairAtomicActor` 根据本体和固定台面指令输出物理目标，不使用历史帧或阶段状态。台面真实支撑只用于课程、统计与奖励，Motion撞阶交接是唯一外部控制权变化。Actor-only初始化可复用公共监督流程的SHA绑定预计算物理标签，形成一份独立权重；完整PPO恢复仍由原owner链校验。
+
+短踏面合同由 `tasks.stair.firmware_relay` 声明几何档位、计分和外部抬升放行，复用 `tasks.stair.course.Course` 的结束回合窗口。`simulation.stair_firmware` 按固定提交取固件 C 及适配源生成主机和设备构建；每环境隔离 C 控制、IMU/轮速估算及因果包状态，接口不接受接触力、世界速度或台阶距离。正式 `FirmwareStairSkill` 将 CUDA C 实际采用的动作接到原 V4 动力学。`learning.ppo.paired.PairedRollout` 将同一次物理步送入两套既有受控 PPO，按动作包采用记录保留各自样本。原 `driver` 按真实完成的 learner 记录预算；两套完整状态写进同一 checkpoint。地形晋级只在同步保存后重建原应用的场景。见[单世界 Motion 与 Stair 双策略训练](docs/MOTION_EXECUTION_ALIGNMENT.md#单世界-motion-与-stair-双策略训练)。
+
+`simulation.stair_cuda_control` 提供同一 C ABI 的设备张量视图；`simulation.isaac.stair_relay_feedback` 将现有 V4 编码器、理想安装位置 IMU 和电机报告代理转换为该 ABI。`FirmwareStairProbe` 只用于最多四环境的零 PPO 工程验证，仍经原环境和物理时钟。独立 Motion 的抬升和起步档位沿 `SplitCourse`、`maneuver_program`、原 Motion 装配和普通 PPO 窗口消费，不建立第二个生命周期。两条任务使用同一指令斜坡定义，Motion 的独立平地课程没有 Stair 接管。
 
 ### 历史Motion单Actor台阶
 

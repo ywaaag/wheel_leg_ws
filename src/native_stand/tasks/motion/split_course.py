@@ -7,13 +7,16 @@ import math
 
 from native_stand.artifacts.io import json_digest
 
+from .maneuver_program import RELAY_AXES, RELAY_RAISE_VERSION
 from .progressive_course import FAMILIES, mixtures, split, stage_from_rows
 
+RELAY_RAISE_COURSE = "motion040_relay_approach_branch_v1"
 VERSIONS = {
     "motion48_travel_branch_v1": "motion",
     "motion48_spin_branch_v1": "spin",
     "motion48_height020_roughH1_branch_v2": "motion",
     "motion48_turn_focus_branch_v3": "motion",
+    RELAY_RAISE_COURSE: "motion",
 }
 TURN_FOCUS_VERSION = "motion48_turn_focus_branch_v3"
 STAIR_VERSION = "motion040_stair020_branch_v1"
@@ -31,7 +34,7 @@ STAIR_VERSIONS = (
     STAIR_CONTACT_TUCK_VERSION,
 )
 VERSIONS.update(dict.fromkeys(STAIR_VERSIONS, "motion"))
-FOCUS_VERSIONS = (TURN_FOCUS_VERSION, *STAIR_VERSIONS)
+FOCUS_VERSIONS = (TURN_FOCUS_VERSION, RELAY_RAISE_COURSE, *STAIR_VERSIONS)
 MAX_COMMAND_MAGNITUDE = 3.4028234663852886e38  # Actual command tensors use float32.
 DR_PROGRESSION = "shared_strength_independent_of_task_axes"
 
@@ -48,7 +51,22 @@ def validate_configuration(value):
         raise ValueError("分支采样比例必须合计1")
     if any(not 0 <= f <= 1 for f in value["fractions"].values()):
         raise ValueError("分支采样比例无效")
-    if value["command_program_version"] not in (
+    program = value["command_program_version"]
+    if value["version"] == RELAY_RAISE_COURSE:
+        if (
+            program != RELAY_RAISE_VERSION
+            or set(value["targets"]) != set(RELAY_AXES)
+            or any(
+                not 1.6 <= vx <= 2.2 or yaw != 0 or h != 0.40
+                for targets in value["targets"].values()
+                for vx, yaw, h in targets
+            )
+            or any(
+                value.get("terrain_by_axis", {}).get(axis, "flat") != "flat" for axis in RELAY_AXES
+            )
+        ):
+            raise ValueError("Motion relay approach requires explicit .40 m flat straight cohorts")
+    elif program not in (
         "motion48_height_travel_turn_schedule_v2",
         "motion48_height020_rate_limited_schedule_v3",
     ):
