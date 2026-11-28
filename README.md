@@ -174,6 +174,10 @@ PPO更新、监督round、实际监督优化步和物理子步分别记账。com
 
 live结果绑定开始时实际加载的Actor与源码/协议身份，结束重放复用该Actor；不重新加载可能被替换的模型路径。NPZ保留实际子步、区间起止、control_owner、Student mean、采用目标、命令和终止标记，已提供的请求目标/PD/previous同时保留，缺项显式列出。owner=0为Student、1为Teacher、2为初始化；非Student的实际raw未提供时记UNKNOWN，不用影子mean冒充执行动作。指标仅统计Student有效区间，实际活动时间与Student评分时间分别报告；提前终止、短步和工程错误保留部分轨迹，不补足请求窗口。历史recorded轨迹缺owner时只可读回原始统计，覆盖结论为UNKNOWN。`COMPLETE`只表示诊断窗口覆盖，不授予任务能力；MuJoCo播放器无领域成功/失败判定时明确UNKNOWN。两后端原生state布局在actual_conditions中分别说明，不直接宣称坐标、接触或物理等价。当前采样为策略步末，不能作为1kHz承重或10–40Hz振荡认证。`steps`、`wall_s`及`max_output_bytes`沿既有协议逐端点约束；诊断不参与PPO课程晋级。
 
+115D Jump 平地接力使用独立的 `jump_relay_flat_sim2sim_v1`。配置声明 `relay_inputs={path,sha256}`，引用两套 Actor 的 `playback_inputs.json`；`engines` 选一端或按 `mujoco, isaac` 顺序选择两端，`speeds_m_s` 最多三档（0–2 m/s），固定 yaw=0、高度命令 0.34 m。`ramp_ms`、`trigger_ms`、`steps_per_case` 按 10 ms 对齐；例如 v7 可用 250、1800、3900，在按冻结合同回交后保留至少 1200 ms。`limits` 明确 `integration_steps`、`wall_s` 和 `storage_bytes`。`--output` 指向数据盘新目录，`--dry-run` 不创建目录或启动引擎。
+
+该协议要求播放器为所选后端、场景和求解器声明 `jump_relay_flat_readback_v1`，无读回的组合在 dry-run 拒绝。MuJoCo 默认 `closure_contact_tight_v1`；可用的 `relay_contact_stop_guard_v1` 只作接触和止挡对照，须由播放器明确支持并记录生效参数。输出保留逐档的实际步数、控制权和部分 NPZ；1 ms 轨迹含真值接触、几何、采用目标、力矩和外载，10 ms 轨迹分开保存 Motion/Jump 实际推理的观测与 raw mean。`COMPLETE` 表示采集完整，`task_outcome` 仍为 `UNKNOWN`，能力须另用模型来源对应的 Jump 判据评分。原生接触及轮地净空定义由各端声明，Isaac TGS 与 MuJoCo 求解不视作等价。
+
 ## 故障与恢复操作
 
 完整优化成功先按真实更新计费；任务后处理完成后才是可补存完整状态边界。rollout/后处理失败不发布当前半完成状态；保存失败不重试覆盖最后有效点。清理异常不得掩盖原始工程故障。若最新有效模型早于已耗额度，普通resume继续拒绝计数不符，需显式的新attempt/分支交接记录模型进度与已耗差异，不退款、不补造缺失更新。旧失败run和账本只读保留。

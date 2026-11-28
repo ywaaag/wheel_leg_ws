@@ -32,6 +32,10 @@ def _scoring_window(config):
 
 
 def plan(config):
+    if config.get("version") == "jump_relay_flat_sim2sim_v1":
+        from .jump_relay_sim2sim import plan as relay_plan
+
+        return relay_plan(config)
     if config.get("version") == "recovery_motion_handoff_v1":
         from .recovery_motion_handoff import plan as handoff_plan
 
@@ -205,6 +209,10 @@ def from_file(path, output=None, *, dry_run=False):
     config = read_json(Path(path))
     if dry_run:
         return plan(config)
+    if config.get("version") == "jump_relay_flat_sim2sim_v1":
+        from .jump_relay_sim2sim import run as relay_run
+
+        return relay_run(config, output)
     if config.get("version") == "recovery_motion_handoff_v1":
         from .recovery_motion_handoff import run
 

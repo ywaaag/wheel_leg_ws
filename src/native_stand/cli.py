@@ -892,17 +892,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     sim2sim = sub.add_parser(
         "sim2sim",
-        help="跨引擎诊断或同世界Recovery→Motion切换探查",
-        description="按version选择recorded轨迹诊断、live跨引擎顺序采集或handoff同世界切换。handoff使用0.5ms积分、10ms策略周期，dwell为门槛持续时间；不训练、不操作硬件。",
+        help="跨引擎诊断、平地 Jump 接力或同世界 Recovery→Motion 探查",
+        description="按version选择recorded轨迹诊断、live跨引擎采集、平地Jump接力或Recovery→Motion切换。所有协议均不训练、不操作硬件。",
         parents=[json_flag],
     )
     sim2sim.add_argument(
-        "--config", type=Path, required=True, help="显式协议JSON；handoff需物理步/墙钟/空间上限"
+        "--config", type=Path, required=True, help="显式协议JSON；交接协议需物理步/墙钟/空间上限"
     )
     sim2sim.add_argument(
         "--output",
         type=Path,
-        help="recorded/live为结果JSON，live另建同名_traces目录；handoff为新目录",
+        help="recorded/live为结果JSON，live另建同名_traces目录；Jump与Recovery交接使用新目录",
     )
     sim2sim.add_argument(
         "--dry-run", action="store_true", help="只读校验和计划，不创建输出或启动引擎"
