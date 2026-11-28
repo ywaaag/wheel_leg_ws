@@ -249,6 +249,8 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 
 `jump_relay_flat_sim2sim_v1` 经 `simulation/jump_relay_sim2sim.py` 复用公共 `playback.plan/create_player/run_loop`。该模块负责平地命令时序、限额、逐档计步和产物写入。播放器只在真正支持时于 plan 声明 `relay_diagnostic_readback=jump_relay_flat_readback_v1`，提供已加载 Motion SHA、实际场景合同与碰撞读回、`scene.actual_ticks` 和 `trace()`。轨迹以 reset 初帧和实际 1 ms 区间结束帧记录状态、接触和 owner；每个策略的 `policy_tick/observation/mean` 独立保存 31D 或 115D 推理，tick 指采用该次推理的第一个区间起点。执行目标、motor、NET 和等效弹簧差量为独立信号。回合故障保留实际步数及部分证据；任务评分由来源对应的 Jump 合同负责，不复制训练阈值、不引入另一套播放或训练循环。
 
+公共 RelayPlayer 按显式协议启用 `relay_diagnostic.RelayTrace`；普通播放继续用原采集路径。MuJoCo 的 `MujocoWorld` 从同源几何和同一次 `mj_step` 读取轮/导轮与外部触地、闭链、弹簧和膝止挡；接触力是上一 1 ms 求解区间的读回，位姿是该步结束态。平地对照配置属于 MuJoCo，Isaac 继续原生 Plane TGS128/8。物理门触发记 `PHYSICAL_FAULT`；墙钟截断保留部分轨迹，不将其记为任务失败。
+
 ## 公共性能观测接口
 
 复用`learning/ppo/performance.py::Measurement`。driver在adapter.build前注入同一`context.measurement`和`adapter.measurement`，GenericPPO再传给ControlledPPO与环境的`set_measurement`。需覆盖构造/reset的后端可声明`Backend.make_measured_env(job, measurement)`，原单参数factory仍有效。计时不参与预算、模型状态、RNG或课程决策。

@@ -97,7 +97,7 @@ def test_cli_checks_readback_before_engine_and_retains_actual_failed_step(tmp_pa
             self.execution.tick += 1
             self.scene.actual_ticks += 1
             if self.resets == 1 and t == 20:
-                raise ValueError("measured-bad-stroke")
+                raise runner.PhysicalFault("measured-bad-stroke")
 
         def trace(self):
             size = self.execution.tick + 1
@@ -136,7 +136,7 @@ def test_cli_checks_readback_before_engine_and_retains_actual_failed_step(tmp_pa
     assert result["status"] == "PARTIAL" and result["actual_integration_steps"] == 3921
     fault, success = result["cases"]
     assert fault["fault"] == "measured-bad-stroke" and fault["physics"] == 21
-    assert fault["end_kind"] == "ENGINEERING_ERROR" and fault["task_outcome"] == "UNKNOWN"
+    assert fault["end_kind"] == "PHYSICAL_FAULT" and fault["task_outcome"] == "UNKNOWN"
     assert success["end_kind"] == "WINDOW_COMPLETE" and success["jump_owner_time_s"] == 0.8
     assert success["last_applied_command"] == [2.0, 0.0, 0.34]
     assert success["task_outcome"] == "UNKNOWN" and not result["capability_accepted"]

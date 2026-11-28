@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -13,38 +14,13 @@ from native_stand.artifacts.io import file_sha256, json_digest, write_json, writ
 
 from .playback import create_player, run_loop
 from .playback import plan as playback_plan
+from .relay_diagnostic import FLAT_CONTACT_SOLVER, FRAME_WIDTHS, READBACK, PhysicalFault
+from .relay_playback import ScheduledControls
 
 VERSION = "jump_relay_flat_sim2sim_v1"
-READBACK = "jump_relay_flat_readback_v1"
 BASE_SOLVER = "closure_contact_tight_v1"
 CATCH_MS = 1200
 
-# Each step is the physical interval ending at tick k. Row zero is reset.
-FRAME_WIDTHS = dict(
-    jump_owner=0,
-    root=13,
-    COM=3,
-    COMv=3,
-    normal=2,
-    clearance=2,
-    guide_clearance=1,
-    guide_contact=1,
-    restricted=1,
-    spring=2,
-    closure=4,
-    tilt=2,
-    length=2,
-    swing=2,
-    omega=3,
-    q=6,
-    dq=6,
-    command=3,
-    requested=6,
-    adopted=6,
-    motor=6,
-    NET=6,
-    spring_difference=6,
-)
 POLICY_SIGNALS = ("policy_tick", "observation", "mean")
 
 
@@ -81,7 +57,7 @@ def _plans(config):
     ):
         raise ValueError("Relay schedule requires bounded 10ms-grid times")
     solver = config.get("mujoco_solver", BASE_SOLVER)
-    if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1"):
+    if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1", FLAT_CONTACT_SOLVER):
         raise ValueError("Unknown flat relay MuJoCo solver")
     planned = steps * len(engines) * len(speeds)
     limits = config["limits"]
@@ -128,7 +104,7 @@ def _plans(config):
             raise ValueError("Unexpected relay clock")
         if steps < trigger + clock["jump_ms"] + CATCH_MS:
             raise ValueError("Relay evidence requires the full 1200ms return window")
-        plans.append(prepared)
+        plans.append(replace(prepared, assets={**prepared.assets, "relay_diagnostic": True}))
     return plans, planned
 
 
@@ -193,9 +169,26 @@ def _trace_error(trace, active, *, complete):
     return None
 
 
-def run(config, output):
-    from .relay_playback import ScheduledControls
+class FlatControls(ScheduledControls):
+    def __init__(self, speed, base, scene, *, trigger_ms, ramp_ms, deadline):
+        super().__init__(
+            vx=speed, yaw=0, jump_at_ms=base + (1_000_000 if trigger_ms is None else trigger_ms)
+        )
+        self.speed, self.base = speed, base
+        self.scene, self.first_step = scene, scene.actual_ticks
+        self.ramp_ms, self.deadline = ramp_ms, deadline
 
+    def sync(self, plant):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("relay flat diagnostic wall limit")
+        if plant.execution.tick - self.base != self.scene.actual_ticks - self.first_step:
+            raise RuntimeError("Relay control and engine clocks diverged")
+        elapsed = (plant.execution.tick - self.base) // 10 * 10
+        self.vx = self.speed * (min(1.0, elapsed / self.ramp_ms) if self.ramp_ms else 1.0)
+        super().sync(plant)
+
+
+def run(config, output):
     plans, scheduled = _plans(config)
     output = Path(output).resolve()
     for prepared in plans:
@@ -211,22 +204,6 @@ def run(config, output):
     setup_errors = {}
     total = 0
     exhausted = None
-
-    class CaseControls(ScheduledControls):
-        def __init__(self, speed, base, scene):
-            super().__init__(vx=speed, yaw=0, jump_at_ms=base + config["trigger_ms"])
-            self.speed, self.base = speed, base
-            self.scene, self.first_step = scene, scene.actual_ticks
-
-        def sync(self, plant):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("relay flat diagnostic wall limit")
-            if plant.execution.tick - self.base != self.scene.actual_ticks - self.first_step:
-                raise RuntimeError("Relay control and engine clocks diverged")
-            ramp = config["ramp_ms"]
-            elapsed = (plant.execution.tick - self.base) // 10 * 10
-            self.vx = self.speed * (min(1.0, elapsed / ramp) if ramp else 1.0)
-            super().sync(plant)
 
     for prepared in plans:
         if exhausted or time.monotonic() >= deadline:
@@ -262,10 +239,20 @@ def run(config, output):
                 start = player.execution.tick
                 before = scene.actual_ticks
                 end_kind, fault = "WINDOW_COMPLETE", None
+                controls = FlatControls(
+                    speed,
+                    start,
+                    scene,
+                    trigger_ms=config["trigger_ms"],
+                    ramp_ms=config["ramp_ms"],
+                    deadline=deadline,
+                )
                 try:
-                    run_loop(player, CaseControls(speed, start, scene), steps=steps)
+                    run_loop(player, controls, steps=steps)
                 except TimeoutError as error:
                     end_kind, fault = "WALL_LIMIT", str(error)
+                except PhysicalFault as error:
+                    end_kind, fault = "PHYSICAL_FAULT", str(error)
                 except (ValueError, RuntimeError, FloatingPointError) as error:
                     end_kind, fault = "ENGINEERING_ERROR", str(error)
                 consumed = scene.actual_ticks - before

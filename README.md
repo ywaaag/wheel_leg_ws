@@ -176,7 +176,7 @@ live结果绑定开始时实际加载的Actor与源码/协议身份，结束重�
 
 115D Jump 平地接力使用独立的 `jump_relay_flat_sim2sim_v1`。配置声明 `relay_inputs={path,sha256}`，引用两套 Actor 的 `playback_inputs.json`；`engines` 选一端或按 `mujoco, isaac` 顺序选择两端，`speeds_m_s` 最多三档（0–2 m/s），固定 yaw=0、高度命令 0.34 m。`ramp_ms`、`trigger_ms`、`steps_per_case` 按 10 ms 对齐；例如 v7 可用 250、1800、3900，在按冻结合同回交后保留至少 1200 ms。`limits` 明确 `integration_steps`、`wall_s` 和 `storage_bytes`。`--output` 指向数据盘新目录，`--dry-run` 不创建目录或启动引擎。
 
-该协议要求播放器为所选后端、场景和求解器声明 `jump_relay_flat_readback_v1`，无读回的组合在 dry-run 拒绝。MuJoCo 默认 `closure_contact_tight_v1`；可用的 `relay_contact_stop_guard_v1` 只作接触和止挡对照，须由播放器明确支持并记录生效参数。输出保留逐档的实际步数、控制权和部分 NPZ；1 ms 轨迹含真值接触、几何、采用目标、力矩和外载，10 ms 轨迹分开保存 Motion/Jump 实际推理的观测与 raw mean。`COMPLETE` 表示采集完整，`task_outcome` 仍为 `UNKNOWN`，能力须另用模型来源对应的 Jump 判据评分。原生接触及轮地净空定义由各端声明，Isaac TGS 与 MuJoCo 求解不视作等价。
+该协议要求播放器为所选后端、场景和求解器声明 `jump_relay_flat_readback_v1`，无读回的组合在 dry-run 拒绝。MuJoCo 默认 `closure_contact_tight_v1`；`mujoco_solver=relay_flat_contact_halfmm_v1` 为显式平地对照，采用 0.5 mm 主轮/导轮接触预留、椭圆摩擦锥和 2 ms 膝止挡约束，不改原膝角限位。旧 `relay_contact_stop_guard_v1` 保留 4 mm 对照。平地诊断关闭 MuJoCo 额外自碰撞配对，按原生几何净空、闭链残差和弹簧行程守门，并记录生效参数。输出保留逐档的实际步数、控制权和部分 NPZ；1 ms 轨迹含接触、几何、采用目标、力矩和外载，10 ms 轨迹分开保存 Motion/Jump 实际推理的观测与 raw mean。`COMPLETE` 表示采集完整，`task_outcome` 仍为 `UNKNOWN`，能力须用模型来源对应的 Jump 判据评分。各端声明实际接触和净空定义；该对照不代表 Isaac TGS 与 MuJoCo 求解等价。
 
 ## 故障与恢复操作
 

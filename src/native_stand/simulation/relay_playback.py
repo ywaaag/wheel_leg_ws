@@ -17,6 +17,7 @@ from native_stand.tasks.jump.relay_playback import Handover
 from native_stand.tasks.motion.action_contract import ActionDecoder
 
 from .playback import Controls, PlaybackPlan
+from .relay_diagnostic import FLAT_CONTACT_SOLVER, READBACK, RelayTrace
 
 
 def _verified(ref):
@@ -156,8 +157,14 @@ def prepare(
     if engine == "mujoco":
         from native_stand.students.mujoco_solver import PROFILES
 
-        if assets["solver_profile"] not in (*PROFILES, "relay_contact_stop_guard_v1"):
+        if assets["solver_profile"] not in (
+            *PROFILES,
+            "relay_contact_stop_guard_v1",
+            FLAT_CONTACT_SOLVER,
+        ):
             raise ValueError("Unknown MuJoCo relay solver profile")
+        if arena and assets["solver_profile"] == FLAT_CONTACT_SOLVER:
+            raise ValueError("The relay flat contact profile requires the source plane")
         assets["backend_differences"] = [
             "MuJoCo Newton closure/contact constraints are not PhysX TGS128/8",
             "USD primitives, limits, inertia and nominal V4 retained; collision solver differs",
@@ -168,6 +175,8 @@ def prepare(
             from .rmuc_scene import scene_config
 
             assets["arena_scene"] = scene_config(arena_directory)
+    if not arena:
+        assets["relay_diagnostic_readback"] = READBACK
     return PlaybackPlan(
         inputs.parent,
         Path(checkpoint).resolve(),
@@ -215,6 +224,7 @@ def create(prepared, source, *, directory=None):
         plant = MujocoPlayer(prepared, jump, motion, folder)
     else:
         plant = IsaacPlayer(prepared, jump, motion, folder)
+    plant.motion_source_sha256 = motion.source.sha256
     return source, plant, plant.env.board, folder
 
 
@@ -273,6 +283,7 @@ class RelayPlayer:
         self.resets = 0
         self.pose_rows = []
         self.capture_enabled = bool(prepared.assets.get("capture_dir"))
+        self.diagnostic_enabled = bool(prepared.assets.get("relay_diagnostic"))
         self.rows = deque(maxlen=None if self.capture_enabled else 10000)
         self.reset()
 
@@ -309,6 +320,9 @@ class RelayPlayer:
 
     def reset(self):
         e = self.env
+        diagnostic = getattr(self, "diagnostic_enabled", False)
+        if diagnostic:
+            e.drive.tick = e.drive.leg.tick = 0
         e._begin(nominal=True)
         e.drive.command = e.command
         e.drive.jump_owned = False
@@ -316,11 +330,15 @@ class RelayPlayer:
         self.pending_key = False
         self.rows.clear()
         self.pose_rows.clear()
+        if diagnostic:
+            e.command[:, :2].zero_()
+            self.diagnostic = RelayTrace(self)
         self.resets += 1
 
     def step(self, controls):
         e, v = self.env, self.execution
         t = v.tick
+        diagnostic = getattr(self, "diagnostic", None)
         # A legacy callback can request a single pulse; native/web adapters expose
         # key levels and their release, so OS repeats never create new edges.
         if controls.jump_requested:
@@ -341,13 +359,18 @@ class RelayPlayer:
             if switched:
                 self.handover.events[-1]["actual_forward_m_s"] = float(e.sample["COMv"][0, 1])
             if self.handover.owner == "jump":
-                raw = self.jump.mean(self.handover.jump_observation(e.command, t))
+                observation = self.handover.jump_observation(e.command, t)
+                raw = self.jump.mean(observation)
                 reference = relay.jump_reference(e.leg_center, e.command[:, 0])
                 target = relay.jump_target(raw, reference, e.action_scale, e.action_cap)
+            elif diagnostic is not None:
+                target, raw = e._motion_target(return_mean=True)
             else:
                 target = e._motion_target()
             v.jump_owned = self.handover.owner == "jump"
             v.submit(self.handover.target(target, t), fault_mask=e.control_fault)
+            if diagnostic is not None:
+                diagnostic.policy(observation, raw)
         q, dq = e._binding_packet()
         sample = e.sample
         if "gravity" not in sample:
@@ -355,9 +378,19 @@ class RelayPlayer:
         motor, net, extra = v.step_relay(q, dq, sample)
         if not bool(torch.isfinite(motor).all()) or bool(v.fault.any()) or not bool(v.pd_ok.all()):
             raise FloatingPointError("Relay execution fault; refusing fabricated output")
-        e.scene.apply_effort(motor, net + extra)
+        before = e.scene.actual_ticks if diagnostic is not None else None
+        try:
+            e.scene.apply_effort(motor, net + extra)
+        except (ValueError, RuntimeError, FloatingPointError):
+            if before is not None and e.scene.actual_ticks > before:
+                e.sample = e.scene.measured()
+                diagnostic.record()
+            raise
         e.sample = e.scene.measured()
-        self._record()
+        if diagnostic is None:
+            self._record()
+        else:
+            diagnostic.check(diagnostic.record())
 
     def _record(self):
         e = self.env
@@ -469,6 +502,8 @@ class RelayPlayer:
         return result
 
     def trace(self):
+        if getattr(self, "diagnostic", None) is not None:
+            return self.diagnostic.arrays()
         return {
             k: np.asarray([r[k] for r in self.rows])
             for k in (
