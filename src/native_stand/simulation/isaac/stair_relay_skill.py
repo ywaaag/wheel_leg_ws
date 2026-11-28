@@ -125,7 +125,7 @@ class FirmwareStairSkill(FirmwareStairProbe):
         )
 
     def _fixed_approach_active(self):
-        return self.frozen_approach & (self.gate.return_ms < 0)
+        return self.frozen_approach & ~self.motion_receiver
 
     def motion_frame(self):
         obs, active = super().motion_frame()

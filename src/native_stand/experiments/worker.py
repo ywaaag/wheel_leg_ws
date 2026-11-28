@@ -95,6 +95,7 @@ class RunContext:
     protected: set[str] = field(default_factory=set)
     startup_fd: int | None = None
     startup_sent: bool = False
+    first_update_sent: bool = False
     claimed: bool = False
     resume_verified: bool = False
     save_failures: list[str] = field(default_factory=list)
@@ -143,6 +144,8 @@ class RunContext:
 
     def verify_first_update(self) -> None:
         """只由真实完成的一次optimizer update调用。"""
+        if self.first_update_sent:
+            return
         _send(
             self.startup_fd,
             {
@@ -155,6 +158,7 @@ class RunContext:
                 "actual_updates": self.updates_used,
             },
         )
+        self.first_update_sent = True
 
     def stop_requested(self) -> bool:
         if STOP_REQUESTED or (
@@ -180,8 +184,7 @@ class RunContext:
             updates_used=self.updates_used,
             samples_used=self.samples_used,
         )
-        if self.stage_updates_done == 1:
-            self.verify_first_update()
+        self.verify_first_update()
         return total
 
     def stage_remaining(self, stage: str) -> int:

@@ -11,6 +11,7 @@ import numpy as np
 
 from native_stand.artifacts.io import file_sha256, read_json, write_json_new
 from native_stand.simulation.stair_firmware import Feedback, Input, Readback
+from native_stand.tasks.stair.short_tread import CATCH_MS, CONFIRM_MS, first_tread_drift_cost
 
 
 def records(cls, words):
@@ -261,6 +262,94 @@ def step_contact(
     }
 
 
+def independent_handoff(
+    one, z, contacts, geometry, pos, *, start, wheels, packet_source, raised_release, unsafe
+):
+    """Physical score for the fixed-Motion, independent Stair comparison."""
+    hit = one["true_main_hit_ms"]
+    if hit is None:
+        return {"safe_complete": False, "confirmed_in_1s": False}
+    w = contacts[:, wheels, 0]
+    loads = w.sum(axis=1)
+    # Include support elsewhere on the robot, not only contacts on this tread.
+    other = np.maximum(geometry[:, 2], contacts[:, :, 0].sum(axis=1) - loads)
+    loaded = (
+        (contacts[:, :, 2] >= 0).all(axis=1)
+        & (w >= 2.0).all(axis=1)
+        & (loads >= 0.60 * z[:, 13])
+        & (loads >= 0.70 * (loads + other))
+    )
+    centred = (np.abs(geometry[:, :2]) <= 0.10).all(axis=1)
+    cleared = (z[:, 5:7] >= -0.005).all(axis=1)
+    contact = loaded & centred & cleared & (z[:, 12] > 0)
+    stand = (
+        contact
+        & (z[:, 7] >= 0)
+        & (np.abs(z[:, 3] - z[:, 4] - 0.25) <= 0.025)
+        & (np.abs(z[:, 9:11]) <= np.deg2rad(5)).all(axis=1)
+        & (z[:, 11] <= 0.35)
+        & (z[:, 1] >= -0.10)
+        & (z[:, 1] <= 2.50)
+        & (np.abs(z[:, 0]) <= 0.25)
+    )
+    adopted = one["adopt_ms"]
+    returned = one["adopt_Motion_ms"]
+    i_ret = None if returned is None else returned - start
+    stair_begin = max(hit, adopted) - start if adopted is not None else len(z)
+    i_catch = first(qualify(contact, CATCH_MS), start=stair_begin + CATCH_MS - 1, end=i_ret)
+    angle2 = np.square(z[:, 9:11], dtype=np.float64)
+    sums = np.vstack((np.zeros((1, 2)), angle2.cumsum(axis=0)))
+    rms = np.zeros(len(z), dtype=bool)
+    rms[CONFIRM_MS - 1 :] = (
+        (sums[CONFIRM_MS:] - sums[:-CONFIRM_MS]) <= CONFIRM_MS * np.deg2rad(3) ** 2
+    ).all(axis=1)
+    confirmed = first(
+        qualify(stand, CONFIRM_MS) & rms, start=stair_begin + CONFIRM_MS - 1, end=i_ret
+    )
+    at_return = i_ret is not None and bool(stand[i_ret])
+    clean = bool(
+        one["classification"] == "matched_adoption"
+        and not unsafe
+        and at_return
+        and i_catch is not None
+        and packet_source == "receive"
+        and not one["post_return_unstable"]
+        and one["true_040_ms"] is not None
+        and raised_release is not None
+        and one["true_restart_15_ms"] is not None
+    )
+
+    def distance(tick):
+        return (
+            None if i_ret is None or tick is None else float(pos[tick - start, 1] - pos[i_ret, 1])
+        )
+
+    advance = (
+        None
+        if i_catch is None or i_ret is None
+        else float(z[i_catch : i_ret + 1, 8].max() - z[i_catch, 8])
+    )
+    return {
+        "safe_complete": clean,
+        "confirmed_in_1s": confirmed is not None and confirmed + start - hit <= 1000,
+        "true_support_confirmed_ms": None if confirmed is None else confirmed + start,
+        "underbody_catch60_ms": None if i_catch is None else i_catch + start,
+        "clear_to_catch_ms": gap(
+            None if i_catch is None else i_catch + start, one["both_clear_ms"]
+        ),
+        "catch_to_return_ms": gap(returned, None if i_catch is None else i_catch + start),
+        "at_return_true_stand": at_return,
+        "return_packet_source": packet_source,
+        "front_over_edge_at_return_m": None if i_ret is None else float(z[i_ret, 8]),
+        "rear_over_edge_at_return_m": None if i_ret is None else float(z[i_ret, 7]),
+        "physical_length_at_return_m": None if i_ret is None else float(z[i_ret, 8] - z[i_ret, 7]),
+        "post_catch_front_advance_m": advance,
+        "proposed_route1_drift_cost": None if advance is None else first_tread_drift_cost(advance),
+        "return_to_040_m": distance(one["true_040_ms"]),
+        "return_to_15_m": distance(one["true_restart_15_ms"]),
+    }
+
+
 def score(folder):
     meta, a = load(folder)
     zero = meta["tick_origin_ms"]
@@ -369,6 +458,11 @@ def score(folder):
                         * np.array([4.0, 4.0, 0.5], dtype=np.float32)
                     ).tolist(),
                 }
+                if "motion_packet_source" in a and label == "Motion" and policy_i is not None:
+                    source = a["motion_packet_source"][policy_i, row]
+                    result[f"{label}_first_adoption_packet"]["actor_source"] = meta[
+                        "motion_packet_sources"
+                    ].get(str(source))
             if a.get("plant_adopted") is not None and np.any(r["adopted_now"]):
                 measured = a["plant_adopted"][begin // 5 : end // 5, row][r["adopted_now"] != 0]
                 result["V4_vs_C_adopted_max_error"] = float(
@@ -410,6 +504,21 @@ def score(folder):
                 cut=next_boundary,
                 **context,
             )
+            if "support_geometry" in a and meta["level"] == 0:
+                result["independent_handoff"] = independent_handoff(
+                    one,
+                    z,
+                    a["contact_1"][begin : end + 1, row],
+                    a["support_geometry"][begin : end + 1, row],
+                    a["pos_first"][begin : end + 1, row],
+                    start=t0,
+                    wheels=wheels,
+                    packet_source=result.get("Motion_first_adoption_packet", {}).get(
+                        "actor_source"
+                    ),
+                    raised_release=raised_release,
+                    unsafe=result["unsafe"],
+                )
             if "contact_2" in a:
                 result["obstruction_step_2_ms"] = next_boundary
                 after = (one["adopt_Motion_ms"] or end_abs) + 1
@@ -485,6 +594,38 @@ def stats(rows):
         "restart_from_return",
         "restart_15_from_return",
     )
+    fixed = [r["independent_handoff"] for r in impacts if "independent_handoff" in r]
+    data_fields = (
+        "clear_to_catch_ms",
+        "catch_to_return_ms",
+        "front_over_edge_at_return_m",
+        "rear_over_edge_at_return_m",
+        "physical_length_at_return_m",
+        "post_catch_front_advance_m",
+        "proposed_route1_drift_cost",
+        "return_to_040_m",
+        "return_to_15_m",
+    )
+    fixed_summary = (
+        {
+            "safe_complete_given_true_impact": fraction(
+                sum(r["safe_complete"] for r in fixed), len(fixed)
+            ),
+            "one_second_confirmation_given_true_impact": fraction(
+                sum(r["confirmed_in_1s"] for r in fixed), len(fixed)
+            ),
+            "receiving_packet_source": dict(
+                Counter(
+                    r["return_packet_source"]
+                    for r in fixed
+                    if r["return_packet_source"] is not None
+                )
+            ),
+            **{key: quantile(r[key] for r in fixed) for key in data_fields},
+        }
+        if fixed
+        else {}
+    )
     return {
         "total_full": len(full),
         "incomplete_discarded": len(rows) - len(full),
@@ -555,6 +696,7 @@ def stats(rows):
         "delays_ms": {
             k: quantile(r["first_step"]["delays_ms"][k] for r in adopted) for k in delay_keys
         },
+        **({"fixed_motion_independent_stair": fixed_summary} if fixed else {}),
     }
 
 

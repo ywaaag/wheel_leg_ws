@@ -295,6 +295,7 @@ def test_c_detection_ends_only_the_failed_matched_flat_control():
     skill.flat = torch.tensor([True, True, True, False, True])
     skill.rehearsal = torch.tensor([False, False, False, False, True])
     skill.frozen_approach = torch.tensor([False, True, False, False, False])
+    skill.motion_receiver = zeros.clone()
     skill.gate = NS(return_ms=torch.full((5,), -1))
     skill.fixed_every = 4
     skill.end_flat_at_detection = True

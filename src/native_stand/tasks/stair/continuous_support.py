@@ -2,11 +2,22 @@
 
 import torch
 
+from .motion_receive import MotionReceive
+from .short_tread import (
+    FIRST_TREAD_DRIFT_COST_MAX,
+    FIRST_TREAD_DRIFT_COST_PER_M,
+    FIRST_TREAD_SLACK_M,
+)
 from .spec import (
     ATOMIC_STAND_HEIGHT,
+    ATTITUDE_GUARD_PITCH_RAD,
+    ATTITUDE_GUARD_ROLL_RAD,
     CONTACT_MIN_N,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
+    SHORT_TREAD_FRONT_TARGET_M,
+    SHORT_TREAD_LENGTH_M,
+    SHORT_TREAD_REAR_MARGIN_M,
     STAND_HEIGHT,
     STAND_TICKS,
 )
@@ -58,6 +69,30 @@ EDGE_CATCH_FIELDS = (
     "guide_tread_impulse_sum_Ns",
     "chassis_tread_impulse_sum_Ns",
     "other_tread_impulse_sum_Ns",
+)
+SHORT_TREAD_STOP_FIELDS = (
+    "stood_in_050m",
+    "attitude_guard_triggered",
+    "wheel_clear_to_main_load_count",
+    "wheel_clear_to_main_load_sum_s",
+    "stand_whole_front_rel_edge_sum_m",
+    "post_clear_front_advance_count",
+    "post_clear_front_advance_sum_m",
+    "handoff_delay_count",
+    "handoff_delay_sum_s",
+    "stand_forward_speed_sum_mps",
+    "speed_12_16_impact",
+    "speed_12_16_crossed",
+    "speed_12_16_stood",
+    "speed_12_16_in_050m",
+    "speed_16_19_impact",
+    "speed_16_19_crossed",
+    "speed_16_19_stood",
+    "speed_16_19_in_050m",
+    "speed_19_22_impact",
+    "speed_19_22_crossed",
+    "speed_19_22_stood",
+    "speed_19_22_in_050m",
 )
 WAIT_RATE = 1.25
 STALL_RATE = 0.65
@@ -198,6 +233,186 @@ class EdgeCatch:
         )
 
 
+class ShortTreadStop:
+    """Support-gated braking, 0.50 m tread placement, and pitch/roll stability."""
+
+    def __init__(self, age):
+        f = torch.zeros(len(age), device=age.device)
+        b = torch.zeros(len(age), dtype=torch.bool, device=age.device)
+        self.clear_front_m = f.clone()
+        self.clear_latched = b.clone()
+        self.peak_advance_m = f.clone()
+        self.peak_overshoot_m = f.clone()
+        self.best_brake = f.clone()
+        self.peak_pitch_cost = f.clone()
+        self.peak_roll_cost = f.clone()
+        self.attitude_guard_hit = b.clone()
+        self.stand_forward = f.clone()
+        self.handoff_ticks = torch.full_like(age, -1)
+        self.last_whole_front_m = f.clone()
+        self.last_whole_rear_m = f.clone()
+        self.last_wheel_rear_min_m = f.clone()
+
+    def reset(self, ids):
+        self.handoff_ticks[ids] = -1
+        for value in (
+            self.clear_front_m,
+            self.clear_latched,
+            self.peak_advance_m,
+            self.peak_overshoot_m,
+            self.best_brake,
+            self.peak_pitch_cost,
+            self.peak_roll_cost,
+            self.attitude_guard_hit,
+            self.stand_forward,
+            self.last_whole_front_m,
+            self.last_whole_rear_m,
+            self.last_wheel_rear_min_m,
+        ):
+            value[ids] = 0
+
+    def observe(self, sample, *, tick, valid, wheel_over, standing, carries, foreground):
+        from .progress import wide_narrow
+
+        first_stair = valid & (self.handoff_ticks < 0)
+        self.handoff_ticks.copy_(torch.where(first_stair, tick, self.handoff_ticks))
+
+        front = sample["whole_front_rel_edge_m"]
+        rear = sample["whole_rear_rel_edge_m"]
+        wheel_rear_min = sample["wheel_rear_rel_edge_m"].amin(-1)
+        self.last_whole_front_m.copy_(front)
+        self.last_whole_rear_m.copy_(rear)
+        self.last_wheel_rear_min_m.copy_(wheel_rear_min)
+
+        first_clear = valid & wheel_over & ~self.clear_latched
+        self.clear_front_m.copy_(torch.where(first_clear, front, self.clear_front_m))
+        self.clear_latched |= first_clear
+
+        forward = sample["speed_forward_mps"]
+        lateral = (sample["planar_speed_mps"].square() - forward.square()).clamp_min(0).sqrt()
+        self.stand_forward.copy_(torch.where(standing, self.stand_forward + forward, 0.0))
+
+        # Active braking earns positive credit only once both main wheels clear
+        # the edge and actually carry the robot under the body.
+        supported = valid & wheel_over & carries & (foreground <= 0.14)
+        brake_q = wide_narrow(forward.abs(), 0.60, 0.18) * wide_narrow(lateral, 0.28, 0.10)
+        next_brake = torch.where(
+            supported, torch.maximum(self.best_brake, brake_q), self.best_brake
+        )
+        reward = 2.0 * (next_brake - self.best_brake)
+        self.best_brake.copy_(next_brake)
+        reward = reward + (1.4 * PHYSICS_DT) * supported * (
+            wide_narrow(forward.abs(), 0.45, 0.15) * wide_narrow(lateral, 0.25, 0.10)
+        )
+
+        # Monotonic high-water forward advance cost after wheel-clear.
+        advance = (front - self.clear_front_m).clamp_min(0) * self.clear_latched
+        next_advance = torch.where(
+            valid & self.clear_latched,
+            torch.maximum(self.peak_advance_m, advance),
+            self.peak_advance_m,
+        )
+        old_drift = (
+            FIRST_TREAD_DRIFT_COST_PER_M * (self.peak_advance_m - FIRST_TREAD_SLACK_M).clamp_min(0)
+        ).clamp_max(FIRST_TREAD_DRIFT_COST_MAX)
+        new_drift = (
+            FIRST_TREAD_DRIFT_COST_PER_M * (next_advance - FIRST_TREAD_SLACK_M).clamp_min(0)
+        ).clamp_max(FIRST_TREAD_DRIFT_COST_MAX)
+        reward = reward - (new_drift - old_drift)
+        self.peak_advance_m.copy_(next_advance)
+
+        # Virtual 0.50 m second-riser boundary overshoot cost (2 cm margin -> 0.48 m).
+        overshoot = (front - SHORT_TREAD_FRONT_TARGET_M).clamp_min(0) * self.clear_latched
+        next_over = torch.where(
+            valid & self.clear_latched,
+            torch.maximum(self.peak_overshoot_m, overshoot),
+            self.peak_overshoot_m,
+        )
+        old_over = (5.0 * self.peak_overshoot_m).clamp_max(3.5)
+        new_over = (5.0 * next_over).clamp_max(3.5)
+        reward = reward - (new_over - old_over)
+        self.peak_overshoot_m.copy_(next_over)
+        reward = reward - (1.2 * PHYSICS_DT) * valid * self.clear_latched * (
+            overshoot / 0.15
+        ).clamp(0, 2.0)
+
+        # Stronger pitch/roll stability barrier targeting firmware attitude guard.
+        pitch, roll = sample["angles_rad"].abs().unbind(-1)
+        pitch_hinge = ((pitch - 0.40).clamp_min(0) / 0.20).square().clamp_max(6.0)
+        roll_hinge = ((roll - 0.22).clamp_min(0) / 0.15).square().clamp_max(6.0)
+        reward = reward - (3.5 * PHYSICS_DT) * valid * (pitch_hinge + roll_hinge)
+        p_cost = torch.where(
+            valid, ((pitch - 0.50).clamp_min(0) / 0.35 * 2.5).clamp_max(2.5), self.peak_pitch_cost
+        )
+        next_p_cost = torch.maximum(self.peak_pitch_cost, p_cost)
+        r_cost = torch.where(
+            valid, ((roll - 0.30).clamp_min(0) / 0.20 * 2.0).clamp_max(2.0), self.peak_roll_cost
+        )
+        next_r_cost = torch.maximum(self.peak_roll_cost, r_cost)
+        reward = reward - (next_p_cost - self.peak_pitch_cost) - (next_r_cost - self.peak_roll_cost)
+        self.peak_pitch_cost.copy_(next_p_cost)
+        self.peak_roll_cost.copy_(next_r_cost)
+        guard_now = valid & (
+            (pitch >= ATTITUDE_GUARD_PITCH_RAD) | (roll >= ATTITUDE_GUARD_ROLL_RAD)
+        )
+        first_guard = guard_now & ~self.attitude_guard_hit
+        self.attitude_guard_hit |= guard_now
+        reward = reward - 2.0 * first_guard
+        return reward
+
+    def terminal(self, p, *, done, valid_stand, edge_catch):
+        from .progress import wide_narrow
+
+        in_050m = (
+            valid_stand
+            & (self.last_whole_front_m <= SHORT_TREAD_LENGTH_M)
+            & (self.last_whole_rear_m >= 0.0)
+            & (self.last_wheel_rear_min_m >= SHORT_TREAD_REAR_MARGIN_M)
+        )
+        mean_forward = self.stand_forward / p.hold.clamp_min(1)
+        front_excess = (self.last_whole_front_m - SHORT_TREAD_FRONT_TARGET_M).clamp_min(0)
+        rear_deficit = (SHORT_TREAD_REAR_MARGIN_M - self.last_wheel_rear_min_m).clamp_min(0)
+        place_quality = wide_narrow(front_excess, 0.20, 0.06) * wide_narrow(
+            rear_deficit, 0.05, 0.02
+        )
+        stop_quiet = wide_narrow(mean_forward.abs(), 0.25, 0.08)
+        bonus = (2.0 * place_quality + 2.5 * in_050m + 0.8 * stop_quiet) * valid_stand
+        clear_and_load = done & (edge_catch.wheel_clear >= 0) & (edge_catch.main_onset >= 0)
+        clear_to_load_s = (edge_catch.main_onset - edge_catch.wheel_clear).clamp_min(0) * PHYSICS_DT
+        cleared = done & self.clear_latched
+        handed = done & (self.handoff_ticks >= 0)
+        v = p.impact_speed
+        impacted = done & p.impact
+        b1 = impacted & (v >= 1.2) & (v < 1.6)
+        b2 = impacted & (v >= 1.6) & (v < 1.9)
+        b3 = impacted & (v >= 1.9) & (v <= 2.2)
+        stats = (
+            in_050m,
+            done & self.attitude_guard_hit,
+            clear_and_load,
+            torch.where(clear_and_load, clear_to_load_s, 0.0),
+            torch.where(valid_stand, self.last_whole_front_m, 0.0),
+            cleared,
+            torch.where(cleared, self.peak_advance_m, 0.0),
+            handed,
+            torch.where(handed, self.handoff_ticks * PHYSICS_DT, 0.0),
+            torch.where(valid_stand, mean_forward, 0.0),
+            b1,
+            b1 & p.crossed,
+            b1 & valid_stand,
+            b1 & in_050m,
+            b2,
+            b2 & p.crossed,
+            b2 & valid_stand,
+            b2 & in_050m,
+            b3,
+            b3 & p.crossed,
+            b3 & valid_stand,
+            b3 & in_050m,
+        )
+        return bonus, stats
+
+
 class ContinuousSupport:
     def __init__(
         self,
@@ -208,18 +423,41 @@ class ContinuousSupport:
         rolling_finish=False,
         post_clear_timing=False,
         edge_catch=False,
+        short_tread_stop=False,
+        receive_levels=0,
+        receive_dense=False,
+        receive_symmetric=False,
+        receive_early=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
         if post_clear_timing and not rolling_finish:
             raise ValueError("Stair post-clear timing requires a rolling finish")
-        if edge_catch and (not rolling_finish or post_clear_timing):
+        if edge_catch and (
+            not (rolling_finish or short_tread_stop or receive_levels) or post_clear_timing
+        ):
             raise ValueError("Stair edge catch replaces the rolling post-clear reward")
+        if short_tread_stop and (rolling_finish or not (atomic and impact_timing and edge_catch)):
+            raise ValueError(
+                "Short-tread stop Stair requires atomic edge-catch without the rolling bonus"
+            )
         self.atomic = atomic
         self.impact_timing = impact_timing
         self.rolling_finish = rolling_finish
         self.post_clear_timing = post_clear_timing
         self.edge_catch = EdgeCatch(age) if edge_catch else None
+        self.short_tread_stop = ShortTreadStop(age) if short_tread_stop else None
+        self.motion_receive = (
+            MotionReceive(
+                age,
+                receive_levels,
+                dense=receive_dense,
+                symmetric=receive_symmetric,
+                early=receive_early,
+            )
+            if receive_levels
+            else None
+        )
         self.stand_height = ATOMIC_STAND_HEIGHT if atomic else STAND_HEIGHT
         self.wait_rate = 1.65 if atomic else WAIT_RATE
         self.stall_rate = 0.95 if atomic else STALL_RATE
@@ -264,6 +502,10 @@ class ContinuousSupport:
             self.best_supported_pose[ids] = 0
         if self.edge_catch is not None:
             self.edge_catch.reset(ids)
+        if self.short_tread_stop is not None:
+            self.short_tread_stop.reset(ids)
+        if self.motion_receive is not None:
+            self.motion_receive.reset(ids)
 
     def observe(self, p, sample, *, valid, wheel_over, standing, touch):
         from .progress import wide_narrow
@@ -384,6 +626,27 @@ class ContinuousSupport:
                     pose=pose,
                     share=share,
                 )
+            if self.short_tread_stop is not None:
+                reward += self.short_tread_stop.observe(
+                    sample,
+                    tick=self.impact_ticks,
+                    valid=valid,
+                    wheel_over=wheel_over,
+                    standing=standing,
+                    carries=carries,
+                    foreground=foreground,
+                )
+            if self.motion_receive is not None:
+                reward += self.motion_receive.observe(
+                    sample,
+                    tick=self.impact_ticks,
+                    level=p.course_level,
+                    valid=valid,
+                    wheel_over=wheel_over,
+                    carries=carries,
+                    foreground=foreground,
+                )
+                standing = self.motion_receive.present
         if self.rolling_finish:
             self.stand_forward.copy_(
                 torch.where(standing, self.stand_forward + sample["speed_forward_mps"], 0.0)
@@ -414,10 +677,10 @@ class ContinuousSupport:
             self.stand_load[:, 1] >= MAIN_SUPPORT_SHARE * ticks
         )
 
-    def terminal(self, p, *, done, stood, safety_end, controlled):
+    def terminal(self, p, *, done, stood, trained, safety_end, controlled):
         time = p.stair_ticks * PHYSICS_DT
         delay = (p.stair_ticks - self.edge).clamp_min(0) * PHYSICS_DT
-        failed = done & controlled & ~stood
+        failed = done & controlled & ~(stood | trained)
         # An early abort must not save the remaining post-edge waiting cost.
         tail = (self.wait_rate + self.stall_rate) * (NEW_STAIR_SECONDS - time).clamp_min(0)
         valid_stand = done & stood & (self.edge >= 0)
@@ -458,15 +721,20 @@ class ContinuousSupport:
             whole = done & (self.whole_clear >= 0)
             supported = done & (self.supported_clear >= 0)
             stance_entry = (self.impact_ticks - p.hold + 1).clamp_min(0) * PHYSICS_DT
+            confirm_tick = (
+                self.motion_receive.confirmation_tick(self.impact_ticks)
+                if self.motion_receive is not None
+                else self.impact_ticks
+            )
             result += (
                 whole,
                 torch.where(whole, self.whole_clear * PHYSICS_DT, 0.0),
                 supported,
                 torch.where(supported, self.supported_clear * PHYSICS_DT, 0.0),
                 valid_stand,
-                torch.where(valid_stand, impact_s, 0.0),
+                torch.where(valid_stand, confirm_tick * PHYSICS_DT, 0.0),
                 torch.where(valid_stand, stance_entry, 0.0),
-                valid_stand & (self.impact_ticks <= round(IMPACT_STAND_TARGET_S / PHYSICS_DT)),
+                valid_stand & (confirm_tick <= round(IMPACT_STAND_TARGET_S / PHYSICS_DT)),
             )
         if self.rolling_finish:
             # Choice is evaluated only after the supported dwell. A stable
@@ -478,4 +746,16 @@ class ContinuousSupport:
             result += (valid_stand & (forward >= 0.35), torch.where(valid_stand, forward, 0.0))
         if self.edge_catch is not None:
             result += self.edge_catch.ended_values(done)
+        if self.short_tread_stop is not None:
+            stop_bonus, stop_stats = self.short_tread_stop.terminal(
+                p, done=done, valid_stand=valid_stand, edge_catch=self.edge_catch
+            )
+            bonus = bonus + stop_bonus
+            result += stop_stats
+        if self.motion_receive is not None:
+            receive_bonus, receive_stats = self.motion_receive.terminal(
+                p, tick=self.impact_ticks, done=done, ready=valid_stand, trained=trained
+            )
+            bonus = bonus + receive_bonus
+            result += receive_stats
         return bonus - tail * failed, result

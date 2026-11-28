@@ -328,6 +328,7 @@ def cmd_resume(args) -> int:
         source,
         checkpoint=checkpoint,
         wait_s=args.wait_seconds,
+        **({"wait_first_update": True} if getattr(args, "wait_first_update", False) else {}),
         **({"max_updates": args.max_updates} if args.max_updates is not None else {}),
     )
     if not handshake.get("resumed"):
@@ -346,7 +347,14 @@ def cmd_resume(args) -> int:
             f"used={handshake['budget_used']}"
         ),
     )
-    return EXIT_OK if handshake.get("worker_started") else EXIT_FAILED
+    return (
+        EXIT_OK
+        if handshake.get("worker_started")
+        and (
+            not getattr(args, "wait_first_update", False) or handshake.get("first_update_verified")
+        )
+        else EXIT_FAILED
+    )
 
 
 def _latest_checkpoint(run_dir: Path) -> Path | None:
@@ -1001,6 +1009,9 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--checkpoint", default=None)
     resume.add_argument("--purpose", default=None)
     resume.add_argument("--wait-seconds", type=float, default=30.0)
+    resume.add_argument(
+        "--wait-first-update", action="store_true", help="同一次有界握手等待本attempt完成首个更新"
+    )
     resume.add_argument("--dry-run", action="store_true")
     resume.add_argument(
         "--max-updates", type=int, default=None, help="本次最多新增更新；仍消耗原预算，边界保存退出"

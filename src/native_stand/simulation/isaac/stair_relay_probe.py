@@ -3,7 +3,12 @@
 import torch
 
 from native_stand.simulation.stair_cuda_control import StairCudaControl
-from native_stand.simulation.stair_firmware import MOTION_OWNER, STAIR_ACTOR, STAIR_OWNER
+from native_stand.simulation.stair_firmware import (
+    MOTION_ACTOR,
+    MOTION_OWNER,
+    STAIR_ACTOR,
+    STAIR_OWNER,
+)
 from native_stand.tasks.stair.firmware_relay import RaiseGate
 
 from .stair_relay_feedback import RelayFeedback
@@ -33,6 +38,7 @@ class FirmwareStairProbe(StairSkill):
         self.native_pd_ticks = 0
         self.enabled = self.actual_sample.clone()
         self.first_motion_returns = self.actual_sample.clone()
+        self.motion_receiver = self.actual_sample.clone()
         self.raised = self.actual_sample.clone()
 
     def reset(self, env, ids):
@@ -46,6 +52,7 @@ class FirmwareStairProbe(StairSkill):
         self.gate.reset(ids)
         self.starts[ids] = -1
         self.enabled[ids] = self.raised[ids] = self.first_motion_returns[ids] = False
+        self.motion_receiver[ids] = False
         self.command_out[ids] = self.command_out.new_tensor([0, 0, 0.34])
 
     def command(self, _target, _age, _training):
@@ -165,6 +172,11 @@ class FirmwareStairProbe(StairSkill):
             )
 
     def after_native_adoption(self, frame, tick, controlled):
+        # At RETURNING, C requests Motion before adopting any Motion packet.
+        # Select its receiver on the request, and keep it for the episode.
+        self.motion_receiver |= (
+            controlled & (frame["ready_tick"] != 0) & (frame["request"] == MOTION_ACTOR)
+        )
         command = self.command_out
         first = self.motion_owned & (frame["return_tick"] == tick) & (tick > 0)
         self.first_motion_returns |= first

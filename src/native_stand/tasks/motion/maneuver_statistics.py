@@ -410,15 +410,6 @@ def episode_class(base_class, *, version=VERSION):
                         if abs(stage["commands"][i][0]) > 0.05
                         else MINIMUM_SIGNED_YAW_GAIN
                     )
-                if fast is not None and stage["maneuver_tasks"][i].startswith("relay_"):
-                    nh, eh, nv, ev, offered, ready, transient_pass = fast[i]
-                    rows[-1].update(
-                        raise_command_MAE_m=eh / nh if nh else None,
-                        ramp_speed_MAE_mps=ev / nv if nv else None,
-                        launch_samples=int(offered),
-                        true_support_launch_fraction=ready / n if n else None,
-                        timed_response_pass_fraction=transient_pass / n if n else None,
-                    )
                     rows[-1].update(
                         yaw_response_required=required,
                         minimum_signed_yaw_gain=minimum_gain if required else None,
@@ -429,6 +420,15 @@ def episode_class(base_class, *, version=VERSION):
                         measured_motion_bank_mean_rad=extra[2],
                         measured_motion_bank_MAE_rad=extra[3],
                         bank_diagnostic="measured vx*yaw projection; not independent force/curve certification",
+                    )
+                if fast is not None and stage["maneuver_tasks"][i].startswith("relay_"):
+                    nh, eh, nv, ev, offered, ready, transient_pass = fast[i]
+                    rows[-1].update(
+                        raise_command_MAE_m=eh / nh if nh else None,
+                        ramp_speed_MAE_mps=ev / nv if nv else None,
+                        launch_samples=int(offered),
+                        true_support_launch_fraction=ready / n if n else None,
+                        timed_response_pass_fraction=transient_pass / n if n else None,
                     )
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":

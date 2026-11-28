@@ -14,7 +14,12 @@ from .spec import (
     ATOMIC_TIMED_REWARDS,
     CONTACT_MIN_N,
     CONTINUOUS_REWARDS,
-    EDGE_CATCH_REWARD,
+    DELAYED_HANDOFF_REWARDS,
+    EDGE_CATCH_REWARDS,
+    MOTION_RECEIVE_EARLY_REWARD,
+    MOTION_RECEIVE_REWARDS,
+    MOTION_RECEIVE_SYMMETRIC_REWARDS,
+    MOTION_RECEIVE_TRAINING_REWARDS,
     NEW_STAIR_SECONDS,
     PHYSICS_DT,
     POST_CLEAR_REWARD,
@@ -24,9 +29,12 @@ from .spec import (
     ROLLING_FORWARD_BOUNDS_MPS,
     ROLLING_LATERAL_MAX_MPS,
     ROLLING_REWARDS,
+    SHORT_TREAD_STOP_REWARD,
     STAIR_SECONDS,
     STAND_HEIGHT,
     STAND_TICKS,
+    STOP_FORWARD_BOUNDS_MPS,
+    STOP_LATERAL_MAX_MPS,
     TREAD_REWARD,
     TREAD_TICKS,
 )
@@ -216,13 +224,22 @@ class Progress:
     def __init__(self, n, device, *, reward_version=REWARD):
         self.atomic = reward_version in ATOMIC_REWARDS
         self.rolling = reward_version in ROLLING_REWARDS
-        self.edge_catch = reward_version == EDGE_CATCH_REWARD
+        self.edge_catch = reward_version in EDGE_CATCH_REWARDS
+        self.short_tread_stop = reward_version == SHORT_TREAD_STOP_REWARD
+        self.motion_receive = reward_version in MOTION_RECEIVE_REWARDS
+        self.receive_dense = reward_version in MOTION_RECEIVE_TRAINING_REWARDS
+        self.receive_symmetric = reward_version in MOTION_RECEIVE_SYMMETRIC_REWARDS
+        self.receive_early = reward_version == MOTION_RECEIVE_EARLY_REWARD
+        self.delayed_handoff = reward_version in DELAYED_HANDOFF_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
         levels, self.fields = COURSES[self.course_version]
         f = torch.zeros(n, device=device)
         self.approach_ticks = torch.zeros_like(f, dtype=torch.long)
         self.stair_ticks = self.approach_ticks.clone()
+        self.handoff_delay_ticks = self.approach_ticks.clone()
+        if self.motion_receive:
+            self.first_adoption_ms = torch.full_like(self.stair_ticks, -1)
         self.hold = self.approach_ticks.clone()
         self.course_level = self.approach_ticks.clone()
         self.impact = torch.zeros_like(f, dtype=torch.bool)
@@ -256,15 +273,27 @@ class Progress:
                 rolling_finish=self.rolling,
                 post_clear_timing=reward_version == POST_CLEAR_REWARD,
                 edge_catch=self.edge_catch,
+                short_tread_stop=self.short_tread_stop,
+                receive_levels=len(levels) if self.motion_receive else 0,
+                receive_dense=self.receive_dense,
+                receive_symmetric=self.receive_symmetric,
+                receive_early=self.receive_early,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
         )
 
+    @property
+    def stair_ready(self):
+        if self.delayed_handoff:
+            return self.impact & (self.continuous.impact_ticks >= self.handoff_delay_ticks)
+        return self.impact
+
     def reset(self, ids, level):
         for value in (
             self.approach_ticks,
             self.stair_ticks,
+            self.handoff_delay_ticks,
             self.hold,
             self.impact,
             self.tuck_lift,
@@ -282,6 +311,8 @@ class Progress:
         ):
             value[ids] = 0
         self.course_level[ids] = level
+        if self.motion_receive:
+            self.first_adoption_ms[ids] = -1
         if self.tread is not None:
             self.tread.reset(ids)
         if self.recenter is not None:
@@ -319,6 +350,8 @@ class Progress:
         self.approach_ticks.add_(approach)
         self.stair_ticks.add_(stair)
         valid = stair & self.impact & ~self.contact_fault
+        if self.motion_receive:
+            valid &= self.first_adoption_ms >= 0
 
         shorten = self.anchor_length - sample["leg_length_m"]
         rear = sample["leg_rear_m"] - self.anchor_rear
@@ -380,13 +413,21 @@ class Progress:
         speed = sample["planar_speed_mps"]
         omega = sample["angular_speed_rad_s"]
         speed_ok = speed <= 0.25
-        if self.rolling:
+        if self.motion_receive:
+            speed_score = 0.0  # v7 computes low-speed shaping with actual wheel support.
+        elif self.rolling:
             forward = sample["speed_forward_mps"]
             lateral = (speed.square() - forward.square()).clamp_min(0).sqrt()
             low, high = ROLLING_FORWARD_BOUNDS_MPS
             overshoot = torch.maximum(low - forward, forward - high).clamp_min(0)
             speed_ok = (forward >= low) & (forward <= high) & (lateral <= ROLLING_LATERAL_MAX_MPS)
             speed_score = wide_narrow(overshoot, 0.80, 0.25) * wide_narrow(lateral, 0.35, 0.12)
+        elif self.short_tread_stop:
+            forward = sample["speed_forward_mps"]
+            lateral = (speed.square() - forward.square()).clamp_min(0).sqrt()
+            low, high = STOP_FORWARD_BOUNDS_MPS
+            speed_ok = (forward >= low) & (forward <= high) & (lateral <= STOP_LATERAL_MAX_MPS)
+            speed_score = wide_narrow(forward.abs(), 0.55, 0.15) * wide_narrow(lateral, 0.30, 0.10)
         else:
             speed_score = wide_narrow(speed, 0.45, 0.15)
         standing = (
@@ -425,6 +466,8 @@ class Progress:
                     touch=touch,
                 )
             )
+        if self.motion_receive:
+            standing = self.continuous.motion_receive.present
         self.crossed |= across.all(-1) & valid
         self.hold.copy_(torch.where(standing, self.hold + 1, 0))
         self.hold_angles2.copy_(
@@ -454,19 +497,26 @@ class Progress:
                 * (
                     self.reward_weights[6] * posture_cost
                     + self.reward_weights[7] * wheel_wall_cost
-                    + self.reward_weights[8] * on_tread * stand_score
+                    + (0 if self.motion_receive else self.reward_weights[8])
+                    * on_tread
+                    * stand_score
                 ),
                 0,
             )
         )
 
     def terminal_decision(self, safety_end, *, controlled):
-        rms_ok = (self.hold_angles2 <= self.hold[:, None] * math.radians(3) ** 2).all(-1)
-        stood = controlled & (self.hold >= STAND_TICKS) & rms_ok & self.crossed & ~safety_end
-        if self.tread is not None:
-            stood &= self.tread.held
-        if self.atomic:
-            stood &= self.continuous.stood_with_body_load(self.hold)
+        if self.motion_receive:
+            receive = self.continuous.motion_receive
+            safety_end = safety_end | receive.guard_hit
+            stood = controlled & (self.hold >= receive.dwell_ms) & self.crossed & ~safety_end
+        else:
+            rms_ok = (self.hold_angles2 <= self.hold[:, None] * math.radians(3) ** 2).all(-1)
+            stood = controlled & (self.hold >= STAND_TICKS) & rms_ok & self.crossed & ~safety_end
+            if self.tread is not None:
+                stood &= self.tread.held
+            if self.atomic:
+                stood &= self.continuous.stood_with_body_load(self.hold)
         timed = torch.where(
             self.impact,
             self.stair_ticks
@@ -475,16 +525,29 @@ class Progress:
             ),
             self.approach_ticks >= round(APPROACH_SECONDS / PHYSICS_DT),
         )
-        return safety_end | timed | stood, stood
+        done = safety_end | timed | stood
+        if self.receive_dense:
+            done |= controlled & self.continuous.motion_receive.training_accepted
+        return done, stood
 
     def finish(self, safety_end, *, controlled, decision=None):
+        if self.motion_receive:
+            safety_end = safety_end | self.continuous.motion_receive.guard_hit
         done, stood = (
             self.terminal_decision(safety_end, controlled=controlled)
             if decision is None
             else decision
         )
+        trained = (
+            done
+            & controlled
+            & ~safety_end
+            & (self.continuous.motion_receive.training_accepted | stood)
+            if self.receive_dense
+            else stood
+        )
         self.reward.add_(torch.where(stood, self.reward_weights[9], 0))
-        self.reward.add_(torch.where(controlled & done & ~stood, self.reward_weights[10], 0))
+        self.reward.add_(torch.where(controlled & done & ~trained, self.reward_weights[10], 0))
         values = (
             done,
             done & self.impact,
@@ -499,7 +562,12 @@ class Progress:
             values += self.recenter.ended_values(done, self.impact_speed)
         if self.continuous is not None:
             reward, extra = self.continuous.terminal(
-                self, done=done, stood=stood, safety_end=safety_end, controlled=controlled
+                self,
+                done=done,
+                stood=stood,
+                trained=trained,
+                safety_end=safety_end,
+                controlled=controlled,
             )
             self.reward.add_(reward)
             values += extra

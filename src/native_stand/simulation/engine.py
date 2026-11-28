@@ -139,8 +139,8 @@ class GenericPPOAdapter:
                 restored = assembly.restore_full(self.ppo, restored_payload)
                 if resume_from is not None:
                     context.restore_runtime_state(restored)
-        payload = restored_payload
-        if isinstance(payload, dict):
+        payload = restored_payload if full_restore else {}
+        if isinstance(payload, dict) and full_restore:
             # checkpoint里的runtime_state必须交给环境恢复；actor_only来源不携带。
             runtime = payload.get("runtime_state", payload.get("execution_state"))
             if resume_from is not None and runtime and hasattr(self.env, "load_runtime_state"):

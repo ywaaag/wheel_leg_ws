@@ -6,7 +6,11 @@ import pytest
 
 from native_stand.artifacts.io import file_sha256, read_json
 from native_stand.artifacts.model_refs import ModelIndex
-from native_stand.artifacts.runtime_paths import RuntimePaths, resolve_runs_root
+from native_stand.artifacts.runtime_paths import (
+    RuntimePaths,
+    resolve_model_index,
+    resolve_runs_root,
+)
 from native_stand.integrations.cloud_bundle import adopt_local_dependencies
 
 FROZEN_TEST_SCOPE = "PORTABLE"
@@ -24,6 +28,27 @@ def test_output_resolution_is_explicit_and_side_effect_free(tmp_path, monkeypatc
     monkeypatch.setenv("WHEEL_LEG_DATA_ROOT", "relative")
     with pytest.raises(ValueError, match="绝对"):
         resolve_runs_root()
+
+
+def test_model_index_override_avoids_second_registry(tmp_path, monkeypatch):
+    from native_stand.experiments.config import load_job_config
+    from native_stand.experiments.owner import create_run
+
+    project = Path(__file__).resolve().parents[1]
+    job = load_job_config(project / "configs/jobs/motion_supported015_dqgain.json")
+    hdd_runs = tmp_path / "hdd_runs"
+    shared_index = tmp_path / "primary_data" / "models.json"
+    monkeypatch.delenv("WHEEL_LEG_MODEL_INDEX", raising=False)
+    assert resolve_model_index(hdd_runs) == (hdd_runs / "models.json").resolve()
+    monkeypatch.setenv("WHEEL_LEG_MODEL_INDEX", "relative/models.json")
+    with pytest.raises(ValueError, match="绝对"):
+        resolve_model_index(hdd_runs)
+    monkeypatch.setenv("WHEEL_LEG_MODEL_INDEX", str(shared_index))
+    assert resolve_model_index(hdd_runs) == shared_index.resolve()
+    run = create_run(job, runs_root=hdd_runs, run_id="hdd_run_test")
+    assert run.parent == hdd_runs.resolve()
+    assert read_json(run / "run.json")["model_index"] == str(shared_index.resolve())
+    assert not (hdd_runs / "models.json").exists()
 
 
 def test_owner_rejects_without_storage_before_preflight(monkeypatch):

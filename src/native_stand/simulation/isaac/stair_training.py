@@ -18,6 +18,7 @@ from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KE
 from native_stand.learning.ppo.source_anchor import KEY as RETENTION_KEY
 from native_stand.simulation.engine import GenericPPOAdapter
 from native_stand.tasks.stair import firmware_relay as relay
+from native_stand.tasks.stair import motion_receive
 from native_stand.tasks.stair.action import output_contract
 from native_stand.tasks.stair.course import Course
 from native_stand.tasks.stair.observations import ACTOR_FIELDS, PRIVILEGED_FIELDS
@@ -33,6 +34,7 @@ from native_stand.tasks.stair.spec import (
     REWARD_CONTRACTS,
     ROLLING_FULL_CONTINUATIONS,
     ROLLING_REWARD_TRANSITIONS,
+    SHORT_TREAD_GRANT_KEY,
 )
 
 from .observability import section
@@ -315,6 +317,10 @@ class StairAdapter(GenericPPOAdapter):
             target = Path(context.job.assets[CONTINUATION_KEY]["target_run"]).resolve()
             if target != context.run_dir.resolve():
                 raise ValueError("Stair full continuation is assigned to a different run")
+        elif SHORT_TREAD_GRANT_KEY in context.job.assets:
+            grant = read_json(context.job.assets[SHORT_TREAD_GRANT_KEY]["path"])
+            if Path(grant["target_run"]).resolve() != context.run_dir.resolve():
+                raise ValueError("Short-tread stop grant is assigned to a different run")
         elif context.job.action.version == ATOMIC_ACTION:
             allocation = read_json(context.job.assets[ATOMIC_BUDGET_KEY]["allocation"]["path"])
             if allocation["new_run"] != str(context.run_dir.resolve()):
@@ -369,12 +375,23 @@ class StairAdapter(GenericPPOAdapter):
         self.binding = json_digest({**self.binding_fields, "output": self.env.output_contract})
         if resume_from is not None and payload.get("stair_contract_sha256") != self.binding:
             raise ValueError("Stair resume physical/observation/approach policy identity differs")
+        startup_rows = self.env.course.startup_rows
+        if startup_rows is not None:
+            if len(startup_rows) != min(context.updates_used, motion_receive.ACTOR_GATE_UPDATE):
+                raise ValueError("Dense Stair startup records differ from the saved update")
+            startup = motion_receive.startup_review(startup_rows)
+            if startup is not None and not startup["passed"]:
+                raise ValueError("Dense Stair startup check failed; repair before restarting")
         refs = self.env.references
         ancestry = {}
         if self.env.skill.action_version == ATOMIC_ACTION:
             ancestry = {
                 "actor_initialization": refs["atomic_stair_seed"],
-                "old_budget_transfer": context.job.assets[ATOMIC_BUDGET_KEY],
+                **(
+                    {"new_grant": context.job.assets[SHORT_TREAD_GRANT_KEY]}
+                    if SHORT_TREAD_GRANT_KEY in context.job.assets
+                    else {"old_budget_transfer": context.job.assets[ATOMIC_BUDGET_KEY]}
+                ),
                 "stand_height_command_m": context.job.control.height_command_m,
                 "actor_phase_or_clock_input": False,
             }
@@ -564,7 +581,10 @@ class StairAdapter(GenericPPOAdapter):
     def after_update(self, context, index, metrics):
         env = self.env
         rows = env.skill.lesson.drain_counts() if env.paired else env.skill.progress.drain_counts()
-        env.course.record(rows)
+        receive = env.skill.progress.continuous
+        receive = receive.motion_receive if receive is not None else None
+        histograms = receive.drain_histograms() if receive is not None else None
+        env.course.record(rows, histograms=histograms)
         if not self.first_optimization_verified:
             if env.skill.progress.edge_catch:
                 metrics["stair_contact_pairs"] = env.core.motion_stair_readback.get("contact_pairs")
@@ -573,6 +593,42 @@ class StairAdapter(GenericPPOAdapter):
         metrics["stair_ended_episodes"] = [
             dict(zip(env.course.fields, row, strict=True)) for row in rows
         ]
+        if receive is not None and receive.symmetric:
+            level = env.course.level
+            summary = motion_receive.window_summary(
+                metrics["stair_ended_episodes"][level],
+                histograms[level],
+                dense=True,
+                symmetric=True,
+                early=receive.early,
+            )
+            metrics["stair_settled_telemetry"] = {
+                "course_level": level,
+                "adoption_range_ms": summary["first_adoption_range_ms"],
+                **{k: v for k, v in summary["observations"].items() if k.startswith("trained_")},
+            }
+            if receive.early:
+                metrics["stair_early_handoff"] = {
+                    "ready_count": summary["ready_count"],
+                    "impact_count": summary["impact_count"],
+                    **{
+                        k: summary["observations"][k]
+                        for k in (
+                            "ready_front_m",
+                            "ready_forward_mps",
+                            "impact_to_ready_s",
+                            "clear_to_ready_s",
+                            "post_clear_support_breaks",
+                        )
+                    },
+                }
+        startup = env.course.review_startup(
+            context.updates_used, metrics, metrics["stair_ended_episodes"][0]
+        )
+        if startup is not None:
+            metrics["stair_startup_gate"] = startup
+            if not startup["passed"]:
+                context.limit_reason = "stair_" + startup["gate"] + "_rejected"
         if env.paired:
             coverage = self._read_coverage()
             metrics["stair_paired_rollout"] = {

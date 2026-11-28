@@ -1,11 +1,12 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from . import firmware_relay
+from . import firmware_relay, motion_receive
 from .continuous_support import (
     BODY_LOAD_FIELDS,
     EDGE_CATCH_FIELDS,
     IMPACT_TIMING_FIELDS,
     ROLLING_FINISH_FIELDS,
+    SHORT_TREAD_STOP_FIELDS,
 )
 from .continuous_support import FIELDS as CONTINUOUS_FIELDS
 from .spec import (
@@ -14,9 +15,15 @@ from .spec import (
     ATOMIC_ROLLING_COURSE,
     COURSE,
     EDGE_CATCH_COURSE,
+    MOTION_RECEIVE_COURSE,
+    MOTION_RECEIVE_DENSE_COURSE,
+    MOTION_RECEIVE_EARLY_COURSE,
+    MOTION_RECEIVE_SYM_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
     ROLLING_FORWARD_BOUNDS_MPS,
+    SHORT_TREAD_STOP_COURSE,
+    STOP_FORWARD_BOUNDS_MPS,
     TREAD_COURSE,
 )
 
@@ -61,11 +68,23 @@ NEW_LEVELS = (
     ("quick_stood", (1.65, 2.45), 0.0, 0.70),
     ("quick_stood", (1.65, 2.85), 0.25, 0.70),
 )
+SHORT_TREAD_STOP_LEVELS = (
+    ("stood", (0.70, 2.55), 0.0, 0.75),
+    ("stood_in_050m", (0.70, 2.55), 0.10, 0.70),
+    ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
+)
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, *ROLLING_COURSES)
+RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, MOTION_RECEIVE_EARLY_COURSE)
+RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, *RECEIVE_SYMMETRIC_COURSES)
+MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, *RECEIVE_TRAINING_COURSES)
+EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, *MOTION_RECEIVE_COURSES)
+IMPACT_TIMED_COURSES = (ATOMIC_FAST_COURSE, ATOMIC_ROLLING_COURSE, *EDGE_CATCH_COURSES)
 ATOMIC_COURSES = (ATOMIC_COURSE, *IMPACT_TIMED_COURSES)
 ATOMIC_TIMED_FIELDS = (*TREAD_FIELDS, *CONTINUOUS_FIELDS, *BODY_LOAD_FIELDS, *IMPACT_TIMING_FIELDS)
 ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
+SHORT_TREAD_STOP_ALL_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *SHORT_TREAD_STOP_FIELDS)
+RECEIVE_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS)
+DENSE_RECEIVE_FIELDS = (*RECEIVE_FIELDS, *motion_receive.DENSE_FIELDS)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
@@ -75,6 +94,23 @@ COURSES = {
     ATOMIC_FAST_COURSE: (NEW_LEVELS, ATOMIC_TIMED_FIELDS),
     ATOMIC_ROLLING_COURSE: (NEW_LEVELS, ROLLING_FIELDS),
     EDGE_CATCH_COURSE: (NEW_LEVELS, (*ROLLING_FIELDS, *EDGE_CATCH_FIELDS)),
+    SHORT_TREAD_STOP_COURSE: (SHORT_TREAD_STOP_LEVELS, SHORT_TREAD_STOP_ALL_FIELDS),
+    MOTION_RECEIVE_COURSE: (
+        motion_receive.LEVELS,
+        RECEIVE_FIELDS,
+    ),
+    MOTION_RECEIVE_DENSE_COURSE: (
+        motion_receive.DENSE_LEVELS,
+        DENSE_RECEIVE_FIELDS,
+    ),
+    MOTION_RECEIVE_SYM_COURSE: (
+        motion_receive.SYM_LEVELS,
+        DENSE_RECEIVE_FIELDS,
+    ),
+    MOTION_RECEIVE_EARLY_COURSE: (
+        motion_receive.LEVELS,
+        (*DENSE_RECEIVE_FIELDS, *motion_receive.EARLY_FIELDS),
+    ),
     firmware_relay.COURSE: (
         tuple(
             (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
@@ -97,8 +133,27 @@ class Course:
         self.streak = 0
         self.window = [[0] * len(self.fields) for _ in self.levels]
         self.window_start = 1
+        self.receive_options = {
+            "symmetric": version in RECEIVE_SYMMETRIC_COURSES,
+            "early": version == MOTION_RECEIVE_EARLY_COURSE,
+        }
+        self.receive_histograms = self._new_receive_histograms()
+        self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None
 
-    def record(self, rows):
+    def _new_receive_histograms(self):
+        if self.version in MOTION_RECEIVE_COURSES:
+            return [motion_receive.empty_histograms(**self.receive_options) for _ in self.levels]
+        return None
+
+    def review_startup(self, update, metrics, row):
+        if self.startup_rows is None or update > motion_receive.ACTOR_GATE_UPDATE:
+            return None
+        if update != len(self.startup_rows) + 1:
+            raise ValueError("Dense Stair startup update is not consecutive")
+        self.startup_rows.append(motion_receive.startup_row(metrics, row))
+        return motion_receive.startup_review(self.startup_rows)
+
+    def record(self, rows, *, histograms=None):
         if self.version == firmware_relay.COURSE:
             rows = tuple(rows)
             for row in rows:
@@ -106,6 +161,11 @@ class Course:
         for target, row in zip(self.window, rows, strict=True):
             for i, value in enumerate(row):
                 target[i] += value
+        if self.receive_histograms is not None:
+            for target, bins in zip(self.receive_histograms, histograms, strict=True):
+                for counts, latest in zip(target, bins, strict=True):
+                    for i, value in enumerate(latest):
+                        counts[i] += value
 
     def review(self, update):
         if update % REVIEW_EVERY or (
@@ -122,7 +182,32 @@ class Course:
         fraction = row[gate] / touches if touches else None
         coverage = touches / row["ended"] if row["ended"] else None
         enough = touches >= MINIMUM_IMPACTS and coverage is not None and coverage >= 0.50
-        if self.version == firmware_relay.COURSE:
+        receive_summary = None
+        if self.version in MOTION_RECEIVE_COURSES:
+            dense = self.version in RECEIVE_TRAINING_COURSES
+            histograms = self.receive_histograms[level]
+            motion_receive.validate_histograms(row, histograms, **self.receive_options)
+            receive_summary = motion_receive.window_summary(
+                row, histograms, dense=dense, **self.receive_options
+            )
+            buckets = receive_summary["impact_buckets_mps"].values()
+            enough &= all(b["impacts"] >= motion_receive.MIN_IMPACTS_PER_BUCKET for b in buckets)
+            rate_key = "ready_rate" if gate == "stood" else gate + "_rate"
+            safe = all(
+                b["impacts"]
+                and b["crossed_rate"] >= motion_receive.MIN_CLEARED
+                and b["attitude_guard_rate"] <= motion_receive.MAX_PROTECTED
+                and b[rate_key] >= threshold
+                for b in buckets
+            )
+            decision = (
+                "PASSED"
+                if enough and safe and fraction >= threshold
+                else "FAILED"
+                if enough
+                else "UNKNOWN"
+            )
+        elif self.version == firmware_relay.COURSE:
             decision = self._validate_firmware_row(row, level=level)
             coverage = (
                 touches / (row["ended"] - row["flat_ended"])
@@ -158,9 +243,54 @@ class Course:
             "target_confirmed_in_training": self.confirmed,
             "rows": results,
         }
+        if self.version == SHORT_TREAD_STOP_COURSE:
+            review["short_tread_summary"] = self._short_tread_summary(row)
+        if receive_summary is not None:
+            review["motion_receive_summary"] = receive_summary
+            review["motion_receive_histograms"] = self.receive_histograms
         self.window_start = update + 1
         self.window = [[0] * len(self.fields) for _ in self.levels]
+        self.receive_histograms = self._new_receive_histograms()
         return review
+
+    @staticmethod
+    def _short_tread_summary(row):
+        def ratio(num, den):
+            return num / den if den else None
+
+        impacts = row["impact"]
+        stands = row["stood"]
+        buckets = {}
+        for label, prefix in (
+            ("1.2-1.6", "speed_12_16"),
+            ("1.6-1.9", "speed_16_19"),
+            ("1.9-2.2", "speed_19_22"),
+        ):
+            n = row[f"{prefix}_impact"]
+            buckets[label] = {
+                "impacts": n,
+                "crossed_rate": ratio(row[f"{prefix}_crossed"], n),
+                "stood_rate": ratio(row[f"{prefix}_stood"], n),
+                "in_050m_rate": ratio(row[f"{prefix}_in_050m"], n),
+            }
+        return {
+            "impact_speed_mean_mps": ratio(row["impact_speed_sum_mps"], impacts),
+            "impact_speed_buckets_mps": buckets,
+            "attitude_guard_rate": ratio(row["attitude_guard_triggered"], impacts),
+            "wheel_clear_to_main_load_mean_s": ratio(
+                row["wheel_clear_to_main_load_sum_s"], row["wheel_clear_to_main_load_count"]
+            ),
+            "stand_whole_front_rel_edge_mean_m": ratio(
+                row["stand_whole_front_rel_edge_sum_m"], stands
+            ),
+            "post_clear_front_advance_mean_m": ratio(
+                row["post_clear_front_advance_sum_m"], row["post_clear_front_advance_count"]
+            ),
+            "stood_in_050m_rate": ratio(row["stood_in_050m"], impacts),
+            "impact_to_stand_within_1s_rate": ratio(row["impact_to_stand_within_1s"], impacts),
+            "stand_forward_speed_mean_mps": ratio(row["stand_forward_speed_sum_mps"], stands),
+            "handoff_delay_mean_s": ratio(row["handoff_delay_sum_s"], row["handoff_delay_count"]),
+        }
 
     @staticmethod
     def _validate_firmware_row(row, *, level=0):
@@ -191,6 +321,20 @@ class Course:
             "streak": self.streak,
             "window": [row.copy() for row in self.window],
             "window_start": self.window_start,
+            **(
+                {
+                    "receive_histograms": [
+                        [bins.copy() for bins in h] for h in self.receive_histograms
+                    ]
+                }
+                if self.receive_histograms is not None
+                else {}
+            ),
+            **(
+                {"startup_rows": [row.copy() for row in self.startup_rows]}
+                if self.startup_rows is not None
+                else {}
+            ),
         }
 
     def restore(self, state):
@@ -230,10 +374,14 @@ class Course:
             if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)
             else ()
         ):
+            # The independent 150 ms historical tread counter is retained.
+            # v10 can confirm the receiving pose before that counter matures.
+            stand_limit = row[6] if self.receive_options["early"] else row[7]
             if (
                 any(n < 0 for n in row[6:12])
                 or any(int(row[i]) != row[i] for i in (6, 7, 9, 10, 11))
-                or not 0 <= row[4] <= row[7] <= row[6] <= row[3]
+                or not 0 <= row[4] <= stand_limit <= row[6] <= row[3]
+                or not 0 <= row[7] <= row[6]
                 or any(row[i] > row[1] for i in (9, 10, 11))
             ):
                 raise ValueError("Stair tread transfer counts are inconsistent")
@@ -279,8 +427,12 @@ class Course:
                         parsed["impact_to_stand_within_1s"]
                         <= parsed["impact_to_stand_count"]
                         == parsed["stood"]
-                        <= parsed["whole_clear_count"]
-                        <= parsed["crossed"]
+                        <= (
+                            parsed["crossed"]
+                            if self.version in MOTION_RECEIVE_COURSES
+                            else parsed["whole_clear_count"]
+                        )
+                        and parsed["whole_clear_count"] <= parsed["crossed"]
                         and parsed["supported_clear_count"] <= parsed["whole_clear_count"]
                         and parsed["impact_to_stance_entry_sum_s"]
                         <= parsed["impact_to_stand_sum_s"]
@@ -297,7 +449,7 @@ class Course:
                         <= (high + 1e-5) * stands
                     ):
                         raise ValueError("Stair rolling stance statistic differs")
-                if self.version == EDGE_CATCH_COURSE:
+                if self.version in EDGE_CATCH_COURSES:
                     for key in EDGE_CATCH_FIELDS:
                         n = parsed[key]
                         if n < 0 or (not key.endswith(("_s", "_Ns")) and n != int(n)):
@@ -316,6 +468,90 @@ class Course:
                         and max(main, aux) <= first_m + first_a + ties <= parsed["impact"]
                     ):
                         raise ValueError("Stair tread load count hierarchy differs")
+                if self.version == SHORT_TREAD_STOP_COURSE:
+                    stands = parsed["stood"]
+                    low, high = STOP_FORWARD_BOUNDS_MPS
+                    for key in SHORT_TREAD_STOP_FIELDS:
+                        n = parsed[key]
+                        if key in (
+                            "stand_forward_speed_sum_mps",
+                            "stand_whole_front_rel_edge_sum_m",
+                        ):
+                            continue
+                        if n < 0 or (not key.endswith(("_s", "_m")) and n != int(n)):
+                            raise ValueError("Invalid Stair short-tread stop statistic: " + key)
+                    if not (
+                        0 <= parsed["stood_in_050m"] <= stands
+                        and 0 <= parsed["attitude_guard_triggered"] <= parsed["impact"]
+                        and 0
+                        <= parsed["wheel_clear_to_main_load_count"]
+                        <= parsed["main_tread_load_held"]
+                        and 0 <= parsed["handoff_delay_count"] <= parsed["impact"]
+                        and (low - 1e-5) * stands
+                        <= parsed["stand_forward_speed_sum_mps"]
+                        <= (high + 1e-5) * stands
+                    ):
+                        raise ValueError("Stair short-tread stop count hierarchy differs")
+                    for prefix in ("speed_12_16", "speed_16_19", "speed_19_22"):
+                        if not (
+                            0
+                            <= parsed[f"{prefix}_in_050m"]
+                            <= parsed[f"{prefix}_stood"]
+                            <= parsed[f"{prefix}_crossed"]
+                            <= parsed[f"{prefix}_impact"]
+                            <= parsed["impact"]
+                        ):
+                            raise ValueError("Stair speed-bucket count hierarchy differs")
+        if self.receive_histograms is not None:
+            distributions = state["receive_histograms"]
+            early = self.receive_options["early"]
+            support_key = "underbody_load_50ms" if early else "underbody_load_60ms"
+            for row, histograms in zip(rows, distributions, strict=True):
+                parsed = dict(zip(self.fields, row, strict=True))
+                motion_receive.validate_histograms(parsed, histograms, **self.receive_options)
+                if not (
+                    0 <= parsed["attitude_guard_triggered"] <= parsed["safety_ended"]
+                    and parsed["stood"] <= parsed[support_key] <= parsed["crossed"]
+                    and parsed["crossed"] <= parsed["first_adoption_count"] <= parsed["impact"]
+                    and 0 <= parsed["first_adoption_out_of_range"] <= parsed["first_adoption_count"]
+                    and all(parsed[key] >= 0 for key in motion_receive.FIELDS)
+                ):
+                    raise ValueError("Stair receive phase counts differ")
+                if early:
+                    breaks = parsed["post_clear_support_breaks_sum"]
+                    if not (
+                        parsed["underbody_load_60ms"] <= parsed["underbody_load_50ms"]
+                        and parsed[support_key] == int(parsed[support_key])
+                        and breaks == int(breaks)
+                        and breaks >= 0
+                        and parsed["post_clear_support_cost_sum"] >= 0
+                    ):
+                        raise ValueError("Stair early support counts differ")
+                for _, _, key in motion_receive.SPEED_BUCKETS:
+                    hit, clear, guard, ready = (
+                        parsed[f"speed_{key}_{name}"] for name in motion_receive.BUCKET_FIELDS
+                    )
+                    if not (
+                        all(n == int(n) for n in (hit, clear, guard, ready))
+                        and 0 <= ready <= clear <= hit <= parsed["impact"]
+                        and 0 <= guard <= min(hit, parsed["attitude_guard_triggered"])
+                        and ready + guard <= hit
+                    ):
+                        raise ValueError("Stair receive speed-bucket counts differ")
+            self.receive_histograms = [[bins.copy() for bins in h] for h in distributions]
+        if self.startup_rows is not None:
+            motion_receive.validate_startup_rows(state["startup_rows"])
+            self.startup_rows = [row.copy() for row in state["startup_rows"]]
+            for row in rows:
+                parsed = dict(zip(self.fields, row, strict=True))
+                trained = parsed["landing_trained"]
+                if not (
+                    0 <= parsed["landing_within_1s"] <= trained <= parsed[support_key]
+                    and 0 <= parsed["landing_quality_pass"] <= trained
+                    and 0 <= parsed["landing_quality_sum"] <= trained
+                    and parsed["landing_training_bonus_sum"] >= 0
+                ):
+                    raise ValueError("Dense Stair landing counts differ")
         self.level, self.streak = level, streak
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]
