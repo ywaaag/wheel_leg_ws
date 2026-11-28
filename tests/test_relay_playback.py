@@ -157,3 +157,30 @@ def test_v7_800ms_contract_does_not_reuse_v6_700ms_turnback():
     obs = h.jump_observation(torch.tensor([[2.0, 0.0, 0.34]]), 840)
     torch.testing.assert_close(obs[0, -2:], torch.tensor([0.79, 0.9875]))
     assert h.observe(torch.zeros(1, 22), 850, False, torch.zeros(1, 6)) == "motion"
+
+
+def test_keyboard_interrupt_closes_viewer_before_plant(monkeypatch, tmp_path):
+    import mujoco.viewer
+    from native_stand.simulation import playback
+
+    events = []
+    viewer = NS(
+        cam=NS(distance=0, elevation=0, lookat=torch.zeros(3).numpy()),
+        m=None,
+        close=lambda: events.append("viewer"),
+    )
+    monkeypatch.setattr(mujoco.viewer, "launch_passive", lambda *a, **kw: viewer)
+
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(playback, "run_loop", interrupted)
+    plant = NS(
+        model=object(), data=NS(qpos=torch.zeros(3).numpy()), close=lambda: events.append("plant")
+    )
+    prepared = NS(assets={}, job=NS(task="motion"))
+    with pytest.raises(KeyboardInterrupt):
+        playback._run_player(
+            prepared, None, plant, {}, tmp_path, headless=False, steps=None, no_save=True
+        )
+    assert events == ["viewer", "plant"]

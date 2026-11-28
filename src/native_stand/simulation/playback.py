@@ -548,20 +548,22 @@ def _run_player(
         else:
             import mujoco.viewer
 
-            with mujoco.viewer.launch_passive(
+            viewer = mujoco.viewer.launch_passive(
                 plant.model, plant.data, key_callback=controls.key
-            ) as viewer:
+            )
+            try:
                 viewer.cam.distance = 2.5
                 viewer.cam.elevation = -20
                 viewer.cam.lookat[:] = plant.data.qpos[:3]
                 result = run_loop(plant, controls, steps=steps, viewer=viewer)
-            # Handle.close requests exit asynchronously. Let the render thread
-            # finish before GLFW's process-exit cleanup can destroy its context.
-            import time
+            finally:
+                # Ctrl+C must take the same render teardown path as normal exit.
+                viewer.close()
+                import time
 
-            deadline = time.monotonic() + 5.0
-            while viewer.m is not None and time.monotonic() < deadline:
-                time.sleep(0.01)
+                deadline = time.monotonic() + 5.0
+                while viewer.m is not None and time.monotonic() < deadline:
+                    time.sleep(0.01)
         result.update(
             checkpoint=str(source.path), sha256=source.sha256, C_core=binding, saved=not no_save
         )
