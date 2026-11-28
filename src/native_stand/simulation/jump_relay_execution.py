@@ -46,13 +46,24 @@ def varied_motor(pd, p, d, comp, variation, caps, *, jump_owned):
 
 class RelayDrive(Execution):
     def __init__(
-        self, response, binding, out, count, device, caps, *, track_hp10=True, varied=False
+        self,
+        response,
+        binding,
+        out,
+        count,
+        device,
+        caps,
+        *,
+        track_hp10=True,
+        varied=False,
+        control_factory=None,
     ):
         super().__init__(
             response, Response, count, device=device, effort_caps=caps, track_hp10=track_hp10
         )
         host = UnifiedJump(binding["path"], count, library_sha=binding["sha256"])
-        self.c = CudaControl(host, out, self.device)
+        factory = control_factory or CudaControl
+        self.c = factory(host, out, self.device)
         self.leg.external_pd = self._pd
         self.scale = self.last_q.new_ones((count, 1))
         self.c_motor = self.last_q.clone()
