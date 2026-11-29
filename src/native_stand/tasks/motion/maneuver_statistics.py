@@ -58,8 +58,12 @@ def episode_class(base_class, *, version=VERSION):
             program = env.stage_spec.get("command_program_version")
             self.unified = program in unified.PROGRAMS
             self.downhill = program in unified.DOWNHILL_PROGRAMS
+            self.progressive_descent = program == unified.PROGRESSIVE_PROGRAM
             if self.downhill:
-                self.downhill_groups = torch.zeros(k, len(downhill.METRICS), device=device)
+                width = len(downhill.METRICS)
+                if self.progressive_descent:
+                    width += len(downhill.PROGRESSIVE_METRICS)
+                self.downhill_groups = torch.zeros(k, width, device=device)
             if self.unified:
                 from .unified_progress import METRICS, POSE_COLUMNS
 
@@ -358,7 +362,16 @@ def episode_class(base_class, *, version=VERSION):
                     full,
                 )
                 qualified, stats, posture = u.progress.summary(
-                    ids, axis, count, e.target_xy[ids], result[0][ids]
+                    ids,
+                    axis,
+                    count,
+                    e.target_xy[ids],
+                    result[0][ids],
+                    **(
+                        {"is_dr": e.motion_timing.dr.profiles[ids] >= 0}
+                        if self.progressive_descent
+                        else {}
+                    ),
                 )
                 self.unified_groups.index_add_(0, index, stats)
                 observed = count > 0
@@ -584,7 +597,17 @@ def episode_class(base_class, *, version=VERSION):
                     if self.downhill and axis == downhill.AXIS:
                         rows[-1]["unified_level"] = stage["unified_levels"][i]
                         rows[-1]["downhill_response"] = downhill.report(
-                            int(n), downhill_values[i], stage["downhill_risers"][i]
+                            int(n),
+                            downhill_values[i],
+                            stage["downhill_risers"][i],
+                            **(
+                                dict(
+                                    speed=stage["commands"][i][0],
+                                    start_tread=stage["downhill_start_treads"][i],
+                                )
+                                if self.progressive_descent
+                                else {}
+                            ),
                         )
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":

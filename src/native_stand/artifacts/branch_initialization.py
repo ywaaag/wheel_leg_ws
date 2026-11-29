@@ -275,6 +275,25 @@ def validate_source(job, loaded):
             target = current["assets"]["branch_course"]
             previous = source["motion_course_state"]
             axis = "downhill020"
+            v6 = (
+                current["curriculum"]["version"]
+                == "motion050_progressive_downhill_matrix_branch_v6"
+            )
+            expected_transition = {
+                "source_reward_sha256": json_digest(original["reward"]),
+                "target_reward_sha256": json_digest(current["reward"]),
+                "geometry_sha256": json_digest(current["assets"].get("motion_downhill_scene")),
+            }
+            dr_level = previous["general_DR_frontier"]
+            if v6:
+                expected_transition["dr_transition"] = {
+                    "version": "motion_downhill_moderate_shared_DR_v1",
+                    "from_amplitudes": previous["configuration"]["DR_amplitudes"],
+                    "from_level": dr_level,
+                    "to_amplitudes": [0.25, 0.50],
+                    "to_level": 1,
+                }
+                dr_level = 1
             if (
                 record["version"] not in (PREPARATION, CONTINUED_COURSE)
                 or stair_continuation
@@ -284,22 +303,20 @@ def validate_source(job, loaded):
                 not in (
                     "motion040_relay_brake_drop_level_downhill_branch_v4",
                     "motion050_contact_downhill_matrix_branch_v5",
+                    "motion050_progressive_downhill_matrix_branch_v6",
                 )
                 or original["reward"]["version"] != "motion_flat_relay_brake_drop_level_v3"
                 or current["reward"]["version"]
                 != {
                     "motion040_relay_brake_drop_level_downhill_branch_v4": "motion_flat_relay_brake_drop_level_downhill_v4",
                     "motion050_contact_downhill_matrix_branch_v5": "motion050_contact_downhill_matrix_reward_v5",
+                    "motion050_progressive_downhill_matrix_branch_v6": "motion050_progressive_downhill_matrix_reward_v6",
                 }.get(current["curriculum"]["version"])
-                or downhill
-                != {
-                    "source_reward_sha256": json_digest(original["reward"]),
-                    "target_reward_sha256": json_digest(current["reward"]),
-                    "geometry_sha256": json_digest(current["assets"].get("motion_downhill_scene")),
-                }
+                or downhill != expected_transition
                 or target["initial_levels"]
                 != {**dict.fromkeys(target["targets"], 0), **previous["levels"], axis: 0}
-                or target["initial_DR_level"] != previous["general_DR_frontier"]
+                or target["initial_DR_level"] != dr_level
+                or (v6 and target["DR_amplitudes"] != [0.25, 0.50])
                 or previous["version"] != original["curriculum"]["version"]
                 or any(
                     original["assets"]["motion_unified_level"][key]
@@ -308,7 +325,7 @@ def validate_source(job, loaded):
                 )
             ):
                 raise ValueError(
-                    "Motion downhill must use the explicit v3-to-v4 task and course transition"
+                    "Motion downhill must explicitly bind its source, geometry and course transition"
                 )
         preserve_course = record.get("preserve_course") is True
         if preserve_course and (

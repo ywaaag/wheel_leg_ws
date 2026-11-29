@@ -13,8 +13,10 @@ from native_stand.tasks.motion.unified_reward import drop_masks
 class UnifiedRuntime:
     def __init__(self, env, banks):
         self.env = env
-        self.progress = Progress(env.num_envs, device=env.device)
         stage = env.stage_spec
+        program = stage["command_program_version"]
+        self.progressive = program == u.PROGRESSIVE_PROGRAM
+        self.progress = Progress(env.num_envs, device=env.device, progressive=self.progressive)
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
         self.level_table = make(stage["unified_levels"])
@@ -42,16 +44,20 @@ class UnifiedRuntime:
         self.last_native_tick = -1
         self.expected_height = self.weight.new_zeros(env.num_envs)
         self.downhill = None
-        program = stage["command_program_version"]
         self.reward_version = u.PROGRAM_REWARDS[program]
         self.dynamic_kind = None
-        if program == u.MIXED_PROGRAM:
+        self.height_turn = None
+        if program in u.MIXED_PROGRAMS:
             self.dynamic_kind = make(
                 [
                     1 if "_ramp_" in p else 2 if "_burst_" in p else 0
                     for p in stage["cohort_purposes"]
                 ]
             )
+            if self.progressive:
+                self.height_turn = make(
+                    ["_turn025_" in p or "_turn040_" in p for p in stage["cohort_purposes"]]
+                ).bool()
         if program in u.DOWNHILL_PROGRAMS:
             from .motion_downhill_runtime import DownhillRuntime
 
@@ -165,10 +171,21 @@ class UnifiedRuntime:
             down = (self.axis[ids] == u.DOWNHILL).nonzero(as_tuple=True)[0]
             stair_ids = ids[down]
             if len(stair_ids):
+                local = self.downhill.local[stair_ids]
                 low, high = d.SPAWN_DISTANCE_M
                 distance = low + (high - low) * (draw[down, 8] + 1) * 0.5
                 speed = d.SPEED_MPS + 0.10 * draw[down, 6]
                 zero = torch.zeros_like(speed)
+                surface_z = zero
+                forward_offset = -distance
+                if self.progressive:
+                    p = self.downhill.progress
+                    first = p.start_tread[local]
+                    lo, hi = d.TRANSITION_SPAWN_M
+                    near = lo + (hi - lo) * (draw[down, 8] + 1) * 0.5
+                    forward_offset = first * d.TREAD_M - torch.where(first > 0, near, distance)
+                    surface_z = -first * d.RISE_M
+                    speed = p.speed[local]
                 neutral = torch.full_like(level[down], 5)  # 0.275 m level leg pose
                 self._seed(
                     stair_ids,
@@ -181,12 +198,13 @@ class UnifiedRuntime:
                     extra_height=zero,
                     yaw=0.035 * draw[down, 9],
                     slip=0.025 * draw[down, 3],
-                    forward_offset=-distance,
+                    forward_offset=forward_offset,
+                    surface_z=surface_z,
                 )
                 self.downhill.progress.reset(
-                    self.downhill.local[stair_ids],
+                    local,
                     e.motion_timing.tick,
-                    e.robot.data.root_pos_w.torch[stair_ids, 1],
+                    e.scene.env_origins[stair_ids, 1] + forward_offset,
                 )
             seeded.append(stair_ids)
         return torch.cat(seeded)
@@ -205,6 +223,7 @@ class UnifiedRuntime:
         yaw,
         slip,
         forward_offset=0.0,
+        surface_z=0.0,
     ):
         from isaaclab.utils.math import quat_mul
 
@@ -218,7 +237,7 @@ class UnifiedRuntime:
         )
         root = torch.cat((e.scene.env_origins[ids].clone(), quat_mul(slope, nominal)), -1)
         root[:, 1] += forward_offset
-        root[:, 2] += z
+        root[:, 2] += z + surface_z
         q = bank["q"][level, row]
         dq = bank["dq"][level, row]
         angular = bank["angular_w"][level, row]
@@ -290,6 +309,10 @@ class UnifiedRuntime:
             self.axis,
             asymmetric=self.progress.asymmetric(self.axis, self.env.motion_timing.tick),
             is_flat=getattr(self.env, "motion_flat_terrain", None),
+            progressive=self.progressive,
+            turning_height=(
+                self.height_turn[self.env.command_index] if self.height_turn is not None else None
+            ),
         )
 
     def exempt_height(self):

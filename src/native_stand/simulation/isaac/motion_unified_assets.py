@@ -10,6 +10,9 @@ from native_stand.tasks.motion import unified_level as u
 
 DEFAULT = "source_motion_tgs"
 TGS128 = "motion_impact_tgs128_8_v1"
+PROGRESSIVE_EVIDENCE_VERSION = "motion_downhill_native_physics_v2"
+MAX_DIAGNOSTIC_FORCE_BY_WEIGHT = 40.0
+DESCENT_PROBE_TREADS = {"single": (1,), "transition": (1, 2), "ten_tail": (9, 10)}
 
 
 def physical_identity(job):
@@ -150,6 +153,8 @@ def require_downhill_evidence(job):
     if file_sha256(path) != ref["sha256"]:
         raise ValueError("Motion downhill physical receipt SHA differs")
     evidence = read_json(path)
+    if job.curriculum.version == u.PROGRESSIVE_COURSE:
+        return _require_progressive_evidence(job, evidence, paths)
     if (
         evidence.get("version") != "motion_downhill_native_physics_v1"
         or evidence.get("status") != "PASSED"
@@ -175,6 +180,58 @@ def require_downhill_evidence(job):
             or coverage.get("physx_pair_data_clock_ms") != 1
         ):
             raise ValueError("Motion v5 requires a ten-riser native trace through final recovery")
+    return evidence
+
+
+def _require_progressive_evidence(job, evidence, paths):
+    from native_stand.artifacts.source_identity import module_digests, modules_digest
+    from native_stand.tasks.motion import downhill as d
+
+    checks = evidence.get("descent", {})
+    get = evidence.get
+    if (
+        get("version") != PROGRESSIVE_EVIDENCE_VERSION
+        or get("status") != "PASSED"
+        or get("ppo_updates") != 0
+        or get("qualification_scope") != "engine_geometry_and_execution_only"
+        or get("plant_sha256") != physical_identity(job)
+        or get("source_sha256") != job.initialization.sha256
+        or get("modules_sha256") != modules_digest(module_digests(job.source_root))
+        or get("solver_request") != job.assets[u.ASSET_KEY]["solver"]
+        or get("geometry") != d.geometry_configuration()
+        or get("watertight_risers") != list(d.RISERS)
+        or set(checks) != DESCENT_PROBE_TREADS.keys()
+        or any(
+            row.get("verified_treads") != list(DESCENT_PROBE_TREADS[name])
+            or row.get("contact_clock_ms") != 1
+            or not all(
+                row.get(key) is True
+                for key in (
+                    "isolated_pairs",
+                    "rigid_main_wheel_readback",
+                    "no_runtime_fault",
+                    "finite",
+                )
+            )
+            or not 0 <= row.get("max_closure_m", math.inf) <= 0.002
+            or not 0 <= row.get("max_rigid_wheel_penetration_m", math.inf) <= 0.001
+            or not 0
+            < row.get("max_contact_force_by_weight", math.inf)
+            <= MAX_DIAGNOSTIC_FORCE_BY_WEIGHT
+            for name, row in checks.items()
+        )
+        or get("drop_high_passed") is not True
+        or get("H1_loaded_nonflat") != sorted(u.ROUGH_FAMILIES.values())
+        or get("dynamic_waveforms_verified") != ["burst", "ramp", "step"]
+        or set(get("raw_receipts", {})) != {*DESCENT_PROBE_TREADS, "drop_high", "mixed"}
+    ):
+        raise ValueError("Motion v6 zero-PPO engine/geometry qualification differs from this job")
+    for ref in evidence["raw_receipts"].values():
+        if (
+            set(ref) != {"path", "sha256"}
+            or file_sha256(paths.resolve(ref["path"])) != ref["sha256"]
+        ):
+            raise ValueError("Motion v6 physical raw receipt identity differs")
     return evidence
 
 

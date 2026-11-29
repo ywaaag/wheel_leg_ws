@@ -129,6 +129,9 @@ class ContactMaterials:
         dr, config = self.dr, self.config
         expected = self.actual.new_zeros(len(ids), 4)
         active = (dr.profiles[ids] == 0) & (dr.amplitude[ids, 0] > 0)
+        rigid = getattr(dr.env, "motion_downhill_rigid_rows", None)
+        if rigid is not None:
+            active &= ~rigid[ids]
         selected = ids[active]
         if len(selected):
             u = self.noise(dr.episodes[selected], selected, 5, 19031)

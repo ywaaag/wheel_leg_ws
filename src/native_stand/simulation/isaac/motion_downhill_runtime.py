@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from native_stand.tasks.motion import downhill as d
+from native_stand.tasks.motion import unified_level as u
 
 
 class DownhillRuntime:
@@ -13,9 +14,24 @@ class DownhillRuntime:
         self.ids = env.motion_downhill_risers.nonzero(as_tuple=True)[0]
         self.local = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
         self.local[self.ids] = torch.arange(len(self.ids), device=env.device)
-        self.progress = d.Progress(env.motion_downhill_risers[self.ids])
+        stage = env.stage_spec
+        self.progressive = stage["command_program_version"] == u.PROGRESSIVE_PROGRAM
+        risers = env.motion_downhill_risers[self.ids]
+        if self.progressive:
+            slots = torch.as_tensor(stage["sampling_slots"], device=env.device)[self.ids]
+            speed = torch.as_tensor(stage["commands"], device=env.device)[slots, 0]
+            first = torch.as_tensor(stage["downhill_start_treads"], device=env.device)[slots]
+            self.progress = d.Progress(risers, speed=speed, start_tread=first)
+            distance = torch.where(first > 0, d.TRANSITION_SPAWN_M[1], d.SPAWN_DISTANCE_M[1])
+            distance += (risers - first - 1) * d.TREAD_M
+            # Budget for the commanded traversal plus fall, rolling recovery
+            # and approach transients. Short-start cohorts have their own cap.
+            self.horizon_steps = (200 + 100 * distance / speed).ceil().long()
+        else:
+            self.progress = d.Progress(risers)
+            self.horizon_steps = 350 + (risers - 1) * 30
         self.origin_y = env.scene.env_origins[self.ids, 1]
-        self.horizon_steps = 350 + (self.progress.risers - 1) * 30
+        self.origin_z = env.scene.env_origins[self.ids, 2]
         self.contacts = None
         self.wheel_ids = torch.as_tensor(env.wheel_body_ids, device=env.device, dtype=torch.long)
 
@@ -42,17 +58,19 @@ class DownhillRuntime:
             return
         loads, body, guide, invalid = self.open_contacts().read()
         data = self.env.robot.data
+        root = data.root_pos_w.torch[self.ids]
         self.progress.native(
             tick,
             loads=loads,
             body=body,
             guide=guide,
             invalid=invalid,
-            base_y=data.root_pos_w.torch[self.ids, 1] - self.origin_y,
+            base_y=root[:, 1] - self.origin_y,
             wheel_y=data.body_pos_w.torch[self.ids[:, None], self.wheel_ids, 1]
             - self.origin_y[:, None],
             vz=data.root_lin_vel_w.torch[self.ids, 2],
             weight=weight[self.ids],
+            base_z=root[:, 2] - self.origin_z if self.progressive else None,
         )
 
     def observe(self, tick, valid, weight):

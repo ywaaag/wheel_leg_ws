@@ -68,12 +68,14 @@ def validate_job(job):
 
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
     if descending:
+        progressive = job.curriculum.version == unified.PROGRESSIVE_COURSE
         if (
             job.assets.get(downhill.SCENE_KEY) != downhill.geometry_configuration()
-            or job.reward.fields.get("downhill") != downhill.reward_configuration()
+            or job.reward.fields.get("downhill")
+            != downhill.reward_configuration(progressive=progressive)
             or job.assets.get("stair_scene")
             or (
-                job.curriculum.version == unified.MIXED_COURSE
+                job.curriculum.version in unified.MIXED_COURSES
                 and not job.assets.get("terrain_scene")
             )
         ):
@@ -794,9 +796,12 @@ class MotionProductionAdapter:
                 if unified_assets.get(key):
                     references["motion_unified_" + key] = unified_assets[key]
         if self.job.assets.get("motion_downhill_physical_evidence"):
-            references["motion_downhill_physical_evidence"] = self.job.assets[
-                "motion_downhill_physical_evidence"
-            ]
+            gate = self.job.assets["motion_downhill_physical_evidence"]
+            references["motion_downhill_physical_evidence"] = gate
+            evidence_paths = RuntimePaths.from_assets(self.job.assets)
+            evidence = evidence_paths.read(gate["path"])
+            for name, ref in evidence.get("raw_receipts", {}).items():
+                references["motion_downhill_physics_" + name] = evidence_paths.view(ref)
         if branch is not None:
             paths = RuntimePaths.from_assets(self.job.assets)
             references["branch_initialization"] = paths.view(

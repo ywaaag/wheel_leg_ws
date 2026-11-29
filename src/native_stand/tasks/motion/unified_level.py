@@ -7,7 +7,7 @@ import math
 import torch
 
 from .downhill import AXIS as DOWNHILL_AXIS
-from .downhill import RISERS
+from .downhill import HEIGHT_M, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
 
 COURSE = "motion040_relay_brake_drop_level_branch_v3"
@@ -20,10 +20,21 @@ DOWNHILL_REWARD = "motion_flat_relay_brake_drop_level_downhill_v4"
 MIXED_COURSE = "motion050_contact_downhill_matrix_branch_v5"
 MIXED_PROGRAM = "motion050_contact_downhill_matrix_schedule_v5"
 MIXED_REWARD = "motion050_contact_downhill_matrix_reward_v5"
-DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE)
-DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM)
-COURSE_REWARDS = {COURSE: REWARD, DOWNHILL_COURSE: DOWNHILL_REWARD, MIXED_COURSE: MIXED_REWARD}
-PROGRAM_REWARDS = {PROGRAM: REWARD, DOWNHILL_PROGRAM: DOWNHILL_REWARD, MIXED_PROGRAM: MIXED_REWARD}
+PROGRESSIVE_COURSE = "motion050_progressive_downhill_matrix_branch_v6"
+PROGRESSIVE_PROGRAM = "motion050_progressive_downhill_matrix_schedule_v6"
+PROGRESSIVE_REWARD = "motion050_progressive_downhill_matrix_reward_v6"
+DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE)
+DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM)
+MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE)
+MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM)
+COURSE_REWARDS = dict(
+    zip(
+        (COURSE, *DOWNHILL_COURSES),
+        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD),
+        strict=True,
+    )
+)
+PROGRAM_REWARDS = dict(zip((PROGRAM, *DOWNHILL_PROGRAMS), COURSE_REWARDS.values(), strict=True))
 PROGRAMS = tuple(PROGRAM_REWARDS)
 
 AXES = (
@@ -97,6 +108,17 @@ MIXED_TARGETS = {
 MIXED_WEIGHTS = dict(
     zip(MIXED_TARGETS, (0.16, 0.15, 0.12, 0.08, 0.06, 0.18, 0.10, 0.08, 0.07), strict=True)
 )
+PROGRESSIVE_TARGETS = {
+    **MIXED_TARGETS,
+    DOWNHILL_AXIS: [[speed, 0.0, HEIGHT_M] for _, speed in PROGRESSIVE_STAGES],
+}
+MODERATE_DR = (0.25, 0.50)
+
+
+def descent_stage(course, level):
+    if course == PROGRESSIVE_COURSE:
+        return PROGRESSIVE_STAGES[level]
+    return RISERS[level], SPEED_MPS
 
 
 def validate_course(config):
@@ -106,6 +128,10 @@ def validate_course(config):
     program = DOWNHILL_PROGRAM if downhill else PROGRAM
     if config["version"] == MIXED_COURSE:
         targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
+    elif config["version"] == PROGRESSIVE_COURSE:
+        targets, weights, program = PROGRESSIVE_TARGETS, MIXED_WEIGHTS, PROGRESSIVE_PROGRAM
+        if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
+            raise ValueError("Motion v6 requires the shared DR axis capped at 0.50")
     if (
         config["command_program_version"] != program
         or config["targets"] != targets
@@ -180,11 +206,18 @@ def roll_target(command):
     return torch.zeros_like(command[:, 1])
 
 
-def modes(command, axis, *, asymmetric, is_flat):
+def modes(command, axis, *, asymmetric, is_flat, progressive=False, turning_height=None):
     moving = command[:, 0].abs() > 0.05
     turning = command[:, 1].abs() > 0.05
-    micro = (axis == MICRO) | ((axis != TURN) & (command[:, 1].abs() <= 0.25)) & moving
+    small_yaw = (axis != TURN) & (command[:, 1].abs() <= 0.25)
+    if progressive:
+        small_yaw &= axis != MULTI_HEIGHT
+    micro = (axis == MICRO) | (small_yaw & moving)
     travel = moving & turning & ~micro
+    if progressive and turning_height is not None:
+        # A named height-turn row stays asymmetric through its yaw ramp,
+        # even before the instantaneous yaw command crosses 0.05 rad/s.
+        travel |= moving & (command[:, 1].abs() > 1e-6) & (axis == MULTI_HEIGHT) & turning_height
     spin = ~moving & turning & (axis != MICRO)
     straight = moving & ~travel
     standing = ~moving & ~spin

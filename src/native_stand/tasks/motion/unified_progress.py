@@ -61,10 +61,11 @@ POSE_COLUMNS = (
 
 
 class Progress:
-    def __init__(self, count, *, device):
+    def __init__(self, count, *, device, progressive=False):
         def f(*cols):
             return torch.zeros((count, *cols), device=device)
 
+        self.progressive = progressive
         self.brake_tick = torch.full((count,), -1, device=device, dtype=torch.long)
         self.rise_tick = self.brake_tick.clone()
         self.launch_tick = self.brake_tick.clone()
@@ -269,10 +270,11 @@ class Progress:
             torch.maximum(self.drift_peak, torch.where(valid, linear.norm(dim=-1), 0))
         )
 
-    def summary(self, ids, axis, count, target, terminated):
+    def summary(self, ids, axis, count, target, terminated, *, is_dr=None):
         brake, launch, drop = axis == u.BRAKE, axis == u.LAUNCH, axis == u.DROP
         short = brake | launch | drop
-        low_qualified = (self.brake_tick[ids] >= 0) & (self.brake_tick[ids] <= 80)
+        brake_limit = torch.where(is_dr, 100, 80) if self.progressive else 80
+        low_qualified = (self.brake_tick[ids] >= 0) & (self.brake_tick[ids] <= brake_limit)
         braked = self.brake_tick[ids] >= 0
         rise_ok = self.height_tick[ids] >= 0
         touched = self.touch_ms[ids] >= 0
@@ -281,6 +283,9 @@ class Progress:
         hit = self.hit_tick[ids] >= 0
         kept = (drop_time >= 0) & never_bottomed & ~terminated
         within_1s = kept & (drop_time <= 1000)
+        drop_qualified = within_1s
+        if self.progressive:
+            drop_qualified = kept & (drop_time <= torch.where(target[:, 0] == 0, 1400, 1000))
         launched = self.launch_tick[ids] >= 0
         hit_end = torch.where(
             target[:, 0] >= 2.0, hit[:, 2], torch.where(target[:, 0] >= 1.5, hit[:, 1], hit[:, 0])
@@ -289,7 +294,7 @@ class Progress:
         passed = ~terminated & torch.where(
             brake,
             low_qualified & tail_ok & (self.travel[ids] <= 0.15),
-            torch.where(launch, low_qualified & launched & hit_end, within_1s),
+            torch.where(launch, low_qualified & launched & hit_end, drop_qualified),
         )
         nominal_denoms = launch[:, None] & (target[:, :1] + 1e-5 >= self.speed_thresholds)
         gap_ok = torch.isfinite(self.leg_min[ids])

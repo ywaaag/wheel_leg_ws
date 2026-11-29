@@ -16,6 +16,12 @@ APPROACH_M = 2.2
 RUNOUT_M = 4.0
 SPAWN_DISTANCE_M = (0.85, 1.30)
 SPEED_MPS = 1.0
+PROGRESSIVE_STAGES = ((1, 0.5), (3, 0.5), (3, 0.8), (6, 0.8), (6, 1.0), (10, 1.0))
+# The neutral 0.275 m pose reaches 0.206 m behind the base, below the
+# preceding high tread. Keep that linkage clear before approaching the next lip.
+TRANSITION_SPAWN_M = (0.035, 0.067)
+REBOUND_LIMIT_MPS = 0.25
+REBOUND_WINDOW_MS = 350
 HEIGHT_M = 0.34
 SUPPORT_DWELL_MS = 20
 AIR_LIMIT_MS = 300
@@ -52,6 +58,13 @@ METRICS = (
     "final_speed_mps",
     *(f"tread_{i}_confirmed" for i in range(1, MAX_RISERS + 1)),
 )
+PROGRESSIVE_METRICS = (
+    "actual_final_tread",
+    "lip_windows",
+    "lip_to_contact_ms",
+    "rebound_peak_mps",
+    "rebound_height_m",
+)
 
 
 def geometry_configuration():
@@ -67,8 +80,8 @@ def geometry_configuration():
     }
 
 
-def reward_configuration():
-    return {
+def reward_configuration(*, progressive=False):
+    fields = {
         "version": "motion_downhill_contact_catch_v1",
         "speed_mps": SPEED_MPS,
         "height_m": HEIGHT_M,
@@ -84,6 +97,17 @@ def reward_configuration():
         "descent_roll_pitch_peak_deg": 12,
         "finish_roll_pitch_peak_deg": 5,
     }
+    if progressive:
+        del fields["speed_mps"]
+        fields.update(
+            version="motion_downhill_contact_catch_v2",
+            stages=[list(x) for x in PROGRESSIVE_STAGES],
+            transition_spawn_before_lip_m=list(TRANSITION_SPAWN_M),
+            wheel_contact="rigid",
+            rebound_window_ms=REBOUND_WINDOW_MS,
+            rebound_limit_mps=REBOUND_LIMIT_MPS,
+        )
+    return fields
 
 
 def tread_index(forward, risers):
@@ -95,8 +119,11 @@ def tread_index(forward, risers):
 class Progress:
     """Rows are the fixed downhill cohort, updated on the existing 1 ms clock."""
 
-    def __init__(self, risers):
+    def __init__(self, risers, *, speed=SPEED_MPS, start_tread=None):
         self.risers = risers
+        self.speed = speed
+        self.progressive = start_tread is not None
+        self.start_tread = torch.zeros_like(risers) if start_tread is None else start_tread
         z = torch.zeros_like
         self.started = z(risers, dtype=torch.bool)
         self.fresh_tick = z(risers)
@@ -182,6 +209,27 @@ class Progress:
             self.angle_sq_sum,
             self.angle_peak,
         )
+        if self.progressive:
+            self.lip_tick = self.touch_tick.clone()
+            self.lip_leaving = self.started.clone()
+            self.rebound_window = self.started.clone()
+            self.lip_windows = z(risers)
+            self.lip_to_contact = f.clone()
+            self.rebound_speed = f.clone()
+            self.rebound_height = f.clone()
+            self.step_rebound_speed = f.clone()
+            self.step_rebound_height = f.clone()
+            self._time_fields += (self.lip_tick,)
+            self._reset_fields += (
+                self.lip_leaving,
+                self.rebound_window,
+                self.lip_windows,
+                self.lip_to_contact,
+                self.rebound_speed,
+                self.rebound_height,
+                self.step_rebound_speed,
+                self.step_rebound_height,
+            )
 
     def reset(self, ids, tick, y):
         for field in self._time_fields:
@@ -190,11 +238,16 @@ class Progress:
             field[ids] = 0
         self.fresh_tick[ids] = tick
         self.initial_y[ids] = y
+        if self.progressive:
+            # This is the start surface, never a confirmed tread or touchdown.
+            self.touched[ids] = self.start_tread[ids]
 
     def supported(self, loads, weight):
         return (loads >= WHEEL_MIN_N).all(-1) & (loads.sum(-1) >= WEIGHT_FRACTION * weight)
 
-    def native(self, tick, *, loads, body, guide, invalid, base_y, wheel_y, vz, weight):
+    def native(
+        self, tick, *, loads, body, guide, invalid, base_y, wheel_y, vz, weight, base_z=None
+    ):
         fresh = tick > self.fresh_tick
         self.invalid |= fresh & invalid
         self.body_hit |= fresh & (body > BODY_MIN_N)
@@ -206,8 +259,9 @@ class Progress:
         self.peak_force.copy_(torch.maximum(self.peak_force, combined))
         self.step_peak_force.copy_(torch.maximum(self.step_peak_force, combined))
 
-        next_tread = (self.confirmed + 1).minimum(self.risers)
-        pending = self.confirmed < self.risers
+        last_confirmed = self.start_tread + self.confirmed
+        next_tread = (last_confirmed + 1).minimum(self.risers)
+        pending = last_confirmed < self.risers
         self.next_load.copy_(loads.gather(2, next_tread[:, None, None].expand(-1, 2, 1))[:, :, 0])
         self.final_load.copy_(loads.gather(2, self.risers[:, None, None].expand(-1, 2, 1))[:, :, 0])
         self.final_support_ms.copy_(
@@ -236,7 +290,7 @@ class Progress:
 
         earliest = torch.minimum(base_y, wheel_y.amin(-1))
         furthest = torch.maximum(base_y, wheel_y.amax(-1))
-        self.started |= fresh & (furthest >= 0)
+        self.started |= fresh & (furthest >= self.start_tread * TREAD_M)
         next_lip = (next_tread - 1) * TREAD_M
         unloaded = (self.load < WHEEL_MIN_N).all(-1)
         rear_wheel = wheel_y.amin(-1)
@@ -286,6 +340,61 @@ class Progress:
         straddled = tread_index(earliest, self.risers) != tread_index(furthest, self.risers)
         still_on_upper_lip = upper_contact & (after_lip >= 0) & (after_lip < 0.12)
         self.height_transition.copy_(fresh & ~self.failed() & (straddled | still_on_upper_lip))
+        if self.progressive:
+            self._transition(
+                tick,
+                fresh,
+                pending,
+                next_lip,
+                rear_wheel,
+                upper_history=(recent_main & (self.last_main_tread == next_tread - 1)),
+                target=next_tread,
+                new_surface=new_surface,
+                vz=vz,
+                base_z=base_z,
+            )
+
+    def _transition(
+        self,
+        tick,
+        fresh,
+        pending,
+        lip,
+        rear_wheel,
+        *,
+        upper_history,
+        target,
+        new_surface,
+        vz,
+        base_z,
+    ):
+        # Prompt clearance near a real lip. Once the lower surface is touched,
+        # switch to contact feedback; a stationary pose on the lip earns no bonus.
+        since_lip = (tick - self.lip_tick).clamp_min(0)
+        departing = fresh & pending & upper_history & (rear_wheel >= lip) & (self.touched < target)
+        self.lip_tick.copy_(torch.where(departing & (self.lip_tick < 0), tick, self.lip_tick))
+        first_contact = new_surface & (self.lip_tick >= 0) & ~self.failed()
+        self.lip_windows.add_(first_contact)
+        self.lip_to_contact.add_(torch.where(first_contact, tick - self.lip_tick, 0))
+        approaching = upper_history & (rear_wheel < lip) & (rear_wheel >= lip - 0.06)
+        crossing = (self.lip_tick >= 0) & (since_lip <= AIR_LIMIT_MS) & (rear_wheel < lip + TREAD_M)
+        self.lip_leaving.copy_(
+            fresh & pending & (self.touched < target) & (approaching | crossing) & ~self.failed()
+        )
+        # Measure rebound relative to the last load-bearing tread. A change
+        # of the surface directly below the root is not upward rebound.
+        self.rebound_window.copy_(
+            fresh & (self.touch_tick >= 0) & (tick - self.touch_tick < REBOUND_WINDOW_MS)
+        )
+        rebound_speed = torch.where(self.rebound_window, vz.clamp_min(0), 0)
+        rebound_height = torch.where(
+            self.rebound_window, (base_z + self.touched * RISE_M - HEIGHT_M).clamp_min(0), 0
+        )
+        self.step_rebound_speed.copy_(torch.maximum(self.step_rebound_speed, rebound_speed))
+        self.step_rebound_height.copy_(torch.maximum(self.step_rebound_height, rebound_height))
+        self.rebound_speed.copy_(torch.maximum(self.rebound_speed, rebound_speed))
+        self.rebound_height.copy_(torch.maximum(self.rebound_height, rebound_height))
+        self.lip_tick.masked_fill_(new_surface, -1)
 
     def observe(self, tick, *, position, speed, lateral, height, posture, valid, weight):
         active = self.started & valid
@@ -294,18 +403,18 @@ class Progress:
         )
         self.speed_count.add_(active)
         self.speed_sum.add_(torch.where(active, speed, 0))
-        self.speed_error_sum.add_(torch.where(active, (speed - SPEED_MPS).abs(), 0))
+        self.speed_error_sum.add_(torch.where(active, (speed - self.speed).abs(), 0))
         angles = torch.where(active[:, None], posture[:, :2], 0)
         self.angle_peak.copy_(torch.maximum(self.angle_peak, angles.abs()))
         self.angle_sq_sum.add_(angles.square())
         stable = (
             valid
-            & (self.confirmed == self.risers)
+            & (self.start_tread + self.confirmed == self.risers)
             & self.supported(self.final_load, weight)
             & ~self.failed()
             & (posture[:, :2].abs() <= FINAL_ANGLE_PEAK).all(-1)
             & (posture[:, 9] <= 0.55)
-            & ((speed - SPEED_MPS).abs() <= SPEED_TOLERANCE_MPS)
+            & ((speed - self.speed).abs() <= SPEED_TOLERANCE_MPS)
             & (lateral.abs() <= 0.15)
             & ((height - HEIGHT_M).abs() <= 0.02)
         )
@@ -321,7 +430,7 @@ class Progress:
     def failed(self):
         return self.body_hit | self.long_air | self.invalid | self.skipped
 
-    def reward_terms(self, *, vz, angular, leg_length, weight):
+    def reward_terms(self, *, vz, angular, leg_length, weight, vx=None):
         # Each transient term has a small bounded contribution relative to the
         # ordinary forward speed, posture and effort terms.
         load = self.buffer_load
@@ -341,6 +450,20 @@ class Progress:
             0.0,
         )
         density -= 0.5 * guide
+        if self.progressive:
+            compact = 1 / (1 + ((leg_length - 0.25) / 0.035).square())
+            keep_moving = (vx / self.speed).clamp(0, 1)
+            density += 0.55 * compact * keep_moving * self.lip_leaving
+            # Pay for early real lower-tread support and discourage upward
+            # bounce even between consecutive Actor/PD observations.
+            density += torch.where(self.buffer, 0.8 * support / (1 + (vz / 0.40).square()), 0.0)
+            density -= 1.2 * torch.relu(
+                self.step_rebound_speed - REBOUND_LIMIT_MPS
+            ).square().clamp_max(2) + 0.8 * (
+                torch.relu(self.step_rebound_height - 0.02) / 0.08
+            ).clamp_max(2)
+            self.step_rebound_speed.zero_()
+            self.step_rebound_height.zero_()
         settled = self.final_tick >= 0
         time_s = (self.final_tick - self.final_touch_tick) * 0.001
         quick = torch.exp(-((time_s - 0.50).clamp_min(0.0) / 0.35).square())
@@ -362,11 +485,13 @@ class Progress:
         samples = self.speed_count[ids].clamp_min(1)
         rms = (self.angle_sq_sum[ids] / samples[:, None]).sqrt()
         mae = self.speed_error_sum[ids] / samples
-        full_route = self.confirmed[ids] == self.risers[ids]
+        first = self.start_tread[ids]
+        last = first + self.confirmed[ids]
+        full_segment = last == self.risers[ids]
         passed = (
             ~terminated
             & ~self.failed()[ids]
-            & full_route
+            & full_segment
             & settled
             & (settle_time <= FINISH_DEADLINE_MS * 0.001)
             & observed
@@ -378,7 +503,7 @@ class Progress:
             (
                 torch.stack(
                     (
-                        full_route,
+                        full_segment & (first == 0),
                         self.body_hit[ids],
                         self.guide_hit[ids],
                         self.skipped[ids],
@@ -398,22 +523,40 @@ class Progress:
                     ),
                     -1,
                 ),
-                self.confirmed[ids, None] >= self.columns[1:],
+                (last[:, None] >= self.columns[1:]) & (first[:, None] < self.columns[1:]),
             ),
             -1,
         )
+        if self.progressive:
+            packed = torch.cat(
+                (
+                    packed,
+                    torch.stack(
+                        (
+                            full_segment,
+                            self.lip_windows[ids],
+                            self.lip_to_contact[ids],
+                            self.rebound_speed[ids],
+                            self.rebound_height[ids],
+                        ),
+                        -1,
+                    ),
+                ),
+                -1,
+            )
         return passed, packed
 
 
-def report(episodes, values, risers):
-    sums = dict(zip(METRICS, values, strict=True))
+def report(episodes, values, risers, *, speed=SPEED_MPS, start_tread=None):
+    fields = METRICS if start_tread is None else (*METRICS, *PROGRESSIVE_METRICS)
+    sums = dict(zip(fields, values, strict=True))
 
     def average(key, count):
         return sums[key] / count if count else None
 
     seen = int(sums["observed_speed"])
     settled = int(sums["settled"])
-    return dict(
+    result = dict(
         risers=risers,
         rise_m=RISE_M,
         tread_m=TREAD_M,
@@ -438,3 +581,14 @@ def report(episodes, values, risers):
         final_settle_time_s=average("settle_s", settled),
         final_settled_speed_mps=average("final_speed_mps", settled),
     )
+    if start_tread is not None:
+        result.update(
+            start_tread=start_tread,
+            target_speed_mps=speed,
+            supported_remaining_treads_episodes=int(sums["actual_final_tread"]),
+            observed_lip_to_contact_windows=int(sums["lip_windows"]),
+            mean_lip_to_contact_ms=average("lip_to_contact_ms", sums["lip_windows"]),
+            mean_peak_rebound_mps=average("rebound_peak_mps", episodes),
+            mean_peak_height_overshoot_m=average("rebound_height_m", episodes),
+        )
+    return result

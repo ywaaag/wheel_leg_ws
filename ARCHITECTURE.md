@@ -329,7 +329,7 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 ### Motion连续下台阶
 
-`motion050_contact_downhill_matrix_branch_v5` 复用 `SplitCourse`、同一个 Motion050 Actor 和受控 PPO。`simulation.isaac.motion_downhill_scene` 为下阶环境组装单体碰撞网格，并按行与原平面及H1表面组合；闭链复位、V4和目标队列沿用原链路。`motion_downhill_contacts` 按1 ms时钟读取实际 PhysX 接触，`tasks.motion.downhill` 结算逐级承重、跟速、姿态与末级恢复。`tasks.motion.quality_termination` 由工厂注入下阶质量门，只对合法离棱放行短时失载。Actor看不到地形真值。v5 配比从 `configs/jobs/motion050_downhill_matrix_v5_overrides.json` 覆盖；历史 v4 的覆盖文件继续保留。新接续须绑定完整停止点、实际剩余账本与物理证据。指标见[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md#m10连续下台阶)。
+`motion050_progressive_downhill_matrix_branch_v6` 复用 `SplitCourse`、同一个 Motion050 Actor 和受控 PPO。`simulation.isaac.motion_downhill_scene` 按行装配单体水密台阶碰撞网格、原平面与H1表面；闭链复位、V4与目标队列沿用原链路。`motion_downhill_contacts` 按1 ms读取实际 PhysX 接触，`tasks.motion.downhill` 结算逐级承重、跟速、姿态与末级恢复。课程身份区分级数、档位速度及起始踏面；只对合法离棱放行短时失载。Actor看不到地形真值。v6 覆盖文件位于 `configs/jobs/motion050_progressive_downhill_v6_overrides.json`；旧版本保留原合同。接续绑定完整 checkpoint、已结算额度及同源码零PPO物理收据。物理门只认证碰撞与求解质量，完整路线通过由训练窗口和独立策略验证分别报告。指标见[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md#m10连续下台阶)。
 
 ### 历史Motion单Actor台阶
 

@@ -142,6 +142,7 @@ def apply(env, scale_config):
             angular=data.root_ang_vel_w.torch[ids][:, :2],
             leg_length=desired_leg[ids],
             weight=runtime.weight[ids],
+            vx=vx[ids] if down.progressive else None,
         )
         shaping[ids] += density
         bonus = down.expand(bonus) * result["eligible"]

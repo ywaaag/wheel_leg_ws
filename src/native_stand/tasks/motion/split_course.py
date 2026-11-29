@@ -299,7 +299,13 @@ class SplitCourse:
                 ],
             )
             if axis == unified.DOWNHILL_AXIS:
-                condition["descending_risers"] = unified.RISERS[state["levels"][axis]]
+                risers, speed = unified.descent_stage(self.VERSION, state["levels"][axis])
+                condition["descending_risers"] = risers
+                if self.VERSION == unified.PROGRESSIVE_COURSE:
+                    condition.update(
+                        descending_speed_mps=speed,
+                        descent_start_treads=[r["descent_start_tread"] for r in chosen],
+                    )
             result[axis] = dict(sha256=json_digest(condition), conditions=condition)
         return result
 
@@ -320,7 +326,18 @@ class SplitCourse:
         amplitude = cfg["DR_amplitudes"][state["general_DR_frontier"]]
         rows = []
 
-        def add(count, target, profile, purpose, *, axis="standing", mode=-1, sign=0, terrain=None):
+        def add(
+            count,
+            target,
+            profile,
+            purpose,
+            *,
+            axis="standing",
+            mode=-1,
+            sign=0,
+            terrain=None,
+            descent_start_tread=0,
+        ):
             vx, yaw, h = target
             rows.append(
                 dict(
@@ -335,6 +352,7 @@ class SplitCourse:
                     axis=axis,
                     terrain=terrain or cfg.get("terrain_by_axis", {}).get(axis, "flat"),
                     endpoint=True,
+                    descent_start_tread=descent_start_tread,
                     amplitude=amplitude if profile >= 0 else 0.0,
                     dq_amplitude=amplitude if profile in (0, 10, 11, 12) else 0.0,
                 )
@@ -392,6 +410,15 @@ class SplitCourse:
                         raise ValueError("实际自转端点必须有限")
                     if self.VERSION in unified.COURSE_REWARDS:
                         variants = unified.variants(axis, target)
+                        transition = (
+                            self.VERSION == unified.PROGRESSIVE_COURSE
+                            and axis == unified.DOWNHILL_AXIS
+                            and unified.descent_stage(self.VERSION, level)[0] >= 3
+                        )
+                        if transition:
+                            variants = [
+                                (str(i), target, w) for i, w in enumerate((0.70, 0.15, 0.15))
+                            ]
                         # Largest-remainder allocation keeps exact slots and prioritizes fractional misses.
                         count = [int(n * x[2]) for x in variants]
                         order = sorted(
@@ -410,6 +437,7 @@ class SplitCourse:
                                 f"focus_{axis}_{level}_{tag}_{p}",
                                 axis=axis,
                                 terrain=terrain,
+                                descent_start_tread=int(tag) if transition else 0,
                             )
                     else:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
@@ -442,11 +470,13 @@ class SplitCourse:
             result["unified_levels"] = [state["levels"].get(r["axis"], -1) for r in rows]
         if self.VERSION in unified.DOWNHILL_COURSES:
             result["downhill_risers"] = [
-                unified.RISERS[state["levels"][r["axis"]]]
+                unified.descent_stage(self.VERSION, state["levels"][r["axis"]])[0]
                 if r["axis"] == unified.DOWNHILL_AXIS
                 else 0
                 for r in rows
             ]
+            if self.VERSION == unified.PROGRESSIVE_COURSE:
+                result["downhill_start_treads"] = [r["descent_start_tread"] for r in rows]
         if self.VERSION in FOCUS_VERSIONS:
             result["minimum_signed_yaw_gain"] = state["configuration"]["minimum_signed_yaw_gain"]
         return result

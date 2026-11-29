@@ -353,3 +353,171 @@ def test_v5_physics_gate_rejects_partial_or_pre_reset_last_tread_evidence(tmp_pa
                 require_downhill_evidence(job)
         else:
             assert require_downhill_evidence(job)["status"] == "PASSED"
+
+
+def test_v6_transition_starts_count_only_new_treads_and_penalize_native_rebound():
+    from native_stand.tasks.motion import downhill as d
+
+    p = Progress(torch.tensor([3]), start_tread=torch.tensor([1]), speed=torch.tensor([0.5]))
+    row = torch.tensor([0])
+    zero = torch.zeros(1)
+    invalid = torch.zeros(1, dtype=torch.bool)
+    weight = torch.tensor([100.0])
+    p.reset(row, 0, torch.tensor([0.2]))
+
+    def tick(n, tread, y, vz=0, height=0.34):
+        loads = torch.zeros(1, 2, 11)
+        if tread is not None:
+            loads[:, :, tread] = 50
+        p.native(
+            n,
+            loads=loads,
+            body=zero,
+            guide=zero,
+            invalid=invalid,
+            base_y=torch.tensor([y]),
+            wheel_y=torch.full((1, 2), y),
+            vz=torch.tensor([vz]),
+            weight=weight,
+            base_z=torch.tensor([height - (tread or 1) * d.RISE_M]),
+        )
+
+    for n in range(1, 26):
+        tick(n, 1, 0.27)
+    assert p.confirmed.item() == 0 and p.touch_tick.item() == -1
+    tick(26, None, 0.301, -1.0)  # a genuine exit from the measured old tread
+    assert p.air.item() and p.lip_leaving.item()
+    for n in range(27, 47):
+        tick(n, 2, 0.45, 0.7 if n == 27 else 0.0, height=0.38)
+    assert p.confirmed.item() == 1
+    assert p.rebound_speed.item() == pytest.approx(0.7)
+    assert p.rebound_height.item() == pytest.approx(0.04)
+    assert p.lip_to_contact.item() == 1
+    args = dict(
+        vz=zero,
+        angular=torch.zeros(1, 2),
+        leg_length=torch.tensor([0.22]),
+        weight=weight,
+        vx=torch.tensor([0.5]),
+    )
+    impact, bonus = p.reward_terms(**args)
+    calm, duplicate = p.reward_terms(**args)
+    assert impact.item() < calm.item() and bonus.item() == 0.25 and duplicate.item() == 0
+    _, packed = p.summary(row, terminated=invalid)
+    result = report(1, packed[0].tolist(), 3, speed=0.5, start_tread=1)
+    assert result["all_treads_supported_episodes"] == 0
+    assert result["supported_episodes_per_tread"] == [0, 1, 0]
+
+
+def test_v6_contact_material_request_excludes_only_downhill_rows():
+    from native_stand.simulation.isaac.contact_materials import ContactMaterials
+
+    dr = SimpleNamespace(
+        env=SimpleNamespace(motion_downhill_rigid_rows=torch.tensor([True, False, False])),
+        profiles=torch.tensor([0, 0, -1]),
+        amplitude=torch.full((3, 1), 0.5),
+        episodes=torch.ones(3, dtype=torch.long),
+    )
+    materials = SimpleNamespace(
+        dr=dr,
+        config={
+            "version": "motion_wheel_contact_reset_DR_v1",
+            "compliant_probability": 0.5,
+            "stiffness_n_m": (1e5, 1e6),
+            "damping_ns_m": (500.0, 3000.0),
+            "profiles": [0],
+            "sampling": "reset_only",
+        },
+        actual=torch.zeros(3, 4),
+        noise=lambda episodes, ids, count, tag: torch.full((len(ids), count), -0.9),
+    )
+    desired = ContactMaterials.request(materials, torch.tensor([2, 1, 0]))
+    assert not desired[[0, 2]].any()
+    assert desired[1, :2].min() > 0
+
+
+def test_v6_engine_gate_accepts_isolated_tail_contacts_but_rejects_bad_rigid_penetration(tmp_path):
+    from native_stand.artifacts.io import file_sha256, write_json
+    from native_stand.artifacts.source_identity import module_digests, modules_digest
+    from native_stand.simulation.isaac.motion_unified_assets import (
+        DESCENT_PROBE_TREADS,
+        PROGRESSIVE_EVIDENCE_VERSION,
+        physical_identity,
+        require_downhill_evidence,
+    )
+    from native_stand.tasks.motion import downhill as d
+    from native_stand.tasks.motion import unified_level as u
+
+    module = tmp_path / "source" / "native_stand"
+    module.mkdir(parents=True)
+    (module / "__init__.py").write_text("")
+    assets = {
+        "output_contract_sha256": "a" * 64,
+        "runtime_template_sha256": "b" * 64,
+        "delayed_execution": {},
+        "motor_limits": [40, 40, 4.8, 40, 40, 4.8],
+        "center_definition_canonical_json_sha256": "c" * 64,
+        d.SCENE_KEY: d.geometry_configuration(),
+        u.ASSET_KEY: {"solver": "source_motion_tgs", "receive": {}, "drop": {}},
+    }
+    job = SimpleNamespace(
+        source_root=module.parent,
+        curriculum=SimpleNamespace(version=u.PROGRESSIVE_COURSE),
+        initialization=SimpleNamespace(sha256="d" * 64),
+        assets=assets,
+        as_run_record=lambda: dict(
+            control={},
+            action={},
+            observation={},
+            assets=assets,
+            reward={
+                "version": u.PROGRESSIVE_REWARD,
+                "fields": {"downhill": d.reward_configuration(progressive=True)},
+            },
+        ),
+    )
+    records = {}
+    for name in (*DESCENT_PROBE_TREADS, "drop_high", "mixed"):
+        q = write_json(tmp_path / f"{name}.json", {"case": name})
+        records[name] = dict(path=str(q), sha256=file_sha256(q))
+    values = dict(
+        version=PROGRESSIVE_EVIDENCE_VERSION,
+        status="PASSED",
+        ppo_updates=0,
+        qualification_scope="engine_geometry_and_execution_only",
+        plant_sha256=physical_identity(job),
+        source_sha256=job.initialization.sha256,
+        modules_sha256=modules_digest(module_digests(module.parent)),
+        solver_request="source_motion_tgs",
+        geometry=d.geometry_configuration(),
+        watertight_risers=list(d.RISERS),
+        descent={
+            name: dict(
+                verified_treads=list(treads),
+                contact_clock_ms=1,
+                isolated_pairs=True,
+                rigid_main_wheel_readback=True,
+                no_runtime_fault=True,
+                finite=True,
+                max_closure_m=0.0005,
+                max_rigid_wheel_penetration_m=0.0003,
+                max_contact_force_by_weight=5.0,
+            )
+            for name, treads in DESCENT_PROBE_TREADS.items()
+        },
+        drop_high_passed=True,
+        H1_loaded_nonflat=sorted(u.ROUGH_FAMILIES.values()),
+        dynamic_waveforms_verified=["burst", "ramp", "step"],
+        raw_receipts=records,
+    )
+    gate = write_json(tmp_path / "gate.json", values)
+    assets[d.EVIDENCE_KEY] = dict(path=str(gate), sha256=file_sha256(gate))
+    assert (
+        require_downhill_evidence(job)["qualification_scope"]
+        == "engine_geometry_and_execution_only"
+    )
+    values["descent"]["ten_tail"]["max_rigid_wheel_penetration_m"] = 0.0011
+    write_json(gate, values)
+    assets[d.EVIDENCE_KEY]["sha256"] = file_sha256(gate)
+    with pytest.raises(ValueError, match="engine/geometry"):
+        require_downhill_evidence(job)

@@ -185,6 +185,8 @@ def setup(env, configuration):
         actual_count[n] = actual_count.get(n, 0) + 1
     env.motion_surface = Surface(origins, env.DR_static_ground_normal, risers, base=base)
     env.motion_downhill_risers = risers
+    if "downhill_start_treads" in env.stage_spec:
+        env.motion_downhill_rigid_rows = risers > 0
     env.motion_flat_terrain = env.motion_surface.family_ids == 0
     env.motion_terrain_ids = env.motion_surface.family_ids
     env.motion_road_exit = torch.zeros_like(risers, dtype=torch.bool)

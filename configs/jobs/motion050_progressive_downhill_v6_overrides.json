@@ -1,0 +1,37 @@
+{
+  "curriculum": {"version": "motion050_progressive_downhill_matrix_branch_v6"},
+  "reward": {
+    "version": "motion050_progressive_downhill_matrix_reward_v6",
+    "fields": {
+      "downhill": {
+        "version": "motion_downhill_contact_catch_v2",
+        "stages": [[1, 0.5], [3, 0.5], [3, 0.8], [6, 0.8], [6, 1.0], [10, 1.0]],
+        "transition_spawn_before_lip_m": [0.035, 0.067],
+        "wheel_contact": "rigid",
+        "height_m": 0.34,
+        "support_wheel_min_N": 2.0,
+        "support_weight_fraction": 0.60,
+        "support_dwell_ms": 20,
+        "absorption_ms": 180,
+        "unsupported_limit_ms": 300,
+        "finish_hold_ms": 500,
+        "finish_deadline_ms": 1000,
+        "speed_tolerance_mps": 0.20,
+        "descent_roll_pitch_rms_deg": 5,
+        "descent_roll_pitch_peak_deg": 12,
+        "finish_roll_pitch_peak_deg": 5,
+        "rebound_window_ms": 350,
+        "rebound_limit_mps": 0.25
+      }
+    }
+  },
+  "assets": {
+    "branch_course": {
+      "version": "motion050_progressive_downhill_matrix_branch_v6",
+      "command_program_version": "motion050_progressive_downhill_matrix_schedule_v6",
+      "DR_amplitudes": [0.25, 0.50],
+      "initial_DR_level": 1,
+      "targets": {"downhill020": [[0.5, 0, 0.34], [0.5, 0, 0.34], [0.8, 0, 0.34], [0.8, 0, 0.34], [1.0, 0, 0.34], [1.0, 0, 0.34]]}
+    }
+  }
+}

@@ -734,3 +734,133 @@ def test_v5_course_routes_all_terrains_and_protects_the_relay_and_base_quotas():
     age = torch.tensor([2.0, 6.0, 8.0] * 3)
     kind = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2, 2])
     assert u.dynamic_speed(age, p, kind).tolist() == pytest.approx([2, 0, -2, 0.8, 1, -1, 2, 0, -2])
+
+
+def test_v6_course_advances_geometry_speed_and_start_surfaces_as_one_condition():
+    from native_stand.artifacts.io import read_json
+    from native_stand.tasks.motion import downhill as d
+
+    root = Path(__file__).resolve().parents[1] / "configs/jobs"
+    cfg = _v3_course_cfg()
+    for name in (
+        "motion050_downhill_v4_overrides",
+        "motion050_downhill_matrix_v5_overrides",
+        "motion050_progressive_downhill_v6_overrides",
+    ):
+        raw = read_json(root / f"{name}.json")
+        for key, value in raw["assets"]["branch_course"].items():
+            if isinstance(value, dict):
+                cfg[key].update(value)
+            else:
+                cfg[key] = value
+    assert raw["reward"]["fields"]["downhill"] == d.reward_configuration(progressive=True)
+    course = SplitCourse(u.PROGRESSIVE_COURSE)
+    identities = set()
+    for level, (risers, speed) in enumerate(d.PROGRESSIVE_STAGES):
+        cfg["initial_levels"][d.AXIS] = level
+        state = course.initial_state(cfg)
+        stage = course.stage_config(0, 2048, state=state)
+        condition = course._conditions(state, 2048)[d.AXIS]
+        identities.add(condition["sha256"])
+        assert condition["conditions"]["descending_speed_mps"] == speed
+        assert condition["conditions"]["descending_risers"] == risers
+        counts = dict.fromkeys((0, 1, 2), 0)
+        for n, actual, command, first in zip(
+            stage["slot_counts"],
+            stage["downhill_risers"],
+            stage["commands"],
+            stage["downhill_start_treads"],
+            strict=True,
+        ):
+            if actual:
+                assert actual == risers and command == [speed, 0.0]
+                counts[first] += n
+            else:
+                assert first == 0
+        assert sum(counts.values()) / 2048 == pytest.approx(0.117, abs=0.002)
+        if risers == 1:
+            assert counts[1] == counts[2] == 0
+        else:
+            assert counts[0] / sum(counts.values()) == pytest.approx(0.70, abs=0.02)
+            assert min(counts.values()) >= 16
+        assert state["general_DR_frontier"] == 1
+    assert len(identities) == len(d.PROGRESSIVE_STAGES)
+    with pytest.raises(ValueError, match="capped"):
+        course.initial_state(dict(cfg, DR_amplitudes=[0.25, 0.50, 0.75]))
+
+
+def test_v6_modes_keep_small_yaw_height_turns_asymmetric_without_tilting():
+    cmd = torch.tensor(
+        [
+            [1, 0.12, 0.25],
+            [1, 0.01, 0.40],
+            [1, 0, 0.25],
+            [0, 2, 0.34],
+            [1, 0.20, 0.34],
+            [1, 0, 0.34],
+            [0, 0, 0.25],
+            [1, 0, 0.34],
+            [0.5, 0, 0.34],
+            [0, 0, 0.34],
+            [1, 0, 0.34],
+        ]
+    )
+    axes = torch.tensor(
+        [
+            u.MULTI_HEIGHT,
+            u.MULTI_HEIGHT,
+            u.MULTI_HEIGHT,
+            0,
+            u.MICRO,
+            u.DYNAMIC,
+            u.BRAKE,
+            u.ROUGH,
+            u.DOWNHILL,
+            u.DROP,
+            u.DROP,
+        ]
+    )
+    out = u.modes(
+        cmd,
+        axes,
+        progressive=True,
+        turning_height=torch.tensor([True, True] + [False] * 9),
+        asymmetric=torch.tensor([False] * 6 + [True, False, False, True, False]),
+        is_flat=torch.tensor([True] * 7 + [False, False, True, True]),
+    )
+    assert out["symmetry_required"].tolist() == [
+        False,
+        False,
+        True,
+        False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert torch.equal(u.roll_target(cmd), torch.zeros(len(cmd)))
+
+
+def test_v6_relaxes_only_dr_brake_and_static_drop_scoring_deadlines():
+    from native_stand.tasks.motion.unified_progress import Progress
+
+    p = Progress(8, device="cpu", progressive=True)
+    p.brake_tick[:4] = 90
+    p.tail_count[:4] = p.tail_good[:4] = 50
+    p.launch_tick[2:4] = 140
+    p.hit_tick[2:4, 0] = 180
+    p.settle_ms[4:] = torch.tensor([1390, 1410, 990, 1010])
+    axis = torch.tensor([u.BRAKE, u.BRAKE, u.LAUNCH, u.LAUNCH] + [u.DROP] * 4)
+    target = torch.tensor([[v, 0.0] for v in (0, 0, 1.4, 1.4, 0, 0, 1, 1)])
+    passed, _, _ = p.summary(
+        torch.arange(8),
+        axis,
+        torch.ones(8),
+        target,
+        torch.zeros(8, dtype=torch.bool),
+        is_dr=torch.tensor([False, True] * 4),
+    )
+    assert passed.tolist() == [False, True, False, True, True, False, True, False]
