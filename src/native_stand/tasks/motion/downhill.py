@@ -343,10 +343,13 @@ class Progress:
             self.final_load.copy_(native_runout)
             arrived = fresh & ~invalid & (base_y >= self.risers * TREAD_M)
             arrived &= (wheel_y.amin(-1) >= self.risers * TREAD_M) & ~self.failed()
-            self.runout_tick.copy_(
-                torch.where(arrived & ~self.runout_reached, tick, self.runout_tick)
-            )
             self.runout_reached |= arrived
+            # Passing the vertical plane in flight is not physical arrival.
+            # Start the recovery clock only at a real main-wheel touchdown.
+            first_support = self.runout_reached & (native_runout >= WHEEL_MIN_N).any(-1)
+            self.runout_tick.copy_(
+                torch.where(first_support & (self.runout_tick < 0), tick, self.runout_tick)
+            )
             # Both filtered physical contact points must lie on the runout,
             # even if the root or a wheel center is already beyond the lip.
             self.runout_loaded |= fresh & self.supported(native_runout, weight)
@@ -555,7 +558,7 @@ class Progress:
         )
         if self.outcome:
             stable &= (lane_speed - self.speed.abs()).abs() <= self.speed_tolerance
-            stable &= tick - self.runout_tick <= RUNOUT_DEADLINE_MS
+            stable &= (self.runout_tick >= 0) & (tick - self.runout_tick <= RUNOUT_DEADLINE_MS)
         self.final_streak.copy_(torch.where(stable, self.final_streak + 1, 0))
         just_settled = (
             (self.final_streak >= FINISH_DWELL_STEPS)

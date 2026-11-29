@@ -141,6 +141,7 @@ def test_v7_skip_counts_only_as_diagnostic_and_real_runout_support_is_required()
     assert p.confirmed.tolist() == [1, 1, 0, 1, 1]
     assert p.skipped.tolist() == [True, True, False, True, True]
     assert not (p.final_tick >= 0).any()  # root beyond runout marker is insufficient
+    assert (p.runout_tick < 0).all()  # final tread contact is not platform arrival
     # Provide sufficient final support for some rows; overspeed and body
     # contact still disqualify them. A deliberately late row is tested below.
     for tick in range(760, 1270):

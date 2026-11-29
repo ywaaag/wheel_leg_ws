@@ -42,11 +42,11 @@ class DownhillRuntime:
         expired = step[self.ids] >= self.horizon_steps
         if not self.outcome:
             return expired
-        # Once the whole robot has crossed into the runout, the actual
-        # arrival starts its own clock instead of inheriting a reset deadline.
+        # A real platform touchdown after crossing starts its own clock
+        # instead of inheriting a reset deadline.
         now = self.env.motion_timing.tick
         return (p.final_tick >= 0) | torch.where(
-            p.runout_reached, now - p.runout_tick >= d.RUNOUT_DEADLINE_MS, expired
+            p.runout_tick >= 0, now - p.runout_tick >= d.RUNOUT_DEADLINE_MS, expired
         )
 
     def open_contacts(self):
