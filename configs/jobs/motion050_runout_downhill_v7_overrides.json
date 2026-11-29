@@ -30,6 +30,7 @@
         "short_focus_steps": 1500,
         "dynamic_transition_grace_s": 0.75,
         "dynamic_minimum_stable_response_steps": 5,
+        "dynamic_stop_speed_mps": 0.10,
         "dynamic_speed_tolerance": {"relative": 0.15, "floor_mps": 0.20},
         "dynamic_transition_roll_pitch_peak_deg": [5, 10],
         "dynamic_steady_rms_peak_deg": [3, 5],

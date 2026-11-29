@@ -66,6 +66,7 @@ DYNAMIC_BURST_EDGES = (1.5, 3.0, 7.0, 8.5)
 DYNAMIC_BURST_RAMP_S = 0.30
 DYNAMIC_RESPONSE_GRACE_S = 0.75
 DYNAMIC_RESPONSE_DWELL_STEPS = 5
+DYNAMIC_STOP_SPEED_MPS = 0.10
 DYNAMIC_TRANSITION_PITCH = math.radians(10)
 TURN_ENTER_S, TURN_STEADY_S, TURN_EXIT_S, TURN_RECOVERED_S = 4.5, 7.5, 23.0, 26.0
 TURN_TRANSITION_PEAK = math.radians(8)
@@ -156,6 +157,7 @@ def outcome_scoring_configuration():
         "short_focus_steps": SHORT_FOCUS_STEPS,
         "dynamic_transition_grace_s": DYNAMIC_RESPONSE_GRACE_S,
         "dynamic_minimum_stable_response_steps": DYNAMIC_RESPONSE_DWELL_STEPS,
+        "dynamic_stop_speed_mps": DYNAMIC_STOP_SPEED_MPS,
         "dynamic_speed_tolerance": {"relative": 0.15, "floor_mps": 0.20},
         "dynamic_transition_roll_pitch_peak_deg": [5, 10],
         "dynamic_steady_rms_peak_deg": [3, 5],

@@ -201,9 +201,9 @@ def test_v7_air_grace_follows_actual_lip_once_and_speed_shaping_is_two_sided():
 
 
 def test_v7_dynamic_uses_segment_plateaus_and_still_grades_ramp_and_slow_braking():
-    n = 8
+    n = 9
     data = dynamic_response.DynamicResponse(n, device="cpu")
-    kind = torch.tensor([0, 2, 1, 0, 0, 0, 0, 0])
+    kind = torch.tensor([0, 2, 1, 0, 0, 0, 0, 0, 0])
     target = torch.full((n,), 2.0)
     targets = torch.stack((target, torch.zeros(n)), -1)
     ids = torch.arange(n)
@@ -211,10 +211,11 @@ def test_v7_dynamic_uses_segment_plateaus_and_still_grades_ramp_and_slow_braking
     for tick in range(1500):
         t = torch.full((n,), tick)
         command = u.dynamic_speed(t.float() / 100, targets, kind)
-        elapsed = torch.tensor([45, 45, 0, 130, 45, 45, 45, 45])
+        elapsed = torch.tensor([45, 45, 0, 130, 45, 45, 45, 45, 45])
         physical_age = (t - elapsed).clamp_min(0).float() / 100
         actual = u.dynamic_speed(physical_age, targets, kind)
-        actual[:2] += 0.25  # amplitude tolerance .30 even on zero plateau
+        actual[:2] += torch.where(actual[:2] != 0, 0.25, 0.025)
+        actual[8] += torch.where(actual[8] == 0, 0.25, 0.0)  # Within MAE, but never stops.
         actual[2] += 0.38 if abs(float(command[2])) < 1 else 0.28
         if tick >= 1060:
             actual[4] += 0.45  # persistent reverse braking overshoot
@@ -235,8 +236,18 @@ def test_v7_dynamic_uses_segment_plateaus_and_still_grades_ramp_and_slow_braking
             valid=valid,
         )
     coverage, posed, passes, stats = data.summary(ids, kind=kind, target=target)
-    assert coverage.all() and passes[:5].tolist() == [True, True, False, False, False]
-    assert posed.tolist() == [True, True, True, True, True, False, False, False]
+    assert coverage.all() and passes.tolist() == [
+        True,
+        True,
+        False,
+        False,
+        False,
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert posed.tolist() == [True, True, True, True, True, False, False, False, True]
     phases = dynamic_response.report(1, stats[1].tolist(), "burst", 2.0)["phases"]
     assert all(r["mean_response_s"] is not None for r in phases)
     assert phases[0]["speed_MAE_mps"] == pytest.approx(0.25)

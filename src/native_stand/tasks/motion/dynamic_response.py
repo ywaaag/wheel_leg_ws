@@ -110,7 +110,8 @@ class DynamicResponse:
         self.ramp_count[:, :3].add_(measured_ramp)
         relative = error / (0.15 * speed[:, None]).clamp_min(0.20)
         self.ramp_relative[:, :3].add_(torch.where(measured_ramp, relative, 0))
-        stable = live & (elapsed >= physical_ramp) & (error <= tolerance)
+        response_tolerance = torch.where(self.braking, u.DYNAMIC_STOP_SPEED_MPS, tolerance)
+        stable = live & (elapsed >= physical_ramp) & (error <= response_tolerance)
         # Body longitudinal speed is measured before reset. Integrate
         # travel toward the old target until the first sustained near-stop.
         approach_speed = (-actual[:, None] * self.directions).clamp_min(0)
@@ -229,6 +230,7 @@ def report(sample_count, rows, kind, target):
         target_amplitude_mps=target,
         steady_mae_tolerance_mps=max(0.20, 0.15 * target),
         transition_grace_s=None if kind == "ramp" else u.DYNAMIC_RESPONSE_GRACE_S,
+        brake_response_speed_mps=None if kind == "ramp" else u.DYNAMIC_STOP_SPEED_MPS,
         phases=result,
         ramp_speed_bands=bands,
     )
