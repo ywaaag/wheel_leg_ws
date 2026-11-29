@@ -7,7 +7,7 @@ import math
 import torch
 
 from .downhill import AXIS as DOWNHILL_AXIS
-from .downhill import HEIGHT_M, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
+from .downhill import HEIGHT_M, OUTCOME_STAGES, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
 
 COURSE = "motion040_relay_brake_drop_level_branch_v3"
@@ -23,14 +23,19 @@ MIXED_REWARD = "motion050_contact_downhill_matrix_reward_v5"
 PROGRESSIVE_COURSE = "motion050_progressive_downhill_matrix_branch_v6"
 PROGRESSIVE_PROGRAM = "motion050_progressive_downhill_matrix_schedule_v6"
 PROGRESSIVE_REWARD = "motion050_progressive_downhill_matrix_reward_v6"
-DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE)
-DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM)
-MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE)
-MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM)
+OUTCOME_COURSE = "motion050_runout_downhill_matrix_branch_v7"
+OUTCOME_PROGRAM = "motion050_runout_downhill_matrix_schedule_v7"
+OUTCOME_REWARD = "motion050_runout_downhill_matrix_reward_v7"
+DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE, OUTCOME_COURSE)
+DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM, OUTCOME_PROGRAM)
+MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE, OUTCOME_COURSE)
+MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM, OUTCOME_PROGRAM)
+PROGRESSIVE_COURSES = (PROGRESSIVE_COURSE, OUTCOME_COURSE)
+PROGRESSIVE_PROGRAMS = (PROGRESSIVE_PROGRAM, OUTCOME_PROGRAM)
 COURSE_REWARDS = dict(
     zip(
         (COURSE, *DOWNHILL_COURSES),
-        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD),
+        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD, OUTCOME_REWARD),
         strict=True,
     )
 )
@@ -55,6 +60,17 @@ ROUGH_FAMILIES = {
 }
 SHORT_STEPS = 300
 DYNAMIC_STEPS = 1500
+SHORT_FOCUS_STEPS = 1500
+DYNAMIC_STEP_EDGES = (1.5, 4.5, 7.0, 10.0)
+DYNAMIC_BURST_EDGES = (1.5, 3.0, 7.0, 8.5)
+DYNAMIC_BURST_RAMP_S = 0.30
+DYNAMIC_RESPONSE_GRACE_S = 0.75
+DYNAMIC_RESPONSE_DWELL_STEPS = 5
+ROUGH_RMS_DEG = 5
+ROUGH_PEAK_DEG = 10
+BRAKE_TAIL_GOOD_FRACTION = 0.90
+BRAKE_TAIL_MAE_MPS = 0.05
+BRAKE_LAST_100MS_MAE_MPS = 0.08
 BUFFER_MS = 350
 ANGLE_PEAK = math.radians(5)
 ANGLE_RMS = math.radians(3)
@@ -112,13 +128,40 @@ PROGRESSIVE_TARGETS = {
     **MIXED_TARGETS,
     DOWNHILL_AXIS: [[speed, 0.0, HEIGHT_M] for _, speed in PROGRESSIVE_STAGES],
 }
+OUTCOME_TARGETS = {
+    **MIXED_TARGETS,
+    DOWNHILL_AXIS: [[speed, 0.0, HEIGHT_M] for _, speed in OUTCOME_STAGES],
+}
 MODERATE_DR = (0.25, 0.50)
 
 
 def descent_stage(course, level):
+    if course == OUTCOME_COURSE:
+        return OUTCOME_STAGES[level]
     if course == PROGRESSIVE_COURSE:
         return PROGRESSIVE_STAGES[level]
     return RISERS[level], SPEED_MPS
+
+
+def short_focus(axis):
+    return (axis == MICRO) | (axis == MULTI_HEIGHT)
+
+
+def outcome_scoring_configuration():
+    return {
+        "version": "motion050_segmented_outcomes_v1",
+        "short_focus_steps": SHORT_FOCUS_STEPS,
+        "dynamic_transition_grace_s": DYNAMIC_RESPONSE_GRACE_S,
+        "dynamic_minimum_stable_response_steps": DYNAMIC_RESPONSE_DWELL_STEPS,
+        "dynamic_speed_tolerance": {"relative": 0.15, "floor_mps": 0.20},
+        "rough_roll_pitch_rms_deg": ROUGH_RMS_DEG,
+        "rough_roll_pitch_peak_deg": ROUGH_PEAK_DEG,
+        "rough_flat_support_and_height_scoring": False,
+        "brake_tail_s": 0.50,
+        "brake_tail_ready_fraction": BRAKE_TAIL_GOOD_FRACTION,
+        "brake_tail_vx_mae_mps": BRAKE_TAIL_MAE_MPS,
+        "brake_final_100ms_vx_mae_mps": BRAKE_LAST_100MS_MAE_MPS,
+    }
 
 
 def validate_course(config):
@@ -128,10 +171,12 @@ def validate_course(config):
     program = DOWNHILL_PROGRAM if downhill else PROGRAM
     if config["version"] == MIXED_COURSE:
         targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
-    elif config["version"] == PROGRESSIVE_COURSE:
-        targets, weights, program = PROGRESSIVE_TARGETS, MIXED_WEIGHTS, PROGRESSIVE_PROGRAM
+    elif config["version"] in PROGRESSIVE_COURSES:
+        v7 = config["version"] == OUTCOME_COURSE
+        targets = OUTCOME_TARGETS if v7 else PROGRESSIVE_TARGETS
+        weights, program = MIXED_WEIGHTS, OUTCOME_PROGRAM if v7 else PROGRESSIVE_PROGRAM
         if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
-            raise ValueError("Motion v6 requires the shared DR axis capped at 0.50")
+            raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
     if (
         config["command_program_version"] != program
         or config["targets"] != targets
@@ -156,16 +201,19 @@ def axis_id(name):
     return AXES.index(name) + 1 if name in AXES else 0
 
 
-def variants(axis, target):
+def variants(axis, target, *, outcome=False):
     """Fixed cohort keys for both DR profiles; coverage never inferred from commands alone."""
     vx, yaw, height = target
     if axis == "level_turn":
         return [(f"{i}_{j}", (i * vx, j * yaw, height), 0.25) for i in (-1, 1) for j in (-1, 1)]
     if axis == "straight_micro_yaw":
+        heights = (
+            ((0.34, 0.46), (0.25, 0.27), (0.40, 0.27))
+            if outcome
+            else ((0.34, 0.76), (0.25, 0.12), (0.40, 0.12))
+        )
         return [
-            (f"{i}_{h}", (i * vx, 0.25, h), weight * 0.5)
-            for i in (-1, 1)
-            for h, weight in ((0.34, 0.76), (0.25, 0.12), (0.40, 0.12))
+            (f"{i}_{h}", (i * vx, 0.25, h), weight * 0.5) for i in (-1, 1) for h, weight in heights
         ]
     if axis == "drop_catch":
         return [
@@ -193,12 +241,15 @@ def dynamic_speed(age, target, kind):
     """0–forward–brake–reverse, with visible step, ramp and burst variants."""
     vx = target[:, 0]
     zero = torch.zeros_like(age)
-    step = torch.where((age >= 1.5) & (age < 4.5), vx, zero)
-    step = torch.where((age >= 7.0) & (age < 10.0), -vx, step)
+    up, down, reverse, stop = DYNAMIC_STEP_EDGES
+    step = torch.where((age >= up) & (age < down), vx, zero)
+    step = torch.where((age >= reverse) & (age < stop), -vx, step)
     ramp = ((age - 1.0) / 2.5).clamp(0, 1) - 2 * ((age - 5.0) / 4.0).clamp(0, 1)
     ramp += ((age - 10.5) / 2.5).clamp(0, 1)
-    burst = ((age - 1.5) / 0.3).clamp(0, 1) - ((age - 3.0) / 0.3).clamp(0, 1)
-    burst -= ((age - 7.0) / 0.3).clamp(0, 1) - ((age - 8.5) / 0.3).clamp(0, 1)
+    up, down, reverse, stop = DYNAMIC_BURST_EDGES
+    width = DYNAMIC_BURST_RAMP_S
+    burst = ((age - up) / width).clamp(0, 1) - ((age - down) / width).clamp(0, 1)
+    burst -= ((age - reverse) / width).clamp(0, 1) - ((age - stop) / width).clamp(0, 1)
     return torch.where(kind == 1, vx * ramp, torch.where(kind == 2, vx * burst, step))
 
 

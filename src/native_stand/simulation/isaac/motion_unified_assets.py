@@ -11,6 +11,7 @@ from native_stand.tasks.motion import unified_level as u
 DEFAULT = "source_motion_tgs"
 TGS128 = "motion_impact_tgs128_8_v1"
 PROGRESSIVE_EVIDENCE_VERSION = "motion_downhill_native_physics_v2"
+OUTCOME_EVIDENCE_VERSION = "motion_downhill_native_physics_v3"
 MAX_DIAGNOSTIC_FORCE_BY_WEIGHT = 40.0
 DESCENT_PROBE_TREADS = {"single": (1,), "transition": (1, 2), "ten_tail": (9, 10)}
 
@@ -153,6 +154,8 @@ def require_downhill_evidence(job):
     if file_sha256(path) != ref["sha256"]:
         raise ValueError("Motion downhill physical receipt SHA differs")
     evidence = read_json(path)
+    if job.curriculum.version == u.OUTCOME_COURSE:
+        return _require_runout_evidence(job, evidence, paths)
     if job.curriculum.version == u.PROGRESSIVE_COURSE:
         return _require_progressive_evidence(job, evidence, paths)
     if (
@@ -180,6 +183,67 @@ def require_downhill_evidence(job):
             or coverage.get("physx_pair_data_clock_ms") != 1
         ):
             raise ValueError("Motion v5 requires a ten-riser native trace through final recovery")
+    return evidence
+
+
+def _require_runout_evidence(job, evidence, paths):
+    from native_stand.artifacts.branch_initialization import read_branch
+    from native_stand.artifacts.source_identity import record
+    from native_stand.tasks.motion import downhill as d
+
+    branch = read_branch(job.assets)
+    parent = branch["source_run"]
+    probe = evidence.get("qualification_source", {})
+    descent = evidence.get("high_speed", {})
+    receipt_names = {
+        "v6_checkpoint",
+        "v6_rough",
+        "v7_rough",
+        "high_speed_contact",
+        "high_speed_trace",
+        "flat_regression",
+        "flat_v6",
+        "flat_v7",
+    }
+    if (
+        evidence.get("version") != OUTCOME_EVIDENCE_VERSION
+        or evidence.get("status") != "PASSED"
+        or evidence.get("ppo_updates") != 0
+        or evidence.get("qualification_scope") != "engine_geometry_and_execution_only"
+        or evidence.get("plant_sha256") != physical_identity(job)
+        or evidence.get("modules_sha256") != record(job.source_root)["modules_sha256"]
+        or evidence.get("solver_request") != job.assets[u.ASSET_KEY]["solver"]
+        or evidence.get("geometry") != d.geometry_configuration()
+        or probe.get("v6_run_sha256") != parent["sha256"]
+        or probe.get("logical_run_id") != paths.read(parent["path"])["logical_run_id"]
+        or not 0 < probe.get("model_local_update", 0) <= branch["selected"]["model_local_update"]
+        or descent.get("command_mps") != 2.0
+        or descent.get("risers") != 10
+        or descent.get("contact_clock_ms") != 1
+        or descent.get("native_bottom_runout_two_wheels") is not True
+        or descent.get("readback_rigid_and_isolated") is not True
+        or descent.get("no_runtime_fault") is not True
+        or descent.get("finite") is not True
+        or not 0 <= descent.get("max_rigid_wheel_penetration_m", math.inf) <= 0.001
+        or not 0 <= descent.get("max_closure_m", math.inf) <= 0.002
+        or not 0
+        < descent.get("max_contact_force_by_weight", math.inf)
+        <= MAX_DIAGNOSTIC_FORCE_BY_WEIGHT
+        or evidence.get("rough_families") != sorted(u.ROUGH_FAMILIES.values())
+        or evidence.get("rough_no_runtime_fault") is not True
+        or evidence.get("flat_regression_passed") is not True
+        or set(evidence.get("raw_receipts", {})) != receipt_names
+    ):
+        raise ValueError("Motion v7 needs same-source physical, rough and flat regression evidence")
+    raw = evidence["raw_receipts"]
+    if probe.get("checkpoint_sha256") != raw["v6_checkpoint"]["sha256"]:
+        raise ValueError("Motion v7 diagnostic checkpoint identity differs")
+    for ref in raw.values():
+        if (
+            set(ref) != {"path", "sha256"}
+            or file_sha256(paths.resolve(ref["path"])) != ref["sha256"]
+        ):
+            raise ValueError("Motion v7 raw physical receipt identity differs")
     return evidence
 
 

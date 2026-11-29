@@ -329,7 +329,7 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 ### Motion连续下台阶
 
-`motion050_progressive_downhill_matrix_branch_v6` 复用 `SplitCourse`、同一个 Motion050 Actor 和受控 PPO。`simulation.isaac.motion_downhill_scene` 按行装配单体水密台阶碰撞网格、原平面与H1表面；闭链复位、V4与目标队列沿用原链路。`motion_downhill_contacts` 按1 ms读取实际 PhysX 接触，`tasks.motion.downhill` 结算逐级承重、跟速、姿态与末级恢复。课程身份区分级数、档位速度及起始踏面；只对合法离棱放行短时失载。Actor看不到地形真值。v6 覆盖文件位于 `configs/jobs/motion050_progressive_downhill_v6_overrides.json`；旧版本保留原合同。接续绑定完整 checkpoint、已结算额度及同源码零PPO物理收据。物理门只认证碰撞与求解质量，完整路线通过由训练窗口和独立策略验证分别报告。指标见[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md#m10连续下台阶)。
+`motion050_runout_downhill_matrix_branch_v7` 复用 `SplitCourse`、同一个 Motion050 Actor 和受控 PPO。`simulation.isaac.motion_downhill_scene` 按行装配单体水密台阶网格、原平面与H1表面；闭链复位、V4和目标队列沿用原链路。`motion_downhill_contacts` 按1 ms读取实际 PhysX 接触，`tasks.motion.downhill` 区分中间踏面诊断和底部跑出平台的真实双轮承重。Actor不读地形真值。`tasks.motion.dynamic_response` 复用实际命令时钟，单列动态速度各阶段的跟踪误差、响应时间和超调；课程继续消费正常PPO回合。v7覆盖文件为 `configs/jobs/motion050_runout_downhill_v7_overrides.json`，旧配方保留原合同。v6到v7仅从原run终态完整checkpoint接续学习状态，绑定实际剩额；新版零PPO物理收据使用同一来源run的固定权重，单独验证碰撞和求解。指标见[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md#m10连续下台阶)。
 
 ### 历史Motion单Actor台阶
 

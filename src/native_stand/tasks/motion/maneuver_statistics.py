@@ -7,7 +7,7 @@ import math
 
 import torch
 
-from . import downhill
+from . import downhill, dynamic_response
 from . import unified_level as unified
 from .maneuver_program import (
     RELAY_RAISE_VERSION,
@@ -58,16 +58,25 @@ def episode_class(base_class, *, version=VERSION):
             program = env.stage_spec.get("command_program_version")
             self.unified = program in unified.PROGRAMS
             self.downhill = program in unified.DOWNHILL_PROGRAMS
-            self.progressive_descent = program == unified.PROGRESSIVE_PROGRAM
+            self.progressive_descent = program in unified.PROGRESSIVE_PROGRAMS
+            self.outcome = program == unified.OUTCOME_PROGRAM
+            if self.outcome:
+                self.dynamic_response = dynamic_response.DynamicResponse(n, device=device)
+                self.dynamic_groups = torch.zeros(
+                    k, len(dynamic_response.PHASES), len(dynamic_response.FIELDS), device=device
+                )
             if self.downhill:
                 width = len(downhill.METRICS)
                 if self.progressive_descent:
                     width += len(downhill.PROGRESSIVE_METRICS)
+                if self.outcome:
+                    width += len(downhill.OUTCOME_METRICS)
                 self.downhill_groups = torch.zeros(k, width, device=device)
             if self.unified:
-                from .unified_progress import METRICS, POSE_COLUMNS
+                from .unified_progress import METRICS, OUTCOME_METRICS, POSE_COLUMNS
 
-                self.unified_groups = torch.zeros(k, len(METRICS), device=device)
+                width = len(METRICS) + (len(OUTCOME_METRICS) if self.outcome else 0)
+                self.unified_groups = torch.zeros(k, width, device=device)
                 self.unified_pose = torch.zeros(k, len(POSE_COLUMNS), device=device)
                 self.unified_pose_count = torch.zeros(k, device=device)
             if self.fast_relay:
@@ -103,6 +112,8 @@ def episode_class(base_class, *, version=VERSION):
                 names.extend(("unified_groups", "unified_pose", "unified_pose_count"))
             if self.downhill:
                 names.append("downhill_groups")
+            if self.outcome:
+                names.append("dynamic_groups")
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -168,6 +179,8 @@ def episode_class(base_class, *, version=VERSION):
                 self.fast_response[ids] = 0
             if response_checked:
                 self.response_sums[ids] = 0
+            if self.outcome:
+                self.dynamic_response.reset(ids)
 
         def observe(self, result):
             # Called by the frozen layer before the final mode-aware reward.
@@ -211,6 +224,15 @@ def episode_class(base_class, *, version=VERSION):
                 start = unified.scoring_start(e.target_xy, e.maneuver_goal_height, u.axis)
             end = 31.0 if u is None else unified.scoring_end(u.axis)
             window = valid & (age >= start) & (age <= end)
+            if self.outcome:
+                self.dynamic_response.observe(
+                    ticks=(e.rise_hold.episode.steps - 1).clamp_min(0),
+                    kind=u.dynamic_kind[e.command_index],
+                    target=e.target_xy[:, 0],
+                    command=c[:, 0],
+                    actual=s[:, 7],
+                    valid=valid & (u.axis == unified.DYNAMIC),
+                )
             self.n.add_(valid.float())
             self.hold.add_(window.float())
             support = (s[:, 10:12] > 2).all(-1)
@@ -361,6 +383,16 @@ def episode_class(base_class, *, version=VERSION):
                     (actual_steps >= unified.DYNAMIC_STEPS) & (count >= 1150) & ~result[0][ids],
                     full,
                 )
+                if self.outcome:
+                    # Preserve the published height-first ramp and score the
+                    # actual remaining tail on the shorter focus cohorts.
+                    planned = unified.SHORT_FOCUS_STEPS - (100 * start[ids]).ceil()
+                    short_full = (
+                        (actual_steps >= unified.SHORT_FOCUS_STEPS)
+                        & (count >= (0.90 * planned).ceil())
+                        & ~result[0][ids]
+                    )
+                    full = torch.where(unified.short_focus(axis), short_full, full)
                 qualified, stats, posture = u.progress.summary(
                     ids,
                     axis,
@@ -405,6 +437,28 @@ def episode_class(base_class, *, version=VERSION):
                     & spin_ok
                     & (~mode["spin"][ids] | (posture[:, 7] <= 1.0))
                 )
+                if self.outcome:
+                    # Rough terrain still needs a complete, level run. One
+                    # wheel lifting and genuine terrain relief do not fail it.
+                    rough_quality = full & leveled
+                    stable = torch.where(rough, rough_quality, stable)
+                    stable_pass = torch.where(
+                        rough,
+                        rough_quality
+                        & (mean[:, 4] <= e.target_xy[ids, 0].abs().mul(0.15).clamp_min(0.20)),
+                        stable_pass,
+                    )
+                    covered, tracked, dyn_stats = self.dynamic_response.summary(
+                        ids, kind=u.dynamic_kind[index], target=e.target_xy[ids, 0]
+                    )
+                    self.dynamic_groups.index_add_(0, index, dyn_stats * dynamic[:, None, None])
+                    full &= ~dynamic | covered
+                    stable &= ~dynamic | full
+                    stable_pass = torch.where(
+                        dynamic,
+                        stable & tracked & yaw_ok & (mean[:, 9] <= 0.30),
+                        stable_pass,
+                    )
                 real_finish = (self.n[ids] >= unified.SHORT_STEPS) & ~result[0][ids]
                 full = torch.where(transient, real_finish, full)
                 quality = torch.where(transient, real_finish & qualified, stable)
@@ -493,6 +547,7 @@ def episode_class(base_class, *, version=VERSION):
             responses = self.response_groups.cpu().tolist() if response_checked else None
             fast = self.fast_groups.cpu().tolist() if self.fast_relay else None
             downhill_values = self.downhill_groups.cpu().tolist() if self.downhill else None
+            dynamic_values = self.dynamic_groups.cpu().tolist() if self.outcome else None
             if self.relay_receive:
                 from .relay_receive import report as relay_report
 
@@ -586,7 +641,7 @@ def episode_class(base_class, *, version=VERSION):
                     }
                     if axis in unified.AXES[:3]:
                         rows[-1]["unified_response"] = unified_report(
-                            int(n), unified_values[i], axis
+                            int(n), unified_values[i], axis, outcome=self.outcome
                         )
                         rows[-1]["unified_level"] = stage["unified_levels"][i]
                     if axis == "drop_catch":
@@ -604,10 +659,16 @@ def episode_class(base_class, *, version=VERSION):
                                 dict(
                                     speed=stage["commands"][i][0],
                                     start_tread=stage["downhill_start_treads"][i],
+                                    outcome=self.outcome,
                                 )
                                 if self.progressive_descent
                                 else {}
                             ),
+                        )
+                    if self.outcome and axis == "dynamic_speed":
+                        kind = stage["cohort_purposes"][i].split("_")[-2]
+                        rows[-1]["dynamic_tracking"] = dynamic_response.report(
+                            int(n), dynamic_values[i], kind, abs(stage["commands"][i][0])
                         )
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
@@ -640,6 +701,8 @@ def episode_class(base_class, *, version=VERSION):
                 self.unified_pose_count.zero_()
             if self.downhill:
                 self.downhill_groups.zero_()
+            if self.outcome:
+                self.dynamic_groups.zero_()
             result = dict(
                 version=version,
                 stage_revision=stage["id"],

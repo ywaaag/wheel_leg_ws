@@ -67,12 +67,13 @@ def validate_job(job):
     from native_stand.tasks.motion.course_strategy import LEGACY_VERSION, resolve
 
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
+    outcome = job.curriculum.version == unified.OUTCOME_COURSE
     if descending:
-        progressive = job.curriculum.version == unified.PROGRESSIVE_COURSE
+        progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES
         if (
             job.assets.get(downhill.SCENE_KEY) != downhill.geometry_configuration()
             or job.reward.fields.get("downhill")
-            != downhill.reward_configuration(progressive=progressive)
+            != downhill.reward_configuration(progressive=progressive, outcome=outcome)
             or job.assets.get("stair_scene")
             or (
                 job.curriculum.version in unified.MIXED_COURSES
@@ -88,6 +89,10 @@ def validate_job(job):
         or "downhill" in job.reward.fields
     ):
         raise ValueError("Downhill is only supported by the explicit Motion v4 course")
+    if job.reward.fields.get("outcome_scoring") != (
+        unified.outcome_scoring_configuration() if outcome else None
+    ):
+        raise ValueError("Motion outcome course requires its explicit scoring contract")
 
     if job.curriculum.version != LEGACY_VERSION:
         strategy = resolve(job.curriculum.version)
@@ -163,11 +168,15 @@ def validate_job(job):
                 parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
                 if (
                     not branch.get("downhill_transition")
-                    or parent.curriculum.version != unified.COURSE
+                    or parent.curriculum.version
+                    != (unified.PROGRESSIVE_COURSE if outcome else unified.COURSE)
                     or parent.assets[unified.ASSET_KEY] != job.assets[unified.ASSET_KEY]
                 ):
                     raise ValueError("Motion downhill must retain its v3 flat drop plant evidence")
-                require_physical_evidence(parent)
+                if outcome:
+                    require_downhill_evidence(parent)
+                else:
+                    require_physical_evidence(parent)
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:
                     require_downhill_evidence(job)

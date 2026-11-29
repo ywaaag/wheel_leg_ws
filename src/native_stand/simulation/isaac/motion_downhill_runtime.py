@@ -15,13 +15,14 @@ class DownhillRuntime:
         self.local = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
         self.local[self.ids] = torch.arange(len(self.ids), device=env.device)
         stage = env.stage_spec
-        self.progressive = stage["command_program_version"] == u.PROGRESSIVE_PROGRAM
+        self.progressive = stage["command_program_version"] in u.PROGRESSIVE_PROGRAMS
+        self.outcome = stage["command_program_version"] == u.OUTCOME_PROGRAM
         risers = env.motion_downhill_risers[self.ids]
         if self.progressive:
             slots = torch.as_tensor(stage["sampling_slots"], device=env.device)[self.ids]
             speed = torch.as_tensor(stage["commands"], device=env.device)[slots, 0]
             first = torch.as_tensor(stage["downhill_start_treads"], device=env.device)[slots]
-            self.progress = d.Progress(risers, speed=speed, start_tread=first)
+            self.progress = d.Progress(risers, speed=speed, start_tread=first, outcome=self.outcome)
             distance = torch.where(first > 0, d.TRANSITION_SPAWN_M[1], d.SPAWN_DISTANCE_M[1])
             distance += (risers - first - 1) * d.TREAD_M
             # Budget for the commanded traversal plus fall, rolling recovery
@@ -39,7 +40,7 @@ class DownhillRuntime:
         if self.contacts is None:
             from .motion_downhill_contacts import ContactPairs
 
-            self.contacts = ContactPairs(self.env, self.ids)
+            self.contacts = ContactPairs(self.env, self.ids, track_runout=self.outcome)
         return self.contacts
 
     def close(self):
@@ -56,7 +57,8 @@ class DownhillRuntime:
     def sample(self, tick, weight):
         if tick == 0:
             return
-        loads, body, guide, invalid = self.open_contacts().read()
+        contacts = self.open_contacts()
+        loads, body, guide, invalid = contacts.read()
         data = self.env.robot.data
         root = data.root_pos_w.torch[self.ids]
         self.progress.native(
@@ -71,6 +73,7 @@ class DownhillRuntime:
             vz=data.root_lin_vel_w.torch[self.ids, 2],
             weight=weight[self.ids],
             base_z=root[:, 2] - self.origin_z if self.progressive else None,
+            runout_load=contacts.runout_load,
         )
 
     def observe(self, tick, valid, weight):
@@ -92,5 +95,7 @@ class DownhillRuntime:
     def outcomes(self, ids, step, terminated):
         local = self.local[ids]
         full = (step[ids] >= self.horizon_steps[local]) & ~terminated
+        if self.outcome:
+            full |= (self.progress.final_tick[local] >= 0) & ~terminated
         passed, stats = self.progress.summary(local, terminated=terminated)
         return full, full & passed, stats

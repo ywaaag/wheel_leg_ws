@@ -27,6 +27,7 @@ def _reduce(
     approach: float,
     runout: float,
     margin: float,
+    track_runout: bool,
     result: wp.array2d(dtype=wp.float32),
 ):
     i = wp.tid()
@@ -81,13 +82,19 @@ def _reduce(
                         hi += runout
                     if p[1] >= lo - margin and p[1] <= hi + margin:
                         result[i, tread] = result[i, tread] + force * n[2]
+                        if (
+                            track_runout
+                            and tread == n_steps
+                            and p[1] >= wp.float32(n_steps) * depth
+                        ):
+                            result[i, raw_index - 1] = result[i, raw_index - 1] + force * n[2]
     result[i, raw_index] = -1.0 if invalid else peak
 
 
 class ContactPairs:
     """One contact view and one reduction for all downhill rows and links."""
 
-    def __init__(self, env, ids):
+    def __init__(self, env, ids, *, track_runout=False):
         from isaaclab_physx.physics import PhysxManager
 
         from native_stand.tasks.motion import downhill as d
@@ -133,7 +140,11 @@ class ContactPairs:
             )
 
         self.wheel, self.guide, self.body = indices(wheel), indices(guide), indices(body)
-        self.result = torch.zeros(len(actual), d.MAX_RISERS + 2, device=env.device)
+        self.track_runout = track_runout
+        self.runout_load = None
+        self.result = torch.zeros(
+            len(actual), d.MAX_RISERS + 2 + int(track_runout), device=env.device
+        )
         self._rows = torch.tensor(
             [paths[path][0] for path in actual], device=env.device, dtype=torch.int32
         )
@@ -154,6 +165,11 @@ class ContactPairs:
             separation_and_point_margin_m=self.geometry[-1],
             includes_only_own_lane=True,
         )
+        if track_runout:
+            env.motion_downhill_readback["contact_pairs"].update(
+                version="physx_downhill_tread_and_runout_loads_v2",
+                separate_native_runout=True,
+            )
 
     def read(self):
         force, point, normal, gap, count, start = self.view.get_contact_data(dt=self.dt)
@@ -171,13 +187,16 @@ class ContactPairs:
                 self.origins,
                 self.risers,
                 *self.geometry,
+                self.track_runout,
             ],
             outputs=[self.output],
             device=self.output.device,
             stream=self.stream,
         )
         raw = self.result[:, -1]
-        wheels = self.result[self.wheel, :-1]
+        if self.track_runout:
+            self.runout_load = self.result[self.wheel, -2]
+        wheels = self.result[self.wheel, : -2 if self.track_runout else -1]
         body = raw[self.body]
         guide = raw[self.guide]
         invalid = (raw[self.wheel] < 0).any(-1) | (body < 0).any(-1) | (guide < 0).any(-1)

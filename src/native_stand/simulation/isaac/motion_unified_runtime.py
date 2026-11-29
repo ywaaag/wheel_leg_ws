@@ -15,8 +15,11 @@ class UnifiedRuntime:
         self.env = env
         stage = env.stage_spec
         program = stage["command_program_version"]
-        self.progressive = program == u.PROGRESSIVE_PROGRAM
-        self.progress = Progress(env.num_envs, device=env.device, progressive=self.progressive)
+        self.progressive = program in u.PROGRESSIVE_PROGRAMS
+        self.outcome = program == u.OUTCOME_PROGRAM
+        self.progress = Progress(
+            env.num_envs, device=env.device, progressive=self.progressive, outcome=self.outcome
+        )
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
         self.level_table = make(stage["unified_levels"])
@@ -360,9 +363,13 @@ class UnifiedRuntime:
         due = (short & (step >= u.SHORT_STEPS)) | (
             (self.axis == u.DYNAMIC) & (step >= u.DYNAMIC_STEPS)
         )
+        if self.outcome:
+            due |= u.short_focus(self.axis) & (step >= u.SHORT_FOCUS_STEPS)
         if self.downhill is not None:
             down = self.downhill
             due[down.ids] = step[down.ids] >= down.horizon_steps
+            if self.outcome:
+                due[down.ids] |= down.progress.final_tick >= 0
             e.recovery_snapshot[down.ids, 4] = (
                 e.recovery_snapshot[down.ids, 4].bool() | down.progress.invalid
             ).to(e.recovery_snapshot)

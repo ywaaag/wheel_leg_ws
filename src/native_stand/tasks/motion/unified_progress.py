@@ -58,14 +58,16 @@ POSE_COLUMNS = (
     "actual_yaw_gain",
     "world_drift_peak_mps",
 )
+OUTCOME_METRICS = ("tail_brake_ready_fraction", "last_100ms_vx_mae_mps")
 
 
 class Progress:
-    def __init__(self, count, *, device, progressive=False):
+    def __init__(self, count, *, device, progressive=False, outcome=False):
         def f(*cols):
             return torch.zeros((count, *cols), device=device)
 
         self.progressive = progressive
+        self.outcome = outcome
         self.brake_tick = torch.full((count,), -1, device=device, dtype=torch.long)
         self.rise_tick = self.brake_tick.clone()
         self.launch_tick = self.brake_tick.clone()
@@ -95,6 +97,7 @@ class Progress:
         self.yaw_signal = f(2)
         self.drift_peak = f()
         self.tail_vx_sum = f()
+        self.tail_last_vx_sum = f() if outcome else None
         self.release_height = f()
         self.injected = f().bool()
 
@@ -135,6 +138,8 @@ class Progress:
         self.leg_min[ids] = float("inf")
         self.start_tick[ids] = tick
         self.last_x[ids] = position
+        if self.outcome:
+            self.tail_last_vx_sum[ids] = 0
 
     def native(self, ids, tick, load, body_hit):
         fresh = tick > self.start_tick[ids]
@@ -230,8 +235,11 @@ class Progress:
         self.hit_x.copy_(torch.where(new_hit, self.travel[:, None], self.hit_x))
         tail = valid & brake & (step > u.SHORT_STEPS - 50)
         self.tail_count.add_(tail)
-        self.tail_good.add_(tail & brake_ready & (vx.abs() <= 0.05))
+        tail_ready = brake_ready if self.outcome else brake_ready & (vx.abs() <= 0.05)
+        self.tail_good.add_(tail & tail_ready)
         self.tail_vx_sum.add_(torch.where(tail, vx.abs(), 0))
+        if self.outcome:
+            self.tail_last_vx_sum.add_(torch.where(tail & (step > u.SHORT_STEPS - 10), vx.abs(), 0))
 
         contact_age = tick - self.touch_ms
         contacted = drop & valid & (self.touch_ms >= 0)
@@ -290,7 +298,16 @@ class Progress:
         hit_end = torch.where(
             target[:, 0] >= 2.0, hit[:, 2], torch.where(target[:, 0] >= 1.5, hit[:, 1], hit[:, 0])
         )
-        tail_ok = (self.tail_count[ids] == 50) & (self.tail_good[ids] == 50)
+        tail_complete = self.tail_count[ids] == 50
+        if self.outcome:
+            tail_ok = (
+                tail_complete
+                & (self.tail_good[ids] >= 50 * u.BRAKE_TAIL_GOOD_FRACTION)
+                & (self.tail_vx_sum[ids] <= 50 * u.BRAKE_TAIL_MAE_MPS)
+                & (self.tail_last_vx_sum[ids] <= 10 * u.BRAKE_LAST_100MS_MAE_MPS)
+            )
+        else:
+            tail_ok = tail_complete & (self.tail_good[ids] == 50)
         passed = ~terminated & torch.where(
             brake,
             low_qualified & tail_ok & (self.travel[ids] <= 0.15),
@@ -342,6 +359,15 @@ class Progress:
             )
             * short[:, None]
         )
+        if self.outcome:
+            tail_stats = torch.stack(
+                (
+                    self.tail_good[ids] / self.tail_count[ids].clamp_min(1),
+                    self.tail_last_vx_sum[ids] / 10,
+                ),
+                -1,
+            )
+            packed = torch.cat((packed, tail_stats * (brake & tail_complete)[:, None]), -1)
         pose_rms = (self.pose_sum[ids] / count.clamp_min(1)[:, None]).sqrt()
         gain = self.yaw_signal[ids, 0] / self.yaw_signal[ids, 1].clamp_min(1e-6)
         pose_stats = torch.cat(
@@ -357,8 +383,9 @@ class Progress:
         return passed, packed, pose_stats
 
 
-def report(n, values, axis):
-    v = dict(zip(METRICS, values, strict=True))
+def report(n, values, axis, *, outcome=False):
+    fields = (*METRICS, *OUTCOME_METRICS) if outcome else METRICS
+    v = dict(zip(fields, values, strict=True))
 
     def mean(name, count=n):
         return v[name] / count if count else None
@@ -380,7 +407,7 @@ def report(n, values, axis):
             freefall_within_1s_fraction=mean("drop_freefall_1s", v["freefall_mode"]),
             injected_within_1s_fraction=mean("drop_injected_1s", v["injected_mode"]),
         )
-    return dict(
+    result = dict(
         offered_episodes=n,
         brake_acquired_episodes=int(v["brake_n"]),
         brake_time_s=mean("brake_s", v["brake_n"]),
@@ -403,3 +430,9 @@ def report(n, values, axis):
             for key, speed in (("12", 1.2), ("15", 1.5), ("20", 2.0))
         ],
     )
+    if outcome and axis == "relay_brake025":
+        result.update(
+            tail_brake_ready_fraction=mean("tail_brake_ready_fraction"),
+            last_100ms_vx_MAE_mps=mean("last_100ms_vx_mae_mps"),
+        )
+    return result

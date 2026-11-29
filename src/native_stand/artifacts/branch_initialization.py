@@ -68,6 +68,9 @@ def _read_preparation(record, paths):
         )
     ):
         raise ValueError("课程准备记录不能分配额度")
+    runout_transition = (
+        record.get("downhill_transition", {}).get("version") == "motion_v6_to_runout_v7_v1"
+    )
     values = {}
     for key in (
         "source_run",
@@ -144,6 +147,18 @@ def _read_preparation(record, paths):
         )
     ):
         raise ValueError("新课程分配必须绑定已结算旧任务并退役旧余额")
+    if (
+        runout_transition
+        and record["version"] != PREPARATION
+        and (
+            record["version"] != CONTINUED_COURSE
+            or state["status"] != "STOPPED_BOUNDED"
+            or state["failure"] is not None
+            or selected["model_local_update"] != used
+            or record.get("prior_smoke_updates", 0) != 0
+        )
+    ):
+        raise ValueError("Motion v7 requires the latest complete, gracefully settled v6 checkpoint")
     if record["version"] in (*NEW_COURSE_GRANTS, CONTINUED_COURSE):
         ref = record["settlement"]
         if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
@@ -275,6 +290,7 @@ def validate_source(job, loaded):
             target = current["assets"]["branch_course"]
             previous = source["motion_course_state"]
             axis = "downhill020"
+            v7 = current["curriculum"]["version"] == "motion050_runout_downhill_matrix_branch_v7"
             v6 = (
                 current["curriculum"]["version"]
                 == "motion050_progressive_downhill_matrix_branch_v6"
@@ -285,6 +301,8 @@ def validate_source(job, loaded):
                 "geometry_sha256": json_digest(current["assets"].get("motion_downhill_scene")),
             }
             dr_level = previous["general_DR_frontier"]
+            if v7:
+                expected_transition["version"] = "motion_v6_to_runout_v7_v1"
             if v6:
                 expected_transition["dr_transition"] = {
                     "version": "motion_downhill_moderate_shared_DR_v1",
@@ -298,25 +316,51 @@ def validate_source(job, loaded):
                 record["version"] not in (PREPARATION, CONTINUED_COURSE)
                 or stair_continuation
                 or record.get("preserve_course")
-                or original["curriculum"]["version"] != "motion040_relay_brake_drop_level_branch_v3"
+                or original["curriculum"]["version"]
+                != (
+                    "motion050_progressive_downhill_matrix_branch_v6"
+                    if v7
+                    else "motion040_relay_brake_drop_level_branch_v3"
+                )
                 or current["curriculum"]["version"]
                 not in (
                     "motion040_relay_brake_drop_level_downhill_branch_v4",
                     "motion050_contact_downhill_matrix_branch_v5",
                     "motion050_progressive_downhill_matrix_branch_v6",
+                    "motion050_runout_downhill_matrix_branch_v7",
                 )
-                or original["reward"]["version"] != "motion_flat_relay_brake_drop_level_v3"
+                or original["reward"]["version"]
+                != (
+                    "motion050_progressive_downhill_matrix_reward_v6"
+                    if v7
+                    else "motion_flat_relay_brake_drop_level_v3"
+                )
                 or current["reward"]["version"]
                 != {
                     "motion040_relay_brake_drop_level_downhill_branch_v4": "motion_flat_relay_brake_drop_level_downhill_v4",
                     "motion050_contact_downhill_matrix_branch_v5": "motion050_contact_downhill_matrix_reward_v5",
                     "motion050_progressive_downhill_matrix_branch_v6": "motion050_progressive_downhill_matrix_reward_v6",
+                    "motion050_runout_downhill_matrix_branch_v7": "motion050_runout_downhill_matrix_reward_v7",
                 }.get(current["curriculum"]["version"])
                 or downhill != expected_transition
                 or target["initial_levels"]
                 != {**dict.fromkeys(target["targets"], 0), **previous["levels"], axis: 0}
                 or target["initial_DR_level"] != dr_level
                 or (v6 and target["DR_amplitudes"] != [0.25, 0.50])
+                or (
+                    v7
+                    and (
+                        target["DR_amplitudes"] != [0.25, 0.50]
+                        or previous["configuration"]["DR_amplitudes"] != [0.25, 0.50]
+                        or dr_level != 1
+                        or original["assets"].get("motion_downhill_scene")
+                        != current["assets"].get("motion_downhill_scene")
+                        or any(
+                            original["runtime"][k] != current["runtime"][k]
+                            for k in ("envs", "steps_per_env")
+                        )
+                    )
+                )
                 or previous["version"] != original["curriculum"]["version"]
                 or any(
                     original["assets"]["motion_unified_level"][key]
@@ -360,8 +404,14 @@ def validate_source(job, loaded):
                 expected = copy.deepcopy(original["reward"])
                 expected["version"] = current["reward"]["version"]
                 expected["fields"]["downhill"] = current["reward"]["fields"]["downhill"]
+                if v7:
+                    expected["fields"]["outcome_scoring"] = current["reward"]["fields"][
+                        "outcome_scoring"
+                    ]
                 if current["reward"] != expected:
-                    raise ValueError("Motion downhill may only add downhill-specific rewards")
+                    raise ValueError(
+                        "Motion downhill changed reward fields outside its explicit transition"
+                    )
                 continue
             if (
                 key == "reward"
@@ -575,6 +625,17 @@ def require_allocated(job):
     if len(matches) != 1:
         raise ValueError("配方没有唯一smoke分配")
     entry = matches[0]
+    if record.get("downhill_transition", {}).get("version") == "motion_v6_to_runout_v7_v1" and (
+        len(entries) != 1
+        or entry["smoke_updates"] != 0
+        or entry["formal_updates"] != available
+        or job.limits.chain_wall_s is not None
+        or job.limits.sample_limit is not None
+        or bool(record.get("new_authorization"))
+        or not Path(entry.get("run_path", "")).is_absolute()
+        or Path(entry["run_path"]).name != job.name
+    ):
+        raise ValueError("Motion v7 must allocate the original remaining balance to one run")
     if record["version"] == TRANSFERRED_MOTION_COURSE:
         from .motion_relay_transfer import check_motion_replacement
 

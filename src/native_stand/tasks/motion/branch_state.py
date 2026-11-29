@@ -74,6 +74,11 @@ def confirmation_execution_identity(job):
                 else {}
             ),
             **(
+                {"outcome_scoring": record["reward"]["fields"]["outcome_scoring"]}
+                if "outcome_scoring" in record["reward"]["fields"]
+                else {}
+            ),
+            **(
                 {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),
                     "stair_reward": record["reward"].get("fields", {}).get("stair"),
