@@ -55,6 +55,39 @@ def _check_selected_stair_checkpoint(record, paths, state, selected):
         raise ValueError("Stair回选完整保存点或最终保存点与清单不一致")
 
 
+def _verify_runout_terminal_gap(record, paths, state, budget, selected, interval):
+    """Allow only the actual latest full point after a charged, cancelled rollout."""
+    missing = state["updates_used"] - selected["model_local_update"]
+    gap = record.get("terminal_checkpoint_gap")
+    if not missing:
+        return gap is None
+    if not isinstance(gap, dict) or set(gap) != {"charged_without_checkpoint", "owner_stop"}:
+        return False
+    ref = gap["owner_stop"]
+    if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
+        return False
+    stop = Path(paths.resolve(ref["path"]))
+    if (
+        gap["charged_without_checkpoint"] != missing
+        or not 0 < missing < interval  # the source run's actual periodic save rate
+        or stop.name != "stop_request.json"
+        or stop.parent != Path(paths.resolve(record["source_run"]["path"])).parent
+        or file_sha256(stop) != ref["sha256"]
+    ):
+        return False
+    request = read_json(stop)
+    ended = budget["attempts"].get(state.get("attempt_id"), {})
+    return (
+        request.get("requester") == "wheel-leg stop"
+        and Path(paths.resolve(request["applies_to_run"])) == stop.parent
+        and ended.get("status") == "STOPPED_BOUNDED"
+        and ended.get("stage") == "formal"
+        and ended.get("exit_code") == 0
+        and ended.get("reason") == "rollout_incomplete"
+        and ended["started_unix_s"] <= request["requested_unix_s"] <= ended["finished_unix_s"]
+    )
+
+
 def _read_preparation(record, paths):
     """Bind preparation, a new grant or an explicit remaining-budget course continuation."""
     if (
@@ -154,7 +187,14 @@ def _read_preparation(record, paths):
             record["version"] != CONTINUED_COURSE
             or state["status"] != "STOPPED_BOUNDED"
             or state["failure"] is not None
-            or selected["model_local_update"] != used
+            or not _verify_runout_terminal_gap(
+                record,
+                paths,
+                state,
+                budget,
+                selected,
+                run["config"]["storage"]["checkpoint_every_updates"],
+            )
             or record.get("prior_smoke_updates", 0) != 0
         )
     ):
@@ -170,6 +210,11 @@ def _read_preparation(record, paths):
             or settlement["consumed_total"] != record["authorization_spent_updates"]
             or settlement["retired_remaining_updates"]
             != (record["shared_remaining_updates"] if record["version"] in NEW_COURSE_GRANTS else 0)
+            or (
+                runout_transition
+                and settlement.get("terminal_checkpoint_gap")
+                != record.get("terminal_checkpoint_gap")
+            )
         ):
             raise ValueError("旧结算未绑定实际消耗和退役余额")
     return {

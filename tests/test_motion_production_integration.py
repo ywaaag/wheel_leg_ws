@@ -304,12 +304,14 @@ def test_save_publish_reference_prune_order_and_retained_set(tmp_path):
     finally:context.metrics.close()
 
 
-def test_production_update_crosses_30s_terminal_and_bootstraps_once(tmp_path):
+@pytest.mark.parametrize('stop_midrollout', [False, True])
+def test_production_update_crosses_30s_terminal_and_bootstraps_once(tmp_path, stop_midrollout):
     from dataclasses import replace
     from native_stand.students.motion_hotpath import runner_flags
     from native_stand.students.motion_statistics import MotionStatistics
     from native_stand.students.standing_survival_task import bootstrap_reward
     from native_stand.students.step_checks import StepChecks
+    from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAM
     from native_stand.tasks.motion.value_diagnostics import from_storage
     job,contract=make_job(tmp_path,retention=False)
     job=replace(job,runtime=replace(job.runtime,steps_per_env=3001))
@@ -339,6 +341,8 @@ def test_production_update_crosses_30s_terminal_and_bootstraps_once(tmp_path):
             next_obs['student_critic'].fill_(-99.)
             return next_obs,torch.ones(4),terminated,truncated,{'time_outs':truncated}
     env=EngineIO();adapter=MotionProductionAdapter()
+    if stop_midrollout:
+        env.stage_spec = {**env.stage_spec, 'command_program_version': OUTCOME_PROGRAM}
     adapter.job=job;adapter.env=env;adapter.algorithm=algorithm;adapter.obs=obs
     adapter.source=source;adapter.restore_point_updates=0
     adapter.fixed_std=algorithm.actor.log_std.detach().clone()
@@ -351,7 +355,8 @@ def test_production_update_crosses_30s_terminal_and_bootstraps_once(tmp_path):
     adapter.modules=dict(KEY='recovery_actor_valid',MotionStatistics=MotionStatistics,
         StepChecks=StepChecks,runner_flags=runner_flags,bootstrap_reward=bootstrap,
         observations=lambda env,value:value,value_diagnostics=from_storage)
-    outcome=adapter.update_once(NS(stop_requested=lambda:False,updates_used=0),1)
+    outcome=adapter.update_once(NS(stop_requested=lambda:stop_midrollout and env.ticks>=2998,
+                                   updates_used=0),1)
     assert env.ticks==3001 and outcome['episode_completed']==2
     assert len(called)==1
     assert called[0][1].tolist()==[False,True,False,False]

@@ -1146,9 +1146,17 @@ class MotionProductionAdapter:
         ended = torch.zeros((), device=env.device, dtype=torch.long)
         channel_clips = torch.zeros(6, device=env.device)
         valid_samples = torch.zeros((), device=env.device)
+        from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAM
+
+        # Let the common driver stop/save at a complete update. A partial
+        # Motion rollout is deliberately not a full-state checkpoint boundary.
+        abort_partial = (
+            not job.assets.get("stair_scene")
+            and stage_spec.get("command_program_version") != OUTCOME_PROGRAM
+        )
         with torch.inference_mode():
             for _step in range(job.runtime.steps_per_env):
-                if not job.assets.get("stair_scene") and context.stop_requested():
+                if abort_partial and context.stop_requested():
                     self.obs = obs
                     return {"incomplete": True}
                 valid = obs[KEY].squeeze(-1)

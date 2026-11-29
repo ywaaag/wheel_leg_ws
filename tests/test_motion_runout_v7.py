@@ -10,7 +10,9 @@ import torch
 from test_motion_unified_v3 import _v3_course_cfg
 from test_motion_window_accounting import environment
 
-from native_stand.artifacts.io import read_json
+from native_stand.artifacts.branch_initialization import _verify_runout_terminal_gap
+from native_stand.artifacts.io import file_sha256, read_json, write_json_new
+from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.simulation.isaac.motion_unified_assets import _runout_force_verified
 from native_stand.tasks.motion import downhill as d
 from native_stand.tasks.motion import dynamic_response
@@ -20,6 +22,39 @@ from native_stand.tasks.motion.split_course import SplitCourse
 from native_stand.tasks.motion.unified_progress import Progress as UnifiedProgress
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_v7_charged_terminal_gap_requires_the_cancelled_rollout_receipt(tmp_path):
+    stop = write_json_new(
+        tmp_path / "stop_request.json",
+        dict(requester="wheel-leg stop", applies_to_run=str(tmp_path), requested_unix_s=100.0),
+    )
+    record = dict(
+        source_run=dict(path=str(tmp_path / "run.json")),
+        terminal_checkpoint_gap=dict(
+            charged_without_checkpoint=69,
+            owner_stop=dict(path=str(stop), sha256=file_sha256(stop)),
+        ),
+    )
+    state = dict(updates_used=1369, attempt_id="original")
+    row = dict(
+        status="STOPPED_BOUNDED",
+        stage="formal",
+        reason="rollout_incomplete",
+        exit_code=0,
+        started_unix_s=90.0,
+        finished_unix_s=110.0,
+    )
+    budget = {"attempts": {"original": row}}
+    selected = dict(model_local_update=1300)
+    paths = RuntimePaths.from_assets({})
+    assert _verify_runout_terminal_gap(record, paths, state, budget, selected, 100)
+    assert not _verify_runout_terminal_gap(record, paths, state, budget, selected, 50)
+    assert not _verify_runout_terminal_gap(
+        record, paths, state, budget, {"model_local_update": 1301}, 100
+    )
+    row["reason"] = "runtime_failure"
+    assert not _verify_runout_terminal_gap(record, paths, state, budget, selected, 100)
 
 
 def test_v7_does_not_admit_unexplained_force_spikes_or_ignore_plant_faults():
