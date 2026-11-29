@@ -419,6 +419,7 @@
       "preflight_rigid_penetration_m": 0.001,
       "solver_position_iterations": 64,
       "solver_velocity_iterations": 8,
+      "solver_scope": "slope_and_curb_articulations_only",
       "single_side_max_cell_m": 0.7,
       "push_recovery_deadline_s": 5.0
     }

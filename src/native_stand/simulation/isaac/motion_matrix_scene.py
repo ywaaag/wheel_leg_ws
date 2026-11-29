@@ -233,6 +233,30 @@ def collider(row):
     return f"/World/MotionMatrix/row_{row}/terrain"
 
 
+def articulation_solver(env, row, *, override=None):
+    from pxr import Usd, UsdPhysics
+
+    stage = env.sim.stage
+    robot = stage.GetPrimAtPath(f"/World/envs/env_{row}/Robot")
+    roots = [p for p in Usd.PrimRange(robot) if p.HasAPI(UsdPhysics.ArticulationRootAPI)]
+    if len(roots) != 1:
+        raise RuntimeError("Motion matrix did not find one articulation root per environment")
+    scene = stage.GetPrimAtPath(env.sim.cfg.physics_prim_path)
+    if scene.GetAttribute("physxScene:solverType").Get() != "TGS":
+        raise RuntimeError("Motion matrix requires the frozen TGS scene")
+    values = []
+    for i, axis in enumerate(("Position", "Velocity")):
+        attribute = roots[0].GetAttribute(f"physxArticulation:solver{axis}IterationCount")
+        if override is not None:
+            attribute.Set(override[i])
+        lo = scene.GetAttribute(f"physxScene:min{axis}IterationCount").Get()
+        hi = scene.GetAttribute(f"physxScene:max{axis}IterationCount").Get()
+        values.append(max(lo, min(hi, attribute.Get())))
+    if override is not None and tuple(values) != override:
+        raise RuntimeError("Scoped Motion TGS readback differs")
+    return values
+
+
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
@@ -264,9 +288,13 @@ def setup(env, config):
     binding = UsdShade.Material.Get(stage, env.cfg.ground_material_path)
     keys = list(zip(family.tolist(), grades.tolist(), strict=True))
     geometry = {(f, g): mesh(m.FAMILIES[f - 1], g) for f, g in set(keys) if f}
+    reference = next(i for i, (f, _) in enumerate(keys) if not f)
+    baseline = articulation_solver(env, reference)
+    matrix_iterations = (config["solver_position_iterations"], config["solver_velocity_iterations"])
     for row, ((f, g), o) in enumerate(zip(keys, origins.tolist(), strict=True)):
         if not f:
             continue
+        articulation_solver(env, row, override=matrix_iterations)
         group = UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{row}")
         path = collider(row)
         group_path = group.GetPath()
@@ -310,4 +338,9 @@ def setup(env, config):
         },
         isolated_meshes=True,
         triangle_height_same_source=True,
+        solver_scope=dict(
+            inherited=baseline,
+            terrain=list(matrix_iterations),
+            terrain_count=sum(bool(f) for f, _ in keys),
+        ),
     )

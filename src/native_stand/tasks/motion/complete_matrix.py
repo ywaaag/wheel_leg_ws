@@ -92,6 +92,7 @@ def configuration():
         "preflight_rigid_penetration_m": 0.001,
         "solver_position_iterations": SOLVER_POSITION,
         "solver_velocity_iterations": SOLVER_VELOCITY,
+        "solver_scope": "slope_and_curb_articulations_only",
         "single_side_max_cell_m": SINGLE_SIDE_MAX_CELL_M,
         "push_recovery_deadline_s": 5.0,
     }

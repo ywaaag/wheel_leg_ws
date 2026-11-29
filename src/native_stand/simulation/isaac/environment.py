@@ -64,17 +64,6 @@ def environment(
         from .motion_unified_assets import configure_solver
 
         configure_solver(cfg, job.assets[UNIFIED_KEY]["solver"])
-    if job.assets.get(MATRIX_SCENE):
-        from .stair_scene import configure_solver as configure_impact_solver
-
-        matrix = job.assets[MATRIX_SCENE]
-        configure_impact_solver(
-            cfg,
-            dict(
-                position_iterations=matrix["solver_position_iterations"],
-                velocity_iterations=matrix["solver_velocity_iterations"],
-            ),
-        )
     if skill is not None:
         skill.configure_plant(cfg)
     for key in ("effort_limit", "effort_limit_sim"):
