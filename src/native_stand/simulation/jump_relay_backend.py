@@ -325,6 +325,7 @@ def make_env(job, *, measurement=None):
         decoder,
         out,
         measurement or Measurement(False, job.runtime.device),
+        track_nonfinite=True,
     )
 
 
@@ -426,13 +427,31 @@ class RelayAdapter(GenericPPOAdapter):
         )
 
     def update_once(self, context, index):
+        from .relay_diagnostic import RelayNonfiniteFault
+
         started = monotonic()
         if relay.history_teacher(self.job):
             from native_stand.learning.ppo.jump_relay import setup_exploration
 
             leg_std, wheel_std, lr = setup_exploration(self.ppo, self.job, self.env.course.level)
-        self.env.prepare_rollout()
-        metrics = super().update_once(context, index)
+        try:
+            self.env.prepare_rollout()
+            metrics = super().update_once(context, index)
+        except RelayNonfiniteFault as fault:
+            try:
+                from native_stand.artifacts.io import write_json_new
+
+                write_json_new(
+                    context.output / "runtime_fault_detail.json",
+                    {
+                        "update_before_fault": context.updates_used,
+                        "failure": str(fault),
+                        **fault.detail,
+                    },
+                )
+            except (OSError, ValueError) as error:
+                fault.add_note(f"Jump relay fault receipt failed: {error!r}")
+            raise
         metrics["seconds_per_update"] = monotonic() - started
         metrics["jump_relay"] = self.env.last
         metrics["jump_relay_course"] = self.env.course.state_dict()

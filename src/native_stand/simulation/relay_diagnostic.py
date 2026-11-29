@@ -1,4 +1,7 @@
-"""Flat relay evidence from the common player's actual engine and policy clocks."""
+"""Relay playback evidence and bounded first fault readback."""
+
+import math
+from collections import deque
 
 import numpy as np
 import torch
@@ -39,6 +42,68 @@ DRIVE_SIGNALS = dict(
 
 class PhysicalFault(ValueError):
     """A measured physical limit, independent of task capability."""
+
+
+class RelayNonfiniteFault(RuntimeError):
+    """The existing relay nonfinite guard tripped; detail is diagnostic only."""
+
+    def __init__(self, detail):
+        self.detail = detail
+        first = detail["first"]
+        where = (
+            f"{first['field']} at physics tick {first['physics_tick']}, "
+            f"row {first['examples'][0]['row']}"
+            if first is not None
+            else "source not captured"
+        )
+        super().__init__(f"Jump relay nonfinite state in {detail['phase']}: {where}")
+
+
+class RelayNonfiniteTrace:
+    """Hold only immutable device packets from the current 10 ms interval."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=32)
+
+    def remember(self, physics_tick, control_tick, fields):
+        self.samples.append((physics_tick, control_tick, fields))
+
+    def clear(self):
+        self.samples.clear()
+
+    def error(self, fault_mask, **scope):
+        # Keep the same device gate on the healthy path. Only inspect and copy
+        # affected rows after the caller has observed that the guard tripped.
+        rows = fault_mask.nonzero(as_tuple=True)[0]
+        detail = dict(
+            version="jump_relay_nonfinite_v1", flagged_rows=len(rows), first=None, **scope
+        )
+        for physics_tick, control_tick, fields in self.samples:
+            for field, packet in fields.items():
+                bad = ~torch.isfinite(packet.index_select(0, rows))
+                hit = bad.any(dim=-1).nonzero(as_tuple=True)[0]
+                if not len(hit):
+                    continue
+                selected = rows[hit[:8]]
+                values = packet.index_select(0, selected).detach().cpu().tolist()
+                detail["first"] = dict(
+                    field=field,
+                    physics_tick=physics_tick,
+                    control_tick=control_tick,
+                    rows_at_source=len(hit),
+                    examples=[
+                        dict(
+                            row=row,
+                            nonfinite_columns=[
+                                i for i, x in enumerate(packet) if not math.isfinite(x)
+                            ],
+                            values=[x if math.isfinite(x) else str(x) for x in packet],
+                        )
+                        for row, packet in zip(selected.cpu().tolist(), values, strict=True)
+                    ],
+                )
+                return RelayNonfiniteFault(detail)
+        return RelayNonfiniteFault(detail)
 
 
 class RelayTrace:

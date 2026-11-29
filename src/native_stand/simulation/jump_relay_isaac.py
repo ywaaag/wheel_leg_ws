@@ -20,6 +20,7 @@ from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
 from native_stand.tasks.recovery.cubic_randomization import draw
 
 from .jump_relay_execution import RelayDrive
+from .relay_diagnostic import RelayNonfiniteTrace
 
 CATCH_CHECK_MS = 50
 
@@ -67,13 +68,17 @@ class MotionFrameBank:
 
 class IsaacRelay:
     infinite_horizon = False
+    _nonfinite_trace = None
 
-    def __init__(self, job, resources, motion, decoder, output, measurement):
+    def __init__(
+        self, job, resources, motion, decoder, output, measurement, *, track_nonfinite=False
+    ):
         self.job, self.measurement = job, measurement
         self.num_envs, self.device = job.runtime.envs, job.runtime.device
         self.motion, self.decoder = motion, decoder
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
+        self._nonfinite_trace = RelayNonfiniteTrace() if track_nonfinite else None
         rule = job.assets["jump_relay"]
         self.jump_ms, self.catch_ms = rule["jump_ms"], rule["catch_ms"]
         self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
@@ -234,6 +239,11 @@ class IsaacRelay:
         dq = tensor(r.joint_vel)[:, self.scene.ids]
         return q, dq
 
+    def _remember_fault_inputs(self, **fields):
+        trace = self._nonfinite_trace
+        if trace is not None:
+            trace.remember(self.scene.actual_ticks, self.drive.tick, fields)
+
     def _sample_dr(self, nominal):
         n = self.num_envs
         r = self.rng
@@ -345,6 +355,8 @@ class IsaacRelay:
         self.plant_fault = self.control_fault.clone().zero_()
         self.failed = self.plant_fault.clone()
         self.control_fault.zero_()
+        if self._nonfinite_trace is not None:
+            self._nonfinite_trace.clear()
         self.command[:, 0].zero_()
         self.anchor.copy_(v.adopted)
         self.sensor = None
@@ -458,7 +470,7 @@ class IsaacRelay:
         v = self.drive
         q, dq = self._binding_packet()
         tuck = getattr(self, "tuck_enabled", False)
-        true = encode_frame(
+        frame = encode_frame(
             m["omega"],
             m["gravity"] if tuck else self.scene.inverse(m["root"][:, 3:7], self.gravity),
             q,
@@ -467,7 +479,9 @@ class IsaacRelay:
             v.adopted[:, [2, 5]],
             self.reference_q,
             finite_fault_mask=self.control_fault if tuck else None,
-        )[:, :16]
+        )
+        self._remember_fault_inputs(motion_encoded_frame=frame)
+        true = frame[:, :16]
         sensed = v.report(true, q, dq)[:, :22]
         noise = getattr(self, "observation_noise", 0.0)
         if noise:
@@ -506,6 +520,7 @@ class IsaacRelay:
         obs, _ = self._motion_obs()
         raw = self.motion.mean(obs)
         if self.tuck_enabled:
+            self._remember_fault_inputs(motion_observation=obs, motion_raw_mean=raw)
             self.control_fault |= ~torch.isfinite(raw).all(-1)
             target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
         else:
@@ -516,6 +531,7 @@ class IsaacRelay:
         scene, v = self.scene, self.drive
         high = getattr(self, "height_enabled", False)
         q, dq = self._binding_packet()
+        self._remember_fault_inputs(physx_joint_position_rad=q, physx_joint_velocity_rad_s=dq)
         a = self.sample
         if v.tick % 5 == 0 and "gravity" not in a:
             a = {**a, "gravity": scene.inverse(a["root"][:, 3:7], self.gravity)}
@@ -538,6 +554,7 @@ class IsaacRelay:
                 else:
                     m = scene.measured()
                 self.sample = m
+        self._remember_fault_inputs(physx_root_state=m["root"])
         self.substeps += 1
         self.measurement.count("jump_actual_engine_ticks", self.num_envs)
         numeric = (m["closure"].amax(-1) > PHYSICAL_CONTRACT["maximum_closure_residual_m"]) | (
@@ -598,6 +615,7 @@ class IsaacRelay:
 
     def _interval(self, target, ms, *, jumping=False, catching=False):
         if getattr(self, "tuck_enabled", False):
+            self._remember_fault_inputs(submitted_physical_target=target)
             self.drive.submit(target, fault_mask=self.control_fault)
         else:
             self.drive.submit(target)
@@ -606,8 +624,21 @@ class IsaacRelay:
             earned = self._physics(ms + i + 1, jumping=jumping, catching=catching)
             if out is not None:
                 out.add_(earned)
+        trace = self._nonfinite_trace
         if bool(self.control_fault.any()):
+            if trace is not None:
+                raise trace.error(
+                    self.control_fault,
+                    phase=self.mode,
+                    interval_start_ms=ms,
+                    detection_physics_tick=self.scene.actual_ticks,
+                    detection_control_tick=self.drive.tick,
+                    course_level=self.sample_level,
+                    approach_replayed=self.approach_replayed,
+                )
             raise RuntimeError("Jump relay got a nonfinite plant state")
+        if trace is not None:
+            trace.clear()
         return out
 
     @_on_tensor_stream
@@ -878,6 +909,9 @@ class IsaacRelay:
         if self.mode != "jump" or not 0 <= self.phase_ms < self.jump_ms:
             raise RuntimeError("Jump action outside the timed slot")
         if getattr(self, "tuck_enabled", False):
+            if self._nonfinite_trace is not None and self.obs is not None:
+                self._remember_fault_inputs(jump_actor_observation=self.obs[ACTOR_KEY])
+            self._remember_fault_inputs(jump_raw_action=raw)
             self.control_fault |= ~torch.isfinite(raw).all(-1)
         active = self.live.clone()
         decoded = relay.jump_target(raw, self.jump_reference, self.action_scale, self.action_cap)

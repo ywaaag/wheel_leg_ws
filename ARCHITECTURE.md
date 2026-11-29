@@ -379,6 +379,8 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 可选的 Jump 收腿配方起点复用由 `IsaacRelay` 调度：同一环境池复用最后一个 Motion 控制帧前的运动学状态及 V4 环形队列，`IsaacScene` 通过原 reset 写入边界复位，随后推进一个 10 ms Motion 帧再交棒。物理 tick 保持累计；V4 恢复缓存帧的逻辑时钟。缓存与 DR 同期、仅存在进程 GPU 内；课程只消费完整新逼近回合，学习状态保存仍只记录课程和 RNG，不宣称恢复 PhysX 接触流形。
 
+Jump 接力训练在现有 10 ms 非有限值保护触发时，将第一个观测到的异常字段、环境行、物理与控制时钟写入该 attempt 的 `runtime_fault_detail.json`。正常执行只暂留本区间的设备读回引用，不新增主机同步。先出现的异常字段有助于定位来源，不等于已确认根因。
+
 热接力用上一回合的真实 Motion 接稳结果划分保留与复位行。接稳行的 PhysX 和 V4 历史连续推进；仅需复位的行以同批实测 Motion 帧初始化，并按全池设备时钟重定位其传输和传感队列。物理积分和两项硬门每毫秒都执行；批量力矩保留原通道顺序，Motion 段省略只在 Jump 奖励及策略边界使用的几何列。
 
 正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
