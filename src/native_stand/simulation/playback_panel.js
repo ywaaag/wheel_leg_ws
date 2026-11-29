@@ -97,6 +97,10 @@ for(const type of ['pointerup','pointercancel','lostpointercapture']){
   });
 }
 $('raise').addEventListener('click',()=>command({raise_height:true}));
+const modelButtons={Motion:'model-motion',Stair:'model-stair',Auto:'model-auto'};
+for(const [model,id] of Object.entries(modelButtons)){
+  $(id).addEventListener('click',()=>command({model_selection:model,stop:true}));
+}
 $('keyboard').addEventListener('click',()=>{
   state.enabled=!state.enabled;releaseKeys(true);$('keyboard').blur();
 });
@@ -177,9 +181,27 @@ function render(data) {
     }
     state.driveEpoch=data.drive_epoch;
     $('stair-pad').hidden=false;
+    $('model-control').hidden=false;
+    $('model-badge').hidden=false;
+    $('title-actor').textContent='Stair';
+    document.title='Stair · MuJoCo控制台';
+    $('panel-subtitle').textContent='两级实体台阶 · '+(data.recording?'遥测保存中':'仅内存数据');
+    const selected=data.requested_model_selection??'Auto';
+    const locked=selected!=='Auto';
+    const pending=t.model_selection!==selected || (locked && (t.owner!==selected || !t.active_model));
+    const badge=t.active_model??'等待首包';
+    if($('active-model').textContent!==badge)$('active-model').textContent=badge;
+    $('model-badge').dataset.owner=t.active_model?t.owner:'';
+    for(const [model,id] of Object.entries(modelButtons)){
+      $(id).setAttribute('aria-pressed',String(model===selected));
+    }
+    $('model-switch-note').textContent=pending?
+      (data.paused?'选模已排队，点击继续后生效':'等待 V4 采用新目标') :
+      (locked?'手动锁定 '+selected+'，不自动交接':'自动接力；可随时直接指定模型');
     $('raise').disabled=state.paused||t.raise_block!==null;
-    $('height').disabled=(t.passed_steps??0)>0||t.owner==='Stair';
-    $('stair-hint').textContent=t.rise_remaining_ms>0?'抬升剩余 '+t.rise_remaining_ms+' ms':
+    $('height').disabled=t.owner==='Stair'||(!locked&&(t.passed_steps??0)>0);
+    $('stair-hint').textContent=locked?(t.owner==='Stair'?'Stair 采用固定 0.25 m 合同':'Motion 由飞手操控'):
+      t.rise_remaining_ms>0?'抬升剩余 '+t.rise_remaining_ms+' ms':
       t.second_armed?'二阶已待触发：保持前推至主轮触阶':
       t.passed_steps===1&&t.rise_remaining_ms===0?'抬升指令完成；松杆后重新前推':
       t.raise_block??'可以抬升；按 H 或点击按钮';
@@ -205,7 +227,7 @@ function render(data) {
   if(Array.isArray(data.height_bounds)){ $('height').min=data.height_bounds[0];$('height').max=data.height_bounds[1]; }
   const rows=[['待采用 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
     ['位置 X / Y m',t.position_xy],['当前地形',t.terrain],['最近重置区域',t.spawn],['仿真时间 s / 步数 / reset',[t.simulation_time_s,t.steps,t.resets]],
-    ['控制归属',t.owner],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
+    ['控制归属',data.stair_manual?(t.active_model??'等待首包'):t.owner],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
   if(data.stair_manual)rows.push(
     ['已交回的台阶数',t.passed_steps],['相对台阶法线航向 °',t.heading_deg],
     ['距首棱后轮最小余量 cm',Number.isFinite(t.rear_margin_m)?100*t.rear_margin_m:null],
@@ -219,7 +241,7 @@ function render(data) {
   paintKeys();curves();
 }
 async function poll(){try{const response=await fetch('/telemetry',{cache:'no-store'});if(!response.ok)throw Error(response.status);render(await response.json());}
-  catch(error){if(state.connected)releaseKeys();state.connected=false;$('mode').textContent='连接断开';report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
+  catch(error){if(state.connected)releaseKeys();state.connected=false;$('mode').textContent='连接断开';if(!$('model-badge').hidden){$('active-model').textContent='读回断开';$('model-badge').dataset.owner='';}report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
 window.addEventListener('resize',curves);void poll();
 
 $('jump').onclick=()=>{enqueue({jump:true});$('jump').blur();};

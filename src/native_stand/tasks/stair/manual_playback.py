@@ -12,6 +12,7 @@ BLEND_MS = 30
 IMPACT_N = 5.0
 ADOPTION_MS = (15, 40)
 REAR_WINDOW_M = (0.05, 0.08)
+MODEL_SELECTIONS = ("Auto", "Motion", "Stair")
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,8 @@ class ManualHandoff:
         self.gate = gate
         self.target_ms = target_ms
         self.owner = "Motion"
+        self.selection = "Auto"
+        self.route_revision = 0
         self.completed = 0
         self.touch = np.zeros(2, dtype=bool)
         self.main_touch = self.touch.copy()
@@ -86,8 +89,25 @@ class ManualHandoff:
     def event(self, kind, tick, **fields):
         self.events.append(dict(event=kind, tick=tick, step=min(2, self.completed + 1), **fields))
 
+    def select_model(self, selection, tick):
+        if selection not in MODEL_SELECTIONS:
+            raise ValueError("选模须为 Auto、Motion 或 Stair")
+        if selection == self.selection:
+            return False
+        self.selection = selection
+        self.route_revision += 1
+        # The old route may have issued a pending packet. Cancel its routing
+        # decisions without resetting physical or execution state.
+        self.impact = self.stair_at = self.rise_at = None
+        self.dwell = 0
+        self.neutral_for_second = self.armed_second = False
+        self.event("model_selection", tick, selection=selection, current_owner=self.owner)
+        return True
+
     def lift_block(self, vx, yaw):
         s = self.sample
+        if self.selection != "Auto":
+            return "手动锁定中；Motion 可编辑高度，自动抬升须先恢复自动"
         if self.owner != "Motion" or self.completed != 1:
             return "等待首阶交回 Motion"
         if self.rise_at is not None:
@@ -112,7 +132,12 @@ class ManualHandoff:
                 self.event("manual_raise", tick, ramp_start_tick=self.rise_at, duration_ms=RISE_MS)
             else:
                 self.event("raise_rejected", tick, reason=reason)
-        if self.completed != 1 or self.owner != "Motion" or not self.rise_finished(tick):
+        if (
+            self.selection != "Auto"
+            or self.completed != 1
+            or self.owner != "Motion"
+            or not self.rise_finished(tick)
+        ):
             return
         if vx <= 0:
             self.armed_second = False
@@ -127,6 +152,8 @@ class ManualHandoff:
         return self.rise_at is not None and tick >= self.rise_at + RISE_MS
 
     def role(self, tick):
+        if self.selection != "Auto":
+            return self.selection
         if self.owner == "Stair":
             return "Motion" if self.dwell >= self.gate.dwell_ms else "Stair"
         return "Stair" if self.stair_at is not None and tick >= self.stair_at else "Motion"
@@ -135,7 +162,7 @@ class ManualHandoff:
         if role == "Stair" or self.owner == "Stair":
             return (0.0, 0.0, BASE_HEIGHT)
         height = initial_height
-        if self.completed:
+        if self.selection == "Auto" and self.completed:
             age = 0 if self.rise_at is None else min(RISE_MS, max(0, tick - self.rise_at))
             height = BASE_HEIGHT + (HIGH_HEIGHT - BASE_HEIGHT) * age / RISE_MS
         return (*self.pilot, height)
@@ -156,7 +183,8 @@ class ManualHandoff:
             )
         step = self.completed
         if (
-            self.owner == "Motion"
+            self.selection == "Auto"
+            and self.owner == "Motion"
             and self.stair_at is None
             and step < 2
             and (step == 0 or self.armed_second)
@@ -167,7 +195,7 @@ class ManualHandoff:
             self.impact = t
             self.stair_at = first_policy_tick(t, self.target_ms)
             self.event("main_wheel_impact", t, planned_policy_tick=self.stair_at)
-        if self.owner == "Stair":
+        if self.selection == "Auto" and self.owner == "Stair" and step < 2:
             self.dwell = self.dwell + 1 if self.gate.accepts(sample, step) else 0
             if self.dwell == self.gate.dwell_ms:
                 self.event(
@@ -178,7 +206,11 @@ class ManualHandoff:
     def adopted(self, role, tick):
         if role == self.owner:
             return False
-        if role == "Stair":
+        if self.selection != "Auto":
+            self.event("manual_model_adopted", tick, previous_owner=self.owner, owner=role)
+            if role == "Motion":
+                self.pilot = (0.0, 0.0)
+        elif role == "Stair":
             delay = tick - self.impact
             if not ADOPTION_MS[0] <= delay <= ADOPTION_MS[1]:
                 raise ValueError("Stair 首包实际采用超出 15–40 ms")

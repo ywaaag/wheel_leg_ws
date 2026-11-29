@@ -32,6 +32,8 @@ class PlaybackCommands(Plan):
         self.stair_manual = bool(assets.get("stair_manual"))
         self._drive_epoch = 0
         self._raise_pending = False
+        self._model_selection = "Auto"
+        self._model_selection_pending = None
         self.recording = plant.recording or (
             self.stair_manual and plant.playback_controller.journal is not None
         )
@@ -51,9 +53,10 @@ class PlaybackCommands(Plan):
             "jump",
             "raise_height",
             "drive_epoch",
+            "model_selection",
         }
         if not isinstance(payload, dict) or set(payload) - allowed:
-            raise ValueError("只支持Motion运动、高度、暂停、重置、地形与关闭命令")
+            raise ValueError("播放器收到不支持的命令")
         # Explicit raw setpoints: no hidden clamp, ramp, filter or compensation.
         for k in ("vx", "yaw", "height"):
             if k in payload and (
@@ -71,6 +74,11 @@ class PlaybackCommands(Plan):
             raise ValueError("当前模型不支持接力跳跃")
         if payload.get("raise_height") and not self.stair_manual:
             raise ValueError("仅 Stair 手动会话支持这一抬升动作")
+        if "model_selection" in payload:
+            from native_stand.tasks.stair.manual_playback import MODEL_SELECTIONS
+
+            if not self.stair_manual or payload["model_selection"] not in MODEL_SELECTIONS:
+                raise ValueError("Stair 选模须为 Auto、Motion 或 Stair")
         if "scene" in payload and payload["scene"] not in self.spawns:
             raise ValueError("未知地形")
         with self._lock:
@@ -86,6 +94,8 @@ class PlaybackCommands(Plan):
                 if self._paused or payload.get("paused") is True:
                     raise ValueError("先继续仿真再抬升")
                 self._raise_pending = True
+            if "model_selection" in payload:
+                self._model_selection = self._model_selection_pending = payload["model_selection"]
             for i, k in enumerate(("vx", "yaw")):
                 if k in payload:
                     self._target[i] = float(payload[k])
@@ -105,6 +115,8 @@ class PlaybackCommands(Plan):
                 self._target = [0.0, 0.0]
                 self._height = 0.34
                 self._raise_pending = False
+                self._model_selection = "Auto"
+                self._model_selection_pending = None
                 self._drive_epoch += 1
             if payload.get("jump"):
                 self._jump_pending = True
@@ -129,6 +141,7 @@ class PlaybackCommands(Plan):
         if self.stair_manual:
             with self._lock:
                 result["drive_epoch"] = self._drive_epoch
+                result["requested_model_selection"] = self._model_selection
         return result
 
     def clear_motion(self, *, height=None):
@@ -151,11 +164,13 @@ class PlaybackCommands(Plan):
                 jump_key=self._jump_key,
                 jump=self._jump_pending,
                 raise_height=self._raise_pending,
+                model_selection=self._model_selection_pending,
             )
             self._pending["reset"] = False
             self._scene_request = None
             self._jump_pending = False
             self._raise_pending = False
+            self._model_selection_pending = None
         return row
 
 
@@ -193,11 +208,14 @@ class WebControls(Controls):
             self.jump_key = row["jump_key"]
             self.jump_requested |= row["jump"]
             self.raise_requested |= row["raise_height"]
+            if row["model_selection"] is not None:
+                self.model_selection = row["model_selection"]
             if row["scene"] is not None:
                 plant.spawn = row["scene"]
             self.reset_requested |= row["reset"]
             if row["reset"]:
                 self.raise_requested = False
+                self.model_selection = None
                 self.plan.error = None
             self.next_read = now + 0.02
         if now >= self.next_publish:

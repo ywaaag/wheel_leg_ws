@@ -325,6 +325,7 @@ class Controls:
     yaw: float = 0.0
     height: float | None = None
     quit_requested: bool = False
+    model_selection: str | None = None
 
     def clear_motion(self, *, height=None):
         self.vx = self.yaw = 0.0
@@ -356,6 +357,8 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
 
     completed = 0
     render_at = 0.0
+    model_overlay = None
+    controller = getattr(plant, "playback_controller", None)
     started_at = next_tick_at = time.monotonic()
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
@@ -382,6 +385,11 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
                     getattr(plant, "web_owner", False) or getattr(plant, "follow_camera", False)
                 ) and hasattr(plant, "data"):
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
+                if controller is not None and hasattr(viewer, "set_texts"):
+                    label = controller.active_model or "Waiting for first policy packet"
+                    if label != model_overlay:
+                        viewer.set_texts((None, None, "Active model", label))
+                        model_overlay = label
                 if viewer_state_only:
                     viewer.sync(state_only=True)
                 else:

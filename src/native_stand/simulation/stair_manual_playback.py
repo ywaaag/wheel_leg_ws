@@ -30,6 +30,7 @@ PINNED_RUNS = {
     "stair": ("stair_atomic025_early_handoff_v10_20261127", 4200),
     "motion": ("motion050_unified_v3_remaining8940_20261127", 2900),
 }
+MODEL_LABELS = {"Motion": "Motion v3 u2900", "Stair": "Stair v10 u4200"}
 VM1_FILE = "motion_multiteacher050_20261116/vm1_mujoco_plant_v1/contract.json"
 VM1_SHA = "9ae012adbeb675aa3c44930f830aa12ef05279486a00be013cfe95f1c173c6c0"
 SOLVER = "closure_contact_tight_v1"
@@ -190,6 +191,7 @@ class Packet:
     blend_anchor: np.ndarray | None
     blend_fraction: float
     rejected: bool = False
+    route_revision: int = 0
 
 
 class Controller:
@@ -214,6 +216,10 @@ class Controller:
         self.flush_events()
 
     def update_pilot(self, player, controls):
+        if controls.model_selection is not None:
+            if self.state.select_model(controls.model_selection, player.execution.tick):
+                self.blend = None
+            controls.model_selection = None
         self.state.update_pilot(
             player.execution.tick, controls.vx, controls.yaw, controls.raise_requested
         )
@@ -235,9 +241,10 @@ class Controller:
             raw = player.actor.mean(torch.from_numpy(observation[None]))[0].numpy()
             target = e.core.decode(raw, float(command[2]))
         new_owner = role != self.state.owner
-        anchor = e.core.adopted.copy() if new_owner else None
-        start = e.tick if new_owner else None
-        if not new_owner and self.blend is not None:
+        automatic = self.state.selection == "Auto"
+        anchor = e.core.adopted.copy() if new_owner and automatic else None
+        start = e.tick if anchor is not None else None
+        if not new_owner and automatic and self.blend is not None:
             anchor, start = self.blend
         fraction = 1.0 if start is None else min(1.0, (e.tick - start + 10) / BLEND_MS)
         request = target if fraction == 1.0 else anchor + fraction * (target - anchor)
@@ -249,6 +256,7 @@ class Controller:
             tuple(float(x) for x in command),
             anchor if new_owner else None,
             fraction,
+            route_revision=self.state.route_revision,
         )
         if new_owner:
             self.state.event(
@@ -256,6 +264,7 @@ class Controller:
                 e.tick,
                 seq=packet.seq,
                 actor=role,
+                mode=self.state.selection,
                 command=packet.command,
                 blend_fraction=fraction,
                 previous=e.core.adopted.tolist(),
@@ -264,7 +273,13 @@ class Controller:
         return role, observation, raw, request, packet
 
     def admit(self, packet, tick):
-        if packet is None or packet.role != "Motion" or self.state.owner != "Stair":
+        if packet is None:
+            return True
+        if packet.route_revision != self.state.route_revision:
+            return False
+        if self.state.selection != "Auto":
+            return packet.role == self.state.selection
+        if packet.role != "Motion" or self.state.owner != "Stair":
             return True
         if packet.rejected:
             return False
@@ -282,10 +297,11 @@ class Controller:
         self.packet = packet
         if packet.role == self.state.owner:
             return
-        self.blend = (packet.blend_anchor, packet.tick)
+        self.blend = None if packet.blend_anchor is None else (packet.blend_anchor, packet.tick)
         clear = self.state.adopted(packet.role, e.tick - 1)
         self.state.events[-1].update(
             seq=packet.seq,
+            model=self.active_model,
             packet_tick=packet.tick,
             command=packet.command,
             adopted_target=e.core.adopted.tolist(),
@@ -321,6 +337,8 @@ class Controller:
         t = s.tick
         return dict(
             owner=mode.owner,
+            active_model=self.active_model,
+            model_selection=mode.selection,
             passed_steps=mode.completed,
             adopted_command=None if self.packet is None else self.packet.command,
             adopted_packet_seq=None if self.packet is None else self.packet.seq,
@@ -340,6 +358,10 @@ class Controller:
             second_armed=mode.armed_second,
             rise_remaining_ms=None if mode.rise_at is None else max(0, mode.rise_at + RISE_MS - t),
         )
+
+    @property
+    def active_model(self):
+        return None if self.packet is None else MODEL_LABELS[self.packet.role]
 
     def flush_events(self):
         if self.journal is not None:

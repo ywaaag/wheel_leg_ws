@@ -3,9 +3,20 @@
 <title>Motion · MuJoCo控制台</title>
 <style>
 :root{color-scheme:dark;--bg:#0b0e13;--card:#131b27;--line:#26364b;--muted:#94a6bc;--text:#e6eef7;--blue:#68adff;--green:#53d6a0;--amber:#ffc477}*{box-sizing:border-box}body{font:14px/1.6 system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0}header{display:flex;align-items:center;justify-content:space-between;padding:18px 24px;border-bottom:1px solid var(--line);position:sticky;top:0;background:#0b0e13ef;z-index:2}h1{font-size:20px;margin:0}h2{font-size:14px;margin:0 0 12px}p{margin:8px 0}.sub,.note{color:var(--muted);font-size:12px}.pill{border:1px solid var(--line);border-radius:20px;padding:5px 12px;color:var(--amber)}main{max-width:1440px;margin:auto;padding:20px;display:grid;grid-template-columns:340px minmax(0,1fr);gap:18px}.panel,.card{background:linear-gradient(145deg,var(--card),#101722);border:1px solid var(--line);border-radius:12px;padding:18px}.controls{align-self:start;position:sticky;top:100px}.field{display:flex;justify-content:space-between;align-items:center;margin:9px 0}input,select,button{font:inherit;color:inherit;background:#182335;border:1px solid #364b66;border-radius:7px;padding:8px}input{width:110px}select{width:100%}button{cursor:pointer}button:hover{border-color:var(--blue);background:#20334c}button:disabled{opacity:.4;cursor:default}.primary{background:#254c7a}.danger{color:#ffabab}.buttons{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:14px 0}.key{background:#1d3048}.key.held{background:#316d9d;border-color:#8edaff}.readouts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.card{padding:14px}.value{font:25px/1.5 ui-monospace,monospace;font-variant-numeric:tabular-nums}.label{color:var(--muted);font-size:12px}.charts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}.chart{height:190px;width:100%;display:block}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td{padding:7px;border-bottom:1px solid var(--line)}td:first-child{color:var(--muted);width:43%}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}details{margin-top:14px}kbd{background:#25364a;border-radius:4px;padding:1px 5px}#error{color:#ffaaaa}#status{max-width:420px;font-size:12px;color:var(--muted)}@media(max-width:850px){main{grid-template-columns:1fr}.controls{position:static}.readouts{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}header{position:static;gap:10px;flex-wrap:wrap}}
+.model-badge{border-color:#526783;color:var(--muted)}.model-badge strong{color:var(--text);margin-left:.45em}.model-badge[data-owner="Motion"]{border-color:var(--blue)}.model-badge[data-owner="Stair"]{border-color:var(--amber)}.model-buttons button[aria-pressed="true"]{border-color:var(--blue);background:#254c7a}
 </style></head><body>
-<header><div><h1>Motion <span style="color:var(--blue)">/</span> MuJoCo控制台</h1><div class="sub">u1500人工交互 · 共享命令通道 · 仅内存数据</div></div><span id="mode" class="pill">连接中</span><span id="status" role="status">等待播放器…</span></header>
-<main><section class="panel controls"><h2>运动指令</h2>
+<header><div><h1><span id="title-actor">Motion</span> <span style="color:var(--blue)">/</span> MuJoCo控制台</h1><div id="panel-subtitle" class="sub">人工交互 · 共享命令通道</div></div><span id="model-badge" class="pill model-badge" aria-live="polite" hidden>当前控制模型 <strong id="active-model">等待首包</strong></span><span id="mode" class="pill">连接中</span><span id="status" role="status">等待播放器…</span></header>
+<main><section class="panel controls">
+<div id="model-control" hidden>
+  <h2>模型切换</h2>
+  <div class="buttons model-buttons" role="group" aria-label="模型切换">
+    <button id="model-motion" aria-pressed="false">直接切到 Motion</button>
+    <button id="model-stair" aria-pressed="false">直接切到 Stair</button>
+    <button id="model-auto" aria-pressed="false">恢复自动</button>
+  </div>
+  <p id="model-switch-note" class="note"></p>
+</div>
+<h2>运动指令</h2>
 <div class="field"><label for="vx">前进速度 m/s</label><input id="vx" type="number" step="0.25" value="0"></div>
 <div class="field"><label for="yaw">yaw rad/s</label><input id="yaw" type="number" step="0.25" value="0"></div>
 <div class="field"><label for="height">高度 m</label><input id="height" type="number" step="0.01" min="0.20" max="0.40" value="0.34"></div>
