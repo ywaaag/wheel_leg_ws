@@ -348,6 +348,7 @@ class IsaacScene:
         relay_readback=False,
         relay_fast_tick=False,
         relay_light_motion_readback=False,
+        measure_whole_height=False,
     ):
         import isaaclab.sim as sim_utils
         from isaaclab.actuators import IdealPDActuatorCfg
@@ -557,6 +558,28 @@ class IsaacScene:
             )
             self.guide_sensor_ids = [self.sensor.body_names.index(g["body"]) for g in guides]
         self.wheel_ids = [self.body_ids[side + "_wheel"] for side in ("left", "right")]
+        self.whole_height = None
+        if measure_whole_height:
+            from .jump_body_clearance import load_clearance
+
+            if not (native_plane and relay_readback and measure_guides):
+                raise ValueError("Whole Jump height requires the flat relay readback")
+            self.whole_height = load_clearance(
+                self.job_asset["path"],
+                description,
+                self.robot.body_names,
+                rows=self.num_envs,
+                device=self.device,
+            )
+            coverage = self.whole_height.coverage
+            if (coverage["rigid_bodies"], coverage["colliders"], coverage["CAD_links"]) != (
+                39,
+                40,
+                15,
+            ):
+                raise ValueError(f"Jump v8 full geometry coverage differs: {coverage}")
+            self.whole_wheel_ids = torch.tensor(self.wheel_ids, device=self.device)
+            self.whole_guide_ids = torch.tensor(self.guide_cylinders[0], device=self.device)
         self.wheel_sensor_ids = [
             self.sensor.body_names.index(side + "_wheel") for side in ("left", "right")
         ]
@@ -821,11 +844,11 @@ class IsaacScene:
             self.torques[:, child] += torque
         return passive
 
-    def measured(self, *, motion_phase=None, pd_length=True):
+    def measured(self, *, motion_phase=None, pd_length=True, whole_height=False):
         # In Motion phases the geometric guards are still measured at 1 kHz.
         # Only reward/critic columns with no consumer at this tick are deferred.
         full = motion_phase is None
-        key = (self.actual_ticks, self.reset_epoch, motion_phase, pd_length)
+        key = (self.actual_ticks, self.reset_epoch, motion_phase, pd_length, whole_height)
         if self._cached is not None and self._cached[0] == key:
             return self._cached[1]
         d = self.robot.data
@@ -838,11 +861,11 @@ class IsaacScene:
         body_pos, body_quat = (
             (tensor(d.body_pos_w), tensor(d.body_quat_w)) if light else (None, None)
         )
-        if full:
+        if full or whole_height:
             q = tensor(d.joint_pos)[:, self.all_ids]
-            v = tensor(d.joint_vel)[:, self.all_ids]
+            v = tensor(d.joint_vel)[:, self.all_ids] if full else torch.zeros_like(q)
         if self.relay_readback:
-            if full:
+            if full or whole_height:
                 joint = torch.stack((q, v), 1)
         else:
             derivatives = self.derivatives.sample(
@@ -851,14 +874,14 @@ class IsaacScene:
             joint = torch.stack((q, v, derivatives[:, 6:]), 1)
         lengths = []
         swings = []
-        if full or pd_length:
+        if full or pd_length or whole_height:
             for k, (parent, local) in enumerate(self.leg_anchors):
                 offset = self.inverse(
                     root[:, 3:7],
                     tensor(d.body_pos_w)[:, self.wheel_ids[k]] - self.anchor(parent, local),
                 )
                 lengths.append(offset[:, 1:3].norm(dim=-1))
-                if full:
+                if full or whole_height:
                     swings.append(torch.atan2(-offset[:, 2], -offset[:, 1]))
         if self.relay_readback:
             spring, closure = self._relay_anchor_distances(
@@ -884,7 +907,7 @@ class IsaacScene:
             self.sensor.data,
             self.physical_contract.get("ground_collision") == "native_static_plane",
         )
-        fast_contacts = light
+        fast_contacts = light or (whole_height and self.relay_light_motion_readback)
         normals = (
             ground[..., 2].index_select(1, self.device_wheel_sensors)
             if fast_contacts
@@ -899,7 +922,7 @@ class IsaacScene:
         )
         restricted = restricted_forces.norm(dim=-1).amax(-1) > 1.0
         mass = self.physics.mass
-        if full:
+        if full or whole_height:
             com_pos = tensor(d.body_com_pos_w)
             COM = (mass[..., None] * com_pos).sum(1) / mass.sum(1, keepdim=True)
         if full or motion_phase == "catch":
@@ -917,7 +940,7 @@ class IsaacScene:
         clearance = []
         slip = []
         for body, local_center, local_axis, radius, half_height in (
-            () if light else self.wheel_cylinders
+            () if light or whole_height else self.wheel_cylinders
         ):
             center = self.anchor(body, local_center)
             axis = self.apply(
@@ -945,7 +968,12 @@ class IsaacScene:
                     tensor(d.body_ang_vel_w)[:, body], local_bottom - com_pos[:, body], dim=-1
                 )
                 slip.append(velocity_at[:, :2].norm(dim=-1))
-        if light:
+        if whole_height:
+            colliders, body_envelope = self.whole_height(
+                tensor(d.body_link_pos_w), tensor(d.body_link_quat_w)
+            )
+            wheel_clearance = colliders.index_select(0, self.whole_wheel_ids).T.contiguous()
+        elif light:
             ids, vectors, radius, half = self.relay_wheel_guard
             rot = body_quat.index_select(1, ids)[:, :, None, :].expand(-1, -1, 2, -1)
             transformed = self.apply(rot, vectors.expand(self.num_envs, -1, -1, -1))
@@ -970,10 +998,12 @@ class IsaacScene:
             result["length"] = torch.stack(lengths, -1)
         if full or motion_phase == "catch":
             result["COMv"] = COMv
-        if full:
+        if full or whole_height:
             result.update(joint=joint, COM=COM, swing=torch.stack(swings, -1))
         if self.guide_cylinders is not None:
-            if full:
+            if whole_height:
+                result["guide_clearance"] = colliders.index_select(0, self.whole_guide_ids).amin(0)
+            elif full:
                 bodies, local_center, local_axis, radii, half_heights = self.guide_cylinders
                 quat = tensor(d.body_link_quat_w)[:, bodies]
                 center_z = (
@@ -990,6 +1020,10 @@ class IsaacScene:
                 else ground[:, self.guide_sensor_ids, 2]
             )
             result["guide_contact"] = (guide_normals > 1.0).any(-1)
+        if self.whole_height is not None and (full or motion_phase == "catch"):
+            result["support_force_N"] = ground[..., 2].clamp_min(0.0).sum(-1)
+        if whole_height:
+            result["whole_clearance"] = body_envelope.amin(0)
         if self.cooked_wheel_vertices:
             result["collision_clearance"] = convex_clearance(
                 tensor(d.body_link_pos_w)[:, self.wheel_ids],

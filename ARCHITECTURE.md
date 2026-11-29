@@ -409,6 +409,8 @@ Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1`
 
 v7 继续使用五帧 Actor、通用 PPO 与帧池。`tasks.jump.relay_height` 定义支撑电机作功、短／长接稳窗和高度晋级；`IsaacRelay` 把逐毫秒实际读回和接稳结果送入评分，687D Critic 增加蓄力记忆及接稳窗。`learning.ppo.jump_relay` 校验 v6 Actor 来源并换算归一化时钟权重；`GenericPPOAdapter` 区分完整文件供 Actor 初始化与同 run 完整恢复。短窗只用于复用更，完整逼近的同轨迹短窗用于诊断，晋级只看完整窗。详见 [v7 高跳课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v7-带速高跳课程)。
 
+v8 沿用同一 adapter、场景与完整恢复。设备上的 `simulation.jump_body_clearance` 用碰撞体支撑函数和预处理的 CAD 凸包顶点计算全车最低点，接稳段只在首飞未结束时追加读回。任务层维护双高度、30 ms 带入偏差、冲击软罚和短窗回退，694D Critic 使用新布局。前序 v7 u400 均值、v7 最终计费和冻结 Motion v3 u2900 对照证据分别绑定。部署、回放从 Actor 输出合同读取 850 ms 时钟与 Motion 引用。
+
 同一五帧合同的主机预验通过 `wheel-leg export` 和 `artifacts.deployment` 发布。`simulation.jump_relay_deployment` 绑定 Motion050、验证以 SHA 指定的时序 golden，复用 `control_core` 编码、Motion 解码与 C 构建，以及共享 ELU／Tanh 网络生成器。专用 `rl_jump_relay` 维护历史、按键上升沿和两次定时插值，只返回采用前的请求，不进入旧 37D C/FSM 或板端发送链。接口和时序证据限度见 [Jump 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#五帧-teacher-与小模型部署路线)。
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。

@@ -35,7 +35,10 @@ def validate_job(job):
             raise ValueError("Prepared Jump relay config must have no allocation or bound files")
         return
     if not refs.keys() >= REQUIRED:
-        raise ValueError(f"Missing relay bindings: {sorted(REQUIRED-refs.keys())}")
+        raise ValueError(f"Missing relay bindings: {sorted(REQUIRED - refs.keys())}")
+    whole = relay.whole_height(job)
+    if whole and "motion_gate_evidence" not in refs:
+        raise ValueError("Jump v8 requires the u2900 paired gate evidence")
     for name, ref in refs.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Jump relay dependency SHA differs: " + name)
@@ -58,6 +61,8 @@ def validate_job(job):
         bootstrap_actor(job, source)
         if relay.height_course(job):
             validate_height_source(job, grant, source)
+        elif whole:
+            validate_whole_height_source(job, grant, source)
     if (
         job.assets.get("jump_ground") != "native_plane_v1"
         or job.assets.get("jump_wheel_collision") is not None
@@ -107,6 +112,33 @@ def validate_job(job):
         )
     ):
         raise ValueError("Frozen Motion controller differs from the verified export/V4 contract")
+    if whole:
+        evidence = read_json(refs["motion_gate_evidence"]["path"])
+        if (
+            gate.get("version") != "jump_relay_motion_paired_gate_v2"
+            or gate.get("source_update") != 2900
+            or gate.get("source_checkpoint_sha256") != export["source"]["sha256"]
+            or gate.get("paired_evidence_sha256") != refs["motion_gate_evidence"]["sha256"]
+            or gate.get("hardware_verified") is not False
+            or formal["hidden_dims"] != [2048, 1024, 512]
+            or exe["control"] != job.as_run_record()["control"]
+            or evidence["status"] != "ZERO_PPO_MOTION_GATE_COMPLETED"
+            or evidence["PPO_updates"] != 0
+            or evidence["model"]["actor"]["sha256"] != actor
+            or evidence["model"]["manifest"]["sha256"] != refs["motion_export"]["sha256"]
+            or evidence["simulations"]["physical_solver"]
+            != dict(
+                type="TGS",
+                positions=128,
+                velocities=8,
+                ground="native plane",
+                mechanical_stops=True,
+            )
+            or not evidence["simulations"]["paired_DR_valid"]
+            or evidence["simulations"]["relay_fault_count"] != 0
+            or (len(geometry["bodies"]), len(geometry["collision_shapes"])) != (39, 40)
+        ):
+            raise ValueError("Jump v8 Motion selection or paired physical evidence differs")
 
 
 def allocation(job):
@@ -139,10 +171,10 @@ def allocation(job):
             or record["total_PPO_updates"] != prior["total_PPO_updates"] - prior["used_PPO_updates"]
         ):
             raise ValueError("Jump relay predecessor and remaining allocation differ")
-        if relay.height_course(job) and any(
+        if (relay.height_course(job) or relay.whole_height(job)) and any(
             attempt["status"] == "RUNNING" for attempt in budget.get("attempts", {}).values()
         ):
-            raise ValueError("Jump v7 predecessor still has an unsettled attempt")
+            raise ValueError("Jump height relay predecessor still has an unsettled attempt")
     if job.initialization.mode == "actor_only" and (
         "prior_allocation" not in record
         or record.get("actor_initialization") != _bootstrap_ref(job)
@@ -197,6 +229,68 @@ def validate_height_source(job, grant, source):
         or p.get("relay_binding") != learner_binding(previous)
     ):
         raise ValueError("Jump v7 seed differs from the paid, stopped v6 execution lineage")
+
+
+def validate_whole_height_source(job, grant, source):
+    """Separate the v7 debit, terminal save and preserved u400 mean source."""
+    from native_stand.experiments.config import job_from_record
+
+    prior = grant.get("prior_allocation", {})
+    if (
+        not {
+            "run",
+            "state",
+            "budget",
+            "run_id",
+            "checkpoint",
+            "checkpoint_update",
+            "uncheckpointed_updates",
+            "used_PPO_updates",
+        }
+        <= prior.keys()
+    ):
+        raise ValueError("Jump v8 requires the v7 debit and latest complete save")
+    before, state = (_read_binding(prior[k]) for k in ("run", "state"))
+    previous = job_from_record(before["config"])
+    run = Path(prior["run"]["path"]).resolve().parent
+    p = source.payload
+    latest = state.get("latest_model") or {}
+    saved = prior["checkpoint_update"]
+    charged = prior["used_PPO_updates"]
+    refs, old_refs = (j.assets["jump_bindings"] for j in (job, previous))
+    if (
+        state.get("status") != "FAILED"
+        or not state.get("failure")
+        or state.get("run_id") != before.get("run_id")
+        or state.get("run_id") != prior["run_id"]
+        or state.get("updates_used") != charged
+        or type(saved) is not int
+        or not 400 <= saved <= charged
+        or prior["uncheckpointed_updates"] != charged - saved
+        or latest.get("update") != saved
+        or latest.get("sha256") != prior["checkpoint"]["sha256"]
+        or Path(prior["checkpoint"]["path"]).resolve()
+        != run / "checkpoints" / f"model_update_{saved}.pt"
+        or Path(latest.get("checkpoint", "")).resolve()
+        != Path(prior["checkpoint"]["path"]).resolve()
+        or Path(prior["state"]["path"]).resolve() != run / "state.json"
+        or Path(prior["budget"]["path"]).resolve() != run / "budget.json"
+        or file_sha256(prior["checkpoint"]["path"]) != prior["checkpoint"]["sha256"]
+        or Path(p.get("run_identity", "")).resolve() != run
+        or p.get("logical_run_id") != before.get("logical_run_id")
+        or p.get("source_identity") != before["source"]
+        or p.get("update") != 400
+        or not relay.height_course(previous)
+        or previous.reward.version != relay.HEIGHT_REWARD
+        or previous.assets["jump_relay"]["jump_ms"] != 800
+        or p.get("output_contract") != relay.contract(previous)
+        or p.get("relay_binding") != learner_binding(previous)
+        or any(
+            old_refs[key]["sha256"] != refs[key]["sha256"]
+            for key in REQUIRED - {"motion_actor", "motion_export", "motion_gate"}
+        )
+    ):
+        raise ValueError("Jump v8 seed or settlement differs from the identified v7 lineage")
 
 
 def learner_binding(job):

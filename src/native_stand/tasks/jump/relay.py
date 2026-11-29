@@ -27,6 +27,9 @@ TEACHER_COURSE = "jump_relay_independent_cohorts_v6"
 HEIGHT_CRITIC = "jump_relay_v4_causal_height687_v7"
 HEIGHT_REWARD = "jump_relay_supported_launch_height_v7"
 HEIGHT_COURSE = "jump_relay_height_ladder_v7"
+WHOLE_CRITIC = "jump_relay_v4_causal_whole_height694_v8"
+WHOLE_REWARD = "jump_relay_whole_height_v8"
+WHOLE_COURSE = "jump_relay_whole_height_dr_v8"
 PROTOCOL = "jump_relay_training_only_v3"
 EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
@@ -93,6 +96,11 @@ TEACHER_FIELDS = (
 TEACHER_CRITIC_DIM = sum(n for _, n in TEACHER_FIELDS)
 HEIGHT_FIELDS = (*TEACHER_FIELDS, ("supported_launch_memory", 11), ("catch_window_s", 1))
 HEIGHT_CRITIC_DIM = sum(n for _, n in HEIGHT_FIELDS)
+WHOLE_FIELDS = (
+    *((name, width) for name, width in HEIGHT_FIELDS if name != "aligned_clearance_record"),
+    ("whole_height_memory", 8),
+)
+WHOLE_CRITIC_DIM = sum(n for _, n in WHOLE_FIELDS)
 TUCK_DWELL_MS = 20
 TUCK_WHEEL_M = 0.04
 TUCK_GUIDE_GAP_M = 0.12
@@ -119,6 +127,15 @@ HEIGHT_VZ = 4.0
 HEIGHT_WORK = 4.0
 HEIGHT_UTILIZATION = 2.0
 HEIGHT_IMPACT_BW = 20.0
+WHOLE_EXPLORATION = ((0.14, 4.5), (0.12, 4.0), (0.08, 3.0))
+WHOLE_DR = ((0.0, 0.0, 0.0), (0.06, 0.003, 0.10), (0.10, 0.005, 0.25))
+WHOLE_SPRING_RANGES = ((0.85, 1.15), (0.80, 1.20), (0.70, 1.30))
+WHOLE_LEAD = 0.8
+WHOLE_RISE_EXCESS = 250.0
+WHOLE_CLEARANCE = 125.0
+WHOLE_IMPACT_BW = 17.0
+LEGACY_FORM_WINDOW = "Jump trigger through last 1ms sample before return or termination"
+WHOLE_FORM_WINDOW = "After 30ms blend through Jump return, including any earlier flight and flight extending past return"
 
 (
     PUSH,
@@ -161,6 +178,16 @@ HEIGHT_WEIGHTS = (
     HEIGHT_VZ,
     HEIGHT_WORK,
     HEIGHT_UTILIZATION,
+)
+WHOLE_WEIGHTS = (
+    WHOLE_LEAD,
+    *TEACHER_WEIGHTS[5:11],
+    LANDING_POSE,
+    TILT_RATE,
+    HEIGHT_RISE,
+    HEIGHT_EXCESS,
+    WHOLE_RISE_EXCESS,
+    WHOLE_CLEARANCE,
 )
 PUSH_SPEED_CAP = 2.4
 POSITIVE_SHAPING_BOUND = PUSH_SPEED_CAP * PUSH + LIFT + AIR_RISE + AIR_WHEEL + AIR_TUCK
@@ -212,6 +239,16 @@ HEIGHT_OUTCOME_FIELDS = (
     "short_shadow_caught",
     "short_shadow_false_positive",
 )
+WHOLE_OUTCOME_FIELDS = (
+    *(name for name in HEIGHT_OUTCOME_FIELDS if "virtual_clear" not in name),
+    "height_anchor_caught_dual_height",
+    "short_shadow_paired",
+    "moving_command_attempted",
+)
+
+
+def whole_height(job):
+    return job.curriculum.version == WHOLE_COURSE
 
 
 def height_course(job):
@@ -219,7 +256,7 @@ def height_course(job):
 
 
 def tuck_course(job):
-    return job.curriculum.version in (TUCK_COURSE, TEACHER_COURSE, HEIGHT_COURSE)
+    return job.curriculum.version in (TUCK_COURSE, TEACHER_COURSE, HEIGHT_COURSE, WHOLE_COURSE)
 
 
 def history_teacher(job):
@@ -231,6 +268,7 @@ def extended_tuck(job):
         EXTENDED_TUCK_REWARD,
         TEACHER_REWARD,
         HEIGHT_REWARD,
+        WHOLE_REWARD,
     )
 
 
@@ -298,6 +336,8 @@ def fast_tick_options(job):
 
 
 def critic_fields(job):
+    if whole_height(job):
+        return WHOLE_FIELDS
     if height_course(job):
         return HEIGHT_FIELDS
     if history_teacher(job):
@@ -315,7 +355,7 @@ def contract(job):
             training_reused_catch_ms=rule["reused_catch_ms"],
             training_reused_catch_stable_ms=rule["reused_catch_stable_ms"],
         )
-        if height_course(job)
+        if height_course(job) or whole_height(job)
         else {}
     )
     return dict(
@@ -361,7 +401,7 @@ def contract(job):
             roll_rad=LEVEL_LIMITS_RAD[0],
             pitch_rad=LEVEL_LIMITS_RAD[1],
             tilt_rate_scale_rad_s=TILT_RATE_SCALE_RAD_S,
-            quality_window="Jump trigger through last 1ms sample before return or termination",
+            quality_window=WHOLE_FORM_WINDOW if whole_height(job) else LEGACY_FORM_WINDOW,
         ),
         motion_actor_sha256=job.assets.get("jump_bindings", {})
         .get("motion_actor", {})
@@ -393,7 +433,8 @@ def build_task(job):
     approach_min, approach_max = rule.get("approach_min_ms"), rule.get("approach_max_ms")
     tuck = tuck_course(job)
     teacher = history_teacher(job)
-    high = height_course(job)
+    whole = whole_height(job)
+    high = height_course(job) or whole
     interface, actor_dim, action = (
         (history.INTERFACE, history.ACTOR_DIM, history.ACTION)
         if teacher
@@ -413,6 +454,9 @@ def build_task(job):
     if high:
         course, critic, critic_dim = HEIGHT_COURSE, HEIGHT_CRITIC, HEIGHT_CRITIC_DIM
         reward, weights = HEIGHT_REWARD, HEIGHT_WEIGHTS
+        if whole:
+            course, critic, critic_dim = WHOLE_COURSE, WHOLE_CRITIC, WHOLE_CRITIC_DIM
+            reward, weights = WHOLE_REWARD, WHOLE_WEIGHTS
         rule_keys |= {"reused_catch_ms", "reused_catch_stable_ms"}
         initializations = (
             ("scratch",) if job.assets.get("preparation_only") is True else ("actor_only",)
@@ -421,16 +465,18 @@ def build_task(job):
             not teacher
             or not reuses
             or jump not in HEIGHT_WINDOWS_MS
+            or (whole and jump != 850)
             or catch != 1200
             or type(rule.get("reused_catch_ms")) is not int
             or rule.get("reused_catch_ms") != 750
             or type(rule.get("reused_catch_stable_ms")) is not int
             or rule.get("reused_catch_stable_ms") not in (250, 300)
+            or (whole and rule["reused_catch_stable_ms"] != 300)
             or (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s)
-            != HEIGHT_EXPLORATION[0]
+            != (WHOLE_EXPLORATION if whole else HEIGHT_EXPLORATION)[0]
         ):
             raise ValueError(
-                "Jump v7 needs the height ladder and explicit full/reused catch windows"
+                "Jump height relay needs its versioned ladder and explicit full/reused catch windows"
             )
     if (
         (job.task, job.algorithm, job.backend) != ("jump", "ppo", "isaac")
@@ -496,7 +542,7 @@ def build_task(job):
         or job.runtime.steps_per_env * POLICY_MS != jump
         or jump * 0.001 * PROCESS_COST_RATE_BOUND * process_time_scale(jump, teacher) > 10.0
         or -FAILURE * job.ppo.gamma ** (job.runtime.steps_per_env - 1)
-        <= POSITIVE_SHAPING_BOUND
+        <= (WHOLE_LEAD if whole else POSITIVE_SHAPING_BOUND)
         + jump * 0.001 * PROCESS_COST_RATE_BOUND * process_time_scale(jump, teacher)
         or any(
             x in job.assets
@@ -604,8 +650,8 @@ class AirProgress:
             self.tuck_ready = torch.zeros(n, **marks)
             self.tuck_streak = torch.zeros_like(self.streak)
 
-    def observe_form(self, sample, leg_q, observed):
-        """Track measured form at the trigger and through the first terminal tick."""
+    @staticmethod
+    def form_errors(sample, leg_q):
         left, right = sample["length"].unbind(-1)
         forward_left, forward_right = sample["swing"].unbind(-1)
         delta = forward_left - forward_right
@@ -613,9 +659,13 @@ class AirProgress:
         hip_l, active_l, hip_r, active_r = leg_q.unbind(-1)
         # CAD up +Y, forward -Z. Scene angles are projected (pitch X, roll Z).
         pitch, roll = sample["tilt"].unbind(-1)
-        form = torch.stack(
+        return torch.stack(
             (left - right, swing, roll, pitch, hip_l + hip_r, active_l - active_r), -1
         )
+
+    def observe_form(self, sample, leg_q, observed):
+        """Track measured form at the trigger and through the first terminal tick."""
+        form = self.form_errors(sample, leg_q)
         measured = torch.where(observed[:, None], form.abs(), 0.0)
         self.form_peak.copy_(torch.maximum(self.form_peak, measured))
         self.level_squares.add_(measured[:, 2:4].square())
@@ -653,10 +703,11 @@ class AirProgress:
         self.touchdown_down.copy_(torch.where(first, -sample["COMv"][:, 2], self.touchdown_down))
         self.landed |= first
         window = self.landed & (elapsed_ms - self.first_land_ms < 20) & valid
+        force = sample.get("support_force_N")
+        if force is None:
+            force = sample["normal"].sum(-1)
         self.land_peak.copy_(
-            torch.where(
-                window, torch.maximum(self.land_peak, sample["normal"].sum(-1)), self.land_peak
-            )
+            torch.where(window, torch.maximum(self.land_peak, force), self.land_peak)
         )
 
     def _tuck_progress(self, wheel, guide, sample, open_window):
@@ -756,12 +807,7 @@ class AirProgress:
             )
         )
         self.in_clearance.copy_(passed)
-        form_sq = self.observe_form(sample, leg_q, observed).square()
-        symmetry = form_sq[:, :2].sum(-1)
-        alignment = form_sq[:, 2:].sum(-1)
-        # Angular rate about body X/Z damps pitch/roll; body Y is yaw.
-        omega = sample["omega"]
-        rate = (omega[:, 0].square() + omega[:, 2].square()) / TILT_RATE_SCALE_RAD_S**2
+        form = self.observe_form(sample, leg_q, observed)
         near_handoff = elapsed_ms > jump_ms - PREPARE_LANDING_MS
         tuck_min_vz = EXTENDED_TUCK_MIN_VZ if self.extended_tuck else 0.0
         tuck_open = first_flight & (vz >= tuck_min_vz) & (not near_handoff)
@@ -774,6 +820,36 @@ class AirProgress:
             rear = ((-sample["swing"].amax(-1) + 0.12) / 0.60).clamp(0, 1)
             tucked = wheel.clamp_min(0) * close_guide * (0.25 + 0.40 * short + 0.35 * rear)
             weights = WEIGHTS
+        process = self.process_reward(sample, elapsed_ms, jump_ms, observed, forward_error, form)
+        return (
+            PUSH
+            * credit(
+                self.push,
+                vz.clamp(0, PUSH_SPEED_CAP),
+                ground & ~self.taken & (self.high or elapsed_ms <= QUICK_MS),
+            )
+            + (
+                0.0
+                if self.high
+                else LIFT * lift * (0.25 + 0.75 * (1.0 - self.takeoff_ms / 500.0).clamp(0, 1))
+            )
+            + weights[2]
+            * credit(self.rise, (z - self.start_z).clamp_min(0), first_flight, bounded=True)
+            + weights[3] * credit(self.wheel, wheel, first_flight, bounded=True)
+            + weights[4] * credit(self.tuck, tucked, tuck_open, bounded=not self.tuck_course)
+            + process
+        )
+
+    def process_reward(self, sample, elapsed_ms, jump_ms, observed, forward_error, form):
+        form_sq = form.square()
+        symmetry = form_sq[:, :2].sum(-1)
+        alignment = form_sq[:, 2:].sum(-1)
+        # Angular rate about body X/Z damps pitch/roll; body Y is yaw.
+        omega = sample["omega"]
+        rate = (omega[:, 0].square() + omega[:, 2].square()) / TILT_RATE_SCALE_RAD_S**2
+        near_handoff = elapsed_ms > jump_ms - PREPARE_LANDING_MS
+        tuck_min_vz = EXTENDED_TUCK_MIN_VZ if self.extended_tuck else 0.0
+        vz = sample["COMv"][:, 2]
         preparing = self.taken & ((~self.landed & (vz < tuck_min_vz)) | near_handoff)
         pose_cost = preparing * landing_pose_error(sample).clamp_max(1.0)
         if self.teacher:
@@ -795,24 +871,7 @@ class AirProgress:
             )
         )
         self.process_cost.sub_(process)
-        return (
-            PUSH
-            * credit(
-                self.push,
-                vz.clamp(0, PUSH_SPEED_CAP),
-                ground & ~self.taken & (self.high or elapsed_ms <= QUICK_MS),
-            )
-            + (
-                0.0
-                if self.high
-                else LIFT * lift * (0.25 + 0.75 * (1.0 - self.takeoff_ms / 500.0).clamp(0, 1))
-            )
-            + weights[2]
-            * credit(self.rise, (z - self.start_z).clamp_min(0), first_flight, bounded=True)
-            + weights[3] * credit(self.wheel, wheel, first_flight, bounded=True)
-            + weights[4] * credit(self.tuck, tucked, tuck_open, bounded=not self.tuck_course)
-            + process
-        )
+        return process
 
     def terminal_reward(self, success, mass, *, launch=None):
         """Score the last Jump transition, after Motion proves the outcome."""
@@ -919,10 +978,14 @@ def catch_pose_ok(sample, forward, command, lateral):
     )
 
 
-def summarise_outcomes(speed_band, marks, statistics, *, tuck_course=False, height_course=False):
+def summarise_outcomes(
+    speed_band, marks, statistics, *, tuck_course=False, height_course=False, whole=False
+):
     """Reduce on the device, read one small receipt, keep empty populations null."""
     fields = (
-        HEIGHT_OUTCOME_FIELDS
+        WHOLE_OUTCOME_FIELDS
+        if whole
+        else HEIGHT_OUTCOME_FIELDS
         if height_course
         else TUCK_OUTCOME_FIELDS
         if tuck_course
@@ -936,7 +999,15 @@ def summarise_outcomes(speed_band, marks, statistics, *, tuck_course=False, heig
     samples = masks.sum(0)
     totals = torch.where(masks, values, 0.0).sum(0)
     maxima = values.masked_fill(~masks, -torch.inf).amax(0)
-    packed = torch.cat((bands.flatten().float(), samples, totals, maxima)).cpu().tolist()
+    impact = values.new_empty(0)
+    if whole:
+        vs, seen = statistics["impact_peak_BW"]
+        ordered = vs.masked_fill(~seen, torch.inf).sort().values
+        ranks = (seen.sum().clamp_min(1) - 1) * vs.new_tensor([0.5, 0.9])
+        impact = torch.lerp(
+            ordered[ranks.floor().long()], ordered[ranks.ceil().long()], ranks.frac()
+        )
+    packed = torch.cat((bands.flatten().float(), samples, totals, maxima, impact)).cpu().tolist()
     width = len(fields)
     band_counts = [list(map(int, packed[i * width : (i + 1) * width])) for i in range(3)]
     total_counts = dict(zip(fields, map(sum, zip(*band_counts, strict=True)), strict=True))
@@ -976,8 +1047,23 @@ def summarise_outcomes(speed_band, marks, statistics, *, tuck_course=False, heig
         summary["rates"].update(
             tuck_given_takeoff_rate=ratio("tuck_milestone", "took_off"),
             caught_tuck_rate=ratio("caught_tuck", "attempted"),
-            quality_virtual_clear_rate=ratio("quality_virtual_clear", "attempted"),
             high_actual_entry_rate=ratio("high_actual_entry", "high_command_attempted"),
+        )
+        if not whole:
+            summary["rates"]["quality_virtual_clear_rate"] = ratio(
+                "quality_virtual_clear", "attempted"
+            )
+    if whole:
+        seen = summary["statistic_samples"]["impact_peak_BW"]
+        summary["percentiles"] = dict(
+            impact_peak_p50_BW=packed[-2] if seen else None,
+            impact_peak_p90_BW=packed[-1] if seen else None,
+        )
+        summary["rates"].update(
+            short_shadow_false_positive_rate=ratio(
+                "short_shadow_false_positive", "short_shadow_paired"
+            ),
+            moving_command_fraction=ratio("moving_command_attempted", "attempted"),
         )
     return band_counts, summary
 

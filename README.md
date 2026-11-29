@@ -120,6 +120,8 @@ Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_sh
 
 五帧接力 v7 的零额度配方为 `configs/jobs/jump_relay_height_v7_isaac_prepared.json`。它从停存的 v6 Actor 开始，配合新 687D Critic 先练带速高跳，再逐档开放更强的域随机化。接管窗口、接稳评分及旧额度移交见 [v7 带速高跳课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v7-带速高跳课程)。
 
+平地双高度 v8 的零额度配方为 `configs/jobs/jump_relay_whole_height_v8_isaac_prepared.json`。它绑定通过同源 Isaac 对照的 Motion v3 u2900，从 v7 u400 初始化五帧 Actor，采用 850 ms 接管及独立 694D Critic。接稳后按质心增高和首飞的整车最低点峰值结算。配置、门槛及验证范围见 [v8 平地双高度课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v8-平地双高度课程)。
+
 与 Motion／Recovery 对齐的 V4 等效执行可应用 `configs/jobs/jump_v4_pd_only_isaac_overrides.json`：沿实测接触 Isaac 配方使用原 C/FSM、V4 和限矩，送入 V4 的电机请求取补偿前的 PD。此覆盖项不分配更新，旧补偿执行版本的完整 checkpoint 不跨用。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare未配置物理步数时只读已有开发数据；显式闭环配方按实际物理子步记账。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
