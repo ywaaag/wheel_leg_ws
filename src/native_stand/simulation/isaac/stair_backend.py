@@ -465,6 +465,7 @@ def atomic_dependencies(job):
         (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD),
         (MOTION_RECEIVE_SYM_REWARD, MOTION_RECEIVE_EARLY_REWARD),
         (MOTION_RECEIVE_EARLY_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD),
+        (MOTION_RECEIVE_QUICK_TUCK_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD),
     )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}

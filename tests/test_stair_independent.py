@@ -3257,20 +3257,20 @@ def test_quick_tuck_early_load_monotonic_peak_dwell_and_bounce_chassis_penalties
 def test_quick_tuck_heading_from_quat_yaw_cost_and_stage_yaw_gate():
     import math
 
-    # Base upright orientation facing +Y: +90 deg about world X -> q = (r, r, 0, 0).
+    # Base upright orientation facing +Y in SDK xyzw convention: +90 deg about world X -> q = (r, 0, 0, r).
     r = math.sqrt(0.5)
 
     def quat_yaw_pitch(yaw_deg, pitch_deg=0.0):
-        # q = q_z(yaw) * q_x(90 deg + pitch)
+        # q = q_z(yaw) * q_x(90 deg + pitch) in SDK (x, y, z, w) order.
         a = math.radians(90.0 + pitch_deg) * 0.5
         b = math.radians(yaw_deg) * 0.5
         ca, sa = math.cos(a), math.sin(a)
         cb, sb = math.cos(b), math.sin(b)
-        return [cb * ca, cb * sa, sb * sa, sb * ca]
+        return [cb * sa, sb * sa, sb * ca, cb * ca]
 
     quats = torch.tensor(
         [
-            [r, r, 0.0, 0.0],
+            [r, 0.0, 0.0, r],
             quat_yaw_pitch(0.0, 25.0),
             quat_yaw_pitch(30.0, 0.0),
             quat_yaw_pitch(-35.0, 15.0),
