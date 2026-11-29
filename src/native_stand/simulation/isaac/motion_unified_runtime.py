@@ -203,6 +203,7 @@ class UnifiedRuntime:
                     slip=0.025 * draw[down, 3],
                     forward_offset=forward_offset,
                     surface_z=surface_z,
+                    reverse_heading=speed < 0 if self.outcome else None,
                 )
                 self.downhill.progress.reset(
                     local,
@@ -227,6 +228,7 @@ class UnifiedRuntime:
         slip,
         forward_offset=0.0,
         surface_z=0.0,
+        reverse_heading=None,
     ):
         from isaaclab.utils.math import quat_mul
 
@@ -238,7 +240,14 @@ class UnifiedRuntime:
             (torch.sin(base_angle / 2), base_angle * 0, base_angle * 0, torch.cos(base_angle / 2)),
             -1,
         )
-        root = torch.cat((e.scene.env_origins[ids].clone(), quat_mul(slope, nominal)), -1)
+        orientation = quat_mul(slope, nominal)
+        if reverse_heading is not None:
+            # XYZW half turn about world Z: qz(π) * q. Rotate the complete
+            # attitude and root twist, keeping leg/channel conventions intact.
+            x, y, zq, w = orientation.unbind(-1)
+            flipped = torch.stack((-y, x, w, -zq), -1)
+            orientation = torch.where(reverse_heading[:, None], flipped, orientation)
+        root = torch.cat((e.scene.env_origins[ids].clone(), orientation), -1)
         root[:, 1] += forward_offset
         root[:, 2] += z + surface_z
         q = bank["q"][level, row]
@@ -256,6 +265,9 @@ class UnifiedRuntime:
             ),
             -1,
         )
+        if reverse_heading is not None:
+            flipped = velocity * velocity.new_tensor([-1, -1, 1, -1, -1, 1])
+            velocity = torch.where(reverse_heading[:, None], flipped, velocity)
         wheel = forward[:, None] * bank["wheel_gain"][level, row]
         dq[:, self.wheels] = wheel * torch.stack((1 + slip, 1 - slip), -1)
         e.robot.write_root_pose_to_sim_index(root_pose=root, env_ids=ids)
@@ -323,7 +335,12 @@ class UnifiedRuntime:
         exempt = air | buffer
         if self.downhill is not None:
             down = self.downhill.progress
-            exempt |= self.downhill.expand(down.air | down.buffer | down.height_transition)
+            height = down.air | down.buffer | down.height_transition
+            if self.outcome:
+                # Height above the tread directly under the root jumps at
+                # each lip. The outcome uses actual runout height and load.
+                height |= down.started & (down.final_tick < 0)
+            exempt |= self.downhill.expand(height)
         return exempt
 
     def loads(self):
@@ -337,7 +354,14 @@ class UnifiedRuntime:
     def command(self, age, target, goals):
         r = self.progress
         cmd, rate = u.schedule(
-            age, target, goals, self.axis, r.rise_tick * 0.01, r.launch_tick * 0.01, self.wave
+            age,
+            target,
+            goals,
+            self.axis,
+            r.rise_tick * 0.01,
+            r.launch_tick * 0.01,
+            self.wave,
+            outcome=self.outcome,
         )
         if self.dynamic_kind is not None:
             kind = self.dynamic_kind[self.env.command_index]
@@ -367,9 +391,7 @@ class UnifiedRuntime:
             due |= u.short_focus(self.axis) & (step >= u.SHORT_FOCUS_STEPS)
         if self.downhill is not None:
             down = self.downhill
-            due[down.ids] = step[down.ids] >= down.horizon_steps
-            if self.outcome:
-                due[down.ids] |= down.progress.final_tick >= 0
+            due[down.ids] = down.due(step)
             e.recovery_snapshot[down.ids, 4] = (
                 e.recovery_snapshot[down.ids, 4].bool() | down.progress.invalid
             ).to(e.recovery_snapshot)

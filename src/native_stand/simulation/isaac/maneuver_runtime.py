@@ -72,7 +72,10 @@ class QualityAdapter:
             measured_height = torch.where(v3.exempt_height(), 0.34, measured_height)
         downhill = None if v3 is None else v3.downhill
         if downhill is not None:
-            kw["support_grace"] = downhill.expand(downhill.progress.air)
+            support = downhill.progress.air
+            if v3.outcome:
+                support = downhill.progress.started
+            kw["support_grace"] = downhill.expand(support)
         decision = self.original.observe(
             **{
                 **kw,
@@ -95,7 +98,10 @@ class QualityAdapter:
                 active = kw["controlled"] & kw["valid"]
                 body = body | (downhill.expand(downhill.progress.body_hit) & active)
                 failed = body | (downhill.expand(downhill.progress.failed()) & active)
-                decision["causes"][:, -1] |= downhill.expand(downhill.progress.long_air) & active
+                if not v3.outcome:
+                    decision["causes"][:, -1] |= (
+                        downhill.expand(downhill.progress.long_air) & active
+                    )
             decision["terminated"] |= failed
             self.original.sent |= failed
             self.env.recovery_cause_snapshot[:, 4] |= body
@@ -206,10 +212,13 @@ def environment_class(base, config, *, reward_config=None):
 
                     result = v3.finish(result)
                     age = self.rise_hold.episode.steps.float() * 0.01
+                    end = unified.scoring_end(v3.axis, outcome=v3.outcome)
                     scoring = (
                         age
                         >= unified.scoring_start(self.target_xy, self.maneuver_goal_height, v3.axis)
-                    ) & (age <= unified.scoring_end(v3.axis))
+                    ) & (age <= end)
+                    if v3.outcome:
+                        scoring &= (v3.axis != unified.TURN) | (age < end)
                     v3.observe(result, scoring)
                     v3_reward(self, config)
                 elif (

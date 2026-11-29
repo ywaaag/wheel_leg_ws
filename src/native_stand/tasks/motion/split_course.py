@@ -409,18 +409,19 @@ class SplitCourse:
                     if not all(math.isfinite(v) for v in target):
                         raise ValueError("实际自转端点必须有限")
                     if self.VERSION in unified.COURSE_REWARDS:
-                        variants = unified.variants(
-                            axis, target, outcome=self.VERSION == unified.OUTCOME_COURSE
-                        )
+                        outcome = self.VERSION == unified.OUTCOME_COURSE
+                        variants = unified.variants(axis, target, outcome=outcome)
                         transition = (
                             self.VERSION in unified.PROGRESSIVE_COURSES
                             and axis == unified.DOWNHILL_AXIS
                             and unified.descent_stage(self.VERSION, level)[0] >= 3
                         )
                         if transition:
-                            variants = [
-                                (str(i), target, w) for i, w in enumerate((0.70, 0.15, 0.15))
-                            ]
+                            variants = (
+                                unified.descent_variants(target, transition=True)
+                                if outcome
+                                else [(str(i), target, w) for i, w in enumerate((0.70, 0.15, 0.15))]
+                            )
                         # Largest-remainder allocation keeps exact slots and prioritizes fractional misses.
                         count = [int(n * x[2]) for x in variants]
                         order = sorted(
@@ -431,7 +432,11 @@ class SplitCourse:
                         for i in order[: n - sum(count)]:
                             count[i] += 1
                         for size, (tag, cmd, _) in zip(count, variants, strict=True):
-                            terrain = unified.ROUGH_FAMILIES[tag] if axis == "rough_h1" else None
+                            terrain = (
+                                unified.ROUGH_FAMILIES[tag.split("_")[0]]
+                                if axis == "rough_h1"
+                                else None
+                            )
                             add(
                                 size,
                                 cmd,
@@ -439,7 +444,9 @@ class SplitCourse:
                                 f"focus_{axis}_{level}_{tag}_{p}",
                                 axis=axis,
                                 terrain=terrain,
-                                descent_start_tread=int(tag) if transition else 0,
+                                descent_start_tread=int(tag.rsplit("_", 1)[-1])
+                                if transition
+                                else 0,
                             )
                     else:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)

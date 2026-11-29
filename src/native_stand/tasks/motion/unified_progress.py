@@ -59,6 +59,7 @@ POSE_COLUMNS = (
     "world_drift_peak_mps",
 )
 OUTCOME_METRICS = ("tail_brake_ready_fraction", "last_100ms_vx_mae_mps")
+TURN_COLUMNS = ("seen_episodes", "pitch_peak_rad", "roll_peak_rad")
 
 
 class Progress:
@@ -98,6 +99,9 @@ class Progress:
         self.drift_peak = f()
         self.tail_vx_sum = f()
         self.tail_last_vx_sum = f() if outcome else None
+        if outcome:
+            self.turn_counts = f(2)
+            self.turn_peaks = f(2, 2)
         self.release_height = f()
         self.injected = f().bool()
 
@@ -140,6 +144,8 @@ class Progress:
         self.last_x[ids] = position
         if self.outcome:
             self.tail_last_vx_sum[ids] = 0
+            self.turn_counts[ids] = 0
+            self.turn_peaks[ids] = 0
 
     def native(self, ids, tick, load, body_hit):
         fresh = tick > self.start_tick[ids]
@@ -154,7 +160,15 @@ class Progress:
     def asymmetric(self, axis, tick):
         air, buffer = u.cushion_window(self.touch_ms, tick)
         brakes = ((axis == u.BRAKE) | (axis == u.LAUNCH)) & (self.brake_tick < 0)
-        return brakes | ((axis == u.DROP) & (air | buffer))
+        asymmetric = brakes | ((axis == u.DROP) & (air | buffer))
+        if self.outcome:
+            age_ms = tick - self.start_tick
+            asymmetric |= (
+                (axis == u.TURN)
+                & (age_ms < 1000 * u.TURN_RECOVERED_S)
+                & (age_ms >= 1000 * u.TURN_ENTER_S)
+            )
+        return asymmetric
 
     def observe(
         self,
@@ -277,6 +291,28 @@ class Progress:
         self.drift_peak.copy_(
             torch.maximum(self.drift_peak, torch.where(valid, linear.norm(dim=-1), 0))
         )
+        if self.outcome:
+            age = step - 1  # The command in this physical sample was sent before increment.
+            enter = (age >= round(100 * u.TURN_ENTER_S)) & (age < round(100 * u.TURN_STEADY_S))
+            leave = (age >= round(100 * u.TURN_EXIT_S)) & (age < round(100 * u.TURN_RECOVERED_S))
+            observed = torch.stack((enter, leave), -1) & (valid & (axis == u.TURN))[:, None]
+            self.turn_counts.add_(observed)
+            angles = torch.where(observed[..., None], posture[:, None, :2].abs(), 0.0)
+            self.turn_peaks.copy_(torch.maximum(self.turn_peaks, angles))
+
+    def turn_outcomes(self, ids):
+        counts = self.turn_counts[ids]
+        peak = self.turn_peaks[ids]
+        expected = (
+            counts.new_tensor(
+                [u.TURN_STEADY_S - u.TURN_ENTER_S, u.TURN_RECOVERED_S - u.TURN_EXIT_S]
+            )
+            * 100
+        )
+        covered = (counts >= (0.9 * expected).ceil()).all(-1)
+        passed = (peak <= u.TURN_TRANSITION_PEAK).all(dim=(-1, -2))
+        pack = torch.cat(((counts > 0)[..., None], peak), -1)
+        return covered, passed, pack
 
     def summary(self, ids, axis, count, target, terminated, *, is_dr=None):
         brake, launch, drop = axis == u.BRAKE, axis == u.LAUNCH, axis == u.DROP

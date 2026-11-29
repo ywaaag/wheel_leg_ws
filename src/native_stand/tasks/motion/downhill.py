@@ -17,7 +17,8 @@ RUNOUT_M = 4.0
 SPAWN_DISTANCE_M = (0.85, 1.30)
 SPEED_MPS = 1.0
 PROGRESSIVE_STAGES = ((1, 0.5), (3, 0.5), (3, 0.8), (6, 0.8), (6, 1.0), (10, 1.0))
-OUTCOME_STAGES = ((1, 1.0), (3, 1.2), (3, 1.5), (6, 1.5), (6, 2.0), (10, 2.0))
+OUTCOME_SPEED_MPS = 2.0
+OUTCOME_STAGES = tuple((n, OUTCOME_SPEED_MPS) for n in RISERS)
 # The neutral 0.275 m pose reaches 0.206 m behind the base, below the
 # preceding high tread. Keep that linkage clear before approaching the next lip.
 TRANSITION_SPAWN_M = (0.035, 0.067)
@@ -26,11 +27,12 @@ REBOUND_WINDOW_MS = 350
 HEIGHT_M = 0.34
 SUPPORT_DWELL_MS = 20
 AIR_LIMIT_MS = 300
-OUTCOME_AIR_LIMIT_MS = 500
+FLIGHT_DIAGNOSTIC_MS = 500
 LIP_CONTACT_HISTORY_MS = 25
 BUFFER_MS = 180
 FINISH_DWELL_STEPS = 50
 FINISH_DEADLINE_MS = 1000
+RUNOUT_DEADLINE_MS = 2000
 SPEED_TOLERANCE_MPS = 0.20
 ANGLE_PEAK = math.radians(12)
 ANGLE_RMS = math.radians(5)
@@ -67,7 +69,13 @@ PROGRESSIVE_METRICS = (
     "rebound_peak_mps",
     "rebound_height_m",
 )
-OUTCOME_METRICS = ("runout_reached", "runout_dual_loaded", "fall_risers_peak")
+OUTCOME_METRICS = (
+    "runout_reached",
+    "runout_dual_loaded",
+    "fall_risers_peak",
+    "max_unloaded_ms",
+    "skipped_contact_treads",
+)
 
 
 def geometry_configuration():
@@ -111,10 +119,18 @@ def reward_configuration(*, progressive=False, outcome=False):
             rebound_limit_mps=REBOUND_LIMIT_MPS,
         )
     if outcome:
+        for key in (
+            "unsupported_limit_ms",
+            "descent_roll_pitch_rms_deg",
+            "descent_roll_pitch_peak_deg",
+        ):
+            del fields[key]
         fields.update(
-            version="motion_downhill_runout_catch_v3",
+            version="motion_downhill_bidirectional_runout_catch_v4",
             stages=[list(x) for x in OUTCOME_STAGES],
-            unsupported_limit_ms=OUTCOME_AIR_LIMIT_MS,
+            command_directions=[-1, 1],
+            finish_deadline_ms=RUNOUT_DEADLINE_MS,
+            long_air_diagnostic_ms=FLIGHT_DIAGNOSTIC_MS,
             speed_tolerance_fraction=0.20,
             acceptance_surface="both_main_wheels_on_bottom_runout",
             skipped_treads_are_diagnostic=True,
@@ -122,10 +138,11 @@ def reward_configuration(*, progressive=False, outcome=False):
     return fields
 
 
-def episode_steps(risers, start_tread, speed):
+def episode_steps(risers, start_tread, speed, *, outcome=False):
     """Upper bound from the worst reset distance plus roll-out and landing time."""
     distance = TRANSITION_SPAWN_M[1] if start_tread > 0 else SPAWN_DISTANCE_M[1]
-    return math.ceil(200 + 100 * (distance + (risers - start_tread - 1) * TREAD_M) / speed)
+    extra = 300 if outcome else 200  # 1 s traversal slack + 2 s runout in v7
+    return math.ceil(extra + 100 * (distance + (risers - start_tread - 1) * TREAD_M) / abs(speed))
 
 
 def tread_index(forward, risers):
@@ -142,9 +159,9 @@ class Progress:
         self.speed = speed
         self.progressive = start_tread is not None
         self.outcome = outcome
-        self.air_limit_ms = OUTCOME_AIR_LIMIT_MS if outcome else AIR_LIMIT_MS
+        self.air_limit_ms = FLIGHT_DIAGNOSTIC_MS if outcome else AIR_LIMIT_MS
         self.speed_tolerance = (
-            (speed * 0.20).clamp_min(SPEED_TOLERANCE_MPS) if outcome else SPEED_TOLERANCE_MPS
+            (speed.abs() * 0.20).clamp_min(SPEED_TOLERANCE_MPS) if outcome else SPEED_TOLERANCE_MPS
         )
         self.start_tread = torch.zeros_like(risers) if start_tread is None else start_tread
         z = torch.zeros_like
@@ -261,6 +278,9 @@ class Progress:
             self.runout_reached = self.started.clone()
             self.runout_loaded = self.started.clone()
             self.fall_risers_peak = z(risers)
+            self.runout_tick = self.touch_tick.clone()
+            self.max_unloaded_ms = z(risers)
+            self._time_fields += (self.runout_tick,)
             self._reset_fields += (
                 self.tread_ticks,
                 self.tread_seen,
@@ -268,6 +288,7 @@ class Progress:
                 self.runout_reached,
                 self.runout_loaded,
                 self.fall_risers_peak,
+                self.max_unloaded_ms,
             )
 
     def reset(self, ids, tick, y):
@@ -320,7 +341,12 @@ class Progress:
         if self.outcome:
             native_runout = torch.where((fresh & ~invalid)[:, None], runout_load, 0.0)
             self.final_load.copy_(native_runout)
-            self.runout_reached |= fresh & (base_y >= self.risers * TREAD_M)
+            arrived = fresh & ~invalid & (base_y >= self.risers * TREAD_M)
+            arrived &= (wheel_y.amin(-1) >= self.risers * TREAD_M) & ~self.failed()
+            self.runout_tick.copy_(
+                torch.where(arrived & ~self.runout_reached, tick, self.runout_tick)
+            )
+            self.runout_reached |= arrived
             # Both filtered physical contact points must lie on the runout,
             # even if the root or a wheel center is already beyond the lip.
             self.runout_loaded |= fresh & self.supported(native_runout, weight)
@@ -400,23 +426,32 @@ class Progress:
         )
         self.air_tread.copy_(torch.where(begin_fall, departure_tread, self.air_tread))
         self.airborne_since.copy_(torch.where(begin_fall, tick, self.airborne_since))
-        self.air_streak.copy_(torch.where(fresh & unloaded & self.started, self.air_streak + 1, 0))
+        losing_support = fresh & unloaded & self.started
+        if self.outcome:
+            losing_support &= ~self.failed()
+        self.air_streak.copy_(torch.where(losing_support, self.air_streak + 1, 0))
         overdue = self.air_streak > self.air_limit_ms
         if self.outcome:
+            self.max_unloaded_ms.copy_(torch.maximum(self.max_unloaded_ms, self.air_streak))
             flight = (self.airborne_since >= 0) & (self.touched < self.air_tread)
             overdue |= flight & unloaded & (tick - self.airborne_since >= self.air_limit_ms)
+            overdue &= ~self.failed()
             landed = new_surface & (self.airborne_since >= 0) & (touched >= self.air_tread)
             fall = torch.where(landed, touched - self.air_tread + 1, 0)
             self.fall_risers_peak.copy_(torch.maximum(self.fall_risers_peak, fall))
         self.long_air |= overdue & (self.final_tick < 0)
         # Brief upper-lip recontact doesn't reset this clock or re-arm it.
-        self.air.copy_(
+        in_flight = (
             fresh
             & unloaded
             & ~self.failed()
             & (self.airborne_since >= 0)
             & (self.touched < self.air_tread)
-            & (tick - self.airborne_since < self.air_limit_ms)
+        )
+        self.air.copy_(
+            in_flight
+            if self.outcome
+            else in_flight & (tick - self.airborne_since < self.air_limit_ms)
         )
         self.buffer.copy_((self.touch_tick >= 0) & (tick - self.touch_tick < BUFFER_MS))
         base_tread = tread_index(base_y, self.risers)
@@ -489,7 +524,9 @@ class Progress:
         self.rebound_height.copy_(torch.maximum(self.rebound_height, rebound_height))
         self.lip_tick.masked_fill_(new_surface, -1)
 
-    def observe(self, tick, *, position, speed, lateral, height, posture, valid, weight):
+    def observe(
+        self, tick, *, position, speed, lateral, height, posture, valid, weight, lane_speed=None
+    ):
         active = self.started & valid
         self.forward_distance.copy_(
             torch.where(valid, position - self.initial_y, self.forward_distance)
@@ -516,6 +553,9 @@ class Progress:
             & (lateral.abs() <= 0.15)
             & ((height - HEIGHT_M).abs() <= 0.02)
         )
+        if self.outcome:
+            stable &= (lane_speed - self.speed.abs()).abs() <= self.speed_tolerance
+            stable &= tick - self.runout_tick <= RUNOUT_DEADLINE_MS
         self.final_streak.copy_(torch.where(stable, self.final_streak + 1, 0))
         just_settled = (
             (self.final_streak >= FINISH_DWELL_STEPS)
@@ -526,8 +566,8 @@ class Progress:
         self.final_speed.copy_(torch.where(just_settled, speed, self.final_speed))
 
     def failed(self):
-        failed = self.body_hit | self.long_air | self.invalid
-        return failed if self.outcome else failed | self.skipped
+        failed = self.body_hit | self.invalid
+        return failed if self.outcome else failed | self.long_air | self.skipped
 
     def reward_terms(self, *, vz, angular, leg_length, weight, vx=None):
         # Each transient term has a small bounded contribution relative to the
@@ -539,20 +579,22 @@ class Progress:
         compress_error = torch.relu(0.19 - leg_length) + torch.relu(leg_length - 0.24)
         compliant = support / (1 + (compress_error / 0.035).square())
         quiet_load = support / (1 + (vz / 0.45).square())
-        rebound = torch.relu(vz - 0.25).square().clamp(max=2)
-        effort = (self.step_peak_force / weight - 4.0).clamp(0, 20) * 0.015
         guide = (self.guide / weight).clamp(0, 1)
         angular = angular.square().sum(-1).clamp(max=4)
+        absorption = 1.25 * compliant + 0.60 * quiet_load - 0.25 * angular
+        if not self.outcome:
+            absorption -= 0.40 * torch.relu(vz - 0.25).square().clamp(max=2)
+            absorption -= (self.step_peak_force / weight - 4.0).clamp(0, 20) * 0.015
         density = torch.where(
             self.buffer & (~self.failed() if self.outcome else ~self.skipped),
-            1.25 * compliant + 0.60 * quiet_load - 0.40 * rebound - 0.25 * angular - effort,
+            absorption,
             0.0,
         )
         density -= 0.5 * guide
         if self.progressive:
             compact = 1 / (1 + ((leg_length - 0.25) / 0.035).square())
             keep_moving = (
-                (vx > 0) / (1 + ((vx - self.speed) / self.speed_tolerance).square())
+                (vx * self.speed > 0) / (1 + ((vx - self.speed) / self.speed_tolerance).square())
                 if self.outcome
                 else (vx / self.speed).clamp(0, 1)
             )
@@ -560,15 +602,17 @@ class Progress:
             # Pay for early real lower-tread support and discourage upward
             # bounce even between consecutive Actor/PD observations.
             density += torch.where(self.buffer, 0.8 * support / (1 + (vz / 0.40).square()), 0.0)
-            density -= 1.2 * torch.relu(
-                self.step_rebound_speed - REBOUND_LIMIT_MPS
-            ).square().clamp_max(2) + 0.8 * (
-                torch.relu(self.step_rebound_height - 0.02) / 0.08
-            ).clamp_max(2)
+            if not self.outcome:
+                density -= 1.2 * torch.relu(
+                    self.step_rebound_speed - REBOUND_LIMIT_MPS
+                ).square().clamp_max(2) + 0.8 * (
+                    torch.relu(self.step_rebound_height - 0.02) / 0.08
+                ).clamp_max(2)
             self.step_rebound_speed.zero_()
             self.step_rebound_height.zero_()
         settled = self.final_tick >= 0
-        time_s = (self.final_tick - self.final_touch_tick) * 0.001
+        arrival = self.runout_tick if self.outcome else self.final_touch_tick
+        time_s = (self.final_tick - arrival) * 0.001
         quick = torch.exp(-((time_s - 0.50).clamp_min(0.0) / 0.35).square())
         if self.outcome:
             progress = 0.25 * (self.deepest - self.rewarded) / (self.risers - self.start_tread)
@@ -582,10 +626,9 @@ class Progress:
         return density, bonus
 
     def summary(self, ids, *, terminated):
-        settled = (self.final_tick[ids] >= 0) & (self.final_touch_tick[ids] >= 0)
-        settle_time = torch.where(
-            settled, (self.final_tick[ids] - self.final_touch_tick[ids]) * 0.001, 0.0
-        )
+        arrival = self.runout_tick if self.outcome else self.final_touch_tick
+        settled = (self.final_tick[ids] >= 0) & (arrival[ids] >= 0)
+        settle_time = torch.where(settled, (self.final_tick[ids] - arrival[ids]) * 0.001, 0.0)
         peak = self.angle_peak[ids]
         observed = self.speed_count[ids] > 0
         samples = self.speed_count[ids].clamp_min(1)
@@ -595,23 +638,17 @@ class Progress:
         last = first + self.confirmed[ids]
         full_segment = last == self.risers[ids]
         route = full_segment
-        speed_tol = self.speed_tolerance
         confirmed_treads = (last[:, None] >= self.columns[1:]) & (first[:, None] < self.columns[1:])
         if self.outcome:
             route = self.runout_reached[ids] & self.runout_loaded[ids]
-            speed_tol = self.speed_tolerance[ids]
             confirmed_treads = self.tread_seen[ids, 1:]
-        passed = (
-            ~terminated
-            & ~self.failed()[ids]
-            & route
-            & settled
-            & (settle_time <= FINISH_DEADLINE_MS * 0.001)
-            & observed
-            & (mae <= speed_tol)
-            & (peak <= ANGLE_PEAK).all(-1)
-            & (rms <= ANGLE_RMS).all(-1)
-        )
+        passed = ~terminated & ~self.failed()[ids] & route & settled
+        if self.outcome:
+            passed &= settle_time <= RUNOUT_DEADLINE_MS * 0.001
+        else:
+            passed &= (settle_time <= FINISH_DEADLINE_MS * 0.001) & observed
+            passed &= (mae <= self.speed_tolerance) & (peak <= ANGLE_PEAK).all(-1)
+            passed &= (rms <= ANGLE_RMS).all(-1)
         packed = torch.cat(
             (
                 torch.stack(
@@ -663,6 +700,8 @@ class Progress:
                     self.runout_reached[ids],
                     self.runout_loaded[ids],
                     self.fall_risers_peak[ids],
+                    self.max_unloaded_ms[ids],
+                    (self.deepest[ids] - first - self.confirmed[ids]).clamp_min(0),
                 ),
                 -1,
             )
@@ -721,7 +760,10 @@ def report(episodes, values, risers, *, speed=SPEED_MPS, start_tread=None, outco
             reached_runout_episodes=int(sums["runout_reached"]),
             runout_double_support_episodes=int(sums["runout_dual_loaded"]),
             mean_max_fall_risers=average("fall_risers_peak", episodes),
-            speed_tolerance_mps=max(SPEED_TOLERANCE_MPS, 0.20 * speed),
+            speed_tolerance_mps=max(SPEED_TOLERANCE_MPS, 0.20 * abs(speed)),
             skip_is_failure=False,
+            long_air_is_failure=False,
+            mean_max_unloaded_ms=average("max_unloaded_ms", episodes),
+            mean_skipped_supported_treads=average("skipped_contact_treads", episodes),
         )
     return result

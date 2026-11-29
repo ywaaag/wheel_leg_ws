@@ -61,10 +61,13 @@ def episode_class(base_class, *, version=VERSION):
             self.progressive_descent = program in unified.PROGRESSIVE_PROGRAMS
             self.outcome = program == unified.OUTCOME_PROGRAM
             if self.outcome:
+                from .unified_progress import TURN_COLUMNS
+
                 self.dynamic_response = dynamic_response.DynamicResponse(n, device=device)
                 self.dynamic_groups = torch.zeros(
                     k, len(dynamic_response.PHASES), len(dynamic_response.FIELDS), device=device
                 )
+                self.turn_groups = torch.zeros(k, 2, len(TURN_COLUMNS), device=device)
             if self.downhill:
                 width = len(downhill.METRICS)
                 if self.progressive_descent:
@@ -113,7 +116,7 @@ def episode_class(base_class, *, version=VERSION):
             if self.downhill:
                 names.append("downhill_groups")
             if self.outcome:
-                names.append("dynamic_groups")
+                names.extend(("dynamic_groups", "turn_groups"))
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -222,15 +225,17 @@ def episode_class(base_class, *, version=VERSION):
                 )
             if u is not None:
                 start = unified.scoring_start(e.target_xy, e.maneuver_goal_height, u.axis)
-            end = 31.0 if u is None else unified.scoring_end(u.axis)
+            end = 31.0 if u is None else unified.scoring_end(u.axis, outcome=self.outcome)
             window = valid & (age >= start) & (age <= end)
             if self.outcome:
+                window &= (u.axis != unified.TURN) | (age < end)
                 self.dynamic_response.observe(
                     ticks=(e.rise_hold.episode.steps - 1).clamp_min(0),
                     kind=u.dynamic_kind[e.command_index],
                     target=e.target_xy[:, 0],
                     command=c[:, 0],
                     actual=s[:, 7],
+                    posture=p,
                     valid=valid & (u.axis == unified.DYNAMIC),
                 )
             self.n.add_(valid.float())
@@ -418,6 +423,8 @@ def episode_class(base_class, *, version=VERSION):
                 mirror = ~mode["symmetry_required"][ids] | (
                     posture[:, 4:6] <= unified.MIRROR_RMS
                 ).all(-1)
+                if self.outcome:
+                    mirror |= axis == unified.TURN
                 # The v3 P0 flat gates use precise physical thresholds, not
                 # the old 5%-violations proxy used by banked turn curricula.
                 stable = full & leveled & mirror & support_ok & (mean[:, 3] <= 0.02)
@@ -448,12 +455,25 @@ def episode_class(base_class, *, version=VERSION):
                         & (mean[:, 4] <= e.target_xy[ids, 0].abs().mul(0.15).clamp_min(0.20)),
                         stable_pass,
                     )
-                    covered, tracked, dyn_stats = self.dynamic_response.summary(
+                    covered, posed, tracked, dyn_stats = self.dynamic_response.summary(
                         ids, kind=u.dynamic_kind[index], target=e.target_xy[ids, 0]
                     )
                     self.dynamic_groups.index_add_(0, index, dyn_stats * dynamic[:, None, None])
+                    turn = axis == unified.TURN
+                    turn_covered, turn_safe, turn_stats = u.progress.turn_outcomes(ids)
+                    self.turn_groups.index_add_(0, index, turn_stats * turn[:, None, None])
                     full &= ~dynamic | covered
-                    stable &= ~dynamic | full
+                    full &= ~turn | turn_covered
+                    stable &= ~turn | (full & turn_safe)
+                    stable_pass &= ~turn | stable
+                    dyn_quality = (
+                        full
+                        & posed
+                        & support_ok
+                        & (mean[:, 3] <= 0.02)
+                        & (mean[:, 8].sqrt() <= 0.30)
+                    )
+                    stable = torch.where(dynamic, dyn_quality, stable)
                     stable_pass = torch.where(
                         dynamic,
                         stable & tracked & yaw_ok & (mean[:, 9] <= 0.30),
@@ -548,6 +568,7 @@ def episode_class(base_class, *, version=VERSION):
             fast = self.fast_groups.cpu().tolist() if self.fast_relay else None
             downhill_values = self.downhill_groups.cpu().tolist() if self.downhill else None
             dynamic_values = self.dynamic_groups.cpu().tolist() if self.outcome else None
+            turn_values = self.turn_groups.cpu().tolist() if self.outcome else None
             if self.relay_receive:
                 from .relay_receive import report as relay_report
 
@@ -670,6 +691,17 @@ def episode_class(base_class, *, version=VERSION):
                         rows[-1]["dynamic_tracking"] = dynamic_response.report(
                             int(n), dynamic_values[i], kind, abs(stage["commands"][i][0])
                         )
+                    if self.outcome and axis == "level_turn":
+                        rows[-1]["turn_transition"] = {
+                            phase: {
+                                "episodes_with_samples": int(episodes),
+                                "mean_pitch_peak_rad": pitch / episodes if episodes else None,
+                                "mean_roll_peak_rad": roll / episodes if episodes else None,
+                            }
+                            for phase, (episodes, pitch, roll) in zip(
+                                ("entry", "exit"), turn_values[i], strict=True
+                            )
+                        }
                 stair_runtime = getattr(self.env, "stair_runtime", None)
                 if stair_runtime is not None and stage["terrain_families"][i] == "stair020":
                     rows[-1].update(
@@ -703,6 +735,7 @@ def episode_class(base_class, *, version=VERSION):
                 self.downhill_groups.zero_()
             if self.outcome:
                 self.dynamic_groups.zero_()
+                self.turn_groups.zero_()
             result = dict(
                 version=version,
                 stage_revision=stage["id"],

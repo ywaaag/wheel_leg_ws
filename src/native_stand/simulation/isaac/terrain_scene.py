@@ -69,6 +69,16 @@ def setup(env, config, *, separate_families=()):
     env.DR_static_ground_angle[rough] = 0
     env.DR_static_ground_normal[rough] = ids.new_tensor([0, 0, 1]).float()
     env.scene.env_origins[rough, 2] = 0
+    road_origins = env.scene.env_origins
+    from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAM
+
+    if env.stage_spec.get("command_program_version") == OUTCOME_PROGRAM:
+        # A reverse row starts the same distance inside the far end of the
+        # same road. Collision and exact triangle height use the same shift.
+        road_origins = road_origins.clone()
+        reverse = rough & (road_origins.new_tensor(env.stage_spec["commands"])[slots, 0] < 0)
+        extent = config["length_m"] * config["repetitions"]
+        road_origins[:, 1] -= reverse * (extent - 2 * config["spawn_x_m"])
     groups = [
         UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{i}")
         for i in range(env.num_envs)
@@ -88,7 +98,7 @@ def setup(env, config, *, separate_families=()):
             groups[i].GetFilteredGroupsRel().RemoveTarget(plane_group.GetPath())
         road_path = f"/World/MotionRoads/road_{i}"
         root = UsdGeom.Xform.Define(stage, road_path)
-        origin = env.scene.env_origins[i].cpu().tolist()
+        origin = road_origins[i].cpu().tolist()
         root.AddTranslateOp().Set(Gf.Vec3d(origin[0], origin[1] - config["spawn_x_m"], origin[2]))
         root.AddRotateZOp().Set(90.0)
         from pxr import UsdShade
@@ -114,7 +124,7 @@ def setup(env, config, *, separate_families=()):
         groups[i].CreateFilteredGroupsRel().AddTarget(collision.GetPath())
     env.motion_surface = TriangleRoads(
         heights,
-        env.scene.env_origins,
+        road_origins,
         env.DR_static_ground_normal,
         ids,
         cell=config["cell_m"],

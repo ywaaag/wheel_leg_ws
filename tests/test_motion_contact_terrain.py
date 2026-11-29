@@ -496,10 +496,12 @@ def test_derived_USD_points_match_query_and_keep_H1_interior():
         np.testing.assert_array_equal(points[:, 2], h[iy, ix])
 
 
-def test_formal_terrain_scene_authors_real_shared_collision_instances():
-    from pxr import Usd, UsdPhysics, UsdShade
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_formal_terrain_scene_authors_real_shared_collision_instances(direction):
+    from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
     from native_stand.simulation.isaac.terrain_scene import setup
+    from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAM
 
     stage = Usd.Stage.CreateInMemory()
     UsdShade.Material.Define(stage, "/World/material")
@@ -512,12 +514,18 @@ def test_formal_terrain_scene_authors_real_shared_collision_instances():
         num_envs=2,
         sim=NS(stage=stage),
         cfg=NS(ground_material_path="/World/material"),
-        stage_spec={"sampling_slots": [0, 1], "terrain_families": ["cobblestones_H1", "flat"]},
+        stage_spec={
+            "sampling_slots": [0, 1],
+            "terrain_families": ["cobblestones_H1", "flat"],
+            "command_program_version": OUTCOME_PROGRAM,
+            "commands": [[2.0 * direction, 0.0], [0.0, 0.0]],
+        },
         scene=NS(env_origins=torch.zeros(2, 3)),
         DR_static_ground_angle=torch.zeros(2),
         DR_static_ground_normal=torch.tensor([[0.0, 0.0, 1.0]] * 2),
     )
-    setup(env, read_json(JOB)["assets"]["terrain_scene"])
+    config = read_json(JOB)["assets"]["terrain_scene"]
+    setup(env, config)
     tiles = [p for p in stage.Traverse() if p.IsInstance()]
     assert len(tiles) == 75
     assert len(stage.GetPrototypes()) == 1
@@ -527,7 +535,14 @@ def test_formal_terrain_scene_authors_real_shared_collision_instances():
     assert str(binding.GetPath()) == "/World/material"
     assert env.motion_terrain_readback["extent_m"] == [150.0, 9.0]
     assert env.motion_terrain_readback["stage_mesh_count"] == 75
-    assert env.motion_surface.contains(torch.tensor([[0.0, 110.0], [0.0, 0.0]])).all()
+    assert env.motion_surface.contains(torch.tensor([[0.0, 110.0 * direction], [0.0, 0.0]])).all()
+    assert not env.motion_surface.contains(torch.tensor([[0.0, -110.0 * direction], [0.0, 0.0]]))[0]
+    transform = UsdGeom.Xform.Get(stage, "/World/MotionRoads/road_0").GetLocalTransformation()
+    expected_spawn = config["spawn_x_m"] if direction > 0 else 150.0 - config["spawn_x_m"]
+    assert transform.ExtractTranslation()[1] == pytest.approx(-expected_spawn)
+    torch.testing.assert_close(
+        env.motion_surface.origins[0, 1] - config["spawn_x_m"], torch.tensor(-expected_spawn)
+    )
 
 
 def test_runtime_failure_report_uses_preserved_pre_reset_causes(tmp_path):

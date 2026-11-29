@@ -27,7 +27,8 @@ class DownhillRuntime:
             distance += (risers - first - 1) * d.TREAD_M
             # Budget for the commanded traversal plus fall, rolling recovery
             # and approach transients. Short-start cohorts have their own cap.
-            self.horizon_steps = (200 + 100 * distance / speed).ceil().long()
+            extra = 300 if self.outcome else 200
+            self.horizon_steps = (extra + 100 * distance / speed.abs()).ceil().long()
         else:
             self.progress = d.Progress(risers)
             self.horizon_steps = 350 + (risers - 1) * 30
@@ -35,6 +36,18 @@ class DownhillRuntime:
         self.origin_z = env.scene.env_origins[self.ids, 2]
         self.contacts = None
         self.wheel_ids = torch.as_tensor(env.wheel_body_ids, device=env.device, dtype=torch.long)
+
+    def due(self, step):
+        p = self.progress
+        expired = step[self.ids] >= self.horizon_steps
+        if not self.outcome:
+            return expired
+        # Once the whole robot has crossed into the runout, the actual
+        # arrival starts its own clock instead of inheriting a reset deadline.
+        now = self.env.motion_timing.tick
+        return (p.final_tick >= 0) | torch.where(
+            p.runout_reached, now - p.runout_tick >= d.RUNOUT_DEADLINE_MS, expired
+        )
 
     def open_contacts(self):
         if self.contacts is None:
@@ -84,18 +97,17 @@ class DownhillRuntime:
         self.progress.observe(
             tick,
             position=data.root_pos_w.torch[ids, 1],
-            speed=v[:, 1],
+            speed=env.recovery_snapshot[ids, 7] if self.outcome else v[:, 1],
             lateral=v[:, 0],
             height=env.recovery_snapshot[ids, 6],
             posture=env.standing_snapshot[ids],
             valid=valid[ids],
             weight=weight[ids],
+            lane_speed=v[:, 1] if self.outcome else None,
         )
 
     def outcomes(self, ids, step, terminated):
         local = self.local[ids]
-        full = (step[ids] >= self.horizon_steps[local]) & ~terminated
-        if self.outcome:
-            full |= (self.progress.final_tick[local] >= 0) & ~terminated
+        full = self.due(step)[local] & ~terminated
         passed, stats = self.progress.summary(local, terminated=terminated)
         return full, full & passed, stats

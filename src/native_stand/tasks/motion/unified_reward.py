@@ -79,7 +79,9 @@ def apply(env, scale_config):
         from native_stand.simulation.ground_surface import velocity_from_env
 
         vz = velocity_from_env(env)
-    special = ((axis >= u.BRAKE) & (axis <= u.DROP)) | (axis == u.DOWNHILL)
+    special = (axis >= u.BRAKE) & (axis <= u.DROP)
+    if down is not None and not down.outcome:
+        special |= axis == u.DOWNHILL
     vx = torch.where(special, velocity[:, 1], s[:, 7])
     forces = runtime.loads()
     deficit = torch.relu(1 - forces / 2).clamp(0, 1).square().mean(-1)

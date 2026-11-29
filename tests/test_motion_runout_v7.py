@@ -1,6 +1,7 @@
 """Actual v7 course, contact outcome, segmented tracking and brake regressions."""
 
 import copy
+import math
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -44,13 +45,16 @@ def test_v7_recipe_has_measured_coverage_for_every_focus_child():
         current["initial_levels"][d.AXIS] = level
         state = course.initial_state(current)
         stage = course.stage_config(0, 2048, state=state)
-        for slots, axis, purpose, command, risers, start in zip(
+        rough_conditions = set()
+        descent_cases = set()
+        for slots, axis, purpose, command, risers, start, family in zip(
             stage["slot_counts"],
             stage["maneuver_tasks"],
             stage["cohort_purposes"],
             stage["commands"],
             stage["downhill_risers"],
             stage["downhill_start_treads"],
+            stage["terrain_families"],
             strict=True,
         ):
             if not purpose.startswith("focus_"):
@@ -58,37 +62,42 @@ def test_v7_recipe_has_measured_coverage_for_every_focus_child():
             horizon = 3000
             if axis in u.AXES[:3]:
                 horizon = u.SHORT_STEPS
-            if axis in ("straight_micro_yaw", "multi_height", "dynamic_speed"):
+            if axis in ("straight_micro_yaw", "multi_height", "dynamic_speed", "rough_h1"):
                 horizon = 1500
+            if axis == "rough_h1":
+                rough_conditions.add((family, math.copysign(1, command[0])))
             if axis == d.AXIS:
-                assert (risers, command[0]) == (count, speed)
-                horizon = d.episode_steps(risers, start, speed)
+                assert (risers, abs(command[0])) == (count, speed)
+                descent_cases.add((start, command[0]))
+                horizon = d.episode_steps(risers, start, command[0], outcome=True)
             # Start all slots with fresh episodes; even that worst-case
             # integer rounding leaves margin above the 16-episode threshold.
             observed = slots * (100 * 64 // horizon)
             assert observed >= 20 > cfg["minimum_ended"], (purpose, observed)
+        assert rough_conditions == {(f, s) for f in u.ROUGH_FAMILIES.values() for s in (-1, 1)}
+        assert descent_cases == {(i, s) for i in range(3 if count >= 3 else 1) for s in (-2.0, 2.0)}
 
 
 def test_v7_skip_counts_only_as_diagnostic_and_real_runout_support_is_required():
     p = d.Progress(
-        torch.full((4,), 3),
-        speed=torch.full((4,), 2.0),
-        start_tread=torch.zeros(4, dtype=torch.long),
+        torch.full((5,), 3),
+        speed=torch.tensor([2.0, 2.0, 2.0, 2.0, -2.0]),
+        start_tread=torch.zeros(5, dtype=torch.long),
         outcome=True,
     )
-    ids = torch.arange(4)
-    zeros = torch.zeros(4)
+    ids = torch.arange(5)
+    zeros = torch.zeros(5)
     no_fault = zeros.bool()
     weight = zeros + 100
     p.reset(ids, 0, zeros - 0.5)
 
     def sample(tick, tread, y, *, vz=0.0, at_runout=False):
-        loads = torch.zeros(4, 2, 11)
+        loads = torch.zeros(5, 2, 11)
         if tread is not None:
             loads[:, :, tread] = 60
-        runout = torch.zeros(4, 2)
+        runout = torch.zeros(5, 2)
         if at_runout:
-            runout[[0, 2, 3], :] = 60
+            runout[[0, 2, 3, 4], :] = 60
             runout[1, 0] = 60  # second wheel still on final tread, outside runout
         body = zeros.clone()
         if tick == 280:
@@ -101,44 +110,49 @@ def test_v7_skip_counts_only_as_diagnostic_and_real_runout_support_is_required()
             guide=zeros,
             invalid=no_fault,
             base_y=zeros + y,
-            wheel_y=torch.full((4, 2), float(y)),
+            wheel_y=torch.full((5, 2), float(y)),
             vz=zeros + vz,
             weight=weight,
             base_z=zeros + 0.34 - (tread or 0) * d.RISE_M,
         )
         if tick % 10 == 0:
-            speed = torch.tensor([2.0, 2.0, 2.0, 2.55])
+            speed = torch.tensor([2.0, 2.0, 2.0, 2.55, -2.0])
+            if tick < 760:
+                speed[4] = 0.9  # Do not make speed on the stair flight a hard gate.
             p.observe(
                 tick,
                 position=zeros + y,
                 speed=speed,
                 lateral=zeros,
                 height=zeros + 0.34,
-                posture=torch.zeros(4, 10),
+                posture=torch.zeros(5, 10),
                 valid=~no_fault,
                 weight=weight,
+                lane_speed=zeros + 2.0,
             )
 
     sample(1, 0, -0.01)
-    for tick in range(2, 322):
+    for tick in range(2, 702):
         sample(tick, None, min(0.95, (tick - 2) * 0.00205), vz=-1.2)
-    assert p.air.tolist() == [True, True, False, True]
-    for tick in range(322, 680):
+    assert p.air.tolist() == [True, True, False, True, True]
+    assert p.long_air.tolist() == [True, True, False, True, True]
+    for tick in range(702, 760):
         sample(tick, 3, 0.95)
-    assert p.confirmed.tolist() == [1, 1, 0, 1]
-    assert p.skipped.tolist() == [True, True, False, True]
+    assert p.confirmed.tolist() == [1, 1, 0, 1, 1]
+    assert p.skipped.tolist() == [True, True, False, True, True]
     assert not (p.final_tick >= 0).any()  # root beyond runout marker is insufficient
     # Provide sufficient final support for some rows; overspeed and body
     # contact still disqualify them. A deliberately late row is tested below.
-    for tick in range(680, 1190):
+    for tick in range(760, 1270):
         sample(tick, 3, 1.06, at_runout=True)
     passed, packed = p.summary(ids, terminated=no_fault)
-    assert passed.tolist() == [True, False, False, False]
+    assert passed.tolist() == [True, False, False, False, True]
     row = d.report(1, packed[0].tolist(), 3, speed=2.0, start_tread=0, outcome=True)
     assert row["supported_episodes_per_tread"] == [0, 0, 1] and row["reached_runout_episodes"] == 1
     assert row["runout_double_support_episodes"] == 1 and row["mean_max_fall_risers"] == 3
     assert row["speed_tolerance_mps"] == 0.4
-    p.final_touch_tick[0] -= 300
+    assert row["mean_max_unloaded_ms"] >= 700 and not row["long_air_is_failure"]
+    p.runout_tick -= 2000
     assert not p.summary(ids, terminated=no_fault)[0].any()
 
 
@@ -183,13 +197,13 @@ def test_v7_air_grace_follows_actual_lip_once_and_speed_shaping_is_two_sided():
     assert float(r[0]) > float(r[1]) and float(r[1]) == pytest.approx(float(r[2]))
     for tick in range(312, 503):
         sample(tick, z + 0.05, z - 1, contacts)
-    assert not p.air.any() and p.long_air.all()
+    assert p.air.tolist() == [True, True, False] and p.long_air.all()
 
 
 def test_v7_dynamic_uses_segment_plateaus_and_still_grades_ramp_and_slow_braking():
-    n = 5
+    n = 8
     data = dynamic_response.DynamicResponse(n, device="cpu")
-    kind = torch.tensor([0, 2, 1, 0, 0])
+    kind = torch.tensor([0, 2, 1, 0, 0, 0, 0, 0])
     target = torch.full((n,), 2.0)
     targets = torch.stack((target, torch.zeros(n)), -1)
     ids = torch.arange(n)
@@ -197,19 +211,36 @@ def test_v7_dynamic_uses_segment_plateaus_and_still_grades_ramp_and_slow_braking
     for tick in range(1500):
         t = torch.full((n,), tick)
         command = u.dynamic_speed(t.float() / 100, targets, kind)
-        elapsed = torch.tensor([45, 45, 0, 130, 45])
+        elapsed = torch.tensor([45, 45, 0, 130, 45, 45, 45, 45])
         physical_age = (t - elapsed).clamp_min(0).float() / 100
         actual = u.dynamic_speed(physical_age, targets, kind)
         actual[:2] += 0.25  # amplitude tolerance .30 even on zero plateau
         actual[2] += 0.38 if abs(float(command[2])) < 1 else 0.28
         if tick >= 1060:
             actual[4] += 0.45  # persistent reverse braking overshoot
-        data.observe(ticks=t, kind=kind, target=target, command=command, actual=actual, valid=valid)
-    coverage, passes, stats = data.summary(ids, kind=kind, target=target)
-    assert coverage.all() and passes.tolist() == [True, True, False, False, False]
+        pose = torch.zeros(n, 10)
+        if 450 <= tick < 525:
+            pose[[0, 5, 6], 0] = math.radians(9)
+            pose[5, 1] = math.radians(5.1)
+        if 525 <= tick < 700:
+            pose[6, 0] = math.radians(5.1)
+            pose[7, 5] = 0.061
+        data.observe(
+            ticks=t,
+            kind=kind,
+            target=target,
+            command=command,
+            actual=actual,
+            posture=pose,
+            valid=valid,
+        )
+    coverage, posed, passes, stats = data.summary(ids, kind=kind, target=target)
+    assert coverage.all() and passes[:5].tolist() == [True, True, False, False, False]
+    assert posed.tolist() == [True, True, True, True, True, False, False, False]
     phases = dynamic_response.report(1, stats[1].tolist(), "burst", 2.0)["phases"]
     assert all(r["mean_response_s"] is not None for r in phases)
     assert phases[0]["speed_MAE_mps"] == pytest.approx(0.25)
+    assert phases[1]["mean_brake_travel_m"] > 0.0
     data.reset(torch.tensor([1]))
     assert not data.count[1].any() and data.count[0].all()
 
@@ -251,6 +282,31 @@ def test_v7_relay_brake_ignores_one_jitter_but_not_drift_or_long_brake():
     assert passes.tolist() == [True, False, False, False, False]
 
 
+def test_v7_turn_really_exits_and_checks_each_transition_peak():
+    t = torch.tensor([4.0, 5.5, 10.0, 24.0, 26.0])
+    target = torch.tensor([[-3.0, 0.8]]).expand(len(t), -1)
+    axis = torch.full_like(t, u.TURN, dtype=torch.long)
+    cmd, _ = u.schedule(
+        t,
+        target,
+        t * 0 + 0.34,
+        axis,
+        t * 0 - 1,
+        t * 0 - 1,
+        torch.zeros(len(t), 4),
+        outcome=True,
+    )
+    assert cmd[:, 1].tolist() == pytest.approx([0, 0.4, 0.8, 0.4, 0])
+    assert cmd[:, 0].tolist() == pytest.approx([-3] * 5)
+    assert (u.scoring_end(axis, outcome=True) == u.TURN_EXIT_S).all()
+
+    p = UnifiedProgress(3, device="cpu", progressive=True, outcome=True)
+    p.turn_counts[:] = torch.tensor([[300, 300], [300, 300], [300, 0]])
+    p.turn_peaks[:, 1, 1] = torch.tensor([math.radians(7.9), math.radians(8.1), 0])
+    covered, passed, _ = p.turn_outcomes(torch.arange(3))
+    assert (covered & passed).tolist() == [True, False, False]
+
+
 def test_v7_rough_consumer_does_not_copy_flat_support_and_height_requirements():
     env = environment()
     env.stage_spec.update(
@@ -288,8 +344,9 @@ def test_v7_rough_consumer_does_not_copy_flat_support_and_height_requirements():
         ),
     )
     stats = episode_class(object, version=RESPONSE_VERSION)(env)
-    stats.n[:] = 2999
-    stats.hold[:] = 2000
+    env.rise_hold.episode.steps[:] = torch.tensor([1500, 3000])
+    stats.n[:] = torch.tensor([1499, 2999])
+    stats.hold[:] = torch.tensor([1149, 2000])
     stats.sums[:, 0] = 0.65 * stats.hold
     stats.sums[:, 3] = 0.03 * stats.hold
     stats.longest_loss[:] = 40

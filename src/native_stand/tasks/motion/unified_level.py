@@ -66,6 +66,9 @@ DYNAMIC_BURST_EDGES = (1.5, 3.0, 7.0, 8.5)
 DYNAMIC_BURST_RAMP_S = 0.30
 DYNAMIC_RESPONSE_GRACE_S = 0.75
 DYNAMIC_RESPONSE_DWELL_STEPS = 5
+DYNAMIC_TRANSITION_PITCH = math.radians(10)
+TURN_ENTER_S, TURN_STEADY_S, TURN_EXIT_S, TURN_RECOVERED_S = 4.5, 7.5, 23.0, 26.0
+TURN_TRANSITION_PEAK = math.radians(8)
 ROUGH_RMS_DEG = 5
 ROUGH_PEAK_DEG = 10
 BRAKE_TAIL_GOOD_FRACTION = 0.90
@@ -144,16 +147,22 @@ def descent_stage(course, level):
 
 
 def short_focus(axis):
-    return (axis == MICRO) | (axis == MULTI_HEIGHT)
+    return (axis == MICRO) | (axis == MULTI_HEIGHT) | (axis == ROUGH)
 
 
 def outcome_scoring_configuration():
     return {
-        "version": "motion050_segmented_outcomes_v1",
+        "version": "motion050_segmented_outcomes_v2",
         "short_focus_steps": SHORT_FOCUS_STEPS,
         "dynamic_transition_grace_s": DYNAMIC_RESPONSE_GRACE_S,
         "dynamic_minimum_stable_response_steps": DYNAMIC_RESPONSE_DWELL_STEPS,
         "dynamic_speed_tolerance": {"relative": 0.15, "floor_mps": 0.20},
+        "dynamic_transition_roll_pitch_peak_deg": [5, 10],
+        "dynamic_steady_rms_peak_deg": [3, 5],
+        "dynamic_steady_mirror_rms_rad": MIRROR_RMS,
+        "turn_transition_peak_deg": 8,
+        "turn_phase_edges_s": [TURN_ENTER_S, TURN_STEADY_S, TURN_EXIT_S, TURN_RECOVERED_S],
+        "rough_directions": [-1, 1],
         "rough_roll_pitch_rms_deg": ROUGH_RMS_DEG,
         "rough_roll_pitch_peak_deg": ROUGH_PEAK_DEG,
         "rough_flat_support_and_height_scoring": False,
@@ -222,7 +231,15 @@ def variants(axis, target, *, outcome=False):
             for speed, sample in ((0.0, 0.17), (1.0, 0.23), (2.0, 0.36), (2.5, 0.24))
         ]
     if axis == "rough_h1":
+        if outcome:
+            return [
+                (f"{family}_{sign}", (sign * vx, 0, height), 0.125)
+                for family in ROUGH_FAMILIES
+                for sign in (-1, 1)
+            ]
         return [(tag, (vx, 0, height), 0.25) for tag in ROUGH_FAMILIES]
+    if axis == DOWNHILL_AXIS and outcome:
+        return descent_variants(target, transition=False)
     if axis == "dynamic_speed":
         return [(tag, (vx, 0, height), 1 / 3) for tag in ("step", "ramp", "burst")]
     if axis == "multi_height":
@@ -235,6 +252,16 @@ def variants(axis, target, *, outcome=False):
             ("turn040", (min(vx, 1.8), -yaw, 0.40), 0.16),
         ]
     return [("base", target, 1.0)]
+
+
+def descent_variants(target, *, transition):
+    vx, yaw, height = target
+    poses = (0.70, 0.15, 0.15) if transition else (1.0,)
+    return [
+        (f"{sign}_{tread}", (sign * vx, yaw, height), 0.5 * weight)
+        for sign in (-1, 1)
+        for tread, weight in enumerate(poses)
+    ]
 
 
 def dynamic_speed(age, target, kind):
@@ -297,12 +324,17 @@ def drop_release(h, gap, injected):
     return clearance, vertical
 
 
-def schedule(age, target, goals, axis, rise, launch, wave):
+def schedule(age, target, goals, axis, rise, launch, wave, *, outcome=False):
     # For the ordinary 0.34/0.40/0.25 m anchors and real curves, use the
     # existing verified height-first ramp. Micro-yaw starts with translation.
     micro = axis == MICRO
     ordinary_xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
     cmd, rate = extended_tensor_program(age, ordinary_xy, goals)
+    if outcome:
+        # Retain the original straight approach and yaw entry ramp, then
+        # issue a real, visible exit. Never charge exit samples as steady turn.
+        turn_exit = ((age - TURN_EXIT_S) / 2.0).clamp(0, 1)
+        cmd[:, 1] *= torch.where(axis == TURN, 1 - turn_exit, 1.0)
     micro_yaw = wave[:, 0] * torch.where(
         wave[:, 3] > 0,
         torch.sin(age * wave[:, 1] + wave[:, 2]),
@@ -349,5 +381,6 @@ def scoring_start(target, goals, axis):
     return torch.where(axis == DYNAMIC, 1.0, start)
 
 
-def scoring_end(axis):
-    return torch.where(axis == DYNAMIC, 13.0, 31.0)
+def scoring_end(axis, *, outcome=False):
+    end = torch.where(axis == DYNAMIC, 13.0, 31.0)
+    return torch.where(axis == TURN, TURN_EXIT_S, end) if outcome else end

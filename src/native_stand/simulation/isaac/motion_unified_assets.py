@@ -11,7 +11,7 @@ from native_stand.tasks.motion import unified_level as u
 DEFAULT = "source_motion_tgs"
 TGS128 = "motion_impact_tgs128_8_v1"
 PROGRESSIVE_EVIDENCE_VERSION = "motion_downhill_native_physics_v2"
-OUTCOME_EVIDENCE_VERSION = "motion_downhill_native_physics_v3"
+OUTCOME_EVIDENCE_VERSION = "motion_downhill_native_physics_v4"
 MAX_DIAGNOSTIC_FORCE_BY_WEIGHT = 40.0
 DESCENT_PROBE_TREADS = {"single": (1,), "transition": (1, 2), "ten_tail": (9, 10)}
 
@@ -205,6 +205,10 @@ def _require_runout_evidence(job, evidence, paths):
         "flat_v6",
         "flat_v7",
     }
+    directions = {"forward": d.OUTCOME_SPEED_MPS, "reverse": -d.OUTCOME_SPEED_MPS}
+    rough_conditions = sorted(
+        [family, sign] for family in u.ROUGH_FAMILIES.values() for sign in (-1, 1)
+    )
     if (
         evidence.get("version") != OUTCOME_EVIDENCE_VERSION
         or evidence.get("status") != "PASSED"
@@ -217,19 +221,29 @@ def _require_runout_evidence(job, evidence, paths):
         or probe.get("v6_run_sha256") != parent["sha256"]
         or probe.get("logical_run_id") != paths.read(parent["path"])["logical_run_id"]
         or not 0 < probe.get("model_local_update", 0) <= branch["selected"]["model_local_update"]
-        or descent.get("command_mps") != 2.0
-        or descent.get("risers") != 10
-        or descent.get("contact_clock_ms") != 1
-        or descent.get("native_bottom_runout_two_wheels") is not True
-        or descent.get("readback_rigid_and_isolated") is not True
-        or descent.get("no_runtime_fault") is not True
-        or descent.get("finite") is not True
-        or not 0 <= descent.get("max_rigid_wheel_penetration_m", math.inf) <= 0.001
-        or not 0 <= descent.get("max_closure_m", math.inf) <= 0.002
-        or not 0
-        < descent.get("max_contact_force_by_weight", math.inf)
-        <= MAX_DIAGNOSTIC_FORCE_BY_WEIGHT
-        or evidence.get("rough_families") != sorted(u.ROUGH_FAMILIES.values())
+        or set(descent) != directions.keys()
+        or any(
+            row.get("command_mps") != directions[name]
+            or row.get("risers") != d.MAX_RISERS
+            or row.get("contact_clock_ms") != 1
+            or not all(
+                row.get(key) is True
+                for key in (
+                    "native_bottom_runout_two_wheels",
+                    "readback_rigid_and_isolated",
+                    "heading_and_adopted_readback",
+                    "no_runtime_fault",
+                    "finite",
+                )
+            )
+            or not 0 <= row.get("max_rigid_wheel_penetration_m", math.inf) <= 0.001
+            or not 0 <= row.get("max_closure_m", math.inf) <= 0.002
+            or not 0
+            < row.get("max_contact_force_by_weight", math.inf)
+            <= MAX_DIAGNOSTIC_FORCE_BY_WEIGHT
+            for name, row in descent.items()
+        )
+        or evidence.get("rough_conditions") != rough_conditions
         or evidence.get("rough_no_runtime_fault") is not True
         or evidence.get("flat_regression_passed") is not True
         or set(evidence.get("raw_receipts", {})) != receipt_names
