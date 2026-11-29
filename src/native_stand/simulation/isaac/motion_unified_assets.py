@@ -13,6 +13,7 @@ TGS128 = "motion_impact_tgs128_8_v1"
 PROGRESSIVE_EVIDENCE_VERSION = "motion_downhill_native_physics_v2"
 OUTCOME_EVIDENCE_VERSION = "motion_downhill_native_physics_v4"
 MAX_DIAGNOSTIC_FORCE_BY_WEIGHT = 40.0
+RUNOUT_MAX_VERIFIED_IMPULSE_MPS = 0.50  # whole-robot vertical momentum per kg, per 1 ms
 DESCENT_PROBE_TREADS = {"single": (1,), "transition": (1, 2), "ten_tail": (9, 10)}
 
 
@@ -201,6 +202,9 @@ def _require_runout_evidence(job, evidence, paths):
         "v7_rough",
         "high_speed_contact",
         "high_speed_trace",
+        "high_speed_runout_loads",
+        "high_speed_contact_map",
+        "high_speed_momentum",
         "flat_regression",
         "flat_v6",
         "flat_v7",
@@ -226,6 +230,7 @@ def _require_runout_evidence(job, evidence, paths):
             row.get("command_mps") != directions[name]
             or row.get("risers") != d.MAX_RISERS
             or row.get("contact_clock_ms") != 1
+            or row.get("natural_approach_covered", 0) < 1
             or not all(
                 row.get(key) is True
                 for key in (
@@ -238,9 +243,7 @@ def _require_runout_evidence(job, evidence, paths):
             )
             or not 0 <= row.get("max_rigid_wheel_penetration_m", math.inf) <= 0.001
             or not 0 <= row.get("max_closure_m", math.inf) <= 0.002
-            or not 0
-            < row.get("max_contact_force_by_weight", math.inf)
-            <= MAX_DIAGNOSTIC_FORCE_BY_WEIGHT
+            or not _runout_force_verified(row)
             for name, row in descent.items()
         )
         or evidence.get("rough_conditions") != rough_conditions
@@ -259,6 +262,45 @@ def _require_runout_evidence(job, evidence, paths):
         ):
             raise ValueError("Motion v7 raw physical receipt identity differs")
     return evidence
+
+
+def _runout_force_verified(row):
+    """Retain the force alarm; resolve only measured single-tick landing impulses."""
+    limit = MAX_DIAGNOSTIC_FORCE_BY_WEIGHT
+    peak = row.get("max_contact_force_by_weight", math.inf)
+    events = row.get("events_over_force_alarm")
+    # Controlled releases isolate the plant from the untrained policy's
+    # leg extension and recontacts on the descent before the runout.
+    if (
+        not math.isfinite(peak)
+        or not 0 < row.get("direct_release_peak_force_by_weight", math.inf) <= min(limit, peak)
+        or not isinstance(events, list)
+        or row.get("force_alarm_samples") != len(events)
+    ):
+        return False
+    if peak <= limit:
+        return not events
+    if not events:
+        return False
+    seen = set()
+    for event in events:
+        key = (event["row"], event["tick"], event["link"])
+        dv = event["net_vertical_impulse_per_mass_mps"]
+        actual = event["measured_vertical_momentum_change_per_mass_mps"]
+        if (
+            key in seen
+            or event["direct_release"] is not False
+            or event["link"] not in ("left_wheel", "right_wheel")
+            or not limit < event["force_by_weight"] <= peak
+            or not -0.001 <= event["min_separation_m"] <= event["max_separation_m"] <= 0.003
+            or not 0.99 <= event["minimum_normal_z"] <= 1.001
+            or not 0 < dv <= RUNOUT_MAX_VERIFIED_IMPULSE_MPS
+            or not abs(actual - dv) <= max(0.005, 0.05 * dv)
+            or not 0 <= event["adjacent_peak_force_by_weight"] <= limit
+        ):
+            return False
+        seen.add(key)
+    return max(event["force_by_weight"] for event in events) == peak
 
 
 def _require_progressive_evidence(job, evidence, paths):

@@ -11,6 +11,7 @@ from test_motion_unified_v3 import _v3_course_cfg
 from test_motion_window_accounting import environment
 
 from native_stand.artifacts.io import read_json
+from native_stand.simulation.isaac.motion_unified_assets import _runout_force_verified
 from native_stand.tasks.motion import downhill as d
 from native_stand.tasks.motion import dynamic_response
 from native_stand.tasks.motion import unified_level as u
@@ -19,6 +20,53 @@ from native_stand.tasks.motion.split_course import SplitCourse
 from native_stand.tasks.motion.unified_progress import Progress as UnifiedProgress
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_v7_does_not_admit_unexplained_force_spikes_or_ignore_plant_faults():
+    event = dict(
+        row=3,
+        tick=600,
+        link="right_wheel",
+        direct_release=False,
+        force_by_weight=44.0,
+        min_separation_m=0.0004,
+        max_separation_m=0.0005,
+        minimum_normal_z=1.0,
+        net_vertical_impulse_per_mass_mps=0.43,
+        measured_vertical_momentum_change_per_mass_mps=0.432,
+        adjacent_peak_force_by_weight=14.0,
+    )
+    row = dict(
+        max_contact_force_by_weight=44.0,
+        direct_release_peak_force_by_weight=26.0,
+        force_alarm_samples=1,
+        events_over_force_alarm=[event],
+    )
+    assert _runout_force_verified(row)
+    assert not _runout_force_verified({**row, "events_over_force_alarm": []})
+    assert not _runout_force_verified({**row, "direct_release_peak_force_by_weight": 42.0})
+    for key, value in (
+        ("measured_vertical_momentum_change_per_mass_mps", 0.1),
+        ("min_separation_m", -0.0011),
+        ("link", "right_knee"),
+        ("minimum_normal_z", 0.7),
+        ("adjacent_peak_force_by_weight", 43.0),
+    ):
+        assert not _runout_force_verified(
+            {**row, "events_over_force_alarm": [{**event, key: value}]}
+        )
+    assert not _runout_force_verified(
+        {
+            **row,
+            "events_over_force_alarm": [
+                {
+                    **event,
+                    "net_vertical_impulse_per_mass_mps": 3.0,
+                    "measured_vertical_momentum_change_per_mass_mps": 3.0,
+                }
+            ],
+        }
+    )
 
 
 def test_v7_recipe_has_measured_coverage_for_every_focus_child():
