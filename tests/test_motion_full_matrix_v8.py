@@ -3,12 +3,20 @@
 import copy
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from test_motion_unified_v3 import _v3_course_cfg
 
-from native_stand.artifacts.io import read_json
+from native_stand.artifacts.branch_initialization import (
+    ALLOCATED_COURSE,
+    CONTINUED_COURSE,
+    FULL_MATRIX_TRANSITION,
+    RUNOUT_TRANSITION,
+    require_allocated,
+)
+from native_stand.artifacts.io import file_sha256, read_json, write_json
 from native_stand.simulation.isaac.motion_matrix_scene import Surface, mesh
 from native_stand.simulation.terrain_surface import TriangleRoads
 from native_stand.tasks.motion import complete_matrix as m
@@ -17,6 +25,183 @@ from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.split_course import SplitCourse
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_full_matrix_grant_charges_v7_without_reusing_retired_balance(tmp_path):
+    def artifact(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    v6, v7, v8 = (tmp_path / name for name in ("v6", "v7", "v8"))
+    for directory in (v6, v7, v8):
+        directory.mkdir()
+    model = artifact(v6 / "checkpoint.json", {"fixture": True})
+    base = 5150
+    charged = 42
+    remaining = 10000 - base
+    checkpoint = {**model, "model_local_update": 1150, "full_checkpoint": True}
+    v6_state = artifact(
+        v6 / "state.json",
+        dict(
+            run_id="v6",
+            status="STOPPED_BOUNDED",
+            failure=None,
+            updates_used=1150,
+            latest_model=dict(checkpoint=model["path"], sha256=model["sha256"], update=1150),
+        ),
+    )
+    v6_budget = artifact(
+        v6 / "budget.json",
+        dict(
+            limits=dict(smoke=0, formal=6000),
+            used=dict(smoke=0, formal=1150),
+            attempts={"formal": dict(status="STOPPED_BOUNDED", updates=1150)},
+        ),
+    )
+    v6_run = artifact(
+        v6 / "run.json",
+        dict(
+            run_id="v6",
+            config=dict(
+                assets=dict(historical_online_updates=4000, original_online_limit=10000),
+                storage=dict(checkpoint_every_updates=100),
+            ),
+        ),
+    )
+    contract = artifact(v6 / "contract.json", {})
+    source = dict(
+        branch="motion",
+        branch_updates=0,
+        budget_status="MOTION_TRAINING",
+        source=checkpoint,
+        source_run=v6_run,
+        observed_state=v6_state,
+        observed_budget=v6_budget,
+        output_contract=contract,
+        center_binding=contract,
+        source_model_online_updates=base,
+        authorization_spent_updates=base,
+        shared_remaining_updates=remaining,
+        rolled_back_updates_not_refunded=True,
+    )
+    v7_seal = artifact(
+        v7 / "settlement.json",
+        dict(state=v6_state, budget=v6_budget, consumed_total=base, retired_remaining_updates=0),
+    )
+    v7_branch = artifact(
+        v7 / "branch.json",
+        dict(
+            **source,
+            version=CONTINUED_COURSE,
+            settlement=v7_seal,
+            downhill_transition=dict(version=RUNOUT_TRANSITION),
+        ),
+    )
+    v7_run = artifact(
+        v7 / "run.json",
+        dict(
+            run_id="v7",
+            config=dict(
+                curriculum=dict(version=u.OUTCOME_COURSE),
+                assets=dict(
+                    branch_initialization=v7_branch,
+                    historical_online_updates=base,
+                    new_independent_authorization=False,
+                ),
+            ),
+        ),
+    )
+    v7_state = artifact(
+        v7 / "state.json", dict(run_id="v7", status="STOPPED_BOUNDED", updates_used=charged)
+    )
+    v7_budget = artifact(
+        v7 / "budget.json",
+        dict(
+            limits=dict(formal=remaining, smoke=0),
+            used=dict(formal=charged, smoke=0),
+            attempts={"formal": dict(status="STOPPED_BOUNDED", updates=charged)},
+        ),
+    )
+    retired = remaining - charged
+    seal = artifact(
+        v8 / "settlement.json",
+        dict(
+            state=v6_state, budget=v6_budget, consumed_total=base, retired_remaining_updates=retired
+        ),
+    )
+    grant = artifact(
+        v8 / "grant.json",
+        dict(
+            status="APPROVED",
+            run_id="v8",
+            branch="motion",
+            updates=10000,
+            preserved_consumption=base + charged,
+            retired_remaining_updates=retired,
+        ),
+    )
+    entry = dict(
+        run_id="v8",
+        run_path=str(v8),
+        branch="motion",
+        formal_updates=10000,
+        smoke_updates=0,
+        source_sha256=model["sha256"],
+        output_contract_sha256=contract["sha256"],
+        execution_sha256="e" * 64,
+    )
+    alloc = dict(
+        version="selected_branch_shared_allocations_v1",
+        settlement_sha256=seal["sha256"],
+        already_consumed_updates=base + charged,
+        remaining_before_allocation=10000,
+        allocations=[entry],
+        prior_consumed_runs=[dict(state=v7_state, budget=v7_budget, run=v7_run)],
+    )
+    branch = dict(
+        **source,
+        version=ALLOCATED_COURSE,
+        new_authorization=grant,
+        retired_remaining_updates=retired,
+        prior_formal_updates=charged,
+        downhill_transition=dict(version=FULL_MATRIX_TRANSITION),
+        settlement=seal,
+    )
+    job = SimpleNamespace(
+        name="v8",
+        limits=SimpleNamespace(
+            formal_updates=10000, smoke_updates=0, chain_wall_s=None, sample_limit=None
+        ),
+        initialization=SimpleNamespace(sha256=model["sha256"]),
+        notifications=SimpleNamespace(enabled=True),
+        assets=dict(
+            new_independent_authorization=True,
+            preparation_only=False,
+            original_online_limit=base + charged + 10000,
+            output_contract_sha256=contract["sha256"],
+            branch_course=dict(confirmation_execution_sha256="e" * 64),
+        ),
+    )
+
+    def bind(plan, manifest):
+        alloc_ref = artifact(v8 / "allocation.json", plan)
+        job.assets["branch_initialization"] = artifact(
+            v8 / "branch.json", dict(**manifest, allocation=alloc_ref)
+        )
+
+    bind(alloc, branch)
+    assert require_allocated(job) == entry
+    for bad in (
+        {**branch, "prior_formal_updates": 0},
+        {**branch, "retired_remaining_updates": remaining},
+    ):
+        bind(alloc, bad)
+        with pytest.raises(ValueError):
+            require_allocated(job)
+    bind({**alloc, "allocations": [{**entry, "formal_updates": 10000 + retired}]}, branch)
+    with pytest.raises(ValueError):
+        require_allocated(job)
 
 
 def config():
