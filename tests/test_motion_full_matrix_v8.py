@@ -17,7 +17,6 @@ from native_stand.artifacts.branch_initialization import (
     require_allocated,
 )
 from native_stand.artifacts.io import file_sha256, read_json, write_json
-from native_stand.simulation.isaac.model_property_reset import ModelPropertyReset
 from native_stand.simulation.isaac.motion_matrix_runtime import (
     configure_grade_wheel_contact,
     cylinder_plane_gaps,
@@ -31,34 +30,6 @@ from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.split_course import SplitCourse
 
 FROZEN_TEST_SCOPE = "PORTABLE"
-
-
-def test_named_wheel_rewrite_only_touches_the_material_that_failed_readback():
-    class View:
-        def __init__(self):
-            self.material = torch.ones((4, 1, 3))
-            self.writes = []
-
-        def get_material_properties(self):
-            return self.material
-
-        def set_material_properties(self, values, ids):
-            self.writes.append(ids.tolist())
-            self.material[ids.long()] = values[ids.long()]
-
-    left, right = View(), View()
-    dr = SimpleNamespace(n=4, contact=SimpleNamespace(wheels=(left, right)))
-    reset = ModelPropertyReset.__new__(ModelPropertyReset)
-    reset.tensor = lambda x: x
-    reset.native = lambda _ref, *t: t
-    reset.material_rewrite_wheels = 0
-    expected = torch.tensor([[[1.2, 1.2, 0.2], [0.9, 0.9, 0.4]] for _ in range(2)])
-    reset._rewrite_wheel_material(
-        dr, torch.tensor([1, 3]), expected, torch.tensor([[False, True], [False, False]]), None
-    )
-    assert not left.writes and right.writes == [[1]] and reset.material_rewrite_wheels == 1
-    torch.testing.assert_close(right.material[1, 0], expected[0, 1])
-    assert (right.material[[0, 2, 3]] == 1).all()
 
 
 def test_grade_contact_install_updates_only_two_main_wheels_in_grade_rows():

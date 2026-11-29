@@ -429,7 +429,7 @@ def _require_grade_contact_stress(job, evidence, paths, settings):
     if len(rows) < 2 or len({r.get("seed") for r in rows}) != len(rows):
         raise ValueError("Motion grade contact repair needs independent zero-PPO stress seeds")
     checked = set()
-    longest = rewrites = 0
+    longest = resets = 0
     for case in rows:
         artifact = evidence["raw_receipts"][case["receipt"]]
         row = paths.read(artifact["path"])
@@ -465,10 +465,10 @@ def _require_grade_contact_stress(job, evidence, paths, settings):
             )
         checked.add(case["receipt"])
         longest = max(longest, row["native_ticks"])
-        rewrites += row.get("material_rewrite_wheels", 0)
-    if len(checked) != len(rows) or longest < 5000 or rewrites < 1:
+        resets += row.get("fully_counted_episode_ends", 0)
+    if len(checked) != len(rows) or longest < 5000 or resets < 400:
         raise ValueError(
-            "Motion grade repair must cover the original fault horizon and native retry"
+            "Motion grade repair must cover the original fault horizon and repeated native resets"
         )
 
 
