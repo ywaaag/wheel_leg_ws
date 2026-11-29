@@ -503,6 +503,7 @@ def test_v3_runtime_probe_and_zero_update_replacement_for_new_contract(tmp_path,
         num_envs=n,
         device="cpu",
         stage_spec={
+            "command_program_version": u.PROGRAM,
             "maneuver_tasks": ["standing", "drop_catch"],
             "unified_levels": [-1, 0],
             "sampling_slots": [0, 1],
@@ -684,3 +685,52 @@ def test_v4_visible_command_does_not_change_with_descent_phase():
     assert not u.modes(scheduled, axis, asymmetric=torch.zeros(n, dtype=torch.bool), is_flat=None)[
         "symmetry_required"
     ].any()
+
+
+def test_v5_course_routes_all_terrains_and_protects_the_relay_and_base_quotas():
+    from native_stand.artifacts.io import read_json
+
+    root = Path(__file__).resolve().parents[1] / "configs/jobs"
+    cfg = _v3_course_cfg()
+    for name in ("motion050_downhill_v4_overrides", "motion050_downhill_matrix_v5_overrides"):
+        for key, value in read_json(root / f"{name}.json")["assets"]["branch_course"].items():
+            if isinstance(value, dict):
+                cfg[key].update(value)
+            else:
+                cfg[key] = value
+    course = SplitCourse(u.MIXED_COURSE)
+    state = course.initial_state(cfg)
+    envs = 2048
+    stage = course.stage_config(0, envs, state=state)
+    counts = dict.fromkeys(cfg["targets"], 0)
+    base = 0
+    for count, axis, purpose, terrain, steps in zip(
+        stage["slot_counts"],
+        stage["maneuver_tasks"],
+        stage["cohort_purposes"],
+        stage["terrain_families"],
+        stage["downhill_risers"],
+        strict=True,
+    ):
+        if not purpose.startswith("focus_"):
+            base += count
+        else:
+            counts[axis] += count
+        if steps:
+            assert terrain == u.DOWNHILL_AXIS and steps == 1
+    assert base / envs == pytest.approx(0.35, abs=0.001)
+    assert (counts["relay_brake025"] + counts["relay_brake_rise_launch"]) / envs == pytest.approx(
+        0.20, abs=0.003
+    )
+    assert 0.10 <= counts[u.DOWNHILL_AXIS] / envs <= 0.13
+    assert all(counts.values())
+    assert set(stage["terrain_families"]) == {"flat", u.DOWNHILL_AXIS, *u.ROUGH_FAMILIES.values()}
+    assert all(
+        stage["slot_counts"][i]
+        for i, t in enumerate(stage["terrain_families"])
+        if t in u.ROUGH_FAMILIES.values()
+    )
+    p = torch.tensor([[2.0, 0.0]] * 9)
+    age = torch.tensor([2.0, 6.0, 8.0] * 3)
+    kind = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2, 2])
+    assert u.dynamic_speed(age, p, kind).tolist() == pytest.approx([2, 0, -2, 0.8, 1, -1, 2, 0, -2])

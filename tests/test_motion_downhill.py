@@ -2,6 +2,7 @@
 
 import math
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -64,6 +65,7 @@ def test_ten_treads_require_ordered_same_tread_dual_support_and_final_speed():
             invalid=invalid,
             base_y=torch.full((4,), 0.01),
             wheel_y=torch.full((4, 2), 0.01),
+            vz=none,
             weight=weight,
         )
 
@@ -130,6 +132,32 @@ def test_ten_treads_require_ordered_same_tread_dual_support_and_final_speed():
     assert not p.skipped[1] and p.body_hit[3]
 
 
+def test_downhill_composes_with_real_h1_query_without_masking_the_road_boundary():
+    from native_stand.simulation.terrain_surface import TriangleRoads
+
+    origins = torch.zeros(3, 3)
+    normals = torch.tensor([[0.0, 0.0, 1.0]] * 3)
+    roads = TriangleRoads(
+        torch.tensor([[[0.0, 0.0], [0.0, 0.0]], [[0.1, 0.2], [0.1, 0.2]]]),
+        origins,
+        normals,
+        torch.tensor([0, 1, 0]),
+        cell=1,
+        length=1,
+        width=1,
+        repetitions=1,
+        spawn_x=0,
+    )
+    surface = Surface(origins, normals, torch.tensor([3, 0, 0]), base=roads)
+    assert surface.family_ids.tolist() == [6, 1, 0]
+    xy = torch.tensor([[0.0, 0.55], [0.0, 0.5], [0.0, 0.5]])
+    h, derivative = surface.sample(xy)
+    assert h.tolist() == pytest.approx([-0.4, 0.15, 0])
+    assert derivative[1].tolist() == pytest.approx([0, 0.1])
+    xy[1, 0] = 2
+    assert surface.contains(xy).tolist() == [True, False, True]
+
+
 def test_single_tread_real_support_then_level_rolling_finish_passes():
     p = Progress(torch.tensor([1]))
     p.reset(torch.tensor([0]), 0, torch.tensor([-1.0]))
@@ -148,6 +176,7 @@ def test_single_tread_real_support_then_level_rolling_finish_passes():
             invalid=invalid,
             base_y=speed * 0.2,
             wheel_y=speed.expand(1, 2) * 0.2,
+            vz=zero,
             weight=weight,
         )
         if tick % 10 == 0:
@@ -175,34 +204,49 @@ def test_single_tread_real_support_then_level_rolling_finish_passes():
 
 
 def test_intended_drop_airtime_is_bounded_and_does_not_override_body_contact():
-    p = Progress(torch.tensor([1, 1]))
-    empty = torch.zeros(2, 2, 11)
-    no_body = torch.zeros(2)
-    invalid = torch.zeros(2, dtype=torch.bool)
+    p = Progress(torch.tensor([1, 1, 1, 1]))
+    empty = torch.zeros(4, 2, 11)
+    no_body = torch.zeros(4)
+    invalid = torch.zeros(4, dtype=torch.bool)
+    upper = empty.clone()
+    upper[:, :, 0] = 50.0
+    p.native(
+        1,
+        loads=upper,
+        body=no_body,
+        guide=no_body,
+        invalid=invalid,
+        base_y=torch.full((4,), -0.01),
+        wheel_y=torch.full((4, 2), -0.01),
+        vz=no_body,
+        weight=torch.full((4,), 100.0),
+    )
 
     def check(tick):
         p.native(
             tick,
             loads=empty,
-            body=torch.tensor([0.0, 4.0]),
+            body=torch.tensor([0.0, 4.0, 0.0, 0.0]),
             guide=no_body,
             invalid=invalid,
-            base_y=torch.tensor([0.06, 0.06]),
-            wheel_y=torch.zeros(2, 2),
-            weight=torch.full((2,), 100.0),
+            base_y=torch.full((4,), 0.06),
+            wheel_y=torch.tensor([[0.0, 0.0], [0.01, 0.01], [-0.02, 0.01], [0.01, 0.01]]),
+            vz=torch.tensor([-0.3, -0.3, -0.3, 0.3]),
+            weight=torch.full((4,), 100.0),
         )
 
-    for tick in range(1, 211):
+    for tick in range(2, 211):
         check(tick)
     assert p.air[0] and not p.failed()[0]
     assert p.failed()[1]
-    for tick in range(211, 302):
+    assert p.air.tolist() == [True, False, False, False]
+    for tick in range(211, 303):
         check(tick)
     assert not p.air[0] and p.failed()[0]
 
 
 def test_step_support_grace_does_not_modify_flat_or_attitude_safety():
-    from native_stand.students.motion_quality import QualityTermination, configuration
+    from native_stand.tasks.motion.quality_termination import QualityTermination, configuration
 
     monitor = QualityTermination(3, "cpu", configuration())
     monitor.age.fill_(60)
@@ -223,3 +267,89 @@ def test_step_support_grace_does_not_modify_flat_or_attitude_safety():
     assert out["terminated"].tolist() == [False, True, True]
     assert out["causes"][:, -1].tolist() == [False, True, False]
     assert out["causes"][:, 0].tolist() == [False, False, True]
+
+
+def test_still_supported_by_upper_lip_after_root_and_wheel_centers_cross():
+    p = Progress(torch.ones(3, dtype=torch.long))
+    xy = torch.tensor([0.015, 0.015, 0.18])
+    loads = torch.zeros(3, 2, 11)
+    loads[0, 0, 0] = 86.0
+    loads[1, :, 1] = 100.0
+    loads[2, 0, 0] = 86.0
+    p.native(
+        1,
+        loads=loads,
+        body=torch.zeros(3),
+        guide=torch.zeros(3),
+        invalid=torch.zeros(3, dtype=torch.bool),
+        base_y=xy,
+        wheel_y=xy[:, None].expand(-1, 2),
+        vz=torch.full((3,), -0.02),
+        weight=torch.full((3,), 190.0),
+    )
+    assert p.height_transition.tolist() == [True, False, False]
+    assert not p.air.any()
+
+
+def test_v5_physics_gate_rejects_partial_or_pre_reset_last_tread_evidence(tmp_path):
+    from native_stand.artifacts.io import file_sha256, write_json
+    from native_stand.simulation.isaac.motion_unified_assets import (
+        physical_identity,
+        require_downhill_evidence,
+    )
+    from native_stand.tasks.motion import downhill as d
+    from native_stand.tasks.motion import unified_level as u
+
+    assets = {
+        "output_contract_sha256": "a" * 64,
+        "runtime_template_sha256": "b" * 64,
+        "delayed_execution": {},
+        "motor_limits": [40, 40, 4.8, 40, 40, 4.8],
+        "center_definition_canonical_json_sha256": "c" * 64,
+        d.SCENE_KEY: d.geometry_configuration(),
+        u.ASSET_KEY: {"solver": "source_motion_tgs", "receive": {}, "drop": {}},
+    }
+    job = SimpleNamespace(
+        curriculum=SimpleNamespace(version=u.MIXED_COURSE),
+        initialization=SimpleNamespace(sha256="d" * 64),
+        assets=assets,
+        as_run_record=lambda: dict(
+            control={},
+            action={},
+            observation={},
+            assets=assets,
+            reward={"version": u.MIXED_REWARD, "fields": {"downhill": d.reward_configuration()}},
+        ),
+    )
+    evidence = dict(
+        version="motion_downhill_native_physics_v1",
+        status="PASSED",
+        ppo_updates=0,
+        plant_sha256=physical_identity(job),
+        source_sha256=job.initialization.sha256,
+        solver_request=assets[u.ASSET_KEY]["solver"],
+        geometry=d.geometry_configuration(),
+        spawn_and_surface_verified=True,
+        contact_pairs_verified=True,
+        last_tread_collision_verified=True,
+        no_runtime_fault=True,
+        max_closure_m=0.001,
+        max_wheel_penetration_m=0.0005,
+        ten_riser_coverage=dict(
+            first_episode_capture_ticks=3500,
+            last_verified_tread=10,
+            post_last_contact_ticks=500,
+            physx_pair_data_clock_ms=1,
+        ),
+    )
+    for ticks, recovery in [(3500, 500), (5000, 499), (5000, 500)]:
+        evidence["ten_riser_coverage"].update(
+            first_episode_capture_ticks=ticks, post_last_contact_ticks=recovery
+        )
+        p = write_json(tmp_path / "gate.json", evidence)
+        assets[d.EVIDENCE_KEY] = dict(path=str(p), sha256=file_sha256(p))
+        if ticks < 4720 or recovery < 500:
+            with pytest.raises(ValueError, match="through final recovery"):
+                require_downhill_evidence(job)
+        else:
+            assert require_downhill_evidence(job)["status"] == "PASSED"

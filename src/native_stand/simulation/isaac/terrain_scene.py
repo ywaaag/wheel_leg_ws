@@ -28,7 +28,7 @@ def align_reset_height(env, ids):
         env.robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=selected.to(torch.int32))
 
 
-def setup(env, config):
+def setup(env, config, *, separate_families=()):
     import numpy as np
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
@@ -39,8 +39,9 @@ def setup(env, config):
     slots = torch.tensor(env.stage_spec["sampling_slots"], device=env.device)
     families = config["families"]
     rows = env.stage_spec["terrain_families"]
+    separate = ("flat", "stair020", *separate_families)
     ids = torch.tensor(
-        [0 if x in ("flat", "stair020") else families.index(x) + 1 for x in rows], device=env.device
+        [0 if x in separate else families.index(x) + 1 for x in rows], device=env.device
     )[slots]
     arrays = []
     for row in config["assets"]:

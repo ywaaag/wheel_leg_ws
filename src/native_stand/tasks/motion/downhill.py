@@ -19,6 +19,7 @@ SPEED_MPS = 1.0
 HEIGHT_M = 0.34
 SUPPORT_DWELL_MS = 20
 AIR_LIMIT_MS = 300
+LIP_CONTACT_HISTORY_MS = 25
 BUFFER_MS = 180
 FINISH_DWELL_STEPS = 50
 FINISH_DEADLINE_MS = 1000
@@ -109,6 +110,10 @@ class Progress:
         self.final_streak = z(risers)
         self.final_support_ms = z(risers)
         self.air_streak = z(risers)
+        self.air_tread = z(risers)
+        self.airborne_since = self.touch_tick.clone()
+        self.last_main_tick = self.touch_tick.clone()
+        self.last_main_tread = z(risers)
         self.long_air = self.started.clone()
         self.body_hit = self.started.clone()
         self.guide_hit = self.started.clone()
@@ -135,7 +140,13 @@ class Progress:
         self.angle_sq_sum = self.load.clone()
         self.angle_peak = self.load.clone()
         self.columns = torch.arange(MAX_RISERS + 1, device=f.device)
-        self._time_fields = (self.touch_tick, self.final_touch_tick, self.final_tick)
+        self._time_fields = (
+            self.touch_tick,
+            self.final_touch_tick,
+            self.final_tick,
+            self.airborne_since,
+            self.last_main_tick,
+        )
         self._reset_fields = (
             self.started,
             self.confirmed,
@@ -145,6 +156,8 @@ class Progress:
             self.final_streak,
             self.final_support_ms,
             self.air_streak,
+            self.air_tread,
+            self.last_main_tread,
             self.long_air,
             self.body_hit,
             self.guide_hit,
@@ -181,7 +194,7 @@ class Progress:
     def supported(self, loads, weight):
         return (loads >= WHEEL_MIN_N).all(-1) & (loads.sum(-1) >= WEIGHT_FRACTION * weight)
 
-    def native(self, tick, *, loads, body, guide, invalid, base_y, wheel_y, weight):
+    def native(self, tick, *, loads, body, guide, invalid, base_y, wheel_y, vz, weight):
         fresh = tick > self.fresh_tick
         self.invalid |= fresh & invalid
         self.body_hit |= fresh & (body > BODY_MIN_N)
@@ -225,17 +238,54 @@ class Progress:
         furthest = torch.maximum(base_y, wheel_y.amax(-1))
         self.started |= fresh & (furthest >= 0)
         next_lip = (next_tread - 1) * TREAD_M
-        near_lip = (furthest >= next_lip - 0.10) & pending
         unloaded = (self.load < WHEEL_MIN_N).all(-1)
-        self.air_streak.copy_(
-            torch.where(fresh & unloaded & (self.started | near_lip), self.air_streak + 1, 0)
+        rear_wheel = wheel_y.amin(-1)
+        carrying_surfaces = loads.amax(dim=1) >= WHEEL_MIN_N
+        highest = torch.where(carrying_surfaces, self.columns, MAX_RISERS + 1).amin(-1)
+        on_main = highest <= self.risers
+        self.last_main_tick.copy_(torch.where(on_main, tick, self.last_main_tick))
+        self.last_main_tread.copy_(torch.where(on_main, highest, self.last_main_tread))
+        recent_main = (self.last_main_tick >= 0) & (
+            tick - self.last_main_tick <= LIP_CONTACT_HISTORY_MS
         )
+        # A low force on the approach or a bounce on this tread cannot start
+        # another grace window. Both wheels have to leave the next real lip.
+        left_lip = (rear_wheel >= next_lip) & (rear_wheel < next_lip + TREAD_M)
+        begin_fall = (
+            fresh
+            & pending
+            & unloaded
+            & left_lip
+            & (vz < 0)
+            & recent_main
+            & (self.last_main_tread == next_tread - 1)
+            & (self.air_tread < next_tread)
+            & ~self.failed()
+        )
+        self.air_tread.copy_(torch.where(begin_fall, next_tread, self.air_tread))
+        self.airborne_since.copy_(torch.where(begin_fall, tick, self.airborne_since))
+        self.air_streak.copy_(torch.where(fresh & unloaded & self.started, self.air_streak + 1, 0))
         self.long_air |= (self.air_streak > AIR_LIMIT_MS) & (self.final_tick < 0)
-        self.air.copy_(fresh & unloaded & near_lip & (self.air_streak <= AIR_LIMIT_MS))
-        self.buffer.copy_((self.touch_tick >= 0) & (tick - self.touch_tick < BUFFER_MS))
-        self.height_transition.copy_(
-            fresh & (tread_index(earliest, self.risers) != tread_index(furthest, self.risers))
+        # Brief upper-lip recontact doesn't reset this clock or re-arm it.
+        self.air.copy_(
+            fresh
+            & unloaded
+            & ~self.failed()
+            & (self.airborne_since >= 0)
+            & (self.touched < self.air_tread)
+            & (tick - self.airborne_since < AIR_LIMIT_MS)
         )
+        self.buffer.copy_((self.touch_tick >= 0) & (tick - self.touch_tick < BUFFER_MS))
+        base_tread = tread_index(base_y, self.risers)
+        upper_contact = recent_main & (self.last_main_tread == base_tread - 1)
+        after_lip = base_y - (base_tread - 1) * TREAD_M
+        # On the lip, the point vertically below the root can already be on
+        # the lower tread while a main wheel is still carrying load on the
+        # upper surface. Don't apply the flat height gate to that jump in
+        # coordinates; the measured height, body contacts and gaps stay real.
+        straddled = tread_index(earliest, self.risers) != tread_index(furthest, self.risers)
+        still_on_upper_lip = upper_contact & (after_lip >= 0) & (after_lip < 0.12)
+        self.height_transition.copy_(fresh & ~self.failed() & (straddled | still_on_upper_lip))
 
     def observe(self, tick, *, position, speed, lateral, height, posture, valid, weight):
         active = self.started & valid

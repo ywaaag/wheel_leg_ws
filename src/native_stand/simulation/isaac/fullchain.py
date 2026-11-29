@@ -175,16 +175,17 @@ def subclass(
                 setup(self, info)
             finally:
                 self.stage_spec = stage
+            if info.get("terrain_scene") is not None and (
+                info.get(SCENE_KEY) is None
+                or any(f not in ("flat", AXIS) for f in stage["terrain_families"])
+            ):
+                from .terrain_scene import setup as setup_terrain
+
+                setup_terrain(self, info["terrain_scene"], separate_families=(AXIS,))
             if info.get(SCENE_KEY) is not None:
                 from .motion_downhill_scene import setup as setup_downhill
 
-                # This recipe has only downhill/plane rows. Keep the inherited
-                # H1 asset declarations without building an unused heightfield.
                 setup_downhill(self, info[SCENE_KEY])
-            elif info.get("terrain_scene") is not None:
-                from .terrain_scene import setup as setup_terrain
-
-                setup_terrain(self, info["terrain_scene"])
             if info.get("stair_scene") is not None:
                 from .stair_scene import setup as setup_stairs
 

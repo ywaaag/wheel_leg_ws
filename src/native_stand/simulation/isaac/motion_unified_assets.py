@@ -166,6 +166,15 @@ def require_downhill_evidence(job):
         or not 0 <= evidence.get("max_wheel_penetration_m", math.inf) <= 0.001
     ):
         raise ValueError("Motion downhill contact/geometry qualification differs from this job")
+    if job.curriculum.version == u.MIXED_COURSE:
+        coverage = evidence.get("ten_riser_coverage", {})
+        if (
+            coverage.get("first_episode_capture_ticks", 0) < 4720
+            or coverage.get("last_verified_tread") != d.MAX_RISERS
+            or coverage.get("post_last_contact_ticks", 0) < d.FINISH_DWELL_STEPS * 10
+            or coverage.get("physx_pair_data_clock_ms") != 1
+        ):
+            raise ValueError("Motion v5 requires a ten-riser native trace through final recovery")
     return evidence
 
 

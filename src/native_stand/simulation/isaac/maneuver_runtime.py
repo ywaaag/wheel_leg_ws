@@ -209,7 +209,7 @@ def environment_class(base, config, *, reward_config=None):
                     scoring = (
                         age
                         >= unified.scoring_start(self.target_xy, self.maneuver_goal_height, v3.axis)
-                    ) & (age <= 31.0)
+                    ) & (age <= unified.scoring_end(v3.axis))
                     v3.observe(result, scoring)
                     v3_reward(self, config)
                 elif (

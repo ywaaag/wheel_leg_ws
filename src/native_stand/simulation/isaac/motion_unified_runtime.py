@@ -42,7 +42,17 @@ class UnifiedRuntime:
         self.last_native_tick = -1
         self.expected_height = self.weight.new_zeros(env.num_envs)
         self.downhill = None
-        if stage.get("command_program_version") == u.DOWNHILL_PROGRAM:
+        program = stage["command_program_version"]
+        self.reward_version = u.PROGRAM_REWARDS[program]
+        self.dynamic_kind = None
+        if program == u.MIXED_PROGRAM:
+            self.dynamic_kind = make(
+                [
+                    1 if "_ramp_" in p else 2 if "_burst_" in p else 0
+                    for p in stage["cohort_purposes"]
+                ]
+            )
+        if program in u.DOWNHILL_PROGRAMS:
             from .motion_downhill_runtime import DownhillRuntime
 
             self.downhill = DownhillRuntime(env)
@@ -269,10 +279,10 @@ class UnifiedRuntime:
             loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
             body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
             self.progress.native(ids, tick, loads, body)
-            if self.probe_capture is not None:
-                self.probe_capture(e, tick, loads, body)
         if self.downhill is not None:
             self.downhill.sample(tick, self.weight)
+        if self.probe_capture is not None and len(ids):
+            self.probe_capture(e, tick, loads, body)
 
     def modes(self, command):
         return u.modes(
@@ -300,23 +310,33 @@ class UnifiedRuntime:
 
     def command(self, age, target, goals):
         r = self.progress
-        return u.schedule(
+        cmd, rate = u.schedule(
             age, target, goals, self.axis, r.rise_tick * 0.01, r.launch_tick * 0.01, self.wave
         )
+        if self.dynamic_kind is not None:
+            kind = self.dynamic_kind[self.env.command_index]
+            cmd[:, 0] = torch.where(
+                self.axis == u.DYNAMIC, u.dynamic_speed(age, target, kind), cmd[:, 0]
+            )
+        return cmd, rate
 
     def phase_flags(self, age, goals):
         r = self.progress
         settled = torch.where(self.axis == u.DROP, r.settle_ms >= 0, r.brake_tick >= 0)
         if self.downhill is not None:
             settled[self.downhill.ids] = self.downhill.progress.final_tick >= 0
-        return u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
+        quiet, ramp = u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
+        dynamic = self.axis == u.DYNAMIC
+        return quiet & ~dynamic, ramp & ~dynamic
 
     def finish(self, result):
         e = self.env
         short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
         terminal, truncated = result
         step = e.rise_hold.episode.steps
-        due = short & (step >= u.SHORT_STEPS)
+        due = (short & (step >= u.SHORT_STEPS)) | (
+            (self.axis == u.DYNAMIC) & (step >= u.DYNAMIC_STEPS)
+        )
         if self.downhill is not None:
             down = self.downhill
             due[down.ids] = step[down.ids] >= down.horizon_steps
@@ -392,7 +412,7 @@ class UnifiedRuntime:
             raise RuntimeError("Motion v3 physical reset/readback differs: " + str(checks))
         result = dict(
             checks=checks,
-            version=u.REWARD if self.downhill is None else u.DOWNHILL_REWARD,
+            version=self.reward_version,
             Actor=31,
             Critic=881,
             simulated_receive_rows=int(original_seeded.sum()) - len(self.drop_ids),

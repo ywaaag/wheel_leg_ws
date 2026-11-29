@@ -197,6 +197,13 @@ def environment(
         def forward(self, *args, **kwargs):
             raise RuntimeError("stand-policy execution forbidden")
 
+    quality = {}
+    if job.assets.get(SCENE_KEY):
+        # The legacy bundle still supplies the established base reward, but its
+        # quality implementation predates the downhill support clock.
+        from native_stand.tasks.motion.quality_termination import QualityTermination
+
+        quality["quality_termination_factory"] = QualityTermination
     env = cls(
         cfg,
         recovery_config=recovery,
@@ -213,6 +220,7 @@ def environment(
         student_command_height=spec["student_training"].get("target_height_m", 0.34),
         motion_training_config=spec["student_training"],
         runtime_stage=stage,
+        **quality,
     )
     if maneuver:
         from .maneuver_runtime import attach

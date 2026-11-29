@@ -60,12 +60,14 @@ def mesh_geometry(risers):
 
 
 class Surface:
-    def __init__(self, origins, normals, risers):
+    def __init__(self, origins, normals, risers, *, base=None):
         self.origins = origins
         self.normals = normals
         self.risers = risers
         self.mask = risers > 0
-        self.family_ids = self.mask.long() * 6
+        self.base = base
+        prior = self.mask.long() * 0 if base is None else base.family_ids
+        self.family_ids = torch.where(self.mask, 6, prior)
 
     def _local(self, xy):
         shape = (len(xy),) + (1,) * (xy.ndim - 2)
@@ -80,20 +82,28 @@ class Surface:
             & (local[..., 1] >= -d.APPROACH_M + margin)
             & (local[..., 1] <= end - margin)
         )
-        return torch.isfinite(xy).all(-1) & ((rows == 0) | lane)
+        alternate = (
+            torch.isfinite(xy).all(-1)
+            if self.base is None
+            else self.base.contains(xy, margin=margin)
+        )
+        return torch.where(rows > 0, lane & torch.isfinite(xy).all(-1), alternate)
 
     def sample(self, xy, *, check=True):
         if check and not bool(self.contains(xy).all()):
             raise ValueError("Invalid position for Motion downhill terrain")
         local, rows = self._local(xy)
         shape = rows.shape
-        slope = -self.normals[:, :2] / self.normals[:, 2:]
-        slope = slope.reshape(*shape, 2).expand_as(xy)
-        floor_height = (slope * local).sum(-1)
+        if self.base is None:
+            slope = -self.normals[:, :2] / self.normals[:, 2:]
+            slope = slope.reshape(*shape, 2).expand_as(xy)
+            floor_height = self.origins[:, 2].reshape(shape) + (slope * local).sum(-1)
+        else:
+            floor_height, slope = self.base.sample(xy, check=False)
         stepped_height = -d.tread_index(local[..., 1], rows) * d.RISE_M
         is_step = rows > 0
         return (
-            self.origins[:, 2].reshape(shape) + torch.where(is_step, stepped_height, floor_height),
+            torch.where(is_step, self.origins[:, 2].reshape(shape) + stepped_height, floor_height),
             torch.where(is_step[..., None], 0.0, slope),
         )
 
@@ -105,19 +115,18 @@ def collider_path(row):
 def setup(env, configuration):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if (
-        configuration != d.geometry_configuration()
-        or getattr(env, "motion_surface", None) is not None
-    ):
-        raise ValueError(
-            "Downhill rows must coexist only with the original flat/slope plane cohorts"
-        )
+    if configuration != d.geometry_configuration():
+        raise ValueError("Motion downhill geometry differs")
     stage = env.sim.stage
     device = env.device
-    if set(env.stage_spec["terrain_families"]) - {"flat", d.AXIS}:
-        raise ValueError("Unexpected terrain cohort in the mixed downhill/plane scene")
+    base = getattr(env, "motion_surface", None)
+    other = set(env.stage_spec["terrain_families"]) - {"flat", d.AXIS}
+    if other and base is None:
+        raise ValueError("H1 cohorts require their actual collision surface before downhill setup")
     slots = torch.as_tensor(env.stage_spec["sampling_slots"], device=device)
     risers = torch.as_tensor(env.stage_spec["downhill_risers"], device=device)[slots]
+    if base is not None and bool((base.family_ids[risers > 0] != 0).any()):
+        raise ValueError("A downhill row cannot also belong to an H1 collision lane")
     rows = risers.nonzero(as_tuple=True)[0].cpu().tolist()
     if not rows:
         raise ValueError("Motion downhill stage has no allocated environment rows")
@@ -174,9 +183,9 @@ def setup(env, configuration):
         ):
             raise RuntimeError("Motion downhill collider or isolation readback failed")
         actual_count[n] = actual_count.get(n, 0) + 1
-    env.motion_surface = Surface(origins, env.DR_static_ground_normal, risers)
+    env.motion_surface = Surface(origins, env.DR_static_ground_normal, risers, base=base)
     env.motion_downhill_risers = risers
-    env.motion_flat_terrain = risers == 0
+    env.motion_flat_terrain = env.motion_surface.family_ids == 0
     env.motion_terrain_ids = env.motion_surface.family_ids
     env.motion_road_exit = torch.zeros_like(risers, dtype=torch.bool)
     env.motion_terrain_height_valid = ~env.motion_road_exit

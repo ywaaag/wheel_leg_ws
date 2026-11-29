@@ -320,7 +320,7 @@ class SplitCourse:
         amplitude = cfg["DR_amplitudes"][state["general_DR_frontier"]]
         rows = []
 
-        def add(count, target, profile, purpose, *, axis="standing", mode=-1, sign=0):
+        def add(count, target, profile, purpose, *, axis="standing", mode=-1, sign=0, terrain=None):
             vx, yaw, h = target
             rows.append(
                 dict(
@@ -333,6 +333,7 @@ class SplitCourse:
                     mode=mode,
                     sign=sign,
                     axis=axis,
+                    terrain=terrain or cfg.get("terrain_by_axis", {}).get(axis, "flat"),
                     endpoint=True,
                     amplitude=amplitude if profile >= 0 else 0.0,
                     dq_amplitude=amplitude if profile in (0, 10, 11, 12) else 0.0,
@@ -401,7 +402,15 @@ class SplitCourse:
                         for i in order[: n - sum(count)]:
                             count[i] += 1
                         for size, (tag, cmd, _) in zip(count, variants, strict=True):
-                            add(size, cmd, p, f"focus_{axis}_{level}_{tag}_{p}", axis=axis)
+                            terrain = unified.ROUGH_FAMILIES[tag] if axis == "rough_h1" else None
+                            add(
+                                size,
+                                cmd,
+                                p,
+                                f"focus_{axis}_{level}_{tag}_{p}",
+                                axis=axis,
+                                terrain=terrain,
+                            )
                     else:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
             else:
@@ -423,10 +432,7 @@ class SplitCourse:
             ],
             maneuver_tasks=[r["axis"] for r in rows],
             height_width_mix=[0.25] * len(rows),
-            terrain_families=[
-                state["configuration"].get("terrain_by_axis", {}).get(r["axis"], "flat")
-                for r in rows
-            ],
+            terrain_families=[r["terrain"] for r in rows],
         )
         if self.VERSION == RELAY_RECEIVE_COURSE:
             result["relay_receive_levels"] = [
@@ -434,7 +440,7 @@ class SplitCourse:
             ]
         if self.VERSION in unified.COURSE_REWARDS:
             result["unified_levels"] = [state["levels"].get(r["axis"], -1) for r in rows]
-        if self.VERSION == unified.DOWNHILL_COURSE:
+        if self.VERSION in unified.DOWNHILL_COURSES:
             result["downhill_risers"] = [
                 unified.RISERS[state["levels"][r["axis"]]]
                 if r["axis"] == unified.DOWNHILL_AXIS

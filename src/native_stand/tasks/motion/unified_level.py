@@ -17,8 +17,14 @@ ASSET_KEY = "motion_unified_level"
 DOWNHILL_COURSE = "motion040_relay_brake_drop_level_downhill_branch_v4"
 DOWNHILL_PROGRAM = "motion040_relay_brake_drop_level_downhill_schedule_v4"
 DOWNHILL_REWARD = "motion_flat_relay_brake_drop_level_downhill_v4"
-COURSE_REWARDS = {COURSE: REWARD, DOWNHILL_COURSE: DOWNHILL_REWARD}
-PROGRAMS = (PROGRAM, DOWNHILL_PROGRAM)
+MIXED_COURSE = "motion050_contact_downhill_matrix_branch_v5"
+MIXED_PROGRAM = "motion050_contact_downhill_matrix_schedule_v5"
+MIXED_REWARD = "motion050_contact_downhill_matrix_reward_v5"
+DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE)
+DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM)
+COURSE_REWARDS = {COURSE: REWARD, DOWNHILL_COURSE: DOWNHILL_REWARD, MIXED_COURSE: MIXED_REWARD}
+PROGRAM_REWARDS = {PROGRAM: REWARD, DOWNHILL_PROGRAM: DOWNHILL_REWARD, MIXED_PROGRAM: MIXED_REWARD}
+PROGRAMS = tuple(PROGRAM_REWARDS)
 
 AXES = (
     "relay_brake025",
@@ -29,7 +35,15 @@ AXES = (
 )
 BRAKE, LAUNCH, DROP, TURN, MICRO = range(1, 6)
 DOWNHILL = 6
+DYNAMIC, ROUGH, MULTI_HEIGHT = range(7, 10)
+ROUGH_FAMILIES = {
+    "waves": "steep_waves_H1",
+    "cobbles": "cobblestones_H1",
+    "rubble": "broken_rubble_H1",
+    "pitted": "pitted_road_H1",
+}
 SHORT_STEPS = 300
+DYNAMIC_STEPS = 1500
 BUFFER_MS = 350
 ANGLE_PEAK = math.radians(5)
 ANGLE_RMS = math.radians(3)
@@ -72,14 +86,28 @@ ANCHORS = dict(
     approach040=[2, 0, 0.40],
     low_stand025=[0, 0, 0.25],
 )
+DOWNHILL_TARGETS = {**TARGETS, DOWNHILL_AXIS: [[1.0, 0.0, 0.34]] * len(RISERS)}
+MIXED_TARGETS = {
+    **DOWNHILL_TARGETS,
+    "dynamic_speed": [[v, 0.0, 0.34] for v in (1.5, 2.2, 3.0, 3.6)],
+    "rough_h1": [[v, 0.0, 0.34] for v in (0.8, 1.4, 2.0, 2.6)],
+    "multi_height": [[0.8, 0.35, 0.25], [1.2, 0.50, 0.25], [1.8, 0.65, 0.25]],
+}
+# Fractions are conditional on the .65 focus pool: .2015 relay, .117 downhill.
+MIXED_WEIGHTS = dict(
+    zip(MIXED_TARGETS, (0.16, 0.15, 0.12, 0.08, 0.06, 0.18, 0.10, 0.08, 0.07), strict=True)
+)
 
 
 def validate_course(config):
-    downhill = config["version"] == DOWNHILL_COURSE
-    targets = {**TARGETS, DOWNHILL_AXIS: [[1.0, 0.0, 0.34]] * len(RISERS)} if downhill else TARGETS
+    downhill = config["version"] in DOWNHILL_COURSES
+    targets = DOWNHILL_TARGETS if downhill else TARGETS
     weights = {**WEIGHTS, "drop_catch": 0.12, DOWNHILL_AXIS: 0.14} if downhill else WEIGHTS
+    program = DOWNHILL_PROGRAM if downhill else PROGRAM
+    if config["version"] == MIXED_COURSE:
+        targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
     if (
-        config["command_program_version"] != (DOWNHILL_PROGRAM if downhill else PROGRAM)
+        config["command_program_version"] != program
         or config["targets"] != targets
         or config["fractions"] != FRACTIONS
         or config["focus_weights"] != weights
@@ -91,8 +119,14 @@ def validate_course(config):
 
 
 def axis_id(name):
-    if name == DOWNHILL_AXIS:
-        return DOWNHILL
+    extra = {
+        DOWNHILL_AXIS: DOWNHILL,
+        "dynamic_speed": DYNAMIC,
+        "rough_h1": ROUGH,
+        "multi_height": MULTI_HEIGHT,
+    }
+    if name in extra:
+        return extra[name]
     return AXES.index(name) + 1 if name in AXES else 0
 
 
@@ -113,7 +147,33 @@ def variants(axis, target):
             for h, weight in ((0.34, 0.8), (0.40, 0.2))
             for speed, sample in ((0.0, 0.17), (1.0, 0.23), (2.0, 0.36), (2.5, 0.24))
         ]
+    if axis == "rough_h1":
+        return [(tag, (vx, 0, height), 0.25) for tag in ROUGH_FAMILIES]
+    if axis == "dynamic_speed":
+        return [(tag, (vx, 0, height), 1 / 3) for tag in ("step", "ramp", "burst")]
+    if axis == "multi_height":
+        return [
+            ("stand020", (0, 0, 0.20), 0.16),
+            ("straight020", (min(vx, 1.0), 0, 0.20), 0.16),
+            ("straight025", (vx, 0, 0.25), 0.18),
+            ("straight030", (vx, 0, 0.30), 0.18),
+            ("turn025", (min(vx, 1.4), yaw, 0.25), 0.16),
+            ("turn040", (min(vx, 1.8), -yaw, 0.40), 0.16),
+        ]
     return [("base", target, 1.0)]
+
+
+def dynamic_speed(age, target, kind):
+    """0–forward–brake–reverse, with visible step, ramp and burst variants."""
+    vx = target[:, 0]
+    zero = torch.zeros_like(age)
+    step = torch.where((age >= 1.5) & (age < 4.5), vx, zero)
+    step = torch.where((age >= 7.0) & (age < 10.0), -vx, step)
+    ramp = ((age - 1.0) / 2.5).clamp(0, 1) - 2 * ((age - 5.0) / 4.0).clamp(0, 1)
+    ramp += ((age - 10.5) / 2.5).clamp(0, 1)
+    burst = ((age - 1.5) / 0.3).clamp(0, 1) - ((age - 3.0) / 0.3).clamp(0, 1)
+    burst -= ((age - 7.0) / 0.3).clamp(0, 1) - ((age - 8.5) / 0.3).clamp(0, 1)
+    return torch.where(kind == 1, vx * ramp, torch.where(kind == 2, vx * burst, step))
 
 
 def roll_target(command):
@@ -197,8 +257,13 @@ def phase_flags(age, goals, axis, launch, special_settled):
 def scoring_start(target, goals, axis):
     micro = axis == MICRO
     xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
-    return torch.where(
+    start = torch.where(
         (axis == DOWNHILL) | ((axis >= BRAKE) & (axis <= DROP)),
         torch.full_like(goals, 2.25),
         extended_scored_start(xy, goals),
     )
+    return torch.where(axis == DYNAMIC, 1.0, start)
+
+
+def scoring_end(axis):
+    return torch.where(axis == DYNAMIC, 13.0, 31.0)

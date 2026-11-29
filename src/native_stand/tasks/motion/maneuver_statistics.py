@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import torch
 
@@ -56,7 +57,7 @@ def episode_class(base_class, *, version=VERSION):
             )
             program = env.stage_spec.get("command_program_version")
             self.unified = program in unified.PROGRAMS
-            self.downhill = program == unified.DOWNHILL_PROGRAM
+            self.downhill = program in unified.DOWNHILL_PROGRAMS
             if self.downhill:
                 self.downhill_groups = torch.zeros(k, len(downhill.METRICS), device=device)
             if self.unified:
@@ -204,7 +205,8 @@ def episode_class(base_class, *, version=VERSION):
                 )
             if u is not None:
                 start = unified.scoring_start(e.target_xy, e.maneuver_goal_height, u.axis)
-            window = valid & (age >= start) & (age <= 31.0)
+            end = 31.0 if u is None else unified.scoring_end(u.axis)
+            window = valid & (age >= start) & (age <= end)
             self.n.add_(valid.float())
             self.hold.add_(window.float())
             support = (s[:, 10:12] > 2).all(-1)
@@ -347,6 +349,14 @@ def episode_class(base_class, *, version=VERSION):
             if u is not None:
                 axis = u.axis[ids]
                 transient = (axis >= unified.BRAKE) & (axis <= unified.DROP)
+                dynamic = axis == unified.DYNAMIC
+                rough = axis == unified.ROUGH
+                actual_steps = e.rise_hold.episode.steps[ids]
+                full = torch.where(
+                    dynamic,
+                    (actual_steps >= unified.DYNAMIC_STEPS) & (count >= 1150) & ~result[0][ids],
+                    full,
+                )
                 qualified, stats, posture = u.progress.summary(
                     ids, axis, count, e.target_xy[ids], result[0][ids]
                 )
@@ -354,8 +364,11 @@ def episode_class(base_class, *, version=VERSION):
                 observed = count > 0
                 self.unified_pose.index_add_(0, index, posture * observed[:, None])
                 self.unified_pose_count.index_add_(0, index, observed.float())
-                leveled = (posture[:, :2] <= unified.ANGLE_RMS).all(-1) & (
-                    posture[:, 2:4] <= unified.ANGLE_PEAK
+                rms_cap = torch.where(rough, math.radians(5), unified.ANGLE_RMS)
+                peak_cap = torch.where(rough, math.radians(10), unified.ANGLE_PEAK)
+                peak_cap = torch.where(dynamic, math.radians(8), peak_cap)
+                leveled = (posture[:, :2] <= rms_cap[:, None]).all(-1) & (
+                    posture[:, 2:4] <= peak_cap[:, None]
                 ).all(-1)
                 mirror = ~mode["symmetry_required"][ids] | (
                     posture[:, 4:6] <= unified.MIRROR_RMS
@@ -365,7 +378,7 @@ def episode_class(base_class, *, version=VERSION):
                 stable = full & leveled & mirror & support_ok & (mean[:, 3] <= 0.02)
                 stable &= mean[:, 8].sqrt() <= 0.30
                 velocity_tol = torch.maximum(c[ids, 0].abs() * 0.15, s.new_tensor(0.20))
-                velocity_tol = torch.where(mode["standing"][ids], 0.08, velocity_tol)
+                velocity_tol = torch.where(mode["standing"][ids] & ~dynamic, 0.08, velocity_tol)
                 yaw_ok = (
                     response_ok & (mean[:, 5] <= yaw_tol)
                     if response_checked

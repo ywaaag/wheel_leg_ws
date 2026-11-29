@@ -162,4 +162,4 @@ def apply(env, scale_config):
     env.maneuver_swing_difference.copy_(
         result["symmetry_diagnostics"]["leg_swing_signed_difference_rad"].squeeze(-1)
     )
-    result["maneuver_reward_version"] = u.REWARD if down is None else u.DOWNHILL_REWARD
+    result["maneuver_reward_version"] = runtime.reward_version

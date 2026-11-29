@@ -66,15 +66,19 @@ def validate_job(job):
     from native_stand.tasks.motion import unified_level as unified
     from native_stand.tasks.motion.course_strategy import LEGACY_VERSION, resolve
 
-    descending = job.curriculum.version == unified.DOWNHILL_COURSE
+    descending = job.curriculum.version in unified.DOWNHILL_COURSES
     if descending:
         if (
             job.assets.get(downhill.SCENE_KEY) != downhill.geometry_configuration()
             or job.reward.fields.get("downhill") != downhill.reward_configuration()
             or job.assets.get("stair_scene")
+            or (
+                job.curriculum.version == unified.MIXED_COURSE
+                and not job.assets.get("terrain_scene")
+            )
         ):
             raise ValueError(
-                "Motion downhill requires its explicit scene, contact reward and plane cohorts"
+                "Motion downhill requires its explicit collision and contact reward contract"
             )
     elif (
         downhill.SCENE_KEY in job.assets

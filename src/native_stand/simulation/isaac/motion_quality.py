@@ -16,7 +16,13 @@ from .motion_base import MotionStudentEnv
 
 
 class QualityMotionStudentEnv(MotionStudentEnv):
-    def __init__(self, *args, motion_training_config, **kwargs):
+    def __init__(
+        self,
+        *args,
+        motion_training_config,
+        quality_termination_factory=QualityTermination,
+        **kwargs,
+    ):
         self.motion_quality_ready = False
         self.motion_quality_reward_config = motion_training_config["reward"]
         self.quality_config = motion_training_config["reward"]["quality_termination"]
@@ -25,7 +31,9 @@ class QualityMotionStudentEnv(MotionStudentEnv):
         base = copy.deepcopy(motion_training_config)
         base["reward"] = quality_base_configuration(self.motion_quality_reward_config["version"])
         super().__init__(*args, motion_training_config=base, **kwargs)
-        self.quality_monitor = QualityTermination(self.num_envs, self.device, self.quality_config)
+        self.quality_monitor = quality_termination_factory(
+            self.num_envs, self.device, self.quality_config
+        )
         self.motion_quality_snapshot = torch.zeros(
             self.num_envs, len(CAUSES), device=self.device, dtype=torch.bool
         )

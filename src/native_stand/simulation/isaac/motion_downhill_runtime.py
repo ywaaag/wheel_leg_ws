@@ -51,6 +51,7 @@ class DownhillRuntime:
             base_y=data.root_pos_w.torch[self.ids, 1] - self.origin_y,
             wheel_y=data.body_pos_w.torch[self.ids[:, None], self.wheel_ids, 1]
             - self.origin_y[:, None],
+            vz=data.root_lin_vel_w.torch[self.ids, 2],
             weight=weight[self.ids],
         )
 

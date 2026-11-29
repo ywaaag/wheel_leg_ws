@@ -281,16 +281,24 @@ def validate_source(job, loaded):
                 or record.get("preserve_course")
                 or original["curriculum"]["version"] != "motion040_relay_brake_drop_level_branch_v3"
                 or current["curriculum"]["version"]
-                != "motion040_relay_brake_drop_level_downhill_branch_v4"
+                not in (
+                    "motion040_relay_brake_drop_level_downhill_branch_v4",
+                    "motion050_contact_downhill_matrix_branch_v5",
+                )
                 or original["reward"]["version"] != "motion_flat_relay_brake_drop_level_v3"
-                or current["reward"]["version"] != "motion_flat_relay_brake_drop_level_downhill_v4"
+                or current["reward"]["version"]
+                != {
+                    "motion040_relay_brake_drop_level_downhill_branch_v4": "motion_flat_relay_brake_drop_level_downhill_v4",
+                    "motion050_contact_downhill_matrix_branch_v5": "motion050_contact_downhill_matrix_reward_v5",
+                }.get(current["curriculum"]["version"])
                 or downhill
                 != {
                     "source_reward_sha256": json_digest(original["reward"]),
                     "target_reward_sha256": json_digest(current["reward"]),
                     "geometry_sha256": json_digest(current["assets"].get("motion_downhill_scene")),
                 }
-                or target["initial_levels"] != {**previous["levels"], axis: 0}
+                or target["initial_levels"]
+                != {**dict.fromkeys(target["targets"], 0), **previous["levels"], axis: 0}
                 or target["initial_DR_level"] != previous["general_DR_frontier"]
                 or previous["version"] != original["curriculum"]["version"]
                 or any(
