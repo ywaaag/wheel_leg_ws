@@ -178,7 +178,10 @@ def test_comparison_http_consumer(tmp_path):
             run_id = snapshot['runs'][0]['id']
             response = json.load(urlopen(base+f'/api/compare?run={run_id}&layer=windows&left=0&right=0'))
             assert response['verdict'] == '证据不足'
-            assert len(snapshot['targets']['motion']['rows']) == 8
+            goals = {row['capability_id']: row for row in snapshot['targets']['motion']['rows']}
+            assert set(goals) == {f'M{i:02}' for i in range(1, 13)}
+            assert goals['M10']['priority'] == 'P1' and '±2.0 m/s' in goals['M10']['target']
+            assert '2.0 s' in goals['M10']['relationship']
         finally:
             http.shutdown()
             thread.join()
