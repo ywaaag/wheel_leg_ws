@@ -43,6 +43,28 @@ class ModelPropertyReset:
             device="cpu",
             dtype=torch.float32,
         )
+        self.material_rewrite_wheels = 0
+
+    def _rewrite_wheel_material(self, dr, selected, expected, bad, measurement):
+        # The bulk articulation API may return the default material for a
+        # single wheel in a mixed reset. Retry exactly that shape through its
+        # named native view, then require cross-view readback again.
+        contact = getattr(dr, "contact", None)
+        if contact is None or len(contact.wheels) != 2:
+            return
+        for side, view in enumerate(contact.wheels):
+            pending = bad[:, side]
+            rows = selected[pending]
+            if not len(rows):
+                continue
+            reference = view.get_material_properties()
+            material = self.tensor(reference).clone()
+            if material.shape != (dr.n, 1, 3):
+                raise RuntimeError("Motion wheel material rewrite needs a one-shape body view")
+            material[rows, 0] = expected[pending, side]
+            view.set_material_properties(*self.native(reference, material, rows.int()))
+            self.material_rewrite_wheels += len(rows)
+            count(measurement, "motion.material_readback_rewrite_wheels", len(rows))
 
     def _set(self, name, index, measurement):
         count(measurement, "motion.model_property_setters", reason=name)
@@ -147,7 +169,18 @@ class ModelPropertyReset:
             if not torch.allclose(
                 actual_material[..., :2], friction[..., None], atol=1e-6, rtol=0
             ) or (not torch.allclose(actual_material[..., 2], bounce, atol=1e-6, rtol=0)):
-                raise RuntimeError("wheel material readback differs")
+                expected = torch.cat((friction[..., None].expand(-1, -1, 2), bounce[..., None]), -1)
+                bad = (~torch.isclose(actual_material, expected, atol=1e-6, rtol=0)).any(-1)
+                self._rewrite_wheel_material(dr, selected, expected, bad, measurement)
+                actual_material = self._get("material_properties", selected, measurement)[:, col]
+                bad = (~torch.isclose(actual_material, expected, atol=1e-6, rtol=0)).any(dim=(1, 2))
+                if bool(bad.any()):
+                    rows = bad.nonzero().flatten()[:8]
+                    raise RuntimeError(
+                        "wheel material readback differs after named-wheel retry: "
+                        f"rows={selected[rows].tolist()}, expected={expected[rows].tolist()}, "
+                        f"actual={actual_material[rows].tolist()}"
+                    )
             # Retain non-root mass frames as actually chosen by the solver.
             self.buffers["coms"][selected] = actual_com
             self.previous[selected] = desired
@@ -163,6 +196,7 @@ class ModelPropertyReset:
             motor_hard_caps_unchanged=True,
             model_property_reset=VERSION,
             model_property_written_rows=len(write),
+            model_property_material_rewrite_wheels=self.material_rewrite_wheels,
         )
         if expected_contact is not None:
             return selected, wheel[:, 4:]

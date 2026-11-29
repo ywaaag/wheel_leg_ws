@@ -260,8 +260,9 @@ def articulation_solver(env, row, *, override=None):
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if config != m.configuration():
+    if config not in (m.configuration(), m.configuration(grade_contact_repair=True)):
         raise ValueError("Motion matrix collision declaration differs")
+    grade_contact = config.get("grade_contact")
     stage = env.sim.stage
     values = env.stage_spec
     slots = torch.as_tensor(values["sampling_slots"], device=env.device)
@@ -331,6 +332,7 @@ def setup(env, config):
     env.motion_terrain_ids = env.motion_surface.family_ids
     env.motion_matrix_families = family
     env.motion_matrix_grades = grades
+    env.motion_matrix_grade_contact = grade_contact
     env.motion_downhill_rigid_rows |= live
     env.motion_matrix_readback = dict(
         geometry_sha256={

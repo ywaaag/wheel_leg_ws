@@ -69,10 +69,15 @@ def validate_job(job):
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
     outcome = job.curriculum.version in unified.OUTCOME_COURSES
     full_matrix = job.curriculum.version == complete_matrix.COURSE
-    if job.assets.get(complete_matrix.SCENE) != (
-        complete_matrix.configuration() if full_matrix else None
-    ):
+    matrix_scene = job.assets.get(complete_matrix.SCENE)
+    valid_scenes = (
+        (complete_matrix.configuration(), complete_matrix.configuration(grade_contact_repair=True))
+        if full_matrix
+        else (None,)
+    )
+    if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
+    grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))
     if descending:
         progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES
         if (
@@ -171,7 +176,11 @@ def validate_job(job):
 
                 paths = RuntimePaths.from_assets(job.assets)
                 parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
-                if (
+                if grade_contact_repair:
+                    from .motion_unified_assets import validate_grade_contact_continuation
+
+                    validate_grade_contact_continuation(job, parent, branch)
+                elif (
                     not branch.get("downhill_transition")
                     or parent.curriculum.version
                     != (unified.PROGRESSIVE_COURSE if outcome else unified.COURSE)
@@ -184,11 +193,14 @@ def validate_job(job):
                     require_physical_evidence(parent)
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:
-                    require_downhill_evidence(job)
+                    # The grade patch leaves the separately isolated descent
+                    # plant and its qualifications bound to the frozen donor.
+                    if not grade_contact_repair:
+                        require_downhill_evidence(job)
                     if full_matrix:
                         from .motion_unified_assets import require_matrix_evidence
 
-                        require_matrix_evidence(job)
+                        require_matrix_evidence(job, donor=parent if grade_contact_repair else None)
                 else:
                     require_physical_evidence(job)
     if job.assets.get("motor_limits"):
@@ -1676,6 +1688,11 @@ class MotionProductionAdapter:
             closure_fault_m=env.cfg.closure_fault_m,
             severe_penetration_m=env.recovery_config["initialization"]["severe_penetration_m"],
         )
+        matrix = getattr(env, "student_matrix_fault_components", None)
+        if matrix is not None:
+            detail["matrix_contact"] = {key: selected(value) for key, value in matrix.items()}
+            detail["matrix_contact"]["family"] = selected(env.motion_matrix_families)
+            detail["matrix_contact"]["grade_deg"] = selected(env.motion_matrix_grades)
         geometry = getattr(env, "student_stair_geometry_data", None)
         if geometry is not None:
             detail["stair_geometry"] = {

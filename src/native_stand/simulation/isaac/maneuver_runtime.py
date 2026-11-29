@@ -113,6 +113,13 @@ class QualityAdapter:
                         < -self.env.recovery_config["initialization"]["severe_penetration_m"]
                     )
                 ) & active
+                if getattr(self.env, "student_fault_diagnostics_enabled", False):
+                    self.env.student_matrix_fault_components = {
+                        "invalid_contact_stream": matrix.invalid.clone(),
+                        "minimum_native_gap_m": matrix.native_penetration.clone(),
+                        "minimum_protection_gap_m": matrix.penetration.clone(),
+                        "matrix_fault": fault,
+                    }
                 self.env.recovery_snapshot[:, 4] = (
                     self.env.recovery_snapshot[:, 4].bool() | fault
                 ).to(self.env.recovery_snapshot)

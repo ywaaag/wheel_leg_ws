@@ -12,6 +12,120 @@ from native_stand.tasks.motion import unified_level as u
 from .motion_matrix_scene import collider
 
 
+def configure_grade_wheel_contact(env, settings):
+    """Adjust pre-contact detection only; keep both wheel rest surfaces fixed."""
+    from .contact_materials import native_arguments, physics_tensor
+
+    ids = (env.motion_matrix_families == 1).nonzero().flatten().cpu().int()
+    if not len(ids):
+        return {"rows": 0}
+    contact = env.identified_dr.contact
+    if len(contact.wheels) != 2:
+        raise RuntimeError("Motion grade contact requires two one-shape main-wheel views")
+    rows = ids.long()
+    before, after = [], []
+    rest_offset = settings["rest_offset_m"]
+    contact_offset = settings["main_wheel_contact_offset_m"]
+    for view in contact.wheels:
+        reference = view.get_contact_offsets()
+        current = physics_tensor(reference).clone()
+        rest = physics_tensor(view.get_rest_offsets()).clone()
+        if (
+            current.shape != (env.num_envs, 1)
+            or rest.shape != current.shape
+            or not bool((rest[rows] == rest_offset).all())
+        ):
+            raise RuntimeError("Motion grade contact expects the original zero wheel rest offsets")
+        desired = current.clone()
+        desired[rows] = contact_offset
+        view.set_contact_offsets(*native_arguments(reference, desired, ids))
+        actual = physics_tensor(view.get_contact_offsets())
+        if not (
+            torch.allclose(actual, desired, atol=1e-7, rtol=0)
+            and torch.equal(physics_tensor(view.get_rest_offsets()), rest)
+        ):
+            raise RuntimeError("Motion grade wheel contact readback differs")
+        before.append(float(current[rows[0], 0]))
+        after.append(float(actual[rows[0], 0]))
+    return dict(
+        rows=len(rows),
+        original_contact_offset_m=before,
+        contact_offset_m=after,
+        rest_offset_m=rest_offset,
+        other_rows_unchanged=True,
+    )
+
+
+def cylinder_plane_gaps(positions, body_normals, origins, world_normals, axis, shift, radius, half):
+    """Signed minimum distance from each authored cylinder to the actual top plane."""
+    axial = (body_normals * axis).sum(-1)
+    radial = (body_normals.square().sum(-1) - axial.square()).clamp_min(0).sqrt()
+    center = ((positions - origins) * world_normals).sum(-1) + (body_normals * shift).sum(-1)
+    return center - axial.abs() * half - radial * radius
+
+
+class GradeClearance:
+    """Coplanar interior: cross-check seam witnesses using exact cylinder support."""
+
+    def __init__(self, env, ids):
+        from native_stand.students.motion_runtime_reduction import GeometryGaps
+
+        self.local = (env.motion_matrix_families[ids] == 1).nonzero().flatten()
+        self.ids = ids[self.local]
+        if not len(self.ids):
+            return
+        helper = getattr(env, "DR_geometry_support", None)
+        if helper is None:
+            helper = GeometryGaps(
+                env.geometry, env.body_ids, env.device, env.robot.data.body_pos_w.torch.dtype
+            )
+            env.DR_geometry_support = helper
+        wheel = torch.as_tensor(env.wheel_body_ids, device=env.device)
+        cols = torch.isin(helper.ids, wheel).nonzero().flatten()
+        if len(cols) != 2 or not bool((helper.kind[cols] == 3).all()):
+            raise RuntimeError("Exact grade clearance expects one Cylinder per main wheel")
+        self.links = helper.ids[cols]
+        self.axis = (
+            helper.rotation[cols]
+            .gather(2, helper.axis[cols, None, None].expand(-1, 3, 1))
+            .squeeze(-1)
+        )
+        self.shift = helper.translation[cols]
+        self.radius, self.half = helper.radius[cols], helper.height[cols]
+        self.origins = env.scene.env_origins[self.ids, None]
+        theta = torch.deg2rad(env.motion_matrix_grades[self.ids].to(self.origins))
+        self.normal = torch.stack((theta * 0, -theta.sin(), theta.cos()), -1)[:, None, :]
+        # Only the planar interior is exact. Leave boundary/side-wall contacts
+        # under the original native gap gate. The bound contains the full wheel.
+        self.interior = m.ROAD_HALF - (self.radius + self.half + self.shift.norm(dim=-1))
+
+    def resolve(self, env, native):
+        if not len(self.ids):
+            return native
+        from isaaclab.utils.math import quat_apply_inverse
+
+        data = env.robot.data
+        positions = data.body_pos_w.torch[self.ids[:, None], self.links]
+        quaternions = data.body_quat_w.torch[self.ids[:, None], self.links]
+        normals = quat_apply_inverse(quaternions, self.normal.expand_as(positions))
+        distance = cylinder_plane_gaps(
+            positions,
+            normals,
+            self.origins,
+            self.normal,
+            self.axis,
+            self.shift,
+            self.radius,
+            self.half,
+        )
+        inside = ((positions[..., :2] - self.origins[..., :2]).abs().amax(-1) <= self.interior).all(
+            -1
+        ) & torch.isfinite(distance).all(-1)
+        checked = native.clone()
+        checked[self.local] = torch.where(inside, distance.amin(-1), native[self.local])
+        return checked
+
+
 class Runtime:
     def __init__(self, unified):
         self.parent, self.env = unified, unified.env
@@ -40,6 +154,18 @@ class Runtime:
         )
         self.wrench = unified.weight.new_zeros(len(self.push_ids), 1, 3)
         self.push_direction = self.wrench.clone()
+        contact_settings = getattr(e, "motion_matrix_grade_contact", None)
+        self.grade_clearance = None
+        self.native_penetration = self.penetration
+        if contact_settings is not None:
+            e.motion_matrix_readback["grade_wheel_contact"] = configure_grade_wheel_contact(
+                e, contact_settings
+            )
+            e.motion_matrix_readback["grade_penetration_geometry"] = contact_settings[
+                "penetration_geometry"
+            ]
+            self.grade_clearance = GradeClearance(e, self.ids)
+            self.native_penetration = self.penetration.clone()
 
     def open(self):
         if self.contact is None and len(self.ids):
@@ -60,6 +186,7 @@ class Runtime:
             self.native_hit,
             self.invalid,
             self.penetration,
+            self.native_penetration,
             self.load,
             self.curb_dwell,
             self.curb_pass,
@@ -145,9 +272,13 @@ class Runtime:
         fresh = tick > self.fresh_tick[ids]
         self.native_hit[ids] |= fresh & (body > 2.0)
         self.invalid[ids] |= fresh & invalid
-        self.penetration[ids] = torch.where(
-            fresh, torch.minimum(self.penetration[ids], pairs.min_gap), 0.0
-        )
+        gap = pairs.min_gap
+        if self.grade_clearance is not None:
+            self.native_penetration[ids] = torch.where(
+                fresh, torch.minimum(self.native_penetration[ids], gap), 0.0
+            )
+            gap = self.grade_clearance.resolve(self.env, gap)
+        self.penetration[ids] = torch.where(fresh, torch.minimum(self.penetration[ids], gap), 0.0)
         self.load[ids] = torch.where((fresh & ~invalid)[:, None], pairs.main_raw, 0.0)
 
     def observe(self, valid, terminated):

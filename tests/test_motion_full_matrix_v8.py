@@ -17,7 +17,13 @@ from native_stand.artifacts.branch_initialization import (
     require_allocated,
 )
 from native_stand.artifacts.io import file_sha256, read_json, write_json
+from native_stand.simulation.isaac.model_property_reset import ModelPropertyReset
+from native_stand.simulation.isaac.motion_matrix_runtime import (
+    configure_grade_wheel_contact,
+    cylinder_plane_gaps,
+)
 from native_stand.simulation.isaac.motion_matrix_scene import Surface, mesh
+from native_stand.simulation.isaac.motion_unified_assets import validate_grade_contact_continuation
 from native_stand.simulation.terrain_surface import TriangleRoads
 from native_stand.tasks.motion import complete_matrix as m
 from native_stand.tasks.motion import downhill as d
@@ -25,6 +31,128 @@ from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.split_course import SplitCourse
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_named_wheel_rewrite_only_touches_the_material_that_failed_readback():
+    class View:
+        def __init__(self):
+            self.material = torch.ones((4, 1, 3))
+            self.writes = []
+
+        def get_material_properties(self):
+            return self.material
+
+        def set_material_properties(self, values, ids):
+            self.writes.append(ids.tolist())
+            self.material[ids.long()] = values[ids.long()]
+
+    left, right = View(), View()
+    dr = SimpleNamespace(n=4, contact=SimpleNamespace(wheels=(left, right)))
+    reset = ModelPropertyReset.__new__(ModelPropertyReset)
+    reset.tensor = lambda x: x
+    reset.native = lambda _ref, *t: t
+    reset.material_rewrite_wheels = 0
+    expected = torch.tensor([[[1.2, 1.2, 0.2], [0.9, 0.9, 0.4]] for _ in range(2)])
+    reset._rewrite_wheel_material(
+        dr, torch.tensor([1, 3]), expected, torch.tensor([[False, True], [False, False]]), None
+    )
+    assert not left.writes and right.writes == [[1]] and reset.material_rewrite_wheels == 1
+    torch.testing.assert_close(right.material[1, 0], expected[0, 1])
+    assert (right.material[[0, 2, 3]] == 1).all()
+
+
+def test_grade_contact_install_updates_only_two_main_wheels_in_grade_rows():
+    class View:
+        def __init__(self):
+            self.contact = torch.full((4, 1), 0.00066)
+            self.rest = torch.zeros_like(self.contact)
+
+        def get_contact_offsets(self):
+            return self.contact
+
+        def get_rest_offsets(self):
+            return self.rest
+
+        def set_contact_offsets(self, values, ids):
+            self.contact[ids.long()] = values[ids.long()]
+
+    wheels = [View(), View()]
+    env = SimpleNamespace(
+        num_envs=4,
+        motion_matrix_families=torch.tensor([0, 1, 2, 1]),
+        identified_dr=SimpleNamespace(contact=SimpleNamespace(wheels=wheels)),
+    )
+    cfg = m.configuration(grade_contact_repair=True)["grade_contact"]
+    receipt = configure_grade_wheel_contact(env, cfg)
+    assert receipt["rows"] == 2
+    assert receipt["other_rows_unchanged"]
+    assert receipt["rest_offset_m"] == 0.0
+    for wheel in wheels:
+        torch.testing.assert_close(
+            wheel.contact[:, 0], torch.tensor([0.00066, 0.030, 0.00066, 0.030])
+        )
+        assert not wheel.rest.any()
+    wheels[0].rest[1] = 0.001
+    with pytest.raises(RuntimeError, match="zero wheel rest"):
+        configure_grade_wheel_contact(env, cfg)
+
+
+def test_grade_exact_projection_distinguishes_true_6_mm_penetration_from_seam_witness():
+    rad = math.radians(8)
+    normal = torch.tensor([0.0, -math.sin(rad), math.cos(rad)])
+    r = 0.06
+    half = 0.033 / 2
+    # Axle parallel to the plane has radial support only. World translations
+    # along the slope do not change the result. The two different actual
+    # separations can have the same -6 mm native witness at a triangle seam.
+    plane = torch.tensor([10.0, 6.0, 0.0])
+    tangent = torch.tensor([0.0, math.cos(rad), math.sin(rad)])
+    pose = plane + 0.21 * tangent + normal * torch.tensor([r - 0.006, r + 0.002])[:, None]
+    got = cylinder_plane_gaps(
+        pose,
+        torch.tensor([0.0, 0.0, 1.0]),
+        plane,
+        normal,
+        torch.tensor([1.0, 0.0, 0.0]),
+        torch.zeros(3),
+        r,
+        half,
+    )
+    torch.testing.assert_close(got, torch.tensor([-0.006, 0.002]), atol=1e-6, rtol=0)
+    assert (got < -0.005).tolist() == [True, False]
+
+
+def test_grade_repair_continuation_preserves_course_and_spends_only_remaining_formal():
+    course = {"confirmation_execution_sha256": "a" * 64, "focus_weight": 0.65}
+    shared = dict(
+        motion_downhill_scene={"risers": [1, 3, 6, 10]},
+        motion_downhill_physical_evidence={"path": "prior"},
+    )
+    job = SimpleNamespace(
+        assets={
+            **shared,
+            "branch_course": {**course, "confirmation_execution_sha256": "b" * 64},
+            "new_independent_authorization": False,
+        },
+        curriculum=SimpleNamespace(version=m.COURSE),
+        notifications=SimpleNamespace(enabled=True, target="motion"),
+        limits=SimpleNamespace(
+            formal_updates=9993, smoke_updates=0, chain_wall_s=None, sample_limit=None
+        ),
+        runtime=SimpleNamespace(envs=2048, steps_per_env=64),
+    )
+    donor = copy.deepcopy(job)
+    donor.assets.update(branch_course=course, **{m.SCENE: m.configuration()})
+    record = dict(version=CONTINUED_COURSE, shared_remaining_updates=9993)
+    validate_grade_contact_continuation(job, donor, record)
+    for key, value in (("formal_updates", 10000), ("sample_limit", 1)):
+        mismatched = copy.deepcopy(job)
+        setattr(mismatched.limits, key, value)
+        with pytest.raises(ValueError, match="unused formal credit"):
+            validate_grade_contact_continuation(mismatched, donor, record)
+    job.assets["branch_course"]["focus_weight"] = 0.70
+    with pytest.raises(ValueError, match="keep the v8 course"):
+        validate_grade_contact_continuation(job, donor, record)
 
 
 def test_full_matrix_grant_charges_v7_without_reusing_retired_balance(tmp_path):
@@ -340,6 +468,14 @@ def test_matrix_mesh_is_watertight_and_query_uses_the_top_triangles(family):
     height, gradient = s.sample(x)
     torch.testing.assert_close(height[0], centroids[:, 2], atol=2e-6, rtol=0)
     if family == "grade":
+        # Eight corners bound one convex wedge; the cooked hull has the very
+        # same top plane as the two exported source triangles.
+        assert len(vertices) == 8
+        assert torch.unique(vertices[:, :2], dim=0).shape == (4, 2)
+        for xy in torch.unique(vertices[:, :2], dim=0):
+            z = vertices[(vertices[:, :2] == xy).all(-1), 2].sort().values
+            assert len(z) == 2 and z[0] < z[1]
+            assert float(z[1]) == pytest.approx(float(xy[1]) * math.tan(math.radians(20)))
         torch.testing.assert_close(
             gradient[0, :, 1], torch.full_like(height[0], math.tan(math.radians(20)))
         )

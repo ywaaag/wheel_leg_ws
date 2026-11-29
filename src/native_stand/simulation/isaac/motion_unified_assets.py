@@ -304,7 +304,7 @@ def _runout_force_verified(row):
     return max(event["force_by_weight"] for event in events) == peak
 
 
-def require_matrix_evidence(job):
+def require_matrix_evidence(job, *, donor=None):
     """Gate the actual extended terrain plant before spending the new grant."""
     from native_stand.artifacts.source_identity import record
 
@@ -317,6 +317,7 @@ def require_matrix_evidence(job):
     ):
         raise ValueError("Motion full terrain requires a SHA-bound zero-PPO qualification")
     obj = paths.read(ref["path"])
+    settings = job.assets[matrix.SCENE].get("grade_contact")
     rows = obj["geometry_cases"]
     expected = {
         (f, g, h, s)
@@ -329,18 +330,36 @@ def require_matrix_evidence(job):
         for h in headings
     }
     expected |= {(f, 0, "lane", s) for s in (-1, 1) for f in matrix.FAMILIES[2:]}
+    version = "motion_full_matrix_zero_ppo_native_v1"
+    baseline = obj
+    if settings is not None:
+        version = "motion_full_matrix_grade_contact_zero_ppo_v2"
+        if donor is None or obj["raw_receipts"].get("unchanged_matrix") != donor.assets.get(
+            matrix.EVIDENCE
+        ):
+            raise ValueError("Motion grade repair must retain its frozen non-grade qualifications")
+        baseline = require_matrix_evidence(donor)
+        expected = {key for key in expected if key[0] == "grade"}
+
+    def penetration(r):
+        if settings is None:
+            return r["max_native_penetration_m"]
+        return r.get("max_exact_plane_penetration_m", math.inf)
+
     if (
-        obj.get("version") != "motion_full_matrix_zero_ppo_native_v1"
+        obj.get("version") != version
         or obj.get("modules_sha256") != record(job.source_root)["modules_sha256"]
         or obj.get("plant_sha256") != physical_identity(job)
         or obj.get("source_sha256") != job.initialization.sha256
         or obj.get("ppo_updates") != 0
         or obj.get("physics_dt_ms") != 1
         or {(r["family"], r["grade_deg"], r["heading"], r["direction"]) for r in rows} != expected
-        or not {"native_contacts", "actual_geometry", "push_and_spin"} <= obj["raw_receipts"].keys()
-        or not obj.get("zero_command_identity_verified")
-        or not obj.get("spin_visible_intent_both_directions")
-        or not obj.get("external_wrench_evidence")
+        or len(rows) != len(expected)
+        or not {"native_contacts", "actual_geometry", "push_and_spin"}
+        <= baseline["raw_receipts"].keys()
+        or not baseline.get("zero_command_identity_verified")
+        or not baseline.get("spin_visible_intent_both_directions")
+        or not baseline.get("external_wrench_evidence")
         or any(
             not r.get("isolated")
             or not r.get("watertight")
@@ -348,7 +367,7 @@ def require_matrix_evidence(job):
             or not r.get("finite")
             or r.get("runtime_fault") is not False
             or not 0 <= r["max_closure_m"] <= 0.002
-            or not 0 <= r["max_native_penetration_m"] <= 0.001
+            or not 0 <= penetration(r) <= 0.001
             or not 0 <= r["max_contact_height_error_m"] <= 0.002
             for r in rows
         )
@@ -362,7 +381,95 @@ def require_matrix_evidence(job):
             or file_sha256(paths.resolve(artifact["path"])) != artifact["sha256"]
         ):
             raise ValueError("Motion full matrix raw evidence changed")
+    if settings is not None:
+        _require_grade_contact_stress(job, obj, paths, settings)
     return obj
+
+
+def validate_grade_contact_continuation(job, donor, branch):
+    """One explicit grade-plant correction of the settled, already allocated v8."""
+    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
+    from native_stand.tasks.motion import downhill
+
+    previous = donor.assets["branch_course"]
+    current = job.assets["branch_course"]
+    expected = {
+        **previous,
+        "confirmation_execution_sha256": current["confirmation_execution_sha256"],
+    }
+    if (
+        branch["version"] != CONTINUED_COURSE
+        or branch.get("downhill_transition")
+        or branch.get("preserve_course")
+        or job.assets.get("new_independent_authorization") is not False
+        or donor.curriculum.version != matrix.COURSE
+        or donor.assets.get(matrix.SCENE) != matrix.configuration()
+        or current != expected
+        or current["confirmation_execution_sha256"] == previous["confirmation_execution_sha256"]
+        or branch.get("new_authorization")
+        or job.limits.smoke_updates
+        or job.limits.formal_updates != branch["shared_remaining_updates"]
+        or job.limits.chain_wall_s is not None
+        or job.limits.sample_limit is not None
+        or not job.notifications.enabled
+        or job.notifications != donor.notifications
+        or any(
+            job.assets.get(key) != donor.assets.get(key)
+            for key in (u.ASSET_KEY, downhill.SCENE_KEY, downhill.EVIDENCE_KEY)
+        )
+        or any(
+            getattr(job.runtime, k) != getattr(donor.runtime, k) for k in ("envs", "steps_per_env")
+        )
+    ):
+        raise ValueError("Motion grade repair must keep the v8 course and unused formal credit")
+
+
+def _require_grade_contact_stress(job, evidence, paths, settings):
+    rows = evidence.get("grade_contact_stress", [])
+    if len(rows) < 2 or len({r.get("seed") for r in rows}) != len(rows):
+        raise ValueError("Motion grade contact repair needs independent zero-PPO stress seeds")
+    checked = set()
+    longest = rewrites = 0
+    for case in rows:
+        artifact = evidence["raw_receipts"][case["receipt"]]
+        row = paths.read(artifact["path"])
+        scope = row.get("actual_scope", {})
+        contact = scope.get("grade_wheel_contact", {})
+        minimum = row.get("minimum_native_gap_m", -math.inf)
+        exact = row.get("minimum_exact_grade_gap_m", -math.inf)
+        protected = row.get("minimum_protection_gap_m", -math.inf)
+        if (
+            case["seed"] != row.get("seed")
+            or row.get("valid_source_sha256") != job.initialization.sha256
+            or row.get("modules_sha256") != evidence["modules_sha256"]
+            or row.get("ppo_updates") != 0
+            or row.get("native_ticks", 0) < 2000
+            or row.get("contacts_observed", 0) < 40
+            or row.get("faults") is not None
+            or not math.isfinite(minimum)
+            or not -0.005 < exact <= 0.0
+            or not -0.005 < protected <= 0.0
+            or not 0.0 <= row.get("maximum_closure_m", math.inf) <= 0.002
+            or scope.get("grade_penetration_geometry") != settings["penetration_geometry"]
+            or contact.get("rows", 0) < 20
+            or contact.get("other_rows_unchanged") is not True
+            or contact.get("rest_offset_m") != settings["rest_offset_m"]
+            or len(contact.get("contact_offset_m", [])) != 2
+            or any(
+                abs(x - settings["main_wheel_contact_offset_m"]) > 1e-7
+                for x in contact["contact_offset_m"]
+            )
+        ):
+            raise ValueError(
+                "Motion grade repair stress must preserve rigid contact and the 5 mm guard"
+            )
+        checked.add(case["receipt"])
+        longest = max(longest, row["native_ticks"])
+        rewrites += row.get("material_rewrite_wheels", 0)
+    if len(checked) != len(rows) or longest < 5000 or rewrites < 1:
+        raise ValueError(
+            "Motion grade repair must cover the original fault horizon and native retry"
+        )
 
 
 def _require_progressive_evidence(job, evidence, paths):

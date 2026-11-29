@@ -79,9 +79,13 @@ def variants(axis, target):
     return [(f"{tag}_{vx:+g}_{w:+g}", (vx, w, h), 1 / len(items)) for tag, vx, w, h in items]
 
 
-def configuration():
-    return {
-        "version": "motion050_slope_curb_spin_v1",
+def configuration(*, grade_contact_repair=False):
+    result = {
+        "version": (
+            "motion050_slope_curb_spin_v2"
+            if grade_contact_repair
+            else "motion050_slope_curb_spin_v1"
+        ),
         "grades_deg": list(GRADES),
         "curb_rise_m": CURB_RISE,
         "threshold_depth_m": CURB_WIDTH,
@@ -96,3 +100,10 @@ def configuration():
         "single_side_max_cell_m": SINGLE_SIDE_MAX_CELL_M,
         "push_recovery_deadline_s": 5.0,
     }
+    if grade_contact_repair:
+        result["grade_contact"] = {
+            "main_wheel_contact_offset_m": 0.030,
+            "rest_offset_m": 0.0,
+            "penetration_geometry": "exact_cylinder_against_regular_grade_top_v1",
+        }
+    return result
