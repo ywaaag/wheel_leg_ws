@@ -19,7 +19,7 @@ from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KE
 from native_stand.recovery.domain import Mode
 from native_stand.simulation import dispatch
 from native_stand.simulation.isaac.stair_backend import validate_job
-from native_stand.simulation.isaac.stair_skill import StairSkill, StairStepFault
+from native_stand.simulation.isaac.stair_skill import StairSkill, StairStepFault, heading_from_quat
 from native_stand.simulation.isaac.stair_training import StairAdapter, TrainingEnvironment
 from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
@@ -57,6 +57,9 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_EARLY_COURSE,
     MOTION_RECEIVE_EARLY_REWARD,
     MOTION_RECEIVE_EARLY_TRANSFER,
+    MOTION_RECEIVE_QUICK_TUCK_COURSE,
+    MOTION_RECEIVE_QUICK_TUCK_REWARD,
+    MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_SYM_COURSE,
@@ -96,6 +99,7 @@ MOTION_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_prepare
 DENSE_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_dense_prepared.json")
 SYM_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_sym_prepared.json")
 EARLY_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_early_handoff_prepared.json")
+QUICK_TUCK_RECIPE = RECIPE.with_name("stair_atomic025_quick_tuck_stick_prepared.json")
 
 
 def physical(n=2):
@@ -118,6 +122,7 @@ def physical(n=2):
         whole_rear_rel_edge_m=empty - 0.12,
         body_height_rel_tread_m=empty + 0.2,
         angles_rad=torch.zeros(n, 2),
+        heading_rad=empty.clone(),
         wheel_motor_fraction=torch.zeros(n, 2),
         wheel_fore_offset_m=torch.full((n, 2), -0.31),
         other_up_N=empty + 120,
@@ -142,6 +147,7 @@ def physical(n=2):
         DENSE_RECEIVE_RECIPE,
         SYM_RECEIVE_RECIPE,
         EARLY_RECEIVE_RECIPE,
+        QUICK_TUCK_RECIPE,
     ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
@@ -157,6 +163,7 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
         DENSE_RECEIVE_RECIPE: 31,
         SYM_RECEIVE_RECIPE: 31,
         EARLY_RECEIVE_RECIPE: 31,
+        QUICK_TUCK_RECIPE: 31,
     }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
@@ -721,7 +728,16 @@ def test_edge_catch_rewards_aligned_main_wheel_catch_and_tracks_who_supported_fi
 
 
 @pytest.mark.parametrize(
-    "mode", ["timed", "reseed", "receive", "receive_dense", "receive_sym", "receive_early"]
+    "mode",
+    [
+        "timed",
+        "reseed",
+        "receive",
+        "receive_dense",
+        "receive_sym",
+        "receive_early",
+        "receive_quick_tuck",
+    ],
 )
 def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mode):
     from native_stand.simulation.isaac.stair_backend import (
@@ -757,11 +773,12 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
     elif mode == "receive":
         original = load_job_config(SHORT_TREAD_STOP_RECIPE)
         job = load_job_config(MOTION_RECEIVE_RECIPE)
-    elif mode in ("receive_dense", "receive_sym", "receive_early"):
+    elif mode in ("receive_dense", "receive_sym", "receive_early", "receive_quick_tuck"):
         recipes = {
             "receive_dense": (MOTION_RECEIVE_RECIPE, DENSE_RECEIVE_RECIPE),
             "receive_sym": (DENSE_RECEIVE_RECIPE, SYM_RECEIVE_RECIPE),
             "receive_early": (SYM_RECEIVE_RECIPE, EARLY_RECEIVE_RECIPE),
+            "receive_quick_tuck": (EARLY_RECEIVE_RECIPE, QUICK_TUCK_RECIPE),
         }
         original_recipe, new_recipe = recipes[mode]
         original = load_job_config(original_recipe)
@@ -777,7 +794,7 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
     previous = tmp_path / "timed"
     save = previous / "checkpoints/model_update_8.pt"
     save.parent.mkdir(parents=True)
-    if mode in ("receive_sym", "receive_early"):
+    if mode in ("receive_sym", "receive_early", "receive_quick_tuck"):
         save_full(
             save,
             {
@@ -848,10 +865,11 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
                             "receive": MOTION_RECEIVE_TRANSFER,
                             "receive_dense": MOTION_RECEIVE_DENSE_TRANSFER,
                             "receive_early": MOTION_RECEIVE_EARLY_TRANSFER,
+                            "receive_quick_tuck": MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
                         }[mode],
                         "source_checkpoint_sha256": saved["sha256"],
                     }
-                    if mode in ("receive", "receive_dense", "receive_early")
+                    if mode in ("receive", "receive_dense", "receive_early", "receive_quick_tuck")
                     else {}
                 ),
                 **(
@@ -867,14 +885,14 @@ def test_atomic_budget_adopts_only_the_settled_predecessor_balance(tmp_path, mod
         assets={**job.assets, ATOMIC_BUDGET_KEY: table},
         limits=replace(job.limits, formal_updates=10000 if mode == "receive_sym" else 12),
     )
-    if mode in ("receive", "receive_early"):
+    if mode in ("receive", "receive_early", "receive_quick_tuck"):
         job = replace(job, initialization=InitializationConfig("actor_only", save, saved["sha256"]))
         validate_submission_target(job, tmp_path, job.name)
         with pytest.raises(ValueError, match="exact --run-id"):
             validate_submission_target(job, tmp_path / "another_root", job.name)
         with pytest.raises(ValueError, match="complete save"):
             atomic_dependencies(replace(job, initialization=original.initialization))
-    if mode == "receive_early":
+    if mode in ("receive_early", "receive_quick_tuck"):
         assert atomic_dependencies(job)["atomic_stair_seed"] == reference(save)
         with pytest.raises(ValueError, match="complete save"):
             atomic_dependencies(
@@ -3078,3 +3096,376 @@ def test_short_tread_stop_compact_skill_end_to_end_warmup_and_resume(tmp_path):
         assert not m4["critic_warmup"] and m4["actor_optimizer_steps"] > 0
     finally:
         adapter2.close()
+
+
+def test_quick_tuck_tread_transfer_direct_lift_without_rear_swing_and_v10_unchanged():
+    from native_stand.tasks.stair.progress import TreadTransfer
+
+    age = torch.zeros(2, dtype=torch.long)
+    bilateral = torch.zeros(2, 2)
+    old_t = TreadTransfer(age, bilateral, quick_tuck=False)
+    new_t = TreadTransfer(age, bilateral, quick_tuck=True)
+    x = physical(2)
+    on = torch.ones(2, dtype=torch.bool)
+    off = ~on
+    # Entry touch latches entry_up = -0.36.
+    kwargs = dict(
+        valid=off,
+        safe=on,
+        across=torch.zeros(2, 2, dtype=torch.bool),
+        shorten=torch.zeros(2, 2),
+        rear=torch.zeros(2, 2),
+        lifted=torch.zeros(2, 2),
+        gap=torch.zeros(2, 2),
+        near=torch.ones(2, 2),
+        unload=torch.ones(2, 2),
+    )
+    old_t.observe(x, touch=on, **kwargs)
+    new_t.observe(x, touch=on, **kwargs)
+    # Pure vertical tuck/lift with zero rearward swing (rear=0) on row 0, with swing on row 1.
+    x["leg_up_m"].fill_(-0.28)  # uplift = +0.08 m
+    kwargs.update(
+        valid=on,
+        shorten=torch.full((2, 2), 0.065),
+        rear=torch.tensor([[0.0, 0.0], [0.08, 0.08]]),
+        lifted=torch.full((2, 2), 0.15),
+    )
+    old_scores, _ = old_t.observe(x, touch=off, **kwargs)
+    new_scores, _ = new_t.observe(x, touch=off, **kwargs)
+    assert old_scores.shape == new_scores.shape == (2, 6, 2)
+    # v10 requires rear swing for back_guide (channel 2) and halves lift_guide (channel 3).
+    assert (old_scores[0, 2] == 0).all()
+    assert (old_scores[1, 2] > 0.9).all()
+    assert old_scores[0, 3, 0].item() == pytest.approx(0.5 * old_scores[1, 3, 0].item(), rel=1e-4)
+    # v11 awards full direct tuck+lift without rearward swing (row 0 == row 1).
+    assert (new_scores[0, 2] > 0.9).all()
+    torch.testing.assert_close(new_scores[0, 2], new_scores[1, 2], rtol=0, atol=0)
+    torch.testing.assert_close(new_scores[0, 3], new_scores[1, 3], rtol=0, atol=0)
+    torch.testing.assert_close(new_scores[0, 3], old_scores[1, 3], rtol=1e-3, atol=1e-3)
+
+    # Confirm v10 prepared recipe fields and stages remain untouched.
+    v10 = load_job_config(EARLY_RECEIVE_RECIPE)
+    assert v10.reward.version == MOTION_RECEIVE_EARLY_REWARD
+    assert v10.reward.fields["front_excess_threshold_m"] == 0.44
+    assert v10.reward.fields["support_break_cost"] == 0.25
+    assert v10.reward.fields["unloaded_cost_per_s"] == 1.2
+    assert v10.ppo.learning_rate == 1e-5 and v10.ppo.exploration_leg_rad == 0.015
+
+
+def test_quick_tuck_pre_clear_stretch_rear_costs_and_fast_clear_bonus():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_QUICK_TUCK_REWARD, 3)
+    receive = p.continuous.motion_receive
+    # Stay before edge clearance: wheel_bottom_rel_tread_m < -0.01.
+    x["wheel_bottom_rel_tread_m"].fill_(-0.05)
+    x["wheel_top_N"].zero_()
+    # Row 0: clean tuck (no stretch, rear within 18 cm).
+    # Row 1: reverse stretch (+4.2 cm above anchor 0.36 m).
+    # Row 2: excessive rear swing (-31.6 cm).
+    x["leg_length_m"][0].fill_(0.35)
+    x["leg_length_m"][1].fill_(0.402)
+    x["leg_length_m"][2].fill_(0.35)
+    x["wheel_fore_offset_m"][0].fill_(-0.18)
+    x["wheel_fore_offset_m"][1].fill_(-0.18)
+    x["wheel_fore_offset_m"][2].fill_(-0.316)
+
+    p.begin_policy_step()
+    p.observe(x, approach=off, stair=on)
+    # Row 0 pays neither stretch nor rear cost; rows 1 and 2 pay their respective costs.
+    assert receive.pre_clear_max_stretch[0].item() == pytest.approx(0.0)
+    assert receive.pre_clear_max_stretch[1].item() == pytest.approx(0.042, abs=1e-5)
+    assert receive.pre_clear_max_rear[0].item() == pytest.approx(0.18, abs=1e-5)
+    assert receive.pre_clear_max_rear[2].item() == pytest.approx(0.316, abs=1e-5)
+    assert p.reward[0] > p.reward[1]
+    assert p.reward[0] > p.reward[2]
+
+    # Faster clearance receives a strictly higher new_clear bonus.
+    p2, x2, on2, off2 = _receive_landing(MOTION_RECEIVE_QUICK_TUCK_REWARD, 2)
+    r2 = p2.continuous.motion_receive
+    x2["wheel_top_N"].zero_()
+    x2["wheel_bottom_rel_tread_m"].zero_()
+    args = dict(
+        level=p2.course_level,
+        valid=on2,
+        wheel_over=on2,
+        carries=off2,
+        foreground=torch.zeros(2),
+        touch=off2,
+        anchor_length=p2.anchor_length,
+        share=torch.ones(2),
+    )
+    rew = r2.observe(x2, tick=torch.tensor([250, 500]), **args)
+    assert rew[0] > rew[1]
+    # Once cleared, pre_clear_max_stretch/rear do not update even if leg extends afterward.
+    x2["leg_length_m"].fill_(0.45)
+    x2["wheel_fore_offset_m"].fill_(-0.35)
+    r2.observe(x2, tick=torch.tensor([251, 501]), **args)
+    assert (r2.pre_clear_max_stretch == 0).all() and (r2.pre_clear_max_rear == 0).all()
+
+
+def test_quick_tuck_early_load_monotonic_peak_dwell_and_bounce_chassis_penalties():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_QUICK_TUCK_REWARD, 2)
+    receive = p.continuous.motion_receive
+    # Step 1: establish clearance + load on both rows, then test peak_load_dwell monotonicity.
+    x["wheel_top_N"][0].fill_(30.0)
+    x["wheel_top_N"][1].fill_(30.0)
+    for _ in range(10):
+        p.observe(x, approach=off, stair=on)
+    assert receive.peak_load_dwell.tolist() == [10, 10]
+    # Drop row 0 into full airborne (both wheels < 2 N), keep row 1 carrying.
+    x["wheel_top_N"][0].zero_()
+    p.begin_policy_step()
+    p.observe(x, approach=off, stair=on)
+    # Support break (0.45) + unloaded (2.5 * dt) + airborne (3.0 * dt) = 0.4555.
+    assert receive.support_breaks.tolist() == [1, 0]
+    assert receive.support_cost[0].item() == pytest.approx(
+        0.45 + (2.5 + 3.0) * PHYSICS_DT, abs=1e-6
+    )
+    # Reload row 0 for 10 ticks: peak_load_dwell stays at 10 (no bounce farming!).
+    x["wheel_top_N"][0].fill_(30.0)
+    for _ in range(10):
+        p.observe(x, approach=off, stair=on)
+    assert receive.peak_load_dwell[0].item() == 10
+    assert receive.peak_load_dwell[1].item() == 21
+    # Verify weak-wheel density, height overshoot (>0.265 m), and chassis load (>=25% weight).
+    p2, x2, on2, off2 = _receive_landing(MOTION_RECEIVE_QUICK_TUCK_REWARD, 4)
+    r2 = p2.continuous.motion_receive
+    # Row 0: nominal 0.25 m, clean dual load.
+    # Row 1: height overshoot to 0.29 m.
+    # Row 2: chassis carries >= 25% of 70 N (= 17.5 N).
+    # Row 3: weak wheel is 0 N while other wheel has load (weak_wheel == 0).
+    x2["wheel_top_N"][3, 0] = 0.0
+    x2["body_height_rel_tread_m"][1] = 0.29
+    x2["chassis_top_N"][2] = 20.0
+    args = dict(
+        tick=torch.full((4,), 250),
+        level=p2.course_level,
+        valid=on2,
+        wheel_over=on2,
+        carries=torch.tensor([True, True, True, False]),
+        foreground=torch.zeros(4),
+        touch=off2,
+        anchor_length=p2.anchor_length,
+        share=torch.tensor([1.0, 1.0, 0.75, 1.0]),
+    )
+    rew = r2.observe(x2, **args)
+    assert rew[0] > rew[1]
+    assert rew[0] > rew[2]
+    assert rew[0] > rew[3]
+    assert r2.post_clear_peak_height[1].item() == pytest.approx(0.29)
+
+
+def test_quick_tuck_heading_from_quat_yaw_cost_and_stage_yaw_gate():
+    import math
+
+    # Base upright orientation facing +Y: +90 deg about world X -> q = (r, r, 0, 0).
+    r = math.sqrt(0.5)
+
+    def quat_yaw_pitch(yaw_deg, pitch_deg=0.0):
+        # q = q_z(yaw) * q_x(90 deg + pitch)
+        a = math.radians(90.0 + pitch_deg) * 0.5
+        b = math.radians(yaw_deg) * 0.5
+        ca, sa = math.cos(a), math.sin(a)
+        cb, sb = math.cos(b), math.sin(b)
+        return [cb * ca, cb * sa, sb * sa, sb * ca]
+
+    quats = torch.tensor(
+        [
+            [r, r, 0.0, 0.0],
+            quat_yaw_pitch(0.0, 25.0),
+            quat_yaw_pitch(30.0, 0.0),
+            quat_yaw_pitch(-35.0, 15.0),
+            quat_yaw_pitch(150.0, 0.0),
+        ]
+    )
+    deg = torch.rad2deg(heading_from_quat(quats))
+    torch.testing.assert_close(deg, torch.tensor([0.0, 0.0, 30.0, -35.0, 150.0]), atol=1e-4, rtol=0)
+
+    # Verify yaw gate across Stage 0 (<=20 deg) and Stage 1/2 (<=15 deg), and post-clear yaw cost.
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_QUICK_TUCK_REWARD, 4)
+    receive = p.continuous.motion_receive
+    # Stage 0: row 0 = 0 deg, row 1 = 19 deg (pass), row 2 = 21 deg (fail), row 3 = 16 deg (Stage 1 fail).
+    p.course_level[:] = torch.tensor([0, 0, 0, 1])
+    x["heading_rad"][:] = torch.deg2rad(torch.tensor([0.0, 19.0, 21.0, 16.0]))
+    p.begin_policy_step()
+    p.observe(x, approach=off, stair=on)
+    assert receive.present.tolist() == [True, True, False, False]
+    # Higher yaw error pays larger post-clear yaw cost and lowers quality.
+    assert p.reward[0] > p.reward[1] > p.reward[2]
+    # Stage 2 accepts 14 deg and rejects 16 deg.
+    p.course_level[3] = 2
+    x["heading_rad"][3] = math.radians(14.0)
+    p.observe(x, approach=off, stair=on)
+    assert bool(receive.present[3]) is True
+    x["heading_rad"][3] = math.radians(16.0)
+    p.observe(x, approach=off, stair=on)
+    assert bool(receive.present[3]) is False
+
+
+def test_quick_tuck_peak_front_anti_cheat_and_five_new_histograms_restore():
+    import math
+
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_QUICK_TUCK_REWARD, 2)
+    receive = p.continuous.motion_receive
+    # Pre-clear stretch and rear peak on row 0 before clearing.
+    x["wheel_bottom_rel_tread_m"].fill_(-0.05)
+    x["leg_length_m"][0].fill_(0.39)
+    x["wheel_fore_offset_m"][0].fill_(-0.24)
+    p.observe(x, approach=off, stair=on)
+
+    # Clear the edge: row 0 stays compact at 0.39 m; row 1 overshoots to 0.65 m then reverses to 0.39 m.
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["leg_length_m"].fill_(0.36)
+    x["wheel_fore_offset_m"].zero_()
+    x["body_height_rel_tread_m"][0] = 0.255
+    x["body_height_rel_tread_m"][1] = 0.285
+    x["whole_front_rel_edge_m"][:] = torch.tensor([0.39, 0.65])
+    x["heading_rad"][:] = torch.deg2rad(torch.tensor([5.0, 5.0]))
+    p.observe(x, approach=off, stair=on)
+    # Row 1 reverses back to 0.39 m and lowers to 0.255 m for the entire 50 ms dwell.
+    x["whole_front_rel_edge_m"][1] = 0.39
+    x["body_height_rel_tread_m"][1] = 0.255
+    for _ in range(motion_receive.EARLY_DWELL_MS):
+        p.observe(x, approach=off, stair=on)
+    p.begin_policy_step()
+    done, stood = p.finish(off, controlled=on)
+    assert done.all() and stood.all()
+    # Row 1's terminal bonus is strictly lower because peak_front = 0.65 m > 0.40 m.
+    assert receive.peak_front.tolist() == pytest.approx([0.39, 0.65])
+    assert p.reward[0] > p.reward[1]
+
+    # Validate 20 histograms (15 early + 5 quick_tuck) and Course state_dict/restore roundtrip.
+    course = Course(MOTION_RECEIVE_QUICK_TUCK_COURSE)
+    course.record(p.drain_counts(), histograms=receive.drain_histograms())
+    saved = course.state_dict()
+    restored = Course(MOTION_RECEIVE_QUICK_TUCK_COURSE)
+    restored.restore(saved)
+    assert restored.state_dict() == saved
+    review = restored.review(50)
+    obs = review["motion_receive_summary"]["observations"]
+    assert len(obs) == 20
+    for key in (
+        "impact_to_clear_s",
+        "pre_clear_max_stretch_m",
+        "pre_clear_max_rear_m",
+        "post_clear_peak_height_m",
+        "ready_yaw_drift_deg",
+    ):
+        assert obs[key]["count"] == 2 and obs[key]["median"] is not None
+    assert obs["post_clear_peak_height_m"]["median"] == pytest.approx(0.27, abs=0.01)
+    assert obs["ready_yaw_drift_deg"]["median"] == pytest.approx(5.0, abs=0.5)
+    # Tampering any of the new histograms is rejected on restore.
+    saved["receive_histograms"][0][-1][1] += 1
+    with pytest.raises(ValueError, match="histogram counts"):
+        restored.restore(saved)
+    # position_score tightens front target to 0.40 m.
+    scores = receive.position_score(torch.tensor([0.39, 0.40, 0.44, 0.50]))
+    assert scores[0] == scores[1] == pytest.approx(1.0) and (scores[1:].diff() < 0).all()
+    assert math.isclose(scores[2].item(), receive.position_score(torch.tensor([0.44])).item())
+
+
+def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
+    from native_stand.simulation.isaac.stair_backend import (
+        ATOMIC_BUDGET_KEY,
+        atomic_dependencies,
+        validate_submission_target,
+    )
+
+    def ref(p):
+        return {"path": str(p), "sha256": file_sha256(p)}
+
+    v10_job = load_job_config(EARLY_RECEIVE_RECIPE)
+    v11_job = load_job_config(QUICK_TUCK_RECIPE)
+    assert v11_job.reward.version == MOTION_RECEIVE_QUICK_TUCK_REWARD
+    assert v11_job.curriculum.version == MOTION_RECEIVE_QUICK_TUCK_COURSE
+    assert v11_job.ppo.learning_rate == pytest.approx(1.2e-5)
+    assert v11_job.ppo.exploration_leg_rad == pytest.approx(0.018)
+    assert v11_job.ppo.exploration_wheel_rad_s == pytest.approx(2.0)
+
+    old_dir = tmp_path / "stair_atomic025_early_handoff_v10_20261127"
+    save = old_dir / "checkpoints/model_update_4601.pt"
+    save.parent.mkdir(parents=True)
+    save_full(
+        save,
+        {
+            **dict.fromkeys(("actor", "critic", "optimizer", "std", "rng"), {}),
+            "counters": {"updates": 4601},
+            "run_identity": str(old_dir),
+            "logical_run_id": "v10-logical",
+            "source_identity": {"contract": "v10-src"},
+        },
+    )
+    saved_meta = {
+        "checkpoint": str(save),
+        "update": 4601,
+        "bytes": save.stat().st_size,
+        "sha256": file_sha256(save),
+        "stage": "formal",
+    }
+    run_id = "stair_atomic025_quick_tuck_stick_v11_20261129"
+    table = {
+        "run": ref(
+            write_json(
+                old_dir / "run.json",
+                {
+                    "run_id": old_dir.name,
+                    "logical_run_id": "v10-logical",
+                    "limits": {"formal_updates": 7263},
+                    "config": v10_job.as_run_record(),
+                    "source": {"contract": "v10-src"},
+                },
+            )
+        ),
+        "state": ref(
+            write_json(
+                old_dir / "state.json",
+                {
+                    "run_id": old_dir.name,
+                    "stage": "formal",
+                    "status": "STOPPED_BOUNDED",
+                    "failure": None,
+                    "updates_used": 4601,
+                    "attempt_id": "a2",
+                    "latest_model": saved_meta,
+                },
+            )
+        ),
+        "budget": ref(
+            write_json(
+                old_dir / "budget.json",
+                {
+                    "authorized": True,
+                    "used": {"formal": 4601, "smoke": 0},
+                    "limits": {"formal": 7263, "smoke": 0},
+                    "attempts": {
+                        "a1": {"status": "STOPPED_BOUNDED", "updates": 3, "exit_code": 0},
+                        "a2": {"status": "STOPPED_BOUNDED", "updates": 4598, "exit_code": 0},
+                    },
+                },
+            )
+        ),
+        "allocation": ref(
+            write_json(
+                tmp_path / "allocation.json",
+                {
+                    "version": MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
+                    "predecessor_run": str(old_dir),
+                    "predecessor_charged_updates": 4601,
+                    "remaining_updates": 2662,
+                    "new_run": str(tmp_path / run_id),
+                    "source_checkpoint_sha256": saved_meta["sha256"],
+                },
+            )
+        ),
+    }
+    job = replace(
+        v11_job,
+        name=run_id,
+        initialization=InitializationConfig("actor_only", save, saved_meta["sha256"]),
+        limits=replace(v11_job.limits, formal_updates=2662),
+        assets={**v11_job.assets, "preparation_only": False, ATOMIC_BUDGET_KEY: table},
+    )
+    validate_submission_target(job, tmp_path, run_id)
+    assert atomic_dependencies(job)["atomic_stair_seed"] == ref(save)
+    for bad_limit in (2661, 2663):
+        with pytest.raises(ValueError, match="remaining budget"):
+            atomic_dependencies(replace(job, limits=replace(job.limits, formal_updates=bad_limit)))
