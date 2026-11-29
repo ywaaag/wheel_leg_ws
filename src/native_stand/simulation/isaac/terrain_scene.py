@@ -70,9 +70,9 @@ def setup(env, config, *, separate_families=()):
     env.DR_static_ground_normal[rough] = ids.new_tensor([0, 0, 1]).float()
     env.scene.env_origins[rough, 2] = 0
     road_origins = env.scene.env_origins
-    from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAM
+    from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAMS
 
-    if env.stage_spec.get("command_program_version") == OUTCOME_PROGRAM:
+    if env.stage_spec.get("command_program_version") in OUTCOME_PROGRAMS:
         # A reverse row starts the same distance inside the far end of the
         # same road. Collision and exact triangle height use the same shift.
         road_origins = road_origins.clone()

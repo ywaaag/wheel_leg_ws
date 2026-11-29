@@ -134,8 +134,10 @@ def validate_configuration(value):
             for target in levels
         ):
             raise ValueError("分支命令必须有限且处于现有高度合同: " + axis)
+        spin_exploration = value["version"] == unified.matrix.COURSE and axis in unified.matrix.SPIN
         if branch == "motion" and any(
-            abs(vx) > 3.6 or (vx == 0 and abs(yaw) > 2) for vx, yaw, _ in levels
+            abs(vx) > 3.6 or (vx == 0 and abs(yaw) > (15 if spin_exploration else 2))
+            for vx, yaw, _ in levels
         ):
             raise ValueError("Motion直线/普通自转超出声明上限")
         if branch == "spin" and any(vx != 0 or yaw == 0 for vx, yaw, _ in levels):
@@ -369,7 +371,12 @@ class SplitCourse:
                 for p, n in zip((10, 11, 12), split(quota, 3), strict=True):
                     add(n, (0, 0, 0.34), p, f"dq_standing_{p}")
             elif name == "combined":
-                add(quota, (0, 0, 0.34), 0, "dq_plus_general_DR")
+                if self.VERSION == unified.matrix.COURSE:
+                    push, combined = split(quota, 2)
+                    add(combined, (0, 0, 0.34), 0, "dq_plus_general_DR")
+                    add(push, (0, 0, 0.34), 8, "recovery_initial_push")
+                else:
+                    add(quota, (0, 0, 0.34), 0, "dq_plus_general_DR")
             elif name == "push":
                 add(quota, (0, 0, 0.34), 8, "recovery_initial_push")
             elif name == "modal":
@@ -409,8 +416,11 @@ class SplitCourse:
                     if not all(math.isfinite(v) for v in target):
                         raise ValueError("实际自转端点必须有限")
                     if self.VERSION in unified.COURSE_REWARDS:
-                        outcome = self.VERSION == unified.OUTCOME_COURSE
-                        variants = unified.variants(axis, target, outcome=outcome)
+                        outcome = self.VERSION in unified.OUTCOME_COURSES
+                        complete = self.VERSION == unified.matrix.COURSE
+                        variants = unified.variants(
+                            axis, target, outcome=outcome, complete=complete
+                        )
                         transition = (
                             self.VERSION in unified.PROGRESSIVE_COURSES
                             and axis == unified.DOWNHILL_AXIS
@@ -437,6 +447,8 @@ class SplitCourse:
                                 if axis == "rough_h1"
                                 else None
                             )
+                            if complete and axis in (unified.matrix.SLOPE, unified.matrix.CURB):
+                                terrain = tag.rsplit("_", 2)[0]
                             add(
                                 size,
                                 cmd,
@@ -452,7 +464,8 @@ class SplitCourse:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
             else:
                 raise ValueError("未知分支采样类别: " + name)
-        if sum(r["count"] for r in rows) != envs or len(rows) > 128:
+        capacity = 192 if self.VERSION == unified.matrix.COURSE else 128
+        if sum(r["count"] for r in rows) != envs or len(rows) > capacity:
             raise ValueError("分支cohort容量或配额错误")
         return rows
 
@@ -491,7 +504,20 @@ class SplitCourse:
         return result
 
     def promotion_allowed(self, axis, state, retention, rows):
-        return retention is None or retention["status"] == "PASSED"
+        if retention is not None and retention["status"] != "PASSED":
+            return False
+        if self.VERSION != unified.matrix.COURSE or axis not in unified.matrix.SPIN:
+            return True
+        cfg = state["configuration"]
+        micro = [r for r in rows if r["axis"] == "straight_micro_yaw"]
+        limits = cfg["retention_gate"]
+        return bool(micro) and all(
+            r["ended_episodes"] >= cfg["minimum_ended"]
+            and r["pass_fraction"] >= limits[("nominal" if r["profile"] < 0 else "DR") + "_pass"]
+            and r["completed_episodes"] / r["ended_episodes"]
+            >= limits[("nominal" if r["profile"] < 0 else "DR") + "_complete"]
+            for r in micro
+        )
 
     def advance(self, state, report, update, *, envs, families=FAMILIES):
         from .maneuver_statistics import RESPONSE_VERSION

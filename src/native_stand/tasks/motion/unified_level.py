@@ -6,6 +6,7 @@ import math
 
 import torch
 
+from . import complete_matrix as matrix
 from .downhill import AXIS as DOWNHILL_AXIS
 from .downhill import HEIGHT_M, OUTCOME_STAGES, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
@@ -26,16 +27,18 @@ PROGRESSIVE_REWARD = "motion050_progressive_downhill_matrix_reward_v6"
 OUTCOME_COURSE = "motion050_runout_downhill_matrix_branch_v7"
 OUTCOME_PROGRAM = "motion050_runout_downhill_matrix_schedule_v7"
 OUTCOME_REWARD = "motion050_runout_downhill_matrix_reward_v7"
-DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE, OUTCOME_COURSE)
-DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM, OUTCOME_PROGRAM)
-MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE, OUTCOME_COURSE)
-MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM, OUTCOME_PROGRAM)
-PROGRESSIVE_COURSES = (PROGRESSIVE_COURSE, OUTCOME_COURSE)
-PROGRESSIVE_PROGRAMS = (PROGRESSIVE_PROGRAM, OUTCOME_PROGRAM)
+OUTCOME_COURSES = (OUTCOME_COURSE, matrix.COURSE)
+OUTCOME_PROGRAMS = (OUTCOME_PROGRAM, matrix.PROGRAM)
+DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
+DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
+MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
+MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
+PROGRESSIVE_COURSES = (PROGRESSIVE_COURSE, *OUTCOME_COURSES)
+PROGRESSIVE_PROGRAMS = (PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
 COURSE_REWARDS = dict(
     zip(
         (COURSE, *DOWNHILL_COURSES),
-        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD, OUTCOME_REWARD),
+        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD, OUTCOME_REWARD, matrix.REWARD),
         strict=True,
     )
 )
@@ -52,6 +55,7 @@ AXES = (
 BRAKE, LAUNCH, DROP, TURN, MICRO = range(1, 6)
 DOWNHILL = 6
 DYNAMIC, ROUGH, MULTI_HEIGHT = range(7, 10)
+SLOPE, CURB, HIGH_SPIN = range(10, 13)
 ROUGH_FAMILIES = {
     "waves": "steep_waves_H1",
     "cobbles": "cobblestones_H1",
@@ -140,7 +144,7 @@ MODERATE_DR = (0.25, 0.50)
 
 
 def descent_stage(course, level):
-    if course == OUTCOME_COURSE:
+    if course in OUTCOME_COURSES:
         return OUTCOME_STAGES[level]
     if course == PROGRESSIVE_COURSE:
         return PROGRESSIVE_STAGES[level]
@@ -148,7 +152,13 @@ def descent_stage(course, level):
 
 
 def short_focus(axis):
-    return (axis == MICRO) | (axis == MULTI_HEIGHT) | (axis == ROUGH)
+    return (
+        (axis == MICRO)
+        | (axis == MULTI_HEIGHT)
+        | (axis == ROUGH)
+        | (axis == SLOPE)
+        | (axis == HIGH_SPIN)
+    )
 
 
 def outcome_scoring_configuration():
@@ -183,9 +193,11 @@ def validate_course(config):
     if config["version"] == MIXED_COURSE:
         targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
     elif config["version"] in PROGRESSIVE_COURSES:
-        v7 = config["version"] == OUTCOME_COURSE
+        v7 = config["version"] in OUTCOME_COURSES
         targets = OUTCOME_TARGETS if v7 else PROGRESSIVE_TARGETS
         weights, program = MIXED_WEIGHTS, OUTCOME_PROGRAM if v7 else PROGRESSIVE_PROGRAM
+        if config["version"] == matrix.COURSE:
+            targets, weights, program = matrix.targets(targets), matrix.WEIGHTS, matrix.PROGRAM
         if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
             raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
     if (
@@ -206,15 +218,22 @@ def axis_id(name):
         "dynamic_speed": DYNAMIC,
         "rough_h1": ROUGH,
         "multi_height": MULTI_HEIGHT,
+        matrix.SLOPE: SLOPE,
+        matrix.CURB: CURB,
+        **dict.fromkeys(matrix.SPIN, HIGH_SPIN),
     }
     if name in extra:
         return extra[name]
     return AXES.index(name) + 1 if name in AXES else 0
 
 
-def variants(axis, target, *, outcome=False):
+def variants(axis, target, *, outcome=False, complete=False):
     """Fixed cohort keys for both DR profiles; coverage never inferred from commands alone."""
     vx, yaw, height = target
+    if complete:
+        expanded = matrix.variants(axis, target)
+        if expanded is not None:
+            return expanded
     if axis == "level_turn":
         return [(f"{i}_{j}", (i * vx, j * yaw, height), 0.25) for i in (-1, 1) for j in (-1, 1)]
     if axis == "straight_micro_yaw":
@@ -301,7 +320,10 @@ def modes(command, axis, *, asymmetric, is_flat, progressive=False, turning_heig
     spin = ~moving & turning & (axis != MICRO)
     straight = moving & ~travel
     standing = ~moving & ~spin
-    symmetry = (straight | standing) & ~asymmetric & (axis != DOWNHILL)
+    symmetry = (
+        (straight | standing) & ~asymmetric & (axis != DOWNHILL) & (axis != SLOPE) & (axis != CURB)
+    )
+    symmetry &= axis != HIGH_SPIN
     if is_flat is not None:
         symmetry &= is_flat
     return dict(

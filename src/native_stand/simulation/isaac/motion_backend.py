@@ -58,7 +58,7 @@ def validate_job(job):
             or type(optimization["compile_tensor_tick"]) is not bool
         ):
             raise ValueError("未知V4执行加速合同")
-    from native_stand.tasks.motion import downhill
+    from native_stand.tasks.motion import complete_matrix, downhill
     from native_stand.tasks.motion.spec import build_task
 
     # The worker consumes this exact Task, not just the decoder JSON.
@@ -67,7 +67,12 @@ def validate_job(job):
     from native_stand.tasks.motion.course_strategy import LEGACY_VERSION, resolve
 
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
-    outcome = job.curriculum.version == unified.OUTCOME_COURSE
+    outcome = job.curriculum.version in unified.OUTCOME_COURSES
+    full_matrix = job.curriculum.version == complete_matrix.COURSE
+    if job.assets.get(complete_matrix.SCENE) != (
+        complete_matrix.configuration() if full_matrix else None
+    ):
+        raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
     if descending:
         progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES
         if (
@@ -180,6 +185,10 @@ def validate_job(job):
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:
                     require_downhill_evidence(job)
+                    if full_matrix:
+                        from .motion_unified_assets import require_matrix_evidence
+
+                        require_matrix_evidence(job)
                 else:
                     require_physical_evidence(job)
     if job.assets.get("motor_limits"):
@@ -1146,13 +1155,13 @@ class MotionProductionAdapter:
         ended = torch.zeros((), device=env.device, dtype=torch.long)
         channel_clips = torch.zeros(6, device=env.device)
         valid_samples = torch.zeros((), device=env.device)
-        from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAM
+        from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAMS
 
         # Let the common driver stop/save at a complete update. A partial
         # Motion rollout is deliberately not a full-state checkpoint boundary.
         abort_partial = (
             not job.assets.get("stair_scene")
-            and stage_spec.get("command_program_version") != OUTCOME_PROGRAM
+            and stage_spec.get("command_program_version") not in OUTCOME_PROGRAMS
         )
         with torch.inference_mode():
             for _step in range(job.runtime.steps_per_env):
@@ -2158,7 +2167,9 @@ def _check_source_progress(job, source, resume_from) -> int:
             source.get("branch_initialization_record") != branch
             or online != branch["source_model_online_updates"]
             or historical
-            != branch["authorization_spent_updates"] + branch.get("prior_smoke_updates", 0)
+            != branch["authorization_spent_updates"]
+            + branch.get("prior_smoke_updates", 0)
+            + branch.get("prior_formal_updates", 0)
         ):
             raise ValueError("选中完整模型的新分支进度不一致")
         return 0

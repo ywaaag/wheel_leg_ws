@@ -1,0 +1,426 @@
+{
+  "curriculum": {
+    "version": "motion050_full_matrix_branch_v8"
+  },
+  "reward": {
+    "version": "motion050_full_matrix_reward_v8",
+    "fields": {
+      "downhill": {
+        "version": "motion_downhill_bidirectional_runout_catch_v4",
+        "stages": [
+          [
+            1,
+            2.0
+          ],
+          [
+            3,
+            2.0
+          ],
+          [
+            6,
+            2.0
+          ],
+          [
+            10,
+            2.0
+          ]
+        ],
+        "command_directions": [
+          -1,
+          1
+        ],
+        "transition_spawn_before_lip_m": [
+          0.035,
+          0.067
+        ],
+        "wheel_contact": "rigid",
+        "height_m": 0.34,
+        "support_wheel_min_N": 2.0,
+        "support_weight_fraction": 0.6,
+        "support_dwell_ms": 20,
+        "absorption_ms": 180,
+        "long_air_diagnostic_ms": 500,
+        "finish_hold_ms": 500,
+        "finish_deadline_ms": 2000,
+        "speed_tolerance_mps": 0.2,
+        "speed_tolerance_fraction": 0.2,
+        "finish_roll_pitch_peak_deg": 5,
+        "rebound_window_ms": 350,
+        "rebound_limit_mps": 0.25,
+        "acceptance_surface": "both_main_wheels_on_bottom_runout",
+        "skipped_treads_are_diagnostic": true
+      },
+      "outcome_scoring": {
+        "version": "motion050_segmented_outcomes_v2",
+        "short_focus_steps": 1500,
+        "dynamic_transition_grace_s": 0.75,
+        "dynamic_minimum_stable_response_steps": 5,
+        "dynamic_stop_speed_mps": 0.1,
+        "dynamic_speed_tolerance": {
+          "relative": 0.15,
+          "floor_mps": 0.2
+        },
+        "dynamic_transition_roll_pitch_peak_deg": [
+          5,
+          10
+        ],
+        "dynamic_steady_rms_peak_deg": [
+          3,
+          5
+        ],
+        "dynamic_steady_mirror_rms_rad": 0.06,
+        "turn_transition_peak_deg": 8,
+        "turn_phase_edges_s": [
+          4.5,
+          7.5,
+          23.0,
+          26.0
+        ],
+        "rough_directions": [
+          -1,
+          1
+        ],
+        "rough_roll_pitch_rms_deg": 5,
+        "rough_roll_pitch_peak_deg": 10,
+        "rough_flat_support_and_height_scoring": false,
+        "brake_tail_s": 0.5,
+        "brake_tail_ready_fraction": 0.9,
+        "brake_tail_vx_mae_mps": 0.05,
+        "brake_final_100ms_vx_mae_mps": 0.08
+      }
+    }
+  },
+  "assets": {
+    "branch_course": {
+      "version": "motion050_full_matrix_branch_v8",
+      "command_program_version": "motion050_full_matrix_schedule_v8",
+      "targets": {
+        "relay_brake025": [
+          [
+            0,
+            0,
+            0.25
+          ],
+          [
+            0,
+            0,
+            0.25
+          ],
+          [
+            0,
+            0,
+            0.25
+          ]
+        ],
+        "relay_brake_rise_launch": [
+          [
+            1.4,
+            0,
+            0.4
+          ],
+          [
+            1.7,
+            0,
+            0.4
+          ],
+          [
+            2.0,
+            0,
+            0.4
+          ]
+        ],
+        "drop_catch": [
+          [
+            2.0,
+            0,
+            0.34
+          ],
+          [
+            2.0,
+            0,
+            0.34
+          ],
+          [
+            2.0,
+            0,
+            0.34
+          ]
+        ],
+        "level_turn": [
+          [
+            1.5,
+            0.4,
+            0.34
+          ],
+          [
+            2.2,
+            0.6,
+            0.34
+          ],
+          [
+            3.0,
+            0.8,
+            0.34
+          ],
+          [
+            3.0,
+            1.0,
+            0.34
+          ],
+          [
+            3.6,
+            0.8,
+            0.34
+          ]
+        ],
+        "straight_micro_yaw": [
+          [
+            1.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            3.0,
+            0.0,
+            0.34
+          ]
+        ],
+        "downhill020": [
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ]
+        ],
+        "dynamic_speed": [
+          [
+            1.5,
+            0.0,
+            0.34
+          ],
+          [
+            2.2,
+            0.0,
+            0.34
+          ],
+          [
+            3.0,
+            0.0,
+            0.34
+          ],
+          [
+            3.6,
+            0.0,
+            0.34
+          ]
+        ],
+        "rough_h1": [
+          [
+            0.8,
+            0.0,
+            0.34
+          ],
+          [
+            1.4,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.6,
+            0.0,
+            0.34
+          ]
+        ],
+        "multi_height": [
+          [
+            0.8,
+            0.5,
+            0.25
+          ],
+          [
+            1.35,
+            0.5,
+            0.25
+          ],
+          [
+            1.8,
+            0.5,
+            0.25
+          ],
+          [
+            2.0,
+            0.5,
+            0.25
+          ]
+        ],
+        "slope_ramp": [
+          [
+            1.0,
+            0,
+            0.34
+          ],
+          [
+            1.5,
+            0,
+            0.34
+          ],
+          [
+            1.8,
+            0,
+            0.34
+          ],
+          [
+            2.0,
+            0,
+            0.34
+          ]
+        ],
+        "curb_step005": [
+          [
+            1.0,
+            0,
+            0.34
+          ],
+          [
+            1.5,
+            0,
+            0.34
+          ],
+          [
+            2.0,
+            0,
+            0.34
+          ]
+        ],
+        "high_spin_negative": [
+          [
+            0,
+            -2.0,
+            0.34
+          ],
+          [
+            0,
+            -4.0,
+            0.34
+          ],
+          [
+            0,
+            -6.0,
+            0.34
+          ],
+          [
+            0,
+            -9.0,
+            0.34
+          ],
+          [
+            0,
+            -12.0,
+            0.34
+          ],
+          [
+            0,
+            -15.0,
+            0.34
+          ]
+        ],
+        "high_spin_positive": [
+          [
+            0,
+            2.0,
+            0.34
+          ],
+          [
+            0,
+            4.0,
+            0.34
+          ],
+          [
+            0,
+            6.0,
+            0.34
+          ],
+          [
+            0,
+            9.0,
+            0.34
+          ],
+          [
+            0,
+            12.0,
+            0.34
+          ],
+          [
+            0,
+            15.0,
+            0.34
+          ]
+        ]
+      },
+      "basis": "Full Matrix v5 P0/P1: stable review, independently gated signed spin, native grade/curb/descent and fixed-height direction coverage",
+      "focus_weights": {
+        "relay_brake025": 0.12,
+        "relay_brake_rise_launch": 0.11,
+        "drop_catch": 0.08,
+        "level_turn": 0.065,
+        "straight_micro_yaw": 0.06,
+        "downhill020": 0.12,
+        "dynamic_speed": 0.06,
+        "rough_h1": 0.07,
+        "multi_height": 0.19,
+        "slope_ramp": 0.055,
+        "curb_step005": 0.045,
+        "high_spin_negative": 0.0125,
+        "high_spin_positive": 0.0125
+      }
+    },
+    "motion_full_matrix_scene": {
+      "version": "motion050_slope_curb_spin_v1",
+      "grades_deg": [
+        8,
+        12,
+        16,
+        20
+      ],
+      "curb_rise_m": 0.05,
+      "threshold_depth_m": 0.05,
+      "curb_runout_y_m": 0.8,
+      "wheel_radius_m": 0.06,
+      "spin_caps_radps": [
+        -15.0,
+        15.0
+      ],
+      "preflight_closure_m": 0.002,
+      "preflight_rigid_penetration_m": 0.001,
+      "solver_position_iterations": 64,
+      "solver_velocity_iterations": 8,
+      "single_side_max_cell_m": 0.7,
+      "push_recovery_deadline_s": 5.0
+    }
+  }
+}

@@ -6,6 +6,7 @@ import copy
 
 from native_stand.artifacts.io import json_digest
 
+from .complete_matrix import SCENE
 from .course_strategy import resolve
 
 
@@ -78,6 +79,7 @@ def confirmation_execution_identity(job):
                 if "outcome_scoring" in record["reward"]["fields"]
                 else {}
             ),
+            **({SCENE: record["assets"][SCENE]} if SCENE in record["assets"] else {}),
             **(
                 {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),

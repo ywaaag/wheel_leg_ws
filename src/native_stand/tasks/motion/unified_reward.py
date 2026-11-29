@@ -158,6 +158,14 @@ def apply(env, scale_config):
         1 + ((vx - c[:, 0]) / 0.35).square()
     )
     shaping += torch.where(high_launch, 1.5 * support * short_launch * speed_credit, 0.0)
+    matrix = getattr(runtime, "matrix", None)
+    if matrix is not None:
+        # Curb approach retains signed body-speed tracking. A small extra
+        # density rewards actual double support on the runout, not collision.
+        offset = data.root_pos_w.torch[:, 1] - env.scene.env_origins[:, 1]
+        leg = u.matrix.CURB_RUNOUT_Y
+        curb_return = (axis == u.CURB) & (offset > leg) & ~matrix.native_hit
+        shaping += curb_return * 0.7 * support / (1 + ((s[:, 6] - c[:, 2]) / 0.04).square())
     # Store the special reward in a live non-height column so the height
     # forgiveness window remains exact for inspection.
     prior = result["density"][:, result["fields"].index("upright")].clone()

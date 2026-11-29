@@ -102,6 +102,21 @@ class QualityAdapter:
                     decision["causes"][:, -1] |= (
                         downhill.expand(downhill.progress.long_air) & active
                     )
+            matrix = getattr(v3, "matrix", None)
+            if matrix is not None:
+                active = kw["controlled"] & kw["valid"]
+                body |= matrix.native_hit & active
+                fault = (
+                    matrix.invalid
+                    | (
+                        matrix.penetration
+                        < -self.env.recovery_config["initialization"]["severe_penetration_m"]
+                    )
+                ) & active
+                self.env.recovery_snapshot[:, 4] = (
+                    self.env.recovery_snapshot[:, 4].bool() | fault
+                ).to(self.env.recovery_snapshot)
+                failed |= body | fault
             decision["terminated"] |= failed
             self.original.sent |= failed
             self.env.recovery_cause_snapshot[:, 4] |= body
@@ -176,6 +191,8 @@ def environment_class(base, config, *, reward_config=None):
             runtime = getattr(self, "motion_unified", None)
             if runtime is not None and runtime.downhill is not None:
                 runtime.downhill.close()
+            if runtime is not None and getattr(runtime, "matrix", None) is not None:
+                runtime.matrix.close()
             return super().close()
 
         def _reset_idx(self, ids):

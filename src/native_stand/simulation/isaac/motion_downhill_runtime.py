@@ -16,7 +16,7 @@ class DownhillRuntime:
         self.local[self.ids] = torch.arange(len(self.ids), device=env.device)
         stage = env.stage_spec
         self.progressive = stage["command_program_version"] in u.PROGRESSIVE_PROGRAMS
-        self.outcome = stage["command_program_version"] == u.OUTCOME_PROGRAM
+        self.outcome = stage["command_program_version"] in u.OUTCOME_PROGRAMS
         risers = env.motion_downhill_risers[self.ids]
         if self.progressive:
             slots = torch.as_tensor(stage["sampling_slots"], device=env.device)[self.ids]

@@ -56,6 +56,7 @@ def environment(
     maneuver = strategy is not None and strategy.maneuver
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
+    from native_stand.tasks.motion.complete_matrix import SCENE as MATRIX_SCENE
     from native_stand.tasks.motion.downhill import SCENE_KEY
     from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
 
@@ -63,6 +64,17 @@ def environment(
         from .motion_unified_assets import configure_solver
 
         configure_solver(cfg, job.assets[UNIFIED_KEY]["solver"])
+    if job.assets.get(MATRIX_SCENE):
+        from .stair_scene import configure_solver as configure_impact_solver
+
+        matrix = job.assets[MATRIX_SCENE]
+        configure_impact_solver(
+            cfg,
+            dict(
+                position_iterations=matrix["solver_position_iterations"],
+                velocity_iterations=matrix["solver_velocity_iterations"],
+            ),
+        )
     if skill is not None:
         skill.configure_plant(cfg)
     for key in ("effort_limit", "effort_limit_sim"):
@@ -160,6 +172,7 @@ def environment(
             ),
             **({"stair_scene": job.assets["stair_scene"]} if job.assets.get("stair_scene") else {}),
             **({SCENE_KEY: job.assets[SCENE_KEY]} if job.assets.get(SCENE_KEY) else {}),
+            **({MATRIX_SCENE: job.assets[MATRIX_SCENE]} if job.assets.get(MATRIX_SCENE) else {}),
         },
         spec["student_training"]["height_dr_state"],
         handover=router,

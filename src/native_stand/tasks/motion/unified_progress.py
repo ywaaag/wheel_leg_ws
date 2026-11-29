@@ -63,12 +63,13 @@ TURN_COLUMNS = ("seen_episodes", "pitch_peak_rad", "roll_peak_rad")
 
 
 class Progress:
-    def __init__(self, count, *, device, progressive=False, outcome=False):
+    def __init__(self, count, *, device, progressive=False, outcome=False, complete_matrix=False):
         def f(*cols):
             return torch.zeros((count, *cols), device=device)
 
         self.progressive = progressive
         self.outcome = outcome
+        self.complete_matrix = complete_matrix
         self.brake_tick = torch.full((count,), -1, device=device, dtype=torch.long)
         self.rise_tick = self.brake_tick.clone()
         self.launch_tick = self.brake_tick.clone()
@@ -161,6 +162,8 @@ class Progress:
         air, buffer = u.cushion_window(self.touch_ms, tick)
         brakes = ((axis == u.BRAKE) | (axis == u.LAUNCH)) & (self.brake_tick < 0)
         asymmetric = brakes | ((axis == u.DROP) & (air | buffer))
+        if self.complete_matrix:
+            asymmetric |= (axis == u.DROP) & (self.settle_ms < 0)
         if self.outcome:
             age_ms = tick - self.start_tick
             asymmetric |= (
@@ -273,8 +276,9 @@ class Progress:
             & ((vx - command[:, 0]).abs() <= torch.where(command[:, 0] == 0, u.DEADBAND, 0.30))
             & (posture[:, 9] <= 0.55)
             & (vy.abs() <= 0.15)
-            & (posture[:, 4:6].abs().amax(-1) <= 0.12)
         )
+        if not self.complete_matrix:
+            drop_ready &= posture[:, 4:6].abs().amax(-1) <= 0.12
         self.drop_streak.copy_(torch.where(drop_ready, self.drop_streak + 1, 0))
         settled = (self.drop_streak >= 6) & (self.settle_ms < 0)
         self.settle_ms.copy_(torch.where(settled, contact_age, self.settle_ms))

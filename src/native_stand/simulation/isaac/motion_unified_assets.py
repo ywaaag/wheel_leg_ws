@@ -6,6 +6,7 @@ import math
 
 from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
+from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import unified_level as u
 
 DEFAULT = "source_motion_tgs"
@@ -155,7 +156,7 @@ def require_downhill_evidence(job):
     if file_sha256(path) != ref["sha256"]:
         raise ValueError("Motion downhill physical receipt SHA differs")
     evidence = read_json(path)
-    if job.curriculum.version == u.OUTCOME_COURSE:
+    if job.curriculum.version in u.OUTCOME_COURSES:
         return _require_runout_evidence(job, evidence, paths)
     if job.curriculum.version == u.PROGRESSIVE_COURSE:
         return _require_progressive_evidence(job, evidence, paths)
@@ -301,6 +302,67 @@ def _runout_force_verified(row):
             return False
         seen.add(key)
     return max(event["force_by_weight"] for event in events) == peak
+
+
+def require_matrix_evidence(job):
+    """Gate the actual extended terrain plant before spending the new grant."""
+    from native_stand.artifacts.source_identity import record
+
+    paths = RuntimePaths.from_assets(job.assets)
+    ref = job.assets.get(matrix.EVIDENCE)
+    if (
+        not isinstance(ref, dict)
+        or set(ref) != {"path", "sha256"}
+        or file_sha256(paths.resolve(ref["path"])) != ref["sha256"]
+    ):
+        raise ValueError("Motion full terrain requires a SHA-bound zero-PPO qualification")
+    obj = paths.read(ref["path"])
+    rows = obj["geometry_cases"]
+    expected = {
+        (f, g, h, s)
+        for g in (16, 20)
+        for s in (-1, 1)
+        for f, headings in (
+            ("grade", ("uphill", "downhill", "diagonal", "cross")),
+            ("single_side", ("lane",)),
+        )
+        for h in headings
+    }
+    expected |= {(f, 0, "lane", s) for s in (-1, 1) for f in matrix.FAMILIES[2:]}
+    if (
+        obj.get("version") != "motion_full_matrix_zero_ppo_native_v1"
+        or obj.get("modules_sha256") != record(job.source_root)["modules_sha256"]
+        or obj.get("plant_sha256") != physical_identity(job)
+        or obj.get("source_sha256") != job.initialization.sha256
+        or obj.get("ppo_updates") != 0
+        or obj.get("physics_dt_ms") != 1
+        or {(r["family"], r["grade_deg"], r["heading"], r["direction"]) for r in rows} != expected
+        or not {"native_contacts", "actual_geometry", "push_and_spin"} <= obj["raw_receipts"].keys()
+        or not obj.get("zero_command_identity_verified")
+        or not obj.get("spin_visible_intent_both_directions")
+        or not obj.get("external_wrench_evidence")
+        or any(
+            not r.get("isolated")
+            or not r.get("watertight")
+            or not r.get("main_wheel_real_contact")
+            or not r.get("finite")
+            or r.get("runtime_fault") is not False
+            or not 0 <= r["max_closure_m"] <= 0.002
+            or not 0 <= r["max_native_penetration_m"] <= 0.001
+            or not 0 <= r["max_contact_height_error_m"] <= 0.002
+            for r in rows
+        )
+    ):
+        raise ValueError(
+            "Motion full matrix scene, force, signal or native physics qualification failed"
+        )
+    for artifact in obj["raw_receipts"].values():
+        if (
+            set(artifact) != {"path", "sha256"}
+            or file_sha256(paths.resolve(artifact["path"])) != artifact["sha256"]
+        ):
+            raise ValueError("Motion full matrix raw evidence changed")
+    return obj
 
 
 def _require_progressive_evidence(job, evidence, paths):

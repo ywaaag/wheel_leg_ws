@@ -28,6 +28,7 @@ def _reduce(
     runout: float,
     margin: float,
     track_runout: bool,
+    track_gaps: bool,
     result: wp.array2d(dtype=wp.float32),
 ):
     i = wp.tid()
@@ -37,6 +38,9 @@ def _reduce(
     for k in range(result.shape[1]):
         result[i, k] = 0.0
     raw_index = result.shape[1] - 1
+    gap_index = raw_index - 1
+    if track_gaps:
+        result[i, gap_index] = 1.0
 
     start = wp.int32(starts[i, 0])
     count = wp.int32(counts[i, 0])
@@ -64,6 +68,8 @@ def _reduce(
                 # The filtered pair is already this lane, including risers.
                 # Non-wheel chassis contact also matters on a vertical face.
                 peak += force
+                if track_gaps:
+                    result[i, gap_index] = wp.min(result[i, gap_index], gap)
                 tread = wp.int32(wp.floor(-p[2] / rise + 0.5))
                 if (
                     tread >= 0
@@ -94,12 +100,13 @@ def _reduce(
 class ContactPairs:
     """One contact view and one reduction for all downhill rows and links."""
 
-    def __init__(self, env, ids, *, track_runout=False):
+    def __init__(self, env, ids, *, track_runout=False, custom_collider=None):
         from isaaclab_physx.physics import PhysxManager
 
         from native_stand.tasks.motion import downhill as d
 
         names = tuple(env.sensor.body_names)
+        scene_path = collider_path if custom_collider is None else custom_collider
         row_by_env = {env_id: i for i, env_id in enumerate(ids.cpu().tolist())}
         name_to_column = {name: i for i, name in enumerate(names)}
         paths = {}
@@ -107,7 +114,7 @@ class ContactPairs:
             env_id = int(re.search(r"/env_(\d+)/", path)[1])
             if env_id in row_by_env:
                 links = name_to_column[path.rsplit("/", 1)[-1]]
-                paths[path] = row_by_env[env_id], links, collider_path(env_id)
+                paths[path] = row_by_env[env_id], links, scene_path(env_id)
         expected = {(r, b) for r in range(len(ids)) for b in range(len(names))}
         if {(r, b) for r, b, _ in paths.values()} != expected or len(paths) != len(expected):
             raise RuntimeError("PhysX downhill sensor layout does not match all real links")
@@ -141,9 +148,14 @@ class ContactPairs:
 
         self.wheel, self.guide, self.body = indices(wheel), indices(guide), indices(body)
         self.track_runout = track_runout
+        self.track_gaps = custom_collider is not None
+        self.min_gap = None
+        self.main_raw = None
         self.runout_load = None
         self.result = torch.zeros(
-            len(actual), d.MAX_RISERS + 2 + int(track_runout), device=env.device
+            len(actual),
+            d.MAX_RISERS + 2 + int(track_runout) + int(self.track_gaps),
+            device=env.device,
         )
         self._rows = torch.tensor(
             [paths[path][0] for path in actual], device=env.device, dtype=torch.int32
@@ -157,7 +169,8 @@ class ContactPairs:
         self.stream = wp.stream_from_torch(torch.cuda.current_stream(env.device))
         self.geometry = (d.RISE_M, d.TREAD_M, d.WIDTH_M, d.APPROACH_M, d.RUNOUT_M, 0.018)
         self.dt = env.physics_dt
-        env.motion_downhill_readback["contact_pairs"] = dict(
+        diagnostic = env.motion_matrix_readback if self.track_gaps else env.motion_downhill_readback
+        diagnostic["contact_pairs"] = dict(
             filter_count=1,
             sensor_count=len(paths),
             capacity=self.view.max_contact_data_count,
@@ -188,12 +201,16 @@ class ContactPairs:
                 self.risers,
                 *self.geometry,
                 self.track_runout,
+                self.track_gaps,
             ],
             outputs=[self.output],
             device=self.output.device,
             stream=self.stream,
         )
         raw = self.result[:, -1]
+        if self.track_gaps:
+            self.min_gap = self.result[self.wheel, -2].amin(-1)
+            self.main_raw = raw[self.wheel]
         if self.track_runout:
             self.runout_load = self.result[self.wheel, -2]
         wheels = self.result[self.wheel, : -2 if self.track_runout else -1]

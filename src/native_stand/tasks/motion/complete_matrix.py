@@ -1,0 +1,97 @@
+"""Motion v5 target cohorts used by the full Motion job."""
+
+COURSE = "motion050_full_matrix_branch_v8"
+PROGRAM = "motion050_full_matrix_schedule_v8"
+REWARD = "motion050_full_matrix_reward_v8"
+SCENE = "motion_full_matrix_scene"
+EVIDENCE = "motion_full_matrix_physical_evidence"
+SLOPE, CURB = "slope_ramp", "curb_step005"
+SPIN = ("high_spin_negative", "high_spin_positive")
+FAMILIES = ("grade", "single_side", "threshold005", "step005")
+GRADES = (8, 12, 16, 20)
+SLOPE_SPEEDS = (1.0, 1.5, 1.8, 2.0)
+CURB_SPEEDS = (1.0, 1.5, 2.0)
+SPIN_SPEEDS = (2.0, 4.0, 6.0, 9.0, 12.0, 15.0)
+HEIGHTS = (0.20, 0.25, 0.30, 0.34, 0.38, 0.40)
+HEIGHT_SPEEDS = (0.80, 1.35, 1.8, 2.0)
+CURB_STEPS = 600
+CURB_RISE = 0.05
+CURB_WIDTH = 0.05
+CURB_RUNOUT_Y = 0.80
+ROAD_HALF = 36.0
+CURB_ENTRY = -0.90
+SINGLE_ENTRY = 3.0
+SOLVER_POSITION, SOLVER_VELOCITY = 64, 8
+SINGLE_SIDE_MAX_CELL_M = 0.7
+
+
+def targets(base):
+    return {
+        **base,
+        "level_turn": [*base["level_turn"], [3.6, 0.8, 0.34]],
+        "multi_height": [[v, 0.5, 0.25] for v in HEIGHT_SPEEDS],
+        SLOPE: [[v, 0, 0.34] for v in SLOPE_SPEEDS],
+        CURB: [[v, 0, 0.34] for v in CURB_SPEEDS],
+        **{
+            key: [[0, sign * w, 0.34] for w in SPIN_SPEEDS]
+            for key, sign in zip(SPIN, (-1, 1), strict=True)
+        },
+    }
+
+
+WEIGHTS = dict(
+    relay_brake025=0.120,
+    relay_brake_rise_launch=0.110,
+    drop_catch=0.080,
+    level_turn=0.065,
+    straight_micro_yaw=0.060,
+    downhill020=0.120,
+    dynamic_speed=0.060,
+    rough_h1=0.070,
+    multi_height=0.190,
+    slope_ramp=0.055,
+    curb_step005=0.045,
+    high_spin_negative=0.0125,
+    high_spin_positive=0.0125,
+)
+
+
+def variants(axis, target):
+    speed, yaw, height = target
+    if axis == SLOPE:
+        items = [(f, sign * speed, 0, height) for f in FAMILIES[:2] for sign in (-1, 1)]
+    elif axis == CURB:
+        speeds = (speed, 0.5) if speed == CURB_SPEEDS[-1] else (speed,)
+        items = [(f, sign * v, 0, height) for f in FAMILIES[2:] for sign in (-1, 1) for v in speeds]
+    elif axis == "multi_height":
+        items = [
+            (f"height{round(100*h):03d}", sign * min(speed, 1.0 if h == 0.2 else speed), 0, h)
+            for h in HEIGHTS
+            for sign in (0, -1, 1)
+        ]
+        items += [
+            (f"turn{round(100*h):03d}", s * min(1.2, speed), s * yaw, h)
+            for h in (0.25, 0.40)
+            for s in (-1, 1)
+        ]
+    else:
+        return None
+    return [(f"{tag}_{vx:+g}_{w:+g}", (vx, w, h), 1 / len(items)) for tag, vx, w, h in items]
+
+
+def configuration():
+    return {
+        "version": "motion050_slope_curb_spin_v1",
+        "grades_deg": list(GRADES),
+        "curb_rise_m": CURB_RISE,
+        "threshold_depth_m": CURB_WIDTH,
+        "curb_runout_y_m": CURB_RUNOUT_Y,
+        "wheel_radius_m": 0.06,
+        "spin_caps_radps": [-15.0, 15.0],
+        "preflight_closure_m": 0.002,
+        "preflight_rigid_penetration_m": 0.001,
+        "solver_position_iterations": SOLVER_POSITION,
+        "solver_velocity_iterations": SOLVER_VELOCITY,
+        "single_side_max_cell_m": SINGLE_SIDE_MAX_CELL_M,
+        "push_recovery_deadline_s": 5.0,
+    }

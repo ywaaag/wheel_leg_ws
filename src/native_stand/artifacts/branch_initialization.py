@@ -19,6 +19,8 @@ ALLOCATED_STAIR_COURSE = "full_motion_stair_allocated_v1"
 NEW_COURSE_GRANTS = (ALLOCATED_COURSE, ALLOCATED_STAIR_COURSE)
 TRAINING_COURSE_RECORDS = (*NEW_COURSE_GRANTS, CONTINUED_COURSE, TRANSFERRED_MOTION_COURSE)
 COURSE_RECORDS = (PREPARATION, *TRAINING_COURSE_RECORDS)
+FULL_MATRIX_TRANSITION = "motion_v6_to_full_matrix_v8_v1"
+RUNOUT_TRANSITION = "motion_v6_to_runout_v7_v1"
 
 
 def _matches_checkpoint(reference, update, path, sha):
@@ -101,9 +103,9 @@ def _read_preparation(record, paths):
         )
     ):
         raise ValueError("课程准备记录不能分配额度")
-    runout_transition = (
-        record.get("downhill_transition", {}).get("version") == "motion_v6_to_runout_v7_v1"
-    )
+    transition = record.get("downhill_transition", {}).get("version")
+    full_matrix = transition == FULL_MATRIX_TRANSITION
+    runout_transition = transition in (RUNOUT_TRANSITION, FULL_MATRIX_TRANSITION)
     values = {}
     for key in (
         "source_run",
@@ -167,7 +169,9 @@ def _read_preparation(record, paths):
         or (
             record["version"] in NEW_COURSE_GRANTS
             and (
-                record.get("retired_remaining_updates") != record["shared_remaining_updates"]
+                record.get("retired_remaining_updates")
+                != record["shared_remaining_updates"]
+                - (record.get("prior_formal_updates", 0) if full_matrix else 0)
                 or not record.get("new_authorization")
             )
         )
@@ -184,7 +188,7 @@ def _read_preparation(record, paths):
         runout_transition
         and record["version"] != PREPARATION
         and (
-            record["version"] != CONTINUED_COURSE
+            record["version"] != (ALLOCATED_COURSE if full_matrix else CONTINUED_COURSE)
             or state["status"] != "STOPPED_BOUNDED"
             or state["failure"] is not None
             or not _verify_runout_terminal_gap(
@@ -209,7 +213,9 @@ def _read_preparation(record, paths):
             or settlement["budget"] != paths.view(record["observed_budget"])
             or settlement["consumed_total"] != record["authorization_spent_updates"]
             or settlement["retired_remaining_updates"]
-            != (record["shared_remaining_updates"] if record["version"] in NEW_COURSE_GRANTS else 0)
+            != (
+                record["retired_remaining_updates"] if record["version"] in NEW_COURSE_GRANTS else 0
+            )
             or (
                 runout_transition
                 and settlement.get("terminal_checkpoint_gap")
@@ -335,7 +341,11 @@ def validate_source(job, loaded):
             target = current["assets"]["branch_course"]
             previous = source["motion_course_state"]
             axis = "downhill020"
-            v7 = current["curriculum"]["version"] == "motion050_runout_downhill_matrix_branch_v7"
+            full_matrix = current["curriculum"]["version"] == "motion050_full_matrix_branch_v8"
+            v7 = (
+                full_matrix
+                or current["curriculum"]["version"] == "motion050_runout_downhill_matrix_branch_v7"
+            )
             v6 = (
                 current["curriculum"]["version"]
                 == "motion050_progressive_downhill_matrix_branch_v6"
@@ -347,7 +357,9 @@ def validate_source(job, loaded):
             }
             dr_level = previous["general_DR_frontier"]
             if v7:
-                expected_transition["version"] = "motion_v6_to_runout_v7_v1"
+                expected_transition["version"] = (
+                    FULL_MATRIX_TRANSITION if full_matrix else RUNOUT_TRANSITION
+                )
             if v6:
                 expected_transition["dr_transition"] = {
                     "version": "motion_downhill_moderate_shared_DR_v1",
@@ -358,7 +370,8 @@ def validate_source(job, loaded):
                 }
                 dr_level = 1
             if (
-                record["version"] not in (PREPARATION, CONTINUED_COURSE)
+                record["version"]
+                not in (PREPARATION, ALLOCATED_COURSE if full_matrix else CONTINUED_COURSE)
                 or stair_continuation
                 or record.get("preserve_course")
                 or original["curriculum"]["version"]
@@ -373,6 +386,7 @@ def validate_source(job, loaded):
                     "motion050_contact_downhill_matrix_branch_v5",
                     "motion050_progressive_downhill_matrix_branch_v6",
                     "motion050_runout_downhill_matrix_branch_v7",
+                    "motion050_full_matrix_branch_v8",
                 )
                 or original["reward"]["version"]
                 != (
@@ -386,6 +400,7 @@ def validate_source(job, loaded):
                     "motion050_contact_downhill_matrix_branch_v5": "motion050_contact_downhill_matrix_reward_v5",
                     "motion050_progressive_downhill_matrix_branch_v6": "motion050_progressive_downhill_matrix_reward_v6",
                     "motion050_runout_downhill_matrix_branch_v7": "motion050_runout_downhill_matrix_reward_v7",
+                    "motion050_full_matrix_branch_v8": "motion050_full_matrix_reward_v8",
                 }.get(current["curriculum"]["version"])
                 or downhill != expected_transition
                 or target["initial_levels"]
@@ -541,7 +556,9 @@ def validate_source(job, loaded):
         or source.get("online_updates_including_smoke") != record["source_model_online_updates"]
         or source.get("update") != record["selected"]["model_local_update"]
         or job.assets["historical_online_updates"]
-        != record["authorization_spent_updates"] + record.get("prior_smoke_updates", 0)
+        != record["authorization_spent_updates"]
+        + record.get("prior_smoke_updates", 0)
+        + record.get("prior_formal_updates", 0)
         or job.assets.get("new_independent_authorization")
         is not bool(record.get("new_authorization"))
         or source.get("warmup_updates_done") != job.ppo.critic_warmup_updates
@@ -594,9 +611,14 @@ def require_allocated(job):
         raise ValueError("共同额度分配身份改变")
     plan = paths.read(alloc_ref["path"])
     entries = plan["allocations"]
+    full_matrix = record.get("downhill_transition", {}).get("version") == FULL_MATRIX_TRANSITION
+    if not full_matrix and record.get("prior_formal_updates", 0):
+        raise ValueError("Only the explicit Motion matrix replacement consumes earlier formal rows")
     charged = 0
+    if full_matrix and len(plan.get("prior_consumed_runs", [])) != 1:
+        raise ValueError("Full Motion replacement must settle its one v7 predecessor allocation")
     for previous in plan.get("prior_consumed_runs", []):
-        for key in ("state", "budget"):
+        for key in ("state", "budget", "run") if full_matrix else ("state", "budget"):
             ref = previous[key]
             if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
                 raise ValueError("前置smoke实际消耗身份改变")
@@ -609,8 +631,33 @@ def require_allocated(job):
             or used != state["updates_used"]
         ):
             raise ValueError("前置smoke尚未准确结算")
+        if full_matrix:
+            previous_run = paths.read(previous["run"]["path"])
+            old = previous_run["config"]
+            donor = read_branch(old["assets"])
+            terminal = Path(paths.resolve(previous["run"]["path"])).parent
+            if (
+                terminal == Path(paths.resolve(record["source_run"]["path"])).parent
+                or any(
+                    Path(paths.resolve(previous[k]["path"])).parent != terminal
+                    for k in ("state", "budget")
+                )
+                or previous_run["run_id"] != state["run_id"]
+                or old["curriculum"]["version"] != "motion050_runout_downhill_matrix_branch_v7"
+                or donor.get("source_run") != record["source_run"]
+                or old["assets"]["historical_online_updates"]
+                != record["authorization_spent_updates"]
+                or old["assets"].get("new_independent_authorization")
+                or budget["limits"] != {"smoke": 0, "formal": record["shared_remaining_updates"]}
+                or budget["used"]["smoke"] != 0
+                or not 0 <= used <= record["shared_remaining_updates"]
+                or sum(a["updates"] for a in budget["attempts"].values()) != used
+            ):
+                raise ValueError(
+                    "Full Motion successor must charge the real settled v7 under the old grant"
+                )
         charged += used
-    if charged != record.get("prior_smoke_updates", 0):
+    if charged != record.get("prior_smoke_updates", 0) + record.get("prior_formal_updates", 0):
         raise ValueError("前置smoke消耗不能退款或漏计")
     available = record["shared_remaining_updates"] - charged
     grant_ref = record.get("new_authorization")
@@ -625,6 +672,10 @@ def require_allocated(job):
             or type(grant.get("updates")) is not int
             or grant["updates"] <= 0
             or grant.get("preserved_consumption") != record["authorization_spent_updates"] + charged
+            or (
+                full_matrix
+                and grant.get("retired_remaining_updates") != record["retired_remaining_updates"]
+            )
             or job.assets.get("new_independent_authorization") is not True
         ):
             raise ValueError("独立新授权、来源或历史消耗不一致")
@@ -670,17 +721,26 @@ def require_allocated(job):
     if len(matches) != 1:
         raise ValueError("配方没有唯一smoke分配")
     entry = matches[0]
-    if record.get("downhill_transition", {}).get("version") == "motion_v6_to_runout_v7_v1" and (
+    if record.get("downhill_transition", {}).get("version") in (
+        RUNOUT_TRANSITION,
+        FULL_MATRIX_TRANSITION,
+    ) and (
         len(entries) != 1
         or entry["smoke_updates"] != 0
         or entry["formal_updates"] != available
         or job.limits.chain_wall_s is not None
         or job.limits.sample_limit is not None
-        or bool(record.get("new_authorization"))
+        or bool(record.get("new_authorization")) != full_matrix
         or not Path(entry.get("run_path", "")).is_absolute()
         or Path(entry["run_path"]).name != job.name
     ):
         raise ValueError("Motion v7 must allocate the original remaining balance to one run")
+    if full_matrix and (
+        available != 10000
+        or job.assets["original_online_limit"] != plan["already_consumed_updates"] + 10000
+        or not job.notifications.enabled
+    ):
+        raise ValueError("The full Motion matrix needs one independent notified 10000-update grant")
     if record["version"] == TRANSFERRED_MOTION_COURSE:
         from .motion_relay_transfer import check_motion_replacement
 

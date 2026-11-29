@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import downhill as d
 from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.unified_progress import Progress
@@ -16,9 +17,13 @@ class UnifiedRuntime:
         stage = env.stage_spec
         program = stage["command_program_version"]
         self.progressive = program in u.PROGRESSIVE_PROGRAMS
-        self.outcome = program == u.OUTCOME_PROGRAM
+        self.outcome = program in u.OUTCOME_PROGRAMS
         self.progress = Progress(
-            env.num_envs, device=env.device, progressive=self.progressive, outcome=self.outcome
+            env.num_envs,
+            device=env.device,
+            progressive=self.progressive,
+            outcome=self.outcome,
+            complete_matrix=program == matrix.PROGRAM,
         )
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
@@ -47,6 +52,7 @@ class UnifiedRuntime:
         self.last_native_tick = -1
         self.expected_height = self.weight.new_zeros(env.num_envs)
         self.downhill = None
+        self.matrix = None
         self.reward_version = u.PROGRAM_REWARDS[program]
         self.dynamic_kind = None
         self.height_turn = None
@@ -65,6 +71,10 @@ class UnifiedRuntime:
             from .motion_downhill_runtime import DownhillRuntime
 
             self.downhill = DownhillRuntime(env)
+        if program == matrix.PROGRAM:
+            from .motion_matrix_runtime import Runtime
+
+            self.matrix = Runtime(self)
 
     def _bank(self, bank):
         names = self.env.robot.joint_names
@@ -211,6 +221,8 @@ class UnifiedRuntime:
                     e.scene.env_origins[stair_ids, 1] + forward_offset,
                 )
             seeded.append(stair_ids)
+        if self.matrix is not None:
+            seeded.append(self.matrix.seed(ids, draw))
         return torch.cat(seeded)
 
     def _seed(
@@ -229,13 +241,19 @@ class UnifiedRuntime:
         forward_offset=0.0,
         surface_z=0.0,
         reverse_heading=None,
+        heading=None,
+        plant_slope=None,
     ):
         from isaaclab.utils.math import quat_mul
 
         e = self.env
-        base_angle = e.DR_static_ground_angle[ids]
+        base_angle = e.DR_static_ground_angle[ids] if plant_slope is None else plant_slope
         z = bank["height_m"][level, row] + extra_height
         nominal = bank["quaternion"][level, row]
+        if heading is not None:
+            zero = heading * 0
+            rotate = torch.stack((zero, zero, (heading / 2).sin(), (heading / 2).cos()), -1)
+            nominal = quat_mul(rotate, nominal)
         slope = torch.stack(
             (torch.sin(base_angle / 2), base_angle * 0, base_angle * 0, torch.cos(base_angle / 2)),
             -1,
@@ -300,6 +318,8 @@ class UnifiedRuntime:
                 slot[seeded] = target
             b.targets[:, seeded] = target[None]
         self.weight[ids] = e.robot.data.body_mass.torch[ids].sum(-1) * 9.81
+        if self.matrix is not None:
+            self.matrix.reset_wrench(ids)
 
     def sample_native(self):
         ids = self.drop_ids
@@ -315,6 +335,8 @@ class UnifiedRuntime:
             self.progress.native(ids, tick, loads, body)
         if self.downhill is not None:
             self.downhill.sample(tick, self.weight)
+        if self.matrix is not None:
+            self.matrix.sample(tick)
         if self.probe_capture is not None and len(ids):
             self.probe_capture(e, tick, loads, body)
 
@@ -395,6 +417,8 @@ class UnifiedRuntime:
             e.recovery_snapshot[down.ids, 4] = (
                 e.recovery_snapshot[down.ids, 4].bool() | down.progress.invalid
             ).to(e.recovery_snapshot)
+        if self.matrix is not None:
+            due |= (self.axis == u.CURB) & (step >= matrix.CURB_STEPS)
         timeout = (truncated | due) & ~terminal
         e.rise_hold.normal_timeout.copy_(timeout)
         e.episode_result_snapshot[:, 1] = timeout
@@ -430,6 +454,8 @@ class UnifiedRuntime:
                 valid=e.student_actor_valid & s[:, 29].bool() & ~result[0],
                 weight=self.weight,
             )
+        if self.matrix is not None:
+            self.matrix.observe(e.student_actor_valid & s[:, 29].bool(), result[0])
 
     def readback(self):
         e = self.env
@@ -476,4 +502,7 @@ class UnifiedRuntime:
         if self.downhill is not None:
             self.downhill.open_contacts()
             result["downhill"] = e.motion_downhill_readback
+        if self.matrix is not None:
+            self.matrix.open()
+            result["full_matrix"] = e.motion_matrix_readback
         return result
