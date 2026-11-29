@@ -782,14 +782,34 @@ def cmd_play(args):
         raise CommandError("capture须新目录且不能用于网页会话", EXIT_INVALID)
     if args.relay_inputs is not None and (args.run is not None or args.path_mapping is not None):
         raise CommandError("接力来源与RuntimePaths由显式handoff绑定，不接受覆盖", EXIT_INVALID)
+    scene = args.scene or ("stair-two-step" if args.stair_pin else "rmuc2027")
+    if (scene == "stair-two-step") != bool(args.stair_pin):
+        raise CommandError("stair-two-step 与 --stair-pin 必须配套", EXIT_INVALID)
+    if args.stair_pin and (
+        args.vx
+        or args.yaw
+        or args.jump_at_ms is not None
+        or args.capture_dir is not None
+        or (args.panel_port is None and not args.dry_run)
+    ):
+        raise CommandError(
+            "Stair 手动播放从零杆暂停开始，实际运行须设置 --panel-port", EXIT_INVALID
+        )
+    if args.telemetry_dir is not None and (
+        not args.stair_pin or args.no_save or args.telemetry_dir.exists()
+    ):
+        raise CommandError(
+            "--telemetry-dir 只用于 Stair 手动播放，须新目录且不可与 --no-save 同用", EXIT_INVALID
+        )
     prepared = plan(
         _run_dir(args.run) if args.run else None,
         args.checkpoint,
         path_mapping=args.path_mapping,
         checkpoint_sha256=args.checkpoint_sha256,
         terrain_map=args.terrain_map,
-        arena=args.scene == "rmuc2027" and not args.terrain_map,
+        arena=scene == "rmuc2027" and not args.terrain_map,
         relay_inputs=args.relay_inputs,
+        stair_pin=args.stair_pin,
         robot_visuals=args.robot_visuals,
         engine=args.engine,
         arena_directory=args.map_assets_dir,
@@ -799,7 +819,10 @@ def cmd_play(args):
     if args.headless and (args.steps is None or args.steps < 1):
         raise CommandError("headless必须声明正整数--steps", EXIT_INVALID)
     payload = (
-        prepared.record()
+        dict(
+            prepared.record(),
+            **({"telemetry_dir": str(args.telemetry_dir.resolve())} if args.telemetry_dir else {}),
+        )
         if args.dry_run
         else run(
             prepared,
@@ -812,6 +835,7 @@ def cmd_play(args):
             yaw=args.yaw,
             jump_at_ms=args.jump_at_ms,
             capture_dir=args.capture_dir,
+            telemetry_dir=args.telemetry_dir,
         )
     )
     _emit(args, payload)
@@ -1095,7 +1119,13 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[json_flag],
     )
     play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
-    play.add_argument("--checkpoint", required=True)
+    play_inputs = play.add_mutually_exclusive_group(required=True)
+    play_inputs.add_argument("--checkpoint")
+    play_inputs.add_argument(
+        "--stair-pin",
+        type=Path,
+        help="固定 Stair v10 u4200 与 Motion v3 u2900 的 pin.json；选用手动两级20cm",
+    )
     play.add_argument(
         "--robot-visuals",
         choices=("collision", "cad"),
@@ -1125,9 +1155,8 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("--checkpoint-sha256", help="加载时核对实际checkpoint SHA256")
     play.add_argument(
         "--scene",
-        choices=("rmuc2027", "source"),
-        default="rmuc2027",
-        help="默认RMUC 2027 flat_base_v4；source沿来源场景；--terrain-map显式改用H1",
+        choices=("rmuc2027", "source", "stair-two-step"),
+        help="默认RMUC 2027；source沿来源；stair-two-step随--stair-pin；--terrain-map改用H1",
     )
     play.add_argument(
         "--map-assets-dir",
@@ -1141,7 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument("--terrain-map", action="store_true", help="Motion平地＋四种H1真实碰撞地图")
     play.add_argument(
-        "--panel-port", type=int, help="本机网页独占控制端口，始终不保存；断线保持最后命令"
+        "--panel-port", type=int, help="本机网页独占控制端口；断线保持最后命令；默认不保存"
     )
     play.add_argument(
         "--panel-host",
@@ -1150,6 +1179,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument(
         "--no-save", action="store_true", help="不写轨迹/结果/日志；临时编译仅在内存盘并清理"
+    )
+    play.add_argument(
+        "--telemetry-dir", type=Path, help="Stair 显式保存碰壁、交回和操控遥测；须新目录"
     )
     play.add_argument(
         "--solver-profile",

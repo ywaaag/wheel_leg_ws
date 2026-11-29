@@ -217,6 +217,16 @@ checkpoint 入口需要已发布的 Isaac CUDA Jump 运行、对应 SDK 和原 G
 
 Motion／Stair 的录制可复用 `--trace`；由各自的 MuJoCo／Isaac 后端提供实际位姿。NPZ 包含递增的物理 `ticks[N]`、刚体名 `body_names[B]`、世界坐标 `body_position_m[N,B,3]`、`body_quaternion_xyzw[N,B,4]`；`capture.json` 声明 `version="wheel_leg_pose_capture_v1"`、`task`、`trace_sha256`、`pose_quaternion_order="xyzw"`、`physics_dt_s`、`original_usd={path,sha256}`。默认根名 `robot`、地面高度 0；可用 `root_body`、`ground_z_m`，并以同坐标系 `scene_boxes=[{center_m,size_m},...]` 表达实际台阶。支持三角化刚体视觉网格和已有 Jump 轨迹格式。输出 `--fps`、`--speed`、`--camera side|follow` 只改变显示；保留采集的最后一帧。录像不作为模型能力认证。
 
+## Stair 手动两级台阶播放
+
+`wheel-leg play --stair-pin PIN.json --panel-port 8765 --telemetry-dir NEW_DIR` 以暂停、零杆启动 MuJoCo。使用 `WHEEL_LEG_DATA_ROOT` 下已验证的 vM1 模型和原 V4，并从 `pin.json` 只读核对 Stair v10 u4200 与 Motion v3 u2900 的 SHA、run 和 Actor 合同。场景为两个真实 20 cm 碰撞台阶，首踏面 0.50 m；不需要指定 `--checkpoint` 或 `--run`。`--dry-run` 可查看解析结果，不开端口、不写遥测。
+
+网页点「继续」，拖动控杆或启用键盘后用 W/S 前后、A/D 转向（方向键同义）。松杆归零；Space 停止，Esc 停止并暂停，R 重置。首次主轮触到第一立面才接管。撞到第二立面会记录，仍须满足原 50 ms 双主轮承重门才交回 Motion。交回首包为 `[0,0,0.25]`，旧杆量清零。
+
+网页顶部和 MuJoCo 画面显示 V4 最后实际采用的模型。「直接切到 Motion」与「直接切到 Stair」会锁定所选模型，下一策略包按原 5 ms 目标运输采用，不等待触阶或承重，也不执行自动交棒的 30 ms 插值。切回 Motion 的首包仍为 `[0,0,0.25]`。直切不 reset、不计台阶完成；暂停时可以排队，继续后才采用。「恢复自动」从当前模型重新按自动门工作；R 重置为自动模式。
+
+交回后手动倒离第二立面并对正。后轮最小余量进入 5–8 cm、杆量回中且低姿双轮站稳后，点击「抬升到 0.40 m」或按 H。500 ms 指令斜坡结束后，重新前推，下一次真实主轮触第二立面才触发第二阶 Stair。页面显示实际采用的策略、速度、机体高度、相对台阶法线的航向及距首棱后轮最小余量。使用新的 `--telemetry-dir` 时保存 `session.json`、碰撞/交棒 `events.jsonl` 和 50 Hz `telemetry.jsonl`；关闭播放器时写 `closed.json`。其余网页模式仍默认不写盘。
+
 ## Motion MuJoCo网页交互播放
 
 固定Actor承重与腿包络对照使用`wheel-leg diagnose --config PROTOCOL.json --dry-run --json`检查，再去掉`--dry-run`执行有界headless诊断。协议版本为`motion_support_probe_v1`，必须显式声明`run`、`checkpoint`、`checkpoint_sha256`、`path_mapping`、`solver_profile`、新建`output`、`wall_s`（最多1800秒）、`max_output_bytes`（最多512MiB）及`cases`。每个case给出唯一`name`、`height_m`（0.20～0.40）、`vx_mps`、`yaw_rad_s`、`leg_scale_rad`（0.15/0.30/0.50）、`duration_s`（15～40）及`mapping=rescale_source_raw`；可选`center_delta_rad`是四腿偏移。复用原播放器物理循环及高度优先命令，输出原始目标、实际目标和承重统计。放大旧Actor raw是诊断干预，不可当作兼容迁移或已通过的新模型；MuJoCo结果不等同PhysX能力。

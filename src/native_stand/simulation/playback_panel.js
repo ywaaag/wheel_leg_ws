@@ -5,7 +5,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const state = {enabled:false, connected:false, paused:true, held:new Set(), pending:null,
-  sending:false, resets:null, lastTime:null, scenes:'', stopping:false};
+  sending:false, resets:null, lastTime:null, scenes:'', stopping:false, driveEpoch:null,
+  pointer:null};
 const history = [];
 const aliases = {KeyW:'forward',ArrowUp:'forward',KeyS:'backward',ArrowDown:'backward',
   KeyA:'left',ArrowLeft:'left',KeyD:'right',ArrowRight:'right'};
@@ -35,7 +36,10 @@ async function drain() {
     }
   } finally {state.sending=false;}
 }
-function enqueue(payload) {state.pending={...(state.pending||{}),...payload};void drain();}
+function withEpoch(payload) {
+  return state.driveEpoch===null?payload:{...payload,drive_epoch:state.driveEpoch};
+}
+function enqueue(payload) {state.pending={...(state.pending||{}),...withEpoch(payload)};void drain();}
 function editable(element) {
   return !!element && (element.isContentEditable || ['INPUT','SELECT','TEXTAREA'].includes(element.tagName));
 }
@@ -63,20 +67,51 @@ function sendHeld() {
   paintKeys();
 }
 function releaseKeys(force=false) {
-  const active=state.held.size>0;state.held.clear();
+  const active=state.held.size>0||state.pointer!==null;state.held.clear();resetStick();
   if(active||force)enqueue({vx:0,yaw:0});
   enqueue({jump_key:false});
   paintKeys();
 }
-function command(payload) {state.held.clear();paintKeys();enqueue(payload);}
+function command(payload) {state.held.clear();resetStick();paintKeys();enqueue(payload);}
+function resetStick() {
+  state.pointer=null;$('stick-knob').style.transform='';
+}
+function moveStick(event) {
+  const rect=$('stick').getBoundingClientRect(), r=rect.width/2;
+  const x=(event.clientX-rect.left-r)/r, y=(event.clientY-rect.top-r)/r;
+  const scale=Math.max(1,Math.hypot(x,y));
+  const turn=x/scale, speed=-y/scale;
+  $('stick-knob').style.transform='translate('+(turn*(r-20))+'px,'+(-speed*(r-20))+'px)';
+  try {enqueue({vx:speed*positive('key-speed'),yaw:-turn*positive('key-yaw')});}
+  catch(error){resetStick();enqueue({vx:0,yaw:0});report(error.message);}
+}
+$('stick').addEventListener('pointerdown',event=>{
+  if(state.paused||state.pointer!==null||!state.connected||event.button!==0)return;
+  state.held.clear();paintKeys();state.pointer=event.pointerId;
+  $('stick').setPointerCapture(event.pointerId);moveStick(event);
+});
+$('stick').addEventListener('pointermove',event=>{if(state.pointer===event.pointerId)moveStick(event);});
+for(const type of ['pointerup','pointercancel','lostpointercapture']){
+  $('stick').addEventListener(type,event=>{
+    if(state.pointer===event.pointerId){resetStick();enqueue({vx:0,yaw:0});}
+  });
+}
+$('raise').addEventListener('click',()=>command({raise_height:true}));
+const modelButtons={Motion:'model-motion',Stair:'model-stair',Auto:'model-auto'};
+for(const [model,id] of Object.entries(modelButtons)){
+  $(id).addEventListener('click',()=>command({model_selection:model,stop:true}));
+}
 $('keyboard').addEventListener('click',()=>{
   state.enabled=!state.enabled;releaseKeys(true);$('keyboard').blur();
 });
 document.addEventListener('keydown',event=>{
   if(!state.enabled||!state.connected||event.isComposing||event.ctrlKey||event.metaKey||event.altKey||editable(event.target))return;
   if(event.code==='KeyJ') {event.preventDefault();if(!event.repeat)enqueue({jump_key:true});return;}
+  if(event.code==='KeyH' && state.driveEpoch!==null){
+    event.preventDefault();if(!event.repeat&&!$('raise').disabled)command({raise_height:true});return;
+  }
   if(aliases[event.code]) {
-    event.preventDefault();if(state.held.has(event.code))return;
+    event.preventDefault();if(event.repeat||state.held.has(event.code)||state.pointer!==null)return;
     state.held.add(event.code);sendHeld();
   } else if(event.code==='Space'||event.code==='Escape'||event.code==='KeyR') {
     event.preventDefault();if(event.repeat)return;
@@ -92,10 +127,11 @@ window.addEventListener('blur',()=>releaseKeys());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys();});
 document.addEventListener('focusin',event=>{if(editable(event.target))releaseKeys();});
 window.addEventListener('pagehide',()=>{
-  if(state.held.size){state.held.clear();void post({vx:0,yaw:0},true).catch(()=>{});}
+  if(state.held.size||state.pointer!==null){state.held.clear();resetStick();void post(withEpoch({vx:0,yaw:0}),true).catch(()=>{});}
 });
 $('send').addEventListener('click',()=>{
-  const values={vx:Number($('vx').value),yaw:Number($('yaw').value),height:Number($('height').value)};
+  const values={vx:Number($('vx').value),yaw:Number($('yaw').value)};
+  if(!$('height').disabled)values.height=Number($('height').value);
   if(Object.values(values).some(v=>!Number.isFinite(v))){report('命令必须是有限数值');return;}
   command(values);
 });
@@ -132,6 +168,44 @@ function curves(){for(const [field,index]of [['vx',0],['yaw',1],['height',2]])dr
 function render(data) {
   const t=data.telemetry||{};
   state.paused=!!data.paused;state.connected=true;
+  if(data.stair_manual){
+    if(state.driveEpoch===null){$('key-speed').value='1.60';$('key-yaw').value='0.35';}
+    else if(state.driveEpoch!==data.drive_epoch){
+      resetStick();state.held.clear();
+      // A clear at a real handoff invalidates input already queued in the browser.
+      if(state.pending!==null){
+        for(const key of ['vx','yaw','height','drive_epoch'])delete state.pending[key];
+        if(!Object.keys(state.pending).length)state.pending=null;
+      }
+      $('vx').value='0';$('yaw').value='0';paintKeys();
+    }
+    state.driveEpoch=data.drive_epoch;
+    $('stair-pad').hidden=false;
+    $('model-control').hidden=false;
+    $('model-badge').hidden=false;
+    $('title-actor').textContent='Stair';
+    document.title='Stair · MuJoCo控制台';
+    $('panel-subtitle').textContent='两级实体台阶 · '+(data.recording?'遥测保存中':'仅内存数据');
+    const selected=data.requested_model_selection??'Auto';
+    const locked=selected!=='Auto';
+    const pending=t.model_selection!==selected || (locked && (t.owner!==selected || !t.active_model));
+    const badge=t.active_model??'等待首包';
+    if($('active-model').textContent!==badge)$('active-model').textContent=badge;
+    $('model-badge').dataset.owner=t.active_model?t.owner:'';
+    for(const [model,id] of Object.entries(modelButtons)){
+      $(id).setAttribute('aria-pressed',String(model===selected));
+    }
+    $('model-switch-note').textContent=pending?
+      (data.paused?'选模已排队，点击继续后生效':'等待 V4 采用新目标') :
+      (locked?'手动锁定 '+selected+'，不自动交接':'自动接力；可随时直接指定模型');
+    $('raise').disabled=state.paused||t.raise_block!==null;
+    $('height').disabled=t.owner==='Stair'||(!locked&&(t.passed_steps??0)>0);
+    $('stair-hint').textContent=locked?(t.owner==='Stair'?'Stair 采用固定 0.25 m 合同':'Motion 由飞手操控'):
+      t.rise_remaining_ms>0?'抬升剩余 '+t.rise_remaining_ms+' ms':
+      t.second_armed?'二阶已待触发：保持前推至主轮触阶':
+      t.passed_steps===1&&t.rise_remaining_ms===0?'抬升指令完成；松杆后重新前推':
+      t.raise_block??'可以抬升；按 H 或点击按钮';
+  }
   $('jump').disabled=!data.jump_supported||data.paused||t.owner==='jump';
   $('jump-hint').textContent=!data.jump_supported?'当前模型未启用接力跳跃':data.paused?'先点击继续，再点击跳跃或按J':t.owner==='jump'?'Jump接管中，按冻结时钟自动交回Motion':'Motion巡航中；点击跳跃或启用键盘后按J';
   $('mode').textContent=data.paused?'已暂停 · 点击继续':'运行中';
@@ -153,7 +227,12 @@ function render(data) {
   if(Array.isArray(data.height_bounds)){ $('height').min=data.height_bounds[0];$('height').max=data.height_bounds[1]; }
   const rows=[['待采用 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
     ['位置 X / Y m',t.position_xy],['当前地形',t.terrain],['最近重置区域',t.spawn],['仿真时间 s / 步数 / reset',[t.simulation_time_s,t.steps,t.resets]],
-    ['控制归属',t.owner],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
+    ['控制归属',data.stair_manual?(t.active_model??'等待首包'):t.owner],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
+  if(data.stair_manual)rows.push(
+    ['已交回的台阶数',t.passed_steps],['相对台阶法线航向 °',t.heading_deg],
+    ['距首棱后轮最小余量 cm',Number.isFinite(t.rear_margin_m)?100*t.rear_margin_m:null],
+    ['台面承重窗口 ms',t.return_dwell_ms],['第二立面已脱离',t.second_wall_clear?'是':'否'],
+    ['两个立面接触力 N',t.wall_force_N]);
   $('metrics').replaceChildren(...rows.map(([k,v])=>{const tr=document.createElement('tr');for(const x of[k,fmt(v)]){const td=document.createElement('td');td.textContent=x;tr.append(td);}return tr;}));
   $('detail').textContent=JSON.stringify(Object.fromEntries(['q','dq','raw','requested','adopted','motor','NET'].map(k=>[k,t[k]??null])),null,2);
   if(state.resets!==t.resets || (state.lastTime!==null&&t.simulation_time_s<state.lastTime)){history.length=0;state.lastTime=null;}
@@ -162,7 +241,7 @@ function render(data) {
   paintKeys();curves();
 }
 async function poll(){try{const response=await fetch('/telemetry',{cache:'no-store'});if(!response.ok)throw Error(response.status);render(await response.json());}
-  catch(error){if(state.connected)releaseKeys();state.connected=false;$('mode').textContent='连接断开';report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
+  catch(error){if(state.connected)releaseKeys();state.connected=false;$('mode').textContent='连接断开';if(!$('model-badge').hidden){$('active-model').textContent='读回断开';$('model-badge').dataset.owner='';}report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
 window.addEventListener('resize',curves);void poll();
 
 $('jump').onclick=()=>{enqueue({jump:true});$('jump').blur();};

@@ -27,8 +27,16 @@ class PlaybackCommands(Plan):
         self._quit = False
         self._jump_key = False
         self._jump_pending = False
-        self.jump_supported = bool(getattr(plant.plan, "assets", {}).get("relay_inputs"))
-        self.recording = plant.recording
+        assets = getattr(plant.plan, "assets", {})
+        self.jump_supported = bool(assets.get("relay_inputs"))
+        self.stair_manual = bool(assets.get("stair_manual"))
+        self._drive_epoch = 0
+        self._raise_pending = False
+        self._model_selection = "Auto"
+        self._model_selection_pending = None
+        self.recording = plant.recording or (
+            self.stair_manual and plant.playback_controller.journal is not None
+        )
         self.error = None
 
     def apply(self, payload):
@@ -43,9 +51,12 @@ class PlaybackCommands(Plan):
             "quit",
             "jump_key",
             "jump",
+            "raise_height",
+            "drive_epoch",
+            "model_selection",
         }
         if not isinstance(payload, dict) or set(payload) - allowed:
-            raise ValueError("只支持Motion运动、高度、暂停、重置、地形与关闭命令")
+            raise ValueError("播放器收到不支持的命令")
         # Explicit raw setpoints: no hidden clamp, ramp, filter or compensation.
         for k in ("vx", "yaw", "height"):
             if k in payload and (
@@ -56,14 +67,35 @@ class PlaybackCommands(Plan):
                 raise ValueError(k + "必须为有限数值")
         if "height" in payload and not self.bounds[0] <= payload["height"] <= self.bounds[1]:
             raise ValueError("height超出模型合同")
-        for k in ("paused", "stop", "reset", "quit", "jump_key", "jump"):
+        for k in ("paused", "stop", "reset", "quit", "jump_key", "jump", "raise_height"):
             if k in payload and type(payload[k]) is not bool:
                 raise ValueError(k + "必须是bool")
         if payload.get("jump") and not self.jump_supported:
             raise ValueError("当前模型不支持接力跳跃")
+        if payload.get("raise_height") and not self.stair_manual:
+            raise ValueError("仅 Stair 手动会话支持这一抬升动作")
+        if "model_selection" in payload:
+            from native_stand.tasks.stair.manual_playback import MODEL_SELECTIONS
+
+            if not self.stair_manual or payload["model_selection"] not in MODEL_SELECTIONS:
+                raise ValueError("Stair 选模须为 Auto、Motion 或 Stair")
         if "scene" in payload and payload["scene"] not in self.spawns:
             raise ValueError("未知地形")
         with self._lock:
+            if self.stair_manual and (
+                (payload.get("vx") or payload.get("yaw") or "height" in payload)
+                and (
+                    type(payload.get("drive_epoch")) is not int
+                    or payload["drive_epoch"] != self._drive_epoch
+                )
+            ):
+                raise ValueError("操控已清杆，请松杆后重新输入")
+            if payload.get("raise_height"):
+                if self._paused or payload.get("paused") is True:
+                    raise ValueError("先继续仿真再抬升")
+                self._raise_pending = True
+            if "model_selection" in payload:
+                self._model_selection = self._model_selection_pending = payload["model_selection"]
             for i, k in enumerate(("vx", "yaw")):
                 if k in payload:
                     self._target[i] = float(payload[k])
@@ -79,6 +111,13 @@ class PlaybackCommands(Plan):
                 self._scene_request = payload["scene"]
                 self._target = [0.0, 0.0]
                 self._pending["reset"] = True
+            if self.stair_manual and (payload.get("reset") or "scene" in payload):
+                self._target = [0.0, 0.0]
+                self._height = 0.34
+                self._raise_pending = False
+                self._model_selection = "Auto"
+                self._model_selection_pending = None
+                self._drive_epoch += 1
             if payload.get("jump"):
                 self._jump_pending = True
             if "jump_key" in payload:
@@ -97,8 +136,20 @@ class PlaybackCommands(Plan):
             height_bounds=self.bounds,
             recording=self.recording,
             error=self.error,
+            stair_manual=self.stair_manual,
         )
+        if self.stair_manual:
+            with self._lock:
+                result["drive_epoch"] = self._drive_epoch
+                result["requested_model_selection"] = self._model_selection
         return result
+
+    def clear_motion(self, *, height=None):
+        with self._lock:
+            self._target = [0.0, 0.0]
+            if height is not None:
+                self._height = height
+            self._drive_epoch += 1
 
     def consume(self):
         with self._lock:
@@ -112,10 +163,14 @@ class PlaybackCommands(Plan):
                 quit=self._quit,
                 jump_key=self._jump_key,
                 jump=self._jump_pending,
+                raise_height=self._raise_pending,
+                model_selection=self._model_selection_pending,
             )
             self._pending["reset"] = False
             self._scene_request = None
             self._jump_pending = False
+            self._raise_pending = False
+            self._model_selection_pending = None
         return row
 
 
@@ -133,6 +188,11 @@ class WebControls(Controls):
         # GLFW keyboard never competes with the web command owner.
         pass
 
+    def clear_motion(self, *, height=None):
+        super().clear_motion(height=height)
+        self.plan.clear_motion(height=height)
+        self.next_publish = 0.0
+
     def fault(self, error):
         self.paused = True
         with self.plan._lock:
@@ -147,10 +207,15 @@ class WebControls(Controls):
             self.paused, self.quit_requested = row["paused"], row["quit"]
             self.jump_key = row["jump_key"]
             self.jump_requested |= row["jump"]
+            self.raise_requested |= row["raise_height"]
+            if row["model_selection"] is not None:
+                self.model_selection = row["model_selection"]
             if row["scene"] is not None:
                 plant.spawn = row["scene"]
             self.reset_requested |= row["reset"]
             if row["reset"]:
+                self.raise_requested = False
+                self.model_selection = None
                 self.plan.error = None
             self.next_read = now + 0.02
         if now >= self.next_publish:

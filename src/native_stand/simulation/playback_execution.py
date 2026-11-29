@@ -50,6 +50,8 @@ class PlaybackExecution:
         self.dq = self.q.clone()
         self.requested = np.zeros(6, np.float32)
         self.targets = np.zeros((32, 6), np.float32)
+        self.target_tags = [None] * len(self.targets)
+        self.requested_tag = self.adopted_tag = None
         self.wheels = np.zeros((64, 2), np.float32)
         self.wheel_command = np.zeros(2, np.float32)
         self.raw_PD = np.zeros(6, np.float32)
@@ -111,14 +113,17 @@ class PlaybackExecution:
         self.core.adopt(initial, self.lower, self.upper)
         self.requested = self.core.adopted.copy()
         self.targets[:] = self.core.adopted
+        self.target_tags[:] = [None] * len(self.targets)
+        self.requested_tag = self.adopted_tag = None
         self.leg.reset(pair(self.q), pair(self.dq), pair(torch.from_numpy(self.core.adopted)))
         self.wheels[:] = self.wheel_command
         self.packets.reset(torch.tensor([0]))
         self.motor.fill(0)
         self.NET.fill(0)
 
-    def submit(self, physical):
+    def submit(self, physical, *, tag=None):
         self.requested = np.asarray(physical, np.float32).copy()
+        self.requested_tag = tag
 
     def observation(self, gyro, gravity, command, *, skill=0):
         q, dq = self.measurement()
@@ -136,15 +141,18 @@ class PlaybackExecution:
             skill=skill,
         )
 
-    def step(self, q, dq):
+    def step(self, q, dq, *, admit=None):
         self.q = torch.as_tensor(q, dtype=torch.float32)
         self.dq = torch.as_tensor(dq, dtype=torch.float32)
         tick = self.tick
         self.targets[tick % 32] = self.requested
+        self.target_tags[tick % 32] = self.requested_tag
         if tick % 5 == 0:
-            self.core.adopt(
-                self.targets[(tick - self.timing["target_nominal_ms"]) % 32], self.lower, self.upper
-            )
+            index = (tick - self.timing["target_nominal_ms"]) % 32
+            tag = self.target_tags[index]
+            if admit is None or admit(tag, tick):
+                self.core.adopt(self.targets[index], self.lower, self.upper)
+                self.adopted_tag = tag
         motor, NET = self.leg.step(
             pair(self.q), pair(self.dq), pair(torch.from_numpy(self.core.adopted))
         )

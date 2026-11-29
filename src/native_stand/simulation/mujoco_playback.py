@@ -18,6 +18,7 @@ from .playback_execution import WHEELS, PlaybackExecution
 
 class MotionPlayer:
     diagnostic_controller = None
+    playback_controller = None
 
     def __init__(
         self,
@@ -28,6 +29,7 @@ class MotionPlayer:
         actor=None,
         diagnostic_target_transform=None,
         diagnostic_controller=None,
+        playback_controller=None,
     ):
         import mujoco
 
@@ -35,6 +37,7 @@ class MotionPlayer:
         self.plan = plan
         self.diagnostic_target_transform = diagnostic_target_transform
         self.diagnostic_controller = diagnostic_controller
+        self.playback_controller = playback_controller
         self.physics_dt = plan.job.control.physics_dt_s
         refs = plan.assets["bindings"]
         from native_stand.simulation.scenes import initial_catalog, scene_for
@@ -54,7 +57,12 @@ class MotionPlayer:
                 raise ValueError("Choose one explicitly bound collision scene")
             from .stair_scene import load_scene
 
-            self.terrain = load_scene(plan.assets["stair_scene"])
+            stair = plan.assets["stair_scene"]
+            self.terrain = (
+                load_scene(stair, two_step=True)
+                if "stair_manual" in plan.assets
+                else load_scene(stair)
+            )
             self.ground_height = self.terrain.height
         if plan.assets.get("arena_scene"):
             from .rmuc_scene import Arena
@@ -124,8 +132,11 @@ class MotionPlayer:
         self.actuator_gears = self.model.actuator_gear[self.actuator_ids, 0].copy()
         lower = np.array([self.model.jnt_range[self.refs[n], 0] for n in CHANNELS], np.float32)
         upper = np.array([self.model.jnt_range[self.refs[n], 1] for n in CHANNELS], np.float32)
-        lower[WHEELS] = -plan.job.action.wheel_scale_rad_s
-        upper[WHEELS] = plan.job.action.wheel_scale_rad_s
+        wheel_scale = plan.job.action.wheel_scale_rad_s
+        if playback_controller is not None:
+            wheel_scale = max(wheel_scale, playback_controller.wheel_scale_rad_s)
+        lower[WHEELS] = -wheel_scale
+        upper[WHEELS] = wheel_scale
         self.execution = PlaybackExecution(
             core, read_json(refs["V4"]["path"]), plan.timing, plan.job.control, lower, upper
         )
@@ -182,27 +193,33 @@ class MotionPlayer:
         self.records.clear()
         if self.teacher_core is not None:
             self.teacher_core.adopted = self.execution.core.adopted
+        if self.playback_controller is not None:
+            self.playback_controller.reset(self)
 
     def step(self, controls, *, external_torque_nm=None):
         e = self.execution
         d = self.data
         m = self.model
+        controller = self.playback_controller
         if self.terrain is not None:
             self.terrain.check_bounds(d.qpos[None, :2])
         if self.plan.job.task == "recovery" and (controls.vx or controls.yaw):
             raise ValueError("Recovery播放只接受冻结静止命令")
+        if controller is not None:
+            controller.update_pilot(self, controls)
         if e.tick % 10 == 0:
             rotation = d.xmat[self.robot_body].reshape(3, 3)
             gyro = rotation.T @ d.cvel[self.robot_body, :3]
             gravity = rotation.T @ np.array([0.0, 0.0, -1.0])
+            height = (
+                self.plan.job.control.height_command_m
+                if controls.height is None
+                else controls.height
+            )
             command = np.array(
-                [
-                    controls.vx,
-                    controls.yaw,
-                    self.plan.job.control.height_command_m
-                    if controls.height is None
-                    else controls.height,
-                ],
+                (controls.vx, controls.yaw, height)
+                if controller is None
+                else controller.command(e.tick, height),
                 np.float32,
             )
             observation = e.observation(
@@ -214,7 +231,12 @@ class MotionPlayer:
                 else None
             )
             owner = "Teacher" if controls.teacher else "Student"
-            if decision is None:
+            tag = None
+            if controller is not None:
+                owner, observation, raw, requested, tag = controller.select(
+                    self, observation, command
+                )
+            elif decision is None:
                 if controls.teacher:
                     if self.teacher is None:
                         raise ValueError("该模型没有绑定Teacher")
@@ -243,7 +265,10 @@ class MotionPlayer:
                 requested = self.diagnostic_target_transform(raw, float(command[2]), requested)
                 if requested.shape != (6,) or not np.isfinite(requested).all():
                     raise ValueError("诊断目标变换必须返回有限六通道物理目标")
-            e.submit(requested)
+            if controller is None:
+                e.submit(requested)
+            else:
+                e.submit(requested, tag=tag)
             self.policy_ticks += 1
             self.last_record = dict(
                 command=command.copy(),
@@ -254,7 +279,12 @@ class MotionPlayer:
                 observation=observation.copy(),
                 owner=owner,
             )
-        motor, NET = e.step(d.qpos[self.qids], d.qvel[self.vids])
+        q, dq = d.qpos[self.qids], d.qvel[self.vids]
+        if controller is None:
+            motor, NET = e.step(q, dq)
+        else:
+            motor, NET = e.step(q, dq, admit=controller.admit)
+            controller.adoption(self, controls)
         d.ctrl[self.actuator_ids] = motor / self.actuator_gears
         d.qfrc_applied[:] = 0.0
         d.qfrc_applied[self.vids] = NET
@@ -277,9 +307,13 @@ class MotionPlayer:
             )
         self.mj.mj_step(m, d)
         self.actual_physics_steps += 1
+        if controller is not None:
+            controller.readback.solved(d)
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("播放器物理状态非有限")
         self.mj.mj_forward(m, d)
+        if controller is not None:
+            controller.observe(self)
         if self.diagnostic_controller is not None:
             self.diagnostic_controller.observe(self)
         for a, b in self.loop_sites:
@@ -329,7 +363,7 @@ class MotionPlayer:
         except ValueError:
             ground = None
         cmd = None if self.last_record is None else self.last_record["command"].tolist()
-        return dict(
+        result = dict(
             simulation_time_s=float(d.time),
             steps=self.execution.tick,
             resets=self.reset_count,
@@ -363,6 +397,9 @@ class MotionPlayer:
             solver_profile=self.solver_readback["version"],
             owner="web" if getattr(self, "web_owner", False) else "keyboard",
         )
+        if self.playback_controller is not None:
+            result.update(self.playback_controller.telemetry())
+        return result
 
     def trace(self):
         if not self.records:
@@ -370,5 +407,7 @@ class MotionPlayer:
         return {key: np.array([row[key] for row in self.records]) for key in self.records[0]}
 
     def close(self):
+        if self.playback_controller is not None:
+            self.playback_controller.close()
         self.data = None
         self.model = None
