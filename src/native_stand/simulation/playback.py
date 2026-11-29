@@ -56,6 +56,11 @@ class PlaybackPlan:
                 from .rmuc_scene import STATIC_CACHE_RUNTIME
 
                 result["mujoco_runtime_required"] = STATIC_CACHE_RUNTIME
+        if manual := self.assets.get("stair_manual"):
+            result.update(task="stair_manual", scene=manual["scene"])
+            result["stair_manual"] = {
+                k: v for k, v in manual.items() if k not in ("stair_spec", "logical_runs")
+            }
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -93,6 +98,7 @@ def plan(
     checkpoint_sha256=None,
     terrain_map=False,
     relay_inputs=None,
+    stair_pin=None,
     robot_visuals="collision",
     engine=None,
     arena_directory=None,
@@ -102,6 +108,23 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
+    if stair_pin is not None:
+        if (
+            run is not None
+            or checkpoint is not None
+            or checkpoint_sha256 is not None
+            or relay_inputs is not None
+            or terrain_map
+            or arena
+            or arena_directory is not None
+            or engine not in (None, "mujoco")
+            or rm_collision != "original"
+            or robot_visuals != "collision"
+        ):
+            raise ValueError("Stair pin 使用固定模型、vM1 实体两级场景和 MuJoCo")
+        from .stair_manual_playback import prepare
+
+        return prepare(stair_pin, path_mapping=path_mapping, solver_profile=solver_profile)
     if rm_collision not in COLLISION_MODES:
         raise ValueError("未知RM碰撞模式")
     if rm_collision == "static-cache" and (not arena or terrain_map or engine == "isaac"):
@@ -297,10 +320,16 @@ class Controls:
     reset_requested: bool = False
     teacher: bool = False
     jump_requested: bool = False
+    raise_requested: bool = False
     vx: float = 0.0
     yaw: float = 0.0
     height: float | None = None
     quit_requested: bool = False
+
+    def clear_motion(self, *, height=None):
+        self.vx = self.yaw = 0.0
+        if height is not None:
+            self.height = height
 
     def key(self, keycode):
         if keycode == 32:
@@ -458,12 +487,18 @@ def create_player(prepared, *, directory=None, diagnostic_target_transform=None)
     from native_stand.learning.inference import from_source, spec_for_job
 
     inference = from_source(source, spec_for_job(prepared.job, prepared.output_contract))
+    controller = None
+    if prepared.assets.get("stair_manual"):
+        from .stair_manual_playback import build_controller
+
+        controller = build_controller(prepared, source)
     plant = MotionPlayer(
         prepared,
         source.payload,
         core,
         actor=inference.actor,
         diagnostic_target_transform=diagnostic_target_transform,
+        playback_controller=controller,
     )
     return source, plant, binding, folder
 
@@ -480,10 +515,25 @@ def run(
     yaw=0.0,
     jump_at_ms=None,
     capture_dir=None,
+    telemetry_dir=None,
 ):
     import shutil
     import tempfile
 
+    manual = prepared.assets.get("stair_manual")
+    if manual and (panel_port is None or vx or yaw or jump_at_ms is not None):
+        raise ValueError("Stair 手动播放须用网页控杆且从零杆暂停启动")
+    if telemetry_dir is not None:
+        if not manual or no_save:
+            raise ValueError("操控遥测只为显式保存的 Stair 会话启用")
+        telemetry_dir = Path(telemetry_dir).resolve()
+        inputs = (
+            Path(manual["pin"]).parent.parent,
+            prepared.run,
+            Path(manual["models"]["stair"]["run_spec"]).resolve().parent,
+        )
+        if telemetry_dir.exists() or any(telemetry_dir.is_relative_to(p) for p in inputs):
+            raise ValueError("操控遥测需要在冻结输入之外的新目录")
     if capture_dir is not None:
         if not prepared.assets.get("relay_inputs"):
             raise ValueError("Live pose capture currently requires the explicit relay adapter")
@@ -496,13 +546,23 @@ def run(
         prepared.assets.update(
             gui=not headless, capture_dir=str(capture_dir) if capture_dir else None
         )
-    # Web sessions are always ephemeral, regardless of the recording default for batch playback.
+    # Web sessions do not save play traces; explicit Stair telemetry has its own output.
     no_save = no_save or panel_port is not None
     # Build products are ephemeral; no-save never writes trajectory/result/log files.
     folder = Path(tempfile.mkdtemp(prefix="wheel-leg-play-", dir="/dev/shm" if no_save else None))
     try:
         source, plant, binding, _ = create_player(prepared, directory=folder)
         plant.recording = not no_save
+        if telemetry_dir is not None:
+            from native_stand.artifacts.playback_telemetry import PlaybackJournal
+
+            try:
+                plant.playback_controller.attach_journal(
+                    plant, PlaybackJournal(telemetry_dir, prepared.record())
+                )
+            except Exception:
+                plant.close()
+                raise
         return _run_player(
             prepared,
             source,
@@ -566,10 +626,8 @@ def _run_player(
             controls = WebControls(plant)
             controls.plan.apply(dict(vx=vx, yaw=yaw))
             server, _ = start(controls.plan, panel_port, host=panel_host)
-            print(
-                f"Motion panel http://{panel_host}:{server.server_port} (no-save={no_save})",
-                flush=True,
-            )
+            label = "Stair" if prepared.assets.get("stair_manual") else "Motion"
+            print(f"{label} panel http://{panel_host}:{server.server_port}", flush=True)
         if hasattr(plant, "bind_controls"):
             plant.bind_controls(controls)
         if not headless and prepared.assets.get("engine") == "isaac":
@@ -604,7 +662,7 @@ def _run_player(
                             mujoco.mjtVisFlag.mjVIS_FLEXSKIN,
                         ):
                             viewer.opt.flags[flag] = False
-                    viewer.cam.distance = 2.5
+                    viewer.cam.distance = 4.7 if prepared.assets.get("stair_manual") else 2.5
                     viewer.cam.elevation = -20
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
                 result = run_loop(
@@ -636,6 +694,10 @@ def _run_player(
         if capture_dir is not None:
             result["capture"] = plant.save_capture(capture_dir)
             result["saved"] = True
+        if prepared.assets.get("stair_manual"):
+            journal = plant.playback_controller.journal
+            if journal is not None:
+                result.update(saved=True, telemetry_dir=str(journal.path))
         if hasattr(plant, "summary"):
             result["relay"] = plant.summary()
         if not no_save:

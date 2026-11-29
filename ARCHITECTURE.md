@@ -263,6 +263,8 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 
 ## 公共播放器网页与H1碰撞地图
 
+手动 Stair 从 `play --stair-pin` 经 `playback.plan/create_player` 加载两份已验证的 Actor，复用 `MotionPlayer/PlaybackExecution/run_loop`。实体两级碰撞在 `stair_scene` 中装入原 vM1，使用已积分状态的几何和刚解算的 1 ms 接触力。任务层 `tasks.stair.manual_playback` 用接触和飞手输入判定换主，不把接触、台阶距离或内部阶段写入 Actor 观测。V4 目标环携带包身份，接管按实际采用记账；回切待采用包在承重门失效时丢弃，保留原实际目标和队列。网页复用原输入归属；交回增加杆量代次，拒绝在途旧命令。明确指定的事件和 50 Hz 实时样本经 `artifacts.playback_telemetry` 保存，训练与原诊断均不用该入口。
+
 `cli play`通过`playback.plan`读取原run及可选只读RuntimePaths视图，核对模型/资产/动作合同；
 `create_player`复用`learning.inference.from_source`，`run_loop`仍是唯一GUI/headless物理循环。
 `cli record`通过`simulation.playback_recording`编排录像。既有轨迹直接走`artifacts.pose_recording`的位姿/资产身份检查、`simulation.usd_pose_video`的CPU绘制及`artifacts.video`的MP4编码，不接播放器或推进引擎。固定Isaac Jump checkpoint 时，`jump_video_capture`在绑定的发布源码内复用原Isaac环境的`step`，用现有`Measurement`注入物理采样，保留reset前真终态；完成采集后由同一离线链编码。Motion／Stair仍从各自原播放/采集链提供位姿，均不经训练owner或PPO。

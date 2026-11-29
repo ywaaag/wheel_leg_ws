@@ -17,6 +17,15 @@
 <div class="field"><label for="key-speed">按键前进速度 m/s</label><input id="key-speed" type="number" value="0.5" min="0.01" step="0.25"></div>
 <div class="field"><label for="key-yaw">按键转速 rad/s</label><input id="key-yaw" type="number" value="0.5" min="0.01" step="0.25"></div>
 <div class="pad"><span></span><button class="key" data-drive="forward">W ↑</button><span></span><button class="key" data-drive="left">A ←</button><button id="pad-stop">停止</button><button class="key" data-drive="right">D →</button><span></span><button class="key" data-drive="backward">S ↓</button></div>
+<div id="stair-pad" hidden>
+  <h2>Stair 手动控杆</h2>
+  <div id="stick" aria-label="拖动操控前后和转向，松手回中" style="position:relative;width:146px;height:146px;margin:12px auto;border:1px solid var(--line);border-radius:50%;background:#15243a;touch-action:none;cursor:grab">
+    <div id="stick-knob" style="pointer-events:none;position:absolute;width:36px;height:36px;left:calc(50% - 18px);top:calc(50% - 18px);border-radius:50%;background:#68adff"></div>
+  </div>
+  <p class="note">向上前进、向下倒车、横向转向，松手归零。幅度由上方两个速度设定决定。</p>
+  <button id="raise" class="primary" disabled>抬升到 0.40 m · H</button>
+  <p id="stair-hint" class="note"></p>
+</div>
 <p id="key-state" class="note">键盘未启用；先点击启用，再将焦点移出输入框。</p>
 <p class="note">按住WASD或方向键行驶；松开归零。空格停止，Esc停止并暂停，R重置；J按下触发一次接力跳跃，按住不连跳。失焦／切走标签页释放按键，不自动继续。点击方向按钮发送一次对应命令，保持到下一命令。</p>
 <hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2>碰撞地图与区域</h2>
