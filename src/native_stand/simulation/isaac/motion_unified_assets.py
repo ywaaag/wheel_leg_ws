@@ -517,7 +517,7 @@ def _require_tgs64_runout8_evidence(job, evidence, paths, donor):
         dh.get("ppo_updates") != 0
         or dh.get("runout_m") != d.EXTENDED_RUNOUT_M
         or dh.get("road_exit_count", -1) != 0
-        or dh.get("final_settled_count", 0) <= 0
+        or dh.get("reached_runout_count", 0) <= 0
         or dh.get("completed_count", 0) <= 0
         or dh.get("flat_baseline_regressed") is not False
     ):
