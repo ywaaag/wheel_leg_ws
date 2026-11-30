@@ -450,7 +450,7 @@ def validate_source(job, loaded):
             or downhill is not None
             or record["version"] == TRANSFERRED_MOTION_COURSE
         ) and (
-            (reselection and not stair_continuation)
+            (reselection and not stair_continuation and not record.get("downhill_reward_transition"))
             or not source_run.get("logical_run_id")
             or source.get("logical_run_id") != source_run["logical_run_id"]
             or Path(paths.resolve(source.get("run_identity", ""))).resolve()
