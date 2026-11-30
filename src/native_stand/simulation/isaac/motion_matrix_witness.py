@@ -1,10 +1,12 @@
-"""Conservative cylinder separation from the authored single-side slope top."""
+"""Conservative separation of the real main-wheel cylinders from matrix terrain."""
 
 from __future__ import annotations
 
 import torch
 
-from .motion_matrix_scene import grid
+from native_stand.tasks.motion.complete_matrix import FAMILIES
+
+from .motion_matrix_scene import curb_solid, grid
 
 
 def wheel_cylinders(env):
@@ -80,14 +82,40 @@ def clearance_bound(center, axis, radius, half, top, margin):
 
 def classify_witness(native, before, after, *, continuous, limit, margin):
     adjacent = torch.minimum(before, after)
-    verified = (native < -limit) & continuous & (adjacent >= -limit + margin)
+    verified = (
+        torch.isfinite(native) & (native < -limit) & continuous & (adjacent >= -limit + margin)
+    )
     # Native readings remain authoritative if the conservative check is inconclusive.
     return torch.where(verified, adjacent, native), verified
 
 
-class SingleSideWitness:
-    def __init__(self, env, ids, *, margin):
-        self.local = (env.motion_matrix_families[ids] == 2).nonzero().flatten()
+def curb_clearance_bound(center, axis, radius, half, lower, upper):
+    """Lower bound for a slab and a finite raised solid, including its vertical faces.
+
+    Each candidate is a normalized separating axis using exact cylinder and
+    box supports. The extra axis toward the nearest box point resolves a
+    round wheel over the edge when its world-axis bounding box still overlaps.
+    The unraised slab is conservatively extended as a half-space at z <= 0.
+    """
+    world_extent = (
+        axis.abs() * half[:, None] + (1 - axis.square()).clamp_min(0).sqrt() * radius[:, None]
+    )
+    from_box = torch.maximum(center - upper, lower - center)
+    face_gap = (from_box - world_extent).amax(-1)
+    offset = center - center.clamp(min=lower, max=upper)
+    distance = offset.norm(dim=-1)
+    normal = offset / distance.clamp_min(1e-12)[..., None]
+    axial = (normal * axis).sum(-1)
+    diagonal = distance - axial.abs() * half - (1 - axial.square()).clamp_min(0).sqrt() * radius
+    solid = torch.maximum(face_gap, torch.where(distance > 1e-8, diagonal, -torch.inf))
+    floor = center[..., 2] - world_extent[..., 2]
+    bound = torch.minimum(floor, solid).amin(-1)
+    return torch.where(torch.isfinite(bound), bound, -torch.inf)
+
+
+class _AdjacentWheelWitness:
+    def __init__(self, env, ids, mask, *, margin):
+        self.local = mask.nonzero().flatten()
         self.ids = ids[self.local]
         self.margin = margin
         self.limit = env.recovery_config["initialization"]["severe_penetration_m"]
@@ -98,11 +126,6 @@ class SingleSideWitness:
             return
         self.links, self.axis, self.shift, self.radius, self.half = wheel_cylinders(env)
         self.origin = env.scene.env_origins[self.ids, None]
-        grades = env.motion_matrix_grades[self.ids].tolist()
-        stages = {g: single_side_top(g) for g in set(grades)}
-        self.top = tuple(
-            torch.stack([stages[g][i] for g in grades]).to(self.origin) for i in range(4)
-        )
 
     def resolve(self, env, native, *, tick, fresh_tick):
         if not len(self.ids):
@@ -114,7 +137,7 @@ class SingleSideWitness:
         q = data.body_quat_w.torch[self.ids[:, None], self.links]
         center = p + quat_apply(q, self.shift.expand_as(p))
         axis = quat_apply(q, self.axis.expand_as(p))
-        bound = clearance_bound(center, axis, self.radius, self.half, self.top, self.margin)
+        bound = self.bound(center, axis)
         value, checked = classify_witness(
             native[self.local],
             self.previous,
@@ -129,3 +152,33 @@ class SingleSideWitness:
         result = native.clone()
         result[self.local] = value
         return result
+
+
+class SingleSideWitness(_AdjacentWheelWitness):
+    def __init__(self, env, ids, *, margin):
+        super().__init__(env, ids, env.motion_matrix_families[ids] == 2, margin=margin)
+        if not len(self.ids):
+            return
+        grades = env.motion_matrix_grades[self.ids].tolist()
+        stages = {g: single_side_top(g) for g in set(grades)}
+        self.top = tuple(
+            torch.stack([stages[g][i] for g in grades]).to(self.origin) for i in range(4)
+        )
+
+    def bound(self, center, axis):
+        return clearance_bound(center, axis, self.radius, self.half, self.top, self.margin)
+
+
+class CurbWitness(_AdjacentWheelWitness):
+    def __init__(self, env, ids, *, margin):
+        super().__init__(env, ids, env.motion_matrix_families[ids] >= 3, margin=margin)
+        if not len(self.ids):
+            return
+        families = env.motion_matrix_families[self.ids].tolist()
+        shapes = [curb_solid(FAMILIES[f - 1]) for f in families]
+        self.lower, self.upper = (
+            self.origin.new_tensor(v)[:, None] for v in zip(*shapes, strict=True)
+        )
+
+    def bound(self, center, axis):
+        return curb_clearance_bound(center, axis, self.radius, self.half, self.lower, self.upper)

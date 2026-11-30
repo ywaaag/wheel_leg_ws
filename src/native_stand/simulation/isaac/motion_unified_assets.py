@@ -319,6 +319,8 @@ def require_matrix_evidence(job, *, donor=None):
         raise ValueError("Motion full terrain requires a SHA-bound zero-PPO qualification")
     obj = paths.read(ref["path"])
     settings = job.assets[matrix.SCENE].get("grade_contact")
+    if job.assets[matrix.SCENE].get("curb_witness"):
+        return _require_curb_witness(job, obj, paths, donor)
     if job.assets[matrix.SCENE].get("single_side_witness"):
         return _require_single_side_witness(job, obj, paths, donor)
     rows = obj["geometry_cases"]
@@ -397,8 +399,11 @@ def validate_grade_contact_continuation(job, donor, branch):
 
     previous = donor.assets["branch_course"]
     current = job.assets["branch_course"]
-    single_side = bool(job.assets.get(matrix.SCENE, {}).get("single_side_witness"))
-    donor_scene = matrix.configuration(grade_contact_repair=single_side)
+    scenes = matrix.scene_configurations()
+    scene = job.assets.get(matrix.SCENE)
+    if scene not in scenes[1:]:
+        raise ValueError("Unknown Motion terrain contact repair")
+    donor_scene = scenes[scenes.index(scene) - 1]
     expected = {
         **previous,
         "confirmation_execution_sha256": current["confirmation_execution_sha256"],
@@ -428,18 +433,133 @@ def validate_grade_contact_continuation(job, donor, branch):
         )
     ):
         raise ValueError("Motion grade repair must keep the v8 course and unused formal credit")
-    if not single_side:
+    if donor_scene == scenes[0]:
         return donor
 
-    # The first repair reused the original v8 descent receipt. Its own source
-    # and terrain identity differ, so verify that earlier repair and use the
-    # original frozen spec to check the receipt, without relaxing its SHA.
+    # Repairs reuse the original v8 descent receipt. Traverse the verified
+    # continuation chain to validate it against its original frozen spec.
     lineage = read_branch(donor.assets)
     if lineage is None or lineage["version"] != CONTINUED_COURSE:
-        raise ValueError("Motion single-side repair needs the settled grade repair lineage")
+        raise ValueError("Motion contact repair needs the settled terrain repair lineage")
     paths = RuntimePaths.from_assets(donor.assets)
     original = job_from_record(paths.read(lineage["source_run"]["path"])["config"])
     return validate_grade_contact_continuation(donor, original, lineage)
+
+
+def _require_curb_witness(job, evidence, paths, donor):
+    """Require measured curb contacts and a paired reconstruction of the last fault."""
+    from native_stand.artifacts.branch_initialization import read_branch
+    from native_stand.artifacts.source_identity import record
+    from native_stand.experiments.config import job_from_record
+
+    receipts = evidence.get("raw_receipts", {})
+    if (
+        donor is None
+        or evidence.get("version") != "motion_full_matrix_curb_witness_zero_ppo_v1"
+        or evidence.get("source_sha256") != job.initialization.sha256
+        or evidence.get("modules_sha256") != record(job.source_root)["modules_sha256"]
+        or evidence.get("plant_sha256") != physical_identity(job)
+        or evidence.get("ppo_updates") != 0
+        or evidence.get("physics_dt_ms") != 1
+        or receipts.get("donor_physics") != donor.assets.get(matrix.EVIDENCE)
+        or set(receipts)
+        != {"donor_physics", "donor_fault", "saved_old", "saved_new", "curbs", "full"}
+    ):
+        raise ValueError("Motion curb repair must bind the frozen fault and native evidence")
+    raw = {}
+    for key, ref in receipts.items():
+        if (
+            set(ref) != {"path", "sha256"}
+            or file_sha256(paths.resolve(ref["path"])) != ref["sha256"]
+        ):
+            raise ValueError("Motion curb contact receipt SHA differs")
+        raw[key] = paths.read(ref["path"])
+    lineage = read_branch(donor.assets)
+    parent = job_from_record(paths.read(lineage["source_run"]["path"])["config"])
+    require_matrix_evidence(donor, donor=parent)
+
+    donor_run = Path(paths.resolve(read_branch(job.assets)["source_run"]["path"])).resolve()
+    latest_fault = raw["donor_fault"].get("matrix_contact", {})
+    old, new = (raw[key].get("saved_pose") or {} for key in ("saved_old", "saved_new"))
+    original_geometry = raw["saved_old"].get("actual_scene", {}).get("geometry_sha256")
+    n = new.get("translated_reconstructions", 0)
+    gap = new.get("original_native_gap_m", math.inf)
+    if (
+        Path(paths.resolve(receipts["donor_fault"]["path"])).resolve()
+        != donor_run.parent / "runtime_fault_detail.json"
+        or latest_fault.get("family") != [4]
+        or latest_fault.get("matrix_fault") != [True]
+        or latest_fault.get("invalid_contact_stream") != [False]
+        or not math.isfinite(gap)
+        or not gap < -0.005
+        or latest_fault.get("minimum_native_gap_m") != [gap]
+        or not original_geometry
+        or not 0 <= new.get("root_transplant_error_m", math.inf) < 2e-5
+        or raw["saved_old"].get("modules_sha256") != record(donor.source_root)["modules_sha256"]
+        or raw["saved_old"].get("source_sha256") != job.initialization.sha256
+        or old.get("wheel_centers_local_m") != new.get("wheel_centers_local_m")
+        or old.get("wheel_axes_world") != new.get("wheel_axes_world")
+        or n < 8
+        or new.get("verified_corrected") != n
+        or new.get("retained_real") != n
+        or new.get("retained_reset") != n
+        or new.get("synthetic_native_label_only") is not True
+        or len(new.get("geometric_bound_m", ())) != n
+        or not all(-0.001 <= v <= 0.10 for v in new["geometric_bound_m"])
+        or len(new.get("penetration_negative_control_m", ())) != n
+        or not all(v < -0.005 for v in new["penetration_negative_control_m"])
+    ):
+        raise ValueError(
+            "Motion curb repair did not separate the archived pose from real penetration"
+        )
+
+    conditions = {f"{family}:{sign:+d}" for family in matrix.FAMILIES[2:] for sign in (-1, 1)}
+    for key, mode, ticks, envs in (
+        ("saved_new", "saved", 100, 32),
+        ("curbs", "stress", 2600, 64),
+        ("full", "full", 3000, job.runtime.envs),
+    ):
+        row = raw[key]
+        scene = row.get("actual_scene", {})
+        witness = scene.get("curb_witness", {})
+        groups = row.get("families", {})
+        if (
+            row.get("mode") != mode
+            or row.get("source_sha256") != job.initialization.sha256
+            or row.get("modules_sha256") != evidence["modules_sha256"]
+            or row.get("ppo_updates") != 0
+            or row.get("dt_ms") != 1
+            or row.get("native_ticks", 0) < ticks
+            or row.get("envs", 0) < envs
+            or row.get("result_fault") is not None
+            or row.get("rigid_material") is not True
+            or scene.get("isolated_meshes") is not True
+            or scene.get("geometry_sha256") != original_geometry
+            or not scene.get("contact_pairs", {}).get("includes_only_own_lane")
+            or witness.get("version") != matrix.CURB_WITNESS
+            or witness.get("same_episode_adjacent_ticks") is not True
+            or witness.get("bound_includes_vertical_faces") is not True
+            or not conditions <= groups.keys()
+            or any(
+                groups[name].get("nonzero_team_rows", 0) == 0
+                or not -0.005 <= groups[name].get("lowest_protection_m", -math.inf) <= 0
+                or not 0 <= groups[name].get("max_closure_m", math.inf) <= 0.002
+                for name in conditions
+            )
+        ):
+            raise ValueError(
+                "Motion curb repair needs native contact and closure in all four lanes"
+            )
+    top = raw["curbs"].get("top_contact_witnesses", {})
+    if set(top) != {"6", "7", "8", "9"} or any(
+        not any(
+            c["load_N"] > 2.0 and c["xyz"][2] > 0.045 and -0.001 <= c["separation_m"] <= 0.002
+            for c in case.get("cases", ())
+        )
+        for case in top.values()
+    ):
+        raise ValueError("Motion curb repair needs actual main-wheel load on each obstacle top")
+    return evidence
 
 
 def _require_single_side_witness(job, evidence, paths, donor):

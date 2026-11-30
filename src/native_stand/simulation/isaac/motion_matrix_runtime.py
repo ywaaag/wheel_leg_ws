@@ -10,7 +10,7 @@ from native_stand.tasks.motion import complete_matrix as m
 from native_stand.tasks.motion import unified_level as u
 
 from .motion_matrix_scene import collider
-from .motion_matrix_witness import SingleSideWitness, wheel_cylinders
+from .motion_matrix_witness import CurbWitness, SingleSideWitness, wheel_cylinders
 
 
 def configure_grade_wheel_contact(env, settings):
@@ -139,6 +139,7 @@ class Runtime:
         contact_settings = getattr(e, "motion_matrix_grade_contact", None)
         self.grade_clearance = None
         self.single_side_witness = None
+        self.curb_witness = None
         self.native_penetration = self.penetration
         if contact_settings is not None:
             e.motion_matrix_readback["grade_wheel_contact"] = configure_grade_wheel_contact(
@@ -157,6 +158,15 @@ class Runtime:
             e.motion_matrix_readback["single_side_witness"] = {
                 **witness,
                 "rows": len(self.single_side_witness.ids),
+            }
+        witness = getattr(e, "motion_matrix_curb_witness", None)
+        if witness is not None:
+            self.curb_witness = CurbWitness(e, self.ids, margin=witness["projection_margin_m"])
+            self.curb_fault_sample = unified.weight.new_zeros(e.num_envs, 4)
+            e.motion_matrix_readback["curb_witness"] = {
+                **witness,
+                "rows": len(self.curb_witness.ids),
+                "bound_includes_vertical_faces": True,
             }
 
     def open(self):
@@ -186,6 +196,8 @@ class Runtime:
         ):
             t[ids] = 0
         self.push_time[ids] = -1
+        if self.curb_witness is not None:
+            self.curb_fault_sample[ids] = 0
         s = e.motion_matrix_families[ids]
         mask = s > 0
         rows = ids[mask]
@@ -274,6 +286,18 @@ class Runtime:
             gap = self.single_side_witness.resolve(
                 self.env, gap, tick=tick, fresh_tick=self.fresh_tick
             )
+        curb = self.curb_witness
+        if curb is not None:
+            previous = curb.previous
+            gap = curb.resolve(self.env, gap, tick=tick, fresh_tick=self.fresh_tick)
+            if getattr(self.env, "student_fault_diagnostics_enabled", False):
+                stored = self.curb_fault_sample[curb.ids]
+                checked = gap[curb.local]
+                take = fresh[curb.local] & (checked < -curb.limit) & (checked < stored[:, 0])
+                sample = torch.stack(
+                    (checked, previous, curb.previous, torch.full_like(checked, tick)), dim=-1
+                )
+                self.curb_fault_sample[curb.ids] = torch.where(take[:, None], sample, stored)
         self.penetration[ids] = torch.where(fresh, torch.minimum(self.penetration[ids], gap), 0.0)
         self.load[ids] = torch.where((fresh & ~invalid)[:, None], pairs.main_raw, 0.0)
 

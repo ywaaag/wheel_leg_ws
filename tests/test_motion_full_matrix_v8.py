@@ -27,10 +27,11 @@ from native_stand.simulation.isaac.motion_matrix_runtime import (
     configure_grade_wheel_contact,
     cylinder_plane_gaps,
 )
-from native_stand.simulation.isaac.motion_matrix_scene import Surface, mesh
+from native_stand.simulation.isaac.motion_matrix_scene import Surface, curb_solid, mesh
 from native_stand.simulation.isaac.motion_matrix_witness import (
     classify_witness,
     clearance_bound,
+    curb_clearance_bound,
     single_side_top,
 )
 from native_stand.simulation.isaac.motion_unified_assets import validate_grade_contact_continuation
@@ -41,6 +42,41 @@ from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.split_course import SplitCourse
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+@pytest.mark.parametrize("family", m.FAMILIES[2:])
+def test_curb_wheel_clearance_checks_round_edge_real_face_contact_and_departed_threshold(family):
+    # Identical wheel geometry on both sides. The first case overlaps the
+    # obstacle's bounding box on every axis but clears its finite round corner.
+    center = torch.tensor(
+        [
+            [0.2, -0.052, 0.085],
+            [0.2, -0.038, 0.065],
+            [0.2, 0.025, 0.098],
+            [0.2, 0.12, 0.060],
+            [0.2, -0.50, 0.049],
+            [0.2, float("nan"), 0.080],
+        ]
+    )
+    center = torch.stack((center, center * center.new_tensor([-1, 1, 1])), dim=1)
+    axis = center.new_tensor([1, 0, 0]).expand_as(center)
+    lo, hi = (center.new_tensor(values) for values in curb_solid(family))
+    gap = curb_clearance_bound(
+        center, axis, torch.full((2,), 0.06), torch.full((2,), 0.0165), lo, hi
+    )
+    torch.testing.assert_close(gap[0], center.new_tensor(math.hypot(0.052, 0.035) - 0.06))
+    assert gap[1] < -0.005  # The raised front face/edge, even with floor clearance.
+    assert gap[2] < -0.005  # Real downward penetration into the top.
+    assert gap[4] < -0.005  # The approach floor is also in the conservative solid.
+    assert gap[5].isneginf()
+    assert float(gap[3]) == pytest.approx(0.0 if family == "threshold005" else -0.05, abs=1e-6)
+
+    native = torch.tensor([-0.045, -0.045, -0.045, -0.045, -0.045, -0.045, -torch.inf])
+    after = torch.cat((gap, gap[:1]))
+    _, verified = classify_witness(
+        native, after, after, continuous=torch.ones(7, dtype=torch.bool), limit=0.005, margin=0.0001
+    )
+    assert verified.tolist() == [True, False, False, family == "threshold005", False, False, False]
 
 
 def test_single_side_crosscheck_requires_both_ticks_in_episode_and_proven_clearance():
@@ -202,6 +238,7 @@ def test_grade_repair_continuation_preserves_course_and_spends_only_remaining_fo
     job = SimpleNamespace(
         assets={
             **shared,
+            m.SCENE: m.configuration(grade_contact_repair=True),
             "branch_course": {**course, "confirmation_execution_sha256": "b" * 64},
             "new_independent_authorization": False,
         },
@@ -216,6 +253,12 @@ def test_grade_repair_continuation_preserves_course_and_spends_only_remaining_fo
     donor.assets.update(branch_course=course, **{m.SCENE: m.configuration()})
     record = dict(version=CONTINUED_COURSE, shared_remaining_updates=9993)
     assert validate_grade_contact_continuation(job, donor, record) is donor
+    curb = copy.deepcopy(job)
+    curb.assets[m.SCENE] = m.configuration(
+        grade_contact_repair=True, single_side_repair=True, curb_repair=True
+    )
+    with pytest.raises(ValueError, match="keep the v8 course"):
+        validate_grade_contact_continuation(curb, donor, record)
     for key, value in (("formal_updates", 10000), ("sample_limit", 1)):
         mismatched = copy.deepcopy(job)
         setattr(mismatched.limits, key, value)

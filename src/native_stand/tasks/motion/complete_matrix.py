@@ -8,6 +8,7 @@ EVIDENCE = "motion_full_matrix_physical_evidence"
 SLOPE, CURB = "slope_ramp", "curb_step005"
 VERIFIED_WHEEL_MATERIAL = "native_verified_wheel_material_grid_v1"
 SINGLE_SIDE_WITNESS = "single_side_cylinder_top_clearance_v1"
+CURB_WITNESS = "curb_cylinder_solid_clearance_v1"
 SPIN = ("high_spin_negative", "high_spin_positive")
 FAMILIES = ("grade", "single_side", "threshold005", "step005")
 GRADES = (8, 12, 16, 20)
@@ -81,12 +82,16 @@ def variants(axis, target):
     return [(f"{tag}_{vx:+g}_{w:+g}", (vx, w, h), 1 / len(items)) for tag, vx, w, h in items]
 
 
-def configuration(*, grade_contact_repair=False, single_side_repair=False):
+def configuration(*, grade_contact_repair=False, single_side_repair=False, curb_repair=False):
     if single_side_repair and not grade_contact_repair:
         raise ValueError("Single-side protection inherits the verified grade and material scope")
+    if curb_repair and not single_side_repair:
+        raise ValueError("Curb clearance inherits the verified single-side scene")
     result = {
         "version": (
-            "motion050_slope_curb_spin_v3"
+            "motion050_slope_curb_spin_v4"
+            if curb_repair
+            else "motion050_slope_curb_spin_v3"
             if single_side_repair
             else "motion050_slope_curb_spin_v2"
             if grade_contact_repair
@@ -119,6 +124,12 @@ def configuration(*, grade_contact_repair=False, single_side_repair=False):
             "projection_margin_m": 0.0001,
             "same_episode_adjacent_ticks": True,
         }
+    if curb_repair:
+        result["curb_witness"] = {
+            "version": CURB_WITNESS,
+            "projection_margin_m": 0.0001,
+            "same_episode_adjacent_ticks": True,
+        }
     return result
 
 
@@ -127,4 +138,5 @@ def scene_configurations():
         configuration(),
         configuration(grade_contact_repair=True),
         configuration(grade_contact_repair=True, single_side_repair=True),
+        configuration(grade_contact_repair=True, single_side_repair=True, curb_repair=True),
     )

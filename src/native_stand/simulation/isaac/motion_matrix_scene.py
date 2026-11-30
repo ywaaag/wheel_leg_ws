@@ -10,6 +10,8 @@ import torch
 from native_stand.artifacts.io import json_digest
 from native_stand.tasks.motion import complete_matrix as m
 
+CURB_HALF_WIDTH_M = 1.5
+
 
 def grid(family, grade, *, subdivide=True):
     t = math.tan(math.radians(grade))
@@ -60,6 +62,12 @@ def curb_profile(family):
     raise ValueError("Unknown Motion curb")
 
 
+def curb_solid(family):
+    """The raised part of the same watertight slab used by the collision mesh."""
+    (_, _), (start, rise), (end, _) = curb_profile(family)[:3]
+    return (-CURB_HALF_WIDTH_M, start, 0.0), (CURB_HALF_WIDTH_M, end, rise)
+
+
 def mesh(family, grade=0):
     points, indices, seen = [], [], {}
 
@@ -104,7 +112,7 @@ def mesh(family, grade=0):
                         polygon((*sides, *reversed(low_sides)))
     else:
         profile = curb_profile(family)
-        bottom, left, right = -0.20, -1.5, 1.5
+        bottom, left, right = -0.20, -CURB_HALF_WIDTH_M, CURB_HALF_WIDTH_M
         for i, ((lo, h), (hi, hn)) in enumerate(zip(profile, profile[1:], strict=False)):
             prev = profile[i - 1][1] if i else h
             for z, reversed_face in ((h, False), (bottom, True)):
@@ -165,7 +173,7 @@ class Surface:
         for ids, name, samples in self.groups:
             del name
             x, y = self._local(xy, ids).unbind(-1)
-            xmin, xmax, ymin, ymax = (-1.5, 1.5, -4.0, 6.0)
+            xmin, xmax, ymin, ymax = (-CURB_HALF_WIDTH_M, CURB_HALF_WIDTH_M, -4.0, 6.0)
             if samples is not None:
                 xs, ys, _ = samples
                 xmin, xmax, ymin, ymax = xs[0], xs[-1], ys[0], ys[-1]
@@ -213,10 +221,7 @@ class Surface:
             if samples is not None:
                 continue
             o = self.origins[ids]
-            lower = o + o.new_tensor([-1.5, 0.0, 0.0])
-            upper = o + o.new_tensor(
-                [1.5, m.CURB_WIDTH if name == "threshold005" else 6.0, m.CURB_RISE]
-            )
+            lower, upper = (o + o.new_tensor(p) for p in curb_solid(name))
             data = env.robot.data
             separation = primitive_box_gaps(
                 env.DR_geometry_support,
@@ -337,6 +342,7 @@ def setup(env, config):
     env.motion_matrix_grade_contact = grade_contact
     env.motion_matrix_wheel_material_write = config.get("wheel_material_write")
     env.motion_matrix_single_side_witness = config.get("single_side_witness")
+    env.motion_matrix_curb_witness = config.get("curb_witness")
     env.motion_downhill_rigid_rows |= live
     env.motion_matrix_readback = dict(
         geometry_sha256={

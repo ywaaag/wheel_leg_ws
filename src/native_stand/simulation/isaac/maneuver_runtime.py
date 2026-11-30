@@ -124,6 +124,14 @@ class QualityAdapter:
                         self.env.student_matrix_fault_components[
                             "single_side_native_rejections"
                         ] = matrix.single_side_witness.corrections.clone()
+                    if matrix.curb_witness is not None:
+                        self.env.student_matrix_fault_components["curb_native_rejections"] = (
+                            matrix.curb_witness.corrections.clone()
+                        )
+                        for i, key in enumerate(("gap_m", "previous_bound_m", "bound_m", "tick")):
+                            self.env.student_matrix_fault_components["curb_fault_sample_" + key] = (
+                                matrix.curb_fault_sample[:, i].clone()
+                            )
                 self.env.recovery_snapshot[:, 4] = (
                     self.env.recovery_snapshot[:, 4].bool() | fault
                 ).to(self.env.recovery_snapshot)

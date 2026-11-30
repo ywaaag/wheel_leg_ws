@@ -1,0 +1,12 @@
+{
+  "assets": {
+    "motion_full_matrix_scene": {
+      "version": "motion050_slope_curb_spin_v4",
+      "curb_witness": {
+        "version": "curb_cylinder_solid_clearance_v1",
+        "projection_margin_m": 0.0001,
+        "same_episode_adjacent_ticks": true
+      }
+    }
+  }
+}
