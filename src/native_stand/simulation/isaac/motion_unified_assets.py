@@ -463,7 +463,7 @@ def _require_curb_witness(job, evidence, paths, donor):
         or evidence.get("physics_dt_ms") != 1
         or receipts.get("donor_physics") != donor.assets.get(matrix.EVIDENCE)
         or set(receipts)
-        != {"donor_physics", "donor_fault", "saved_old", "saved_new", "curbs", "full"}
+        != {"donor_physics", "donor_fault", "saved_old", "saved_new", "curbs", "full", "grade20"}
     ):
         raise ValueError("Motion curb repair must bind the frozen fault and native evidence")
     raw = {}
@@ -513,16 +513,22 @@ def _require_curb_witness(job, evidence, paths, donor):
             "Motion curb repair did not separate the archived pose from real penetration"
         )
 
-    conditions = {f"{family}:{sign:+d}" for family in matrix.FAMILIES[2:] for sign in (-1, 1)}
+    conditions = {f"{family}:{sign:+d}" for family in matrix.FAMILIES for sign in (-1, 1)}
+    curb_geometry = {
+        f"{family}/0": original_geometry[f"{family}/0"] for family in matrix.FAMILIES[2:]
+    }
     for key, mode, ticks, envs in (
         ("saved_new", "saved", 100, 32),
         ("curbs", "stress", 2600, 64),
         ("full", "full", 3000, job.runtime.envs),
+        ("grade20", "grade20", 2000, 64),
     ):
         row = raw[key]
         scene = row.get("actual_scene", {})
         witness = scene.get("curb_witness", {})
         groups = row.get("families", {})
+        scene_geometry = scene.get("geometry_sha256", {})
+        solver = scene.get("solver_scope", {})
         if (
             row.get("mode") != mode
             or row.get("source_sha256") != job.initialization.sha256
@@ -534,8 +540,15 @@ def _require_curb_witness(job, evidence, paths, donor):
             or row.get("result_fault") is not None
             or row.get("rigid_material") is not True
             or scene.get("isolated_meshes") is not True
-            or scene.get("geometry_sha256") != original_geometry
+            or any(scene_geometry.get(k) != v for k, v in curb_geometry.items())
+            or (
+                key == "grade20"
+                and ("grade/20" not in scene_geometry or row.get("grade_loaded_rows", 0) < 6)
+            )
+            or (key != "grade20" and scene_geometry != original_geometry)
             or not scene.get("contact_pairs", {}).get("includes_only_own_lane")
+            or solver.get("regular_grade") != list(matrix.GRADE_IMPACT_ITERATIONS)
+            or not 0 < solver.get("regular_grade_count", 0) < solver.get("terrain_count", 0)
             or witness.get("version") != matrix.CURB_WITNESS
             or witness.get("same_episode_adjacent_ticks") is not True
             or witness.get("bound_includes_vertical_faces") is not True
@@ -548,7 +561,7 @@ def _require_curb_witness(job, evidence, paths, donor):
             )
         ):
             raise ValueError(
-                "Motion curb repair needs native contact and closure in all four lanes"
+                "Motion terrain repair needs native contact and closure in each tested condition"
             )
     top = raw["curbs"].get("top_contact_witnesses", {})
     if set(top) != {"6", "7", "8", "9"} or any(

@@ -9,6 +9,7 @@ SLOPE, CURB = "slope_ramp", "curb_step005"
 VERIFIED_WHEEL_MATERIAL = "native_verified_wheel_material_grid_v1"
 SINGLE_SIDE_WITNESS = "single_side_cylinder_top_clearance_v1"
 CURB_WITNESS = "curb_cylinder_solid_clearance_v1"
+GRADE_IMPACT_ITERATIONS = (128, 8)
 SPIN = ("high_spin_negative", "high_spin_positive")
 FAMILIES = ("grade", "single_side", "threshold005", "step005")
 GRADES = (8, 12, 16, 20)
@@ -130,6 +131,7 @@ def configuration(*, grade_contact_repair=False, single_side_repair=False, curb_
             "projection_margin_m": 0.0001,
             "same_episode_adjacent_ticks": True,
         }
+        result["grade_impact_iterations"] = list(GRADE_IMPACT_ITERATIONS)
     return result
 
 

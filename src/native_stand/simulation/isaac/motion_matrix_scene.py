@@ -299,10 +299,11 @@ def setup(env, config):
     reference = next(i for i, (f, _) in enumerate(keys) if not f)
     baseline = articulation_solver(env, reference)
     matrix_iterations = (config["solver_position_iterations"], config["solver_velocity_iterations"])
+    grade_iterations = tuple(config.get("grade_impact_iterations", matrix_iterations))
     for row, ((f, g), o) in enumerate(zip(keys, origins.tolist(), strict=True)):
         if not f:
             continue
-        articulation_solver(env, row, override=matrix_iterations)
+        articulation_solver(env, row, override=grade_iterations if f == 1 else matrix_iterations)
         group = UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{row}")
         path = collider(row)
         group_path = group.GetPath()
@@ -356,3 +357,8 @@ def setup(env, config):
             terrain_count=sum(bool(f) for f, _ in keys),
         ),
     )
+    if grade_iterations != matrix_iterations:
+        env.motion_matrix_readback["solver_scope"].update(
+            regular_grade=list(grade_iterations),
+            regular_grade_count=sum(f == 1 for f, _ in keys),
+        )
