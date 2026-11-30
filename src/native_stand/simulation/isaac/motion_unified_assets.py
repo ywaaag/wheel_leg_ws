@@ -321,6 +321,9 @@ def require_matrix_evidence(job, *, donor=None):
     settings = job.assets[matrix.SCENE].get("grade_contact")
     if job.assets[matrix.SCENE].get("grade_impact_iterations") == list(
         matrix.GRADE_IMPACT_ITERATIONS_FAST
+    ) or (
+        job.assets.get(matrix.EVIDENCE) is not None
+        and matrix.CURB not in job.assets.get("branch_course", {}).get("targets", {})
     ):
         return _require_tgs64_runout8_evidence(job, obj, paths, donor)
     if job.assets[matrix.SCENE].get("curb_witness"):
@@ -493,7 +496,11 @@ def _require_tgs64_runout8_evidence(job, evidence, paths, donor):
             or row.get("result_fault") is not None
             or row.get("rigid_material") is not True
             or scene.get("isolated_meshes") is not True
-            or solver.get("regular_grade") != list(matrix.GRADE_IMPACT_ITERATIONS_FAST)
+            or solver.get("regular_grade")
+            not in (
+                list(matrix.GRADE_IMPACT_ITERATIONS),
+                list(matrix.GRADE_IMPACT_ITERATIONS_FAST),
+            )
             or not 0 < solver.get("regular_grade_count", 0) <= solver.get("terrain_count", 0)
             or not {"grade:+1", "grade:-1", "single_side:+1", "single_side:-1"} <= groups.keys()
             or any(

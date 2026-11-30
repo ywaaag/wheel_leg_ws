@@ -179,9 +179,15 @@ def validate_job(job):
                 paths = RuntimePaths.from_assets(job.assets)
                 parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
                 descent_donor = parent
-                fast_tgs_continuation = matrix_scene and matrix_scene.get(
-                    "grade_impact_iterations"
-                ) == list(complete_matrix.GRADE_IMPACT_ITERATIONS_FAST)
+                fast_tgs_continuation = bool(
+                    matrix_scene
+                    and (
+                        matrix_scene.get("grade_impact_iterations")
+                        == list(complete_matrix.GRADE_IMPACT_ITERATIONS_FAST)
+                        or complete_matrix.CURB
+                        not in job.assets.get("branch_course", {}).get("targets", {})
+                    )
+                )
                 if fast_tgs_continuation:
                     from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
 

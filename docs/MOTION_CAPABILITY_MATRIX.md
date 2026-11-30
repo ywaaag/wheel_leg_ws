@@ -110,7 +110,7 @@ v7固定机体系指令±2.0 m/s、零yaw、0.34 m，按1→3→6→10级推进�
 | M12 门槛与小台阶 | 本轮全面长训暂不采样；代码层已预置 `2.0→3.5→5.0 cm` 渐进高度水密网格、前进进度塑形与防龟爬约束，待下一阶段开启 |
 | M08 组合能力 | P2，留待后续；不把高速运动中实时变高或不同高度的复杂地形混进本轮 |
 
-[v8 平面斜坡接触修复](../configs/jobs/motion050_full_matrix_v8_grade_contact_overrides.json)、[单边坡接触复核](../configs/jobs/motion050_full_matrix_v8_single_side_witness_overrides.json)与[门槛及小台阶接触复核](../configs/jobs/motion050_full_matrix_v8_curb_witness_overrides.json)保留原有碰撞网格、5 mm 穿入保护与相邻两帧圆柱几何复核机制；本轮新配方在 5 mm 保护与 2 mm 闭链门禁下将常规斜坡求解设为 TGS 64/8 以提升吞吐。
+[v8 平面斜坡接触修复](../configs/jobs/motion050_full_matrix_v8_grade_contact_overrides.json)、[单边坡接触复核](../configs/jobs/motion050_full_matrix_v8_single_side_witness_overrides.json)与[门槛及小台阶接触复核](../configs/jobs/motion050_full_matrix_v8_curb_witness_overrides.json)保留原有碰撞网格、5 mm 穿入保护与相邻两帧圆柱几何复核机制；经 `TGS 64/8` 20° 实载复测穿入达 -6.93 mm 越过 5 mm 底线（且 2,048 环境单更耗时 ~82.7 s 与 `128/8` 相近），本轮新配方继续保留常规斜坡 `TGS 128/8`。
 
 复杂地形、斜坡和过坎不使用平地95%双轮支撑或0.02 m高度误差门。平地基底与MuJoCo蒸馏合同保持：1 kHz样本中双轮实际各>2 N的承重比例严格>60%。训练窗口、固定权重验证与实机结果分别记录。
 

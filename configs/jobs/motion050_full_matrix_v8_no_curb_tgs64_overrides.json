@@ -94,7 +94,7 @@
     },
     "motion_full_matrix_scene": {
       "version": "motion050_slope_curb_spin_v4",
-      "grade_impact_iterations": [64, 8]
+      "grade_impact_iterations": [128, 8]
     }
   }
 }
