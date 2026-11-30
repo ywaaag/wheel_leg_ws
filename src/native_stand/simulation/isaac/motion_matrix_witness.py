@@ -175,7 +175,15 @@ class CurbWitness(_AdjacentWheelWitness):
         if not len(self.ids):
             return
         families = env.motion_matrix_families[self.ids].tolist()
-        shapes = [curb_solid(FAMILIES[f - 1]) for f in families]
+        grades = (
+            env.motion_matrix_grades[self.ids].tolist()
+            if hasattr(env, "motion_matrix_grades")
+            else [0] * len(families)
+        )
+        shapes = [
+            curb_solid(FAMILIES[f - 1], rise=g / 1000.0 if g > 0 else 0.05)
+            for f, g in zip(families, grades, strict=True)
+        ]
         self.lower, self.upper = (
             self.origin.new_tensor(v)[:, None] for v in zip(*shapes, strict=True)
         )

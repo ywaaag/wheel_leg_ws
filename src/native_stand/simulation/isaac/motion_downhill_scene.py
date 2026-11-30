@@ -7,13 +7,13 @@ import torch
 from native_stand.tasks.motion import downhill as d
 
 
-def mesh_geometry(risers):
+def mesh_geometry(risers, *, runout_m=d.RUNOUT_M):
     """Watertight extrusion of the stepped profile, with no internal collision faces."""
     if risers not in d.RISERS:
         raise ValueError("Unsupported Motion downhill geometry")
     left, right, bottom = -d.WIDTH_M / 2, d.WIDTH_M / 2, -risers * d.RISE_M - 0.15
     y = [-d.APPROACH_M, *(i * d.TREAD_M for i in range(risers + 1))]
-    y.append(y[-1] + d.RUNOUT_M)
+    y.append(y[-1] + runout_m)
     z = [-i * d.RISE_M for i in range(risers + 1)]
     z.append(z[-1])
     points, vertices, indices = [], {}, []
@@ -60,10 +60,11 @@ def mesh_geometry(risers):
 
 
 class Surface:
-    def __init__(self, origins, normals, risers, *, base=None):
+    def __init__(self, origins, normals, risers, *, base=None, runout_m=d.RUNOUT_M):
         self.origins = origins
         self.normals = normals
         self.risers = risers
+        self.runout_m = runout_m
         self.mask = risers > 0
         self.base = base
         prior = self.mask.long() * 0 if base is None else base.family_ids
@@ -76,7 +77,7 @@ class Surface:
 
     def contains(self, xy, margin=0):
         local, rows = self._local(xy)
-        end = rows * d.TREAD_M + d.RUNOUT_M
+        end = rows * d.TREAD_M + self.runout_m
         lane = (
             (local[..., 0].abs() <= d.WIDTH_M / 2 - margin)
             & (local[..., 1] >= -d.APPROACH_M + margin)
@@ -115,8 +116,13 @@ def collider_path(row):
 def setup(env, configuration):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if configuration != d.geometry_configuration():
+    if configuration not in (
+        d.geometry_configuration(),
+        d.geometry_configuration(extended_runout=True),
+    ):
         raise ValueError("Motion downhill geometry differs")
+    runout_m = configuration["runout_m"]
+    env.motion_downhill_runout_m = runout_m
     stage = env.sim.stage
     device = env.device
     base = getattr(env, "motion_surface", None)
@@ -142,7 +148,7 @@ def setup(env, configuration):
     ]
     binding = UsdShade.Material.Get(stage, env.cfg.ground_material_path)
     actual_count = {}
-    profiles = {n: mesh_geometry(n) for n in d.RISERS}
+    profiles = {n: mesh_geometry(n, runout_m=runout_m) for n in d.RISERS}
     count_by_row = risers.cpu().tolist()
     starting_positions = origins.cpu().tolist()
     for row in rows:
@@ -183,7 +189,9 @@ def setup(env, configuration):
         ):
             raise RuntimeError("Motion downhill collider or isolation readback failed")
         actual_count[n] = actual_count.get(n, 0) + 1
-    env.motion_surface = Surface(origins, env.DR_static_ground_normal, risers, base=base)
+    env.motion_surface = Surface(
+        origins, env.DR_static_ground_normal, risers, base=base, runout_m=runout_m
+    )
     env.motion_downhill_risers = risers
     if "downhill_start_treads" in env.stage_spec:
         env.motion_downhill_rigid_rows = risers > 0

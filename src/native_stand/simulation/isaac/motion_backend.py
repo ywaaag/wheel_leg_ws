@@ -76,10 +76,16 @@ def validate_job(job):
     grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))
     if descending:
         progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES
+        extended_runout = job.assets.get(downhill.SCENE_KEY) == downhill.geometry_configuration(
+            extended_runout=True
+        )
         if (
-            job.assets.get(downhill.SCENE_KEY) != downhill.geometry_configuration()
+            job.assets.get(downhill.SCENE_KEY)
+            != downhill.geometry_configuration(extended_runout=extended_runout)
             or job.reward.fields.get("downhill")
-            != downhill.reward_configuration(progressive=progressive, outcome=outcome)
+            != downhill.reward_configuration(
+                progressive=progressive, outcome=outcome, jitter_tolerant=extended_runout
+            )
             or job.assets.get("stair_scene")
             or (
                 job.curriculum.version in unified.MIXED_COURSES
@@ -173,7 +179,26 @@ def validate_job(job):
                 paths = RuntimePaths.from_assets(job.assets)
                 parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
                 descent_donor = parent
-                if grade_contact_repair:
+                fast_tgs_continuation = matrix_scene and matrix_scene.get(
+                    "grade_impact_iterations"
+                ) == list(complete_matrix.GRADE_IMPACT_ITERATIONS_FAST)
+                if fast_tgs_continuation:
+                    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
+
+                    if (
+                        branch["version"] != CONTINUED_COURSE
+                        or branch.get("preserve_course")
+                        or job.assets.get("new_independent_authorization") is not False
+                        or job.limits.smoke_updates
+                        or job.limits.formal_updates != branch["shared_remaining_updates"]
+                        or job.limits.chain_wall_s is not None
+                        or job.limits.sample_limit is not None
+                        or not job.notifications.enabled
+                    ):
+                        raise ValueError(
+                            "Motion TGS 64/8 continuation must keep remaining formal credit"
+                        )
+                elif grade_contact_repair:
                     from .motion_unified_assets import validate_grade_contact_continuation
 
                     descent_donor = validate_grade_contact_continuation(job, parent, branch)
@@ -184,9 +209,9 @@ def validate_job(job):
                     or parent.assets[unified.ASSET_KEY] != job.assets[unified.ASSET_KEY]
                 ):
                     raise ValueError("Motion downhill must retain its v3 flat drop plant evidence")
-                if outcome:
+                if outcome and not fast_tgs_continuation:
                     require_downhill_evidence(descent_donor)
-                else:
+                elif not outcome:
                     require_physical_evidence(parent)
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:

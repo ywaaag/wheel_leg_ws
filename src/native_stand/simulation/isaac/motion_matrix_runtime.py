@@ -123,6 +123,7 @@ class Runtime:
         self.load = unified.weight.new_zeros(e.num_envs, 2)
         self.curb_dwell = self.fresh_tick.clone()
         self.curb_pass = self.native_hit.clone()
+        self.curb_max_progress = unified.weight.new_full((e.num_envs,), m.CURB_ENTRY)
         self.push_time = self.fresh_tick.clone().fill_(-1)
         self.push_dwell = self.fresh_tick.clone()
         slots = self.fresh_tick.new_tensor(e.stage_spec["sampling_slots"])
@@ -196,6 +197,7 @@ class Runtime:
         ):
             t[ids] = 0
         self.push_time[ids] = -1
+        self.curb_max_progress[ids] = m.CURB_ENTRY
         if self.curb_witness is not None:
             self.curb_fault_sample[ids] = 0
         s = e.motion_matrix_families[ids]
@@ -349,3 +351,24 @@ class Runtime:
         self.push_time[ids] = torch.where(
             (self.push_time[ids] < 0) & (self.push_dwell[ids] >= 25), step, self.push_time[ids]
         )
+
+    def curb_shaping(self, axis, valid):
+        """Forward progress shaping and anti-turtle-crawl penalty for curb cohorts."""
+        e = self.env
+        is_curb = (axis == u.CURB) & valid & ~self.native_hit
+        progress_y = e.robot.data.root_pos_w.torch[:, 1] - e.scene.env_origins[:, 1]
+        delta = (progress_y - self.curb_max_progress).clamp(0.0, 0.20)
+        self.curb_max_progress.copy_(
+            torch.where(
+                is_curb, torch.maximum(self.curb_max_progress, progress_y), self.curb_max_progress
+            )
+        )
+        span = m.CURB_RUNOUT_Y - m.CURB_ENTRY
+        progress_reward = torch.where(is_curb, 1.8 * (delta / span) * 10.0, 0.0)
+        before_runout = is_curb & (progress_y < m.CURB_RUNOUT_Y)
+        target_speed = e.target_xy[:, 0].abs().clamp_min(0.1)
+        forward_speed = e.robot.data.root_lin_vel_w.torch[:, 1]
+        speed_ratio = (forward_speed / target_speed).clamp_min(0.0)
+        crawling = before_runout & (speed_ratio < 0.45)
+        crawl_penalty = torch.where(crawling, -0.8 * (0.45 - speed_ratio) / 0.45, 0.0)
+        return progress_reward, crawl_penalty, crawling

@@ -80,7 +80,7 @@ def ppo_class():
             if valid.dtype != torch.bool or valid.shape != storage.advantages.shape:
                 raise ValueError("PPO控制mask缺失或不同步")
             totals = {"value": 0.0, "surrogate": 0.0, "entropy": 0.0}
-            actor_steps = critic_steps = skipped = visits = 0
+            actor_steps = actor_eval_batches = critic_steps = skipped = visits = 0
             kl_values, clips, actor_norms, critic_norms, guards, auxiliary, steps = (
                 [],
                 [],
@@ -96,6 +96,7 @@ def ppo_class():
             retention_gradient = None
             blocked = False
             batches = 0
+            actor_batches = 0
             for batch in storage.mini_batch_generator(
                 self.num_mini_batches, self.num_learning_epochs
             ):
@@ -120,6 +121,7 @@ def ppo_class():
                 entropy = values.new_zeros(())
                 loss = self.value_loss_coef * value_loss
                 if update_actor:
+                    actor_eval_batches += 1
                     ratio = (logp[mask] - batch.old_actions_log_prob.squeeze(-1)[mask]).exp()
                     advantage = batch.advantages.squeeze(-1)[mask]
                     surrogate = torch.maximum(
@@ -195,8 +197,10 @@ def ppo_class():
                 critic_steps += 1
                 batches += 1
                 totals["value"] += float(value_loss.detach())
-                totals["surrogate"] += float(surrogate.detach())
-                totals["entropy"] += float(entropy.detach())
+                if update_actor:
+                    actor_batches += 1
+                    totals["surrogate"] += float(surrogate.detach())
+                    totals["entropy"] += float(entropy.detach())
 
             def average(rows):
                 return sum(rows) / len(rows) if rows else 0.0
@@ -208,6 +212,7 @@ def ppo_class():
                 "effective_actor_update_samples": visits,
                 "actor_minibatch_sample_visits": visits,
                 "actor_optimizer_steps": actor_steps,
+                "actor_evaluated_minibatches": actor_eval_batches,
                 "critic_optimizer_steps": critic_steps,
                 "actor_skipped_minibatches": skipped,
                 "kl_valid_mean": average(kl_values),
@@ -232,7 +237,11 @@ def ppo_class():
                     retention_gradient
                 )
             storage.clear()
-            return {key: value / max(1, batches) for key, value in totals.items()}
+            return {
+                "value": totals["value"] / max(1, batches),
+                "surrogate": totals["surrogate"] / max(1, actor_batches) if actor_batches else 0.0,
+                "entropy": totals["entropy"] / max(1, actor_batches) if actor_batches else 0.0,
+            }
 
     return SupportedPPO
 

@@ -14,6 +14,7 @@ TREAD_M = 0.30
 WIDTH_M = 2.4
 APPROACH_M = 2.2
 RUNOUT_M = 4.0
+EXTENDED_RUNOUT_M = 8.0
 SPAWN_DISTANCE_M = (0.85, 1.30)
 SPEED_MPS = 1.0
 PROGRESSIVE_STAGES = ((1, 0.5), (3, 0.5), (3, 0.8), (6, 0.8), (6, 1.0), (10, 1.0))
@@ -31,6 +32,9 @@ FLIGHT_DIAGNOSTIC_MS = 500
 LIP_CONTACT_HISTORY_MS = 25
 BUFFER_MS = 180
 FINISH_DWELL_STEPS = 50
+FINISH_WINDOW_MS = 10 * FINISH_DWELL_STEPS
+FINISH_MIN_SUPPORT_MS = 470  # >=94% of 1 kHz ticks in 500 ms window
+FINISH_MAX_UNLOADED_GAP_MS = 15
 FINISH_DEADLINE_MS = 1000
 RUNOUT_DEADLINE_MS = 2000
 SPEED_TOLERANCE_MPS = 0.20
@@ -78,15 +82,15 @@ OUTCOME_METRICS = (
 )
 
 
-def geometry_configuration():
+def geometry_configuration(*, extended_runout=False):
     return {
-        "version": "motion_downhill020x030_v1",
+        "version": "motion_downhill020x030_v2" if extended_runout else "motion_downhill020x030_v1",
         "risers": list(RISERS),
         "rise_m": RISE_M,
         "tread_m": TREAD_M,
         "width_m": WIDTH_M,
         "approach_m": APPROACH_M,
-        "runout_m": RUNOUT_M,
+        "runout_m": EXTENDED_RUNOUT_M if extended_runout else RUNOUT_M,
         "spawn_distance_m": list(SPAWN_DISTANCE_M),
     }
 
@@ -126,7 +130,7 @@ def reward_configuration(*, progressive=False, outcome=False):
         ):
             del fields[key]
         fields.update(
-            version="motion_downhill_bidirectional_runout_catch_v4",
+            version="motion_downhill_bidirectional_runout_catch_v5",
             stages=[list(x) for x in OUTCOME_STAGES],
             command_directions=[-1, 1],
             finish_deadline_ms=RUNOUT_DEADLINE_MS,
@@ -134,6 +138,9 @@ def reward_configuration(*, progressive=False, outcome=False):
             speed_tolerance_fraction=0.20,
             acceptance_surface="both_main_wheels_on_bottom_runout",
             skipped_treads_are_diagnostic=True,
+            finish_support_window_ms=FINISH_WINDOW_MS,
+            finish_support_min_ms=FINISH_MIN_SUPPORT_MS,
+            finish_max_unloaded_gap_ms=FINISH_MAX_UNLOADED_GAP_MS,
         )
     return fields
 
@@ -176,6 +183,12 @@ class Progress:
         self.final_tick = self.touch_tick.clone()
         self.final_streak = z(risers)
         self.final_support_ms = z(risers)
+        self.final_support_samples = z(risers)
+        self.final_support_cursor = z(risers)
+        self.final_support_window = risers.new_zeros(
+            (len(risers), FINISH_WINDOW_MS), dtype=torch.bool
+        )
+        self.final_unloaded_streak = z(risers)
         self.air_streak = z(risers)
         self.air_tread = z(risers)
         self.airborne_since = self.touch_tick.clone()
@@ -222,6 +235,10 @@ class Progress:
             self.touched,
             self.final_streak,
             self.final_support_ms,
+            self.final_support_samples,
+            self.final_support_cursor,
+            self.final_support_window,
+            self.final_unloaded_streak,
             self.air_streak,
             self.air_tread,
             self.last_main_tread,
@@ -357,9 +374,30 @@ class Progress:
             self.final_load.copy_(
                 loads.gather(2, self.risers[:, None, None].expand(-1, 2, 1))[:, :, 0]
             )
-        self.final_support_ms.copy_(
-            torch.where(self.supported(self.final_load, weight), self.final_support_ms + 1, 0)
+        final_supported = fresh & self.supported(self.final_load, weight)
+        self.final_unloaded_streak.copy_(
+            torch.where(
+                fresh,
+                torch.where(final_supported, 0, self.final_unloaded_streak + 1),
+                self.final_unloaded_streak,
+            )
         )
+        reset_support = fresh & (self.final_unloaded_streak > FINISH_MAX_UNLOADED_GAP_MS)
+        if reset_support.any():
+            self.final_support_window[reset_support] = False
+            self.final_support_samples.masked_fill_(reset_support, 0)
+            self.final_support_cursor.masked_fill_(reset_support, 0)
+            self.final_support_ms.masked_fill_(reset_support, 0)
+        active_support = fresh & ~reset_support
+        if active_support.any():
+            idx = active_support.nonzero(as_tuple=True)[0]
+            cur = self.final_support_cursor[idx]
+            self.final_support_window[idx, cur] = final_supported[idx]
+            self.final_support_cursor[idx] = (cur + 1) % FINISH_WINDOW_MS
+            self.final_support_samples[idx] = (self.final_support_samples[idx] + 1).clamp_max(
+                FINISH_WINDOW_MS
+            )
+            self.final_support_ms[idx] = self.final_support_window[idx].sum(-1)
         supported = self.supported(loads.transpose(1, 2), weight[:, None])
         if self.outcome:
             ready = supported & (self.columns > self.start_tread[:, None]) & ~self.failed()[:, None]
@@ -548,7 +586,8 @@ class Progress:
         stable = (
             valid
             & route
-            & self.supported(self.final_load, weight)
+            & (self.final_unloaded_streak <= FINISH_MAX_UNLOADED_GAP_MS)
+            & (self.final_support_samples > 0)
             & ~self.failed()
             & (posture[:, :2].abs() <= FINAL_ANGLE_PEAK).all(-1)
             & (posture[:, 9] <= 0.55)
@@ -562,7 +601,8 @@ class Progress:
         self.final_streak.copy_(torch.where(stable, self.final_streak + 1, 0))
         just_settled = (
             (self.final_streak >= FINISH_DWELL_STEPS)
-            & (self.final_support_ms >= 10 * FINISH_DWELL_STEPS)
+            & (self.final_support_samples >= FINISH_WINDOW_MS)
+            & (self.final_support_ms >= FINISH_MIN_SUPPORT_MS)
             & (self.final_tick < 0)
         )
         self.final_tick.copy_(torch.where(just_settled, tick, self.final_tick))

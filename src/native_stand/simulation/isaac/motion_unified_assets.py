@@ -319,6 +319,10 @@ def require_matrix_evidence(job, *, donor=None):
         raise ValueError("Motion full terrain requires a SHA-bound zero-PPO qualification")
     obj = paths.read(ref["path"])
     settings = job.assets[matrix.SCENE].get("grade_contact")
+    if job.assets[matrix.SCENE].get("grade_impact_iterations") == list(
+        matrix.GRADE_IMPACT_ITERATIONS_FAST
+    ):
+        return _require_tgs64_runout8_evidence(job, obj, paths, donor)
     if job.assets[matrix.SCENE].get("curb_witness"):
         return _require_curb_witness(job, obj, paths, donor)
     if job.assets[matrix.SCENE].get("single_side_witness"):
@@ -444,6 +448,74 @@ def validate_grade_contact_continuation(job, donor, branch):
     paths = RuntimePaths.from_assets(donor.assets)
     original = job_from_record(paths.read(lineage["source_run"]["path"])["config"])
     return validate_grade_contact_continuation(donor, original, lineage)
+
+
+def _require_tgs64_runout8_evidence(job, evidence, paths, donor):
+    """Gate the TGS 64/8 + 8m-runout + no-curb continuation with fresh zero-PPO evidence."""
+    from native_stand.artifacts.source_identity import record
+    from native_stand.tasks.motion import downhill as d
+
+    receipts = evidence.get("raw_receipts", {})
+    if (
+        donor is None
+        or evidence.get("version") != "motion_full_matrix_tgs64_runout8_zero_ppo_v1"
+        or evidence.get("status") != "PASSED"
+        or evidence.get("source_sha256") != job.initialization.sha256
+        or evidence.get("modules_sha256") != record(job.source_root)["modules_sha256"]
+        or evidence.get("plant_sha256") != physical_identity(job)
+        or evidence.get("ppo_updates") != 0
+        or evidence.get("physics_dt_ms") != 1
+        or evidence.get("downhill_geometry") != d.geometry_configuration(extended_runout=True)
+        or set(receipts) != {"full", "grade20", "downhill_runout"}
+    ):
+        raise ValueError("Motion TGS 64/8 + 8m runout requires fresh zero-PPO evidence")
+    raw = {}
+    for key, ref in receipts.items():
+        if (
+            not isinstance(ref, dict)
+            or set(ref) != {"path", "sha256"}
+            or file_sha256(paths.resolve(ref["path"])) != ref["sha256"]
+        ):
+            raise ValueError("Motion TGS 64/8 receipt SHA differs: " + key)
+        raw[key] = paths.read(ref["path"])
+    for key, min_envs, min_ticks in (("full", job.runtime.envs, 3200), ("grade20", 64, 2000)):
+        row = raw[key]
+        scene = row.get("actual_scene", {})
+        solver = scene.get("solver_scope", {})
+        groups = row.get("families", {})
+        if (
+            row.get("source_sha256") != job.initialization.sha256
+            or row.get("modules_sha256") != evidence["modules_sha256"]
+            or row.get("ppo_updates") != 0
+            or row.get("dt_ms") != 1
+            or row.get("envs", 0) < min_envs
+            or row.get("native_ticks", 0) < min_ticks
+            or row.get("result_fault") is not None
+            or row.get("rigid_material") is not True
+            or scene.get("isolated_meshes") is not True
+            or solver.get("regular_grade") != list(matrix.GRADE_IMPACT_ITERATIONS_FAST)
+            or not 0 < solver.get("regular_grade_count", 0) <= solver.get("terrain_count", 0)
+            or not {"grade:+1", "grade:-1", "single_side:+1", "single_side:-1"} <= groups.keys()
+            or any(
+                not -0.005 < groups[name].get("lowest_protection_m", -math.inf) <= 0
+                or not 0 <= groups[name].get("max_closure_m", math.inf) <= 0.002
+                for name in ("grade:+1", "grade:-1", "single_side:+1", "single_side:-1")
+            )
+        ):
+            raise ValueError("Motion TGS 64/8 zero-PPO slope/single-side check failed: " + key)
+    if raw["grade20"].get("grade_loaded_rows", 0) < 6:
+        raise ValueError("Motion TGS 64/8 requires 20-deg loaded grade verification")
+    dh = raw["downhill_runout"]
+    if (
+        dh.get("ppo_updates") != 0
+        or dh.get("runout_m") != d.EXTENDED_RUNOUT_M
+        or dh.get("road_exit_count", -1) != 0
+        or dh.get("final_settled_count", 0) <= 0
+        or dh.get("completed_count", 0) <= 0
+        or dh.get("flat_baseline_regressed") is not False
+    ):
+        raise ValueError("Motion 8m downhill runout zero-PPO check failed")
+    return evidence
 
 
 def _require_curb_witness(job, evidence, paths, donor):

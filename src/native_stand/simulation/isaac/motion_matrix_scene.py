@@ -54,21 +54,21 @@ def grid(family, grade, *, subdivide=True):
     return x, y, [[value(ax, ay) for ax in x] for ay in y]
 
 
-def curb_profile(family):
+def curb_profile(family, rise=m.CURB_RISE):
     if family == "threshold005":
-        return [(-4.0, 0.0), (0.0, m.CURB_RISE), (m.CURB_WIDTH, 0.0), (6.0, 0.0)]
+        return [(-4.0, 0.0), (0.0, rise), (m.CURB_WIDTH, 0.0), (6.0, 0.0)]
     if family == "step005":
-        return [(-4.0, 0.0), (0.0, m.CURB_RISE), (6.0, m.CURB_RISE)]
+        return [(-4.0, 0.0), (0.0, rise), (6.0, rise)]
     raise ValueError("Unknown Motion curb")
 
 
-def curb_solid(family):
+def curb_solid(family, rise=m.CURB_RISE):
     """The raised part of the same watertight slab used by the collision mesh."""
-    (_, _), (start, rise), (end, _) = curb_profile(family)[:3]
-    return (-CURB_HALF_WIDTH_M, start, 0.0), (CURB_HALF_WIDTH_M, end, rise)
+    (_, _), (start, top), (end, _) = curb_profile(family, rise=rise)[:3]
+    return (-CURB_HALF_WIDTH_M, start, 0.0), (CURB_HALF_WIDTH_M, end, top)
 
 
-def mesh(family, grade=0):
+def mesh(family, grade=0, rise=m.CURB_RISE):
     points, indices, seen = [], [], {}
 
     def polygon(vertices, reverse=False):
@@ -111,7 +111,7 @@ def mesh(family, grade=0):
                     if edge:
                         polygon((*sides, *reversed(low_sides)))
     else:
-        profile = curb_profile(family)
+        profile = curb_profile(family, rise=rise)
         bottom, left, right = -0.20, -CURB_HALF_WIDTH_M, CURB_HALF_WIDTH_M
         for i, ((lo, h), (hi, hn)) in enumerate(zip(profile, profile[1:], strict=False)):
             prev = profile[i - 1][1] if i else h
@@ -154,15 +154,21 @@ class Surface:
         self.family_ids = torch.where(self.rows, 6 + family, base.family_ids)
         self.groups = []
         for index, name in enumerate(m.FAMILIES, 1):
-            for grade in m.GRADES if index < 3 else (0,):
-                ids = ((family == index) & (grades == grade)).nonzero().flatten()
-                if len(ids):
-                    samples = (
-                        tuple(origins.new_tensor(q).contiguous() for q in grid(name, grade))
-                        if grade
-                        else None
-                    )
-                    self.groups.append((ids, name, samples))
+            if index < 3:
+                for grade in m.GRADES:
+                    ids = ((family == index) & (grades == grade)).nonzero().flatten()
+                    if len(ids):
+                        samples = tuple(
+                            origins.new_tensor(q).contiguous() for q in grid(name, grade)
+                        )
+                        self.groups.append((ids, name, samples, 0.0))
+            else:
+                curb_ids = (family == index).nonzero().flatten()
+                if len(curb_ids):
+                    for mm in sorted({int(x) for x in grades[curb_ids].tolist()}):
+                        ids = ((family == index) & (grades == mm)).nonzero().flatten()
+                        rise = mm / 1000.0 if mm > 0 else m.CURB_RISE
+                        self.groups.append((ids, name, None, rise))
 
     def _local(self, xy, ids):
         shape = (len(ids),) + (1,) * (xy.ndim - 2) + (2,)
@@ -170,7 +176,7 @@ class Surface:
 
     def contains(self, xy, *, margin=0.0):
         valid = self.base.contains(xy, margin=margin)
-        for ids, name, samples in self.groups:
+        for ids, name, samples, _ in self.groups:
             del name
             x, y = self._local(xy, ids).unbind(-1)
             xmin, xmax, ymin, ymax = (-CURB_HALF_WIDTH_M, CURB_HALF_WIDTH_M, -4.0, 6.0)
@@ -189,13 +195,13 @@ class Surface:
         if check and not bool(self.contains(xy).all()):
             raise ValueError("Motion matrix query outside actual terrain")
         h, slope = self.base.sample(xy, check=False)
-        for ids, name, samples in self.groups:
+        for ids, name, samples, rise in self.groups:
             x, y = self._local(xy, ids).unbind(-1)
             if samples is None:
                 top = y >= 0
                 if name == "threshold005":
                     top &= y < m.CURB_WIDTH
-                h[ids] = top * m.CURB_RISE
+                h[ids] = top * rise
                 slope[ids] = 0
                 continue
             gx, gy, z = samples
@@ -217,11 +223,11 @@ class Surface:
     def curb_gaps(self, env, points, gaps, inverse, apply):
         from ..terrain_geometry import primitive_box_gaps
 
-        for ids, name, samples in self.groups:
+        for ids, name, samples, rise in self.groups:
             if samples is not None:
                 continue
             o = self.origins[ids]
-            lower, upper = (o + o.new_tensor(p) for p in curb_solid(name))
+            lower, upper = (o + o.new_tensor(p) for p in curb_solid(name, rise=rise))
             data = env.robot.data
             separation = primitive_box_gaps(
                 env.DR_geometry_support,
@@ -278,7 +284,11 @@ def setup(env, config):
     )[slots]
     grades = slots.new_tensor(
         [
-            m.GRADES[i] if f in m.FAMILIES[:2] else 0
+            m.GRADES[i]
+            if f in m.FAMILIES[:2]
+            else round(m.curb_rise_for_level(i) * 1000)
+            if f in m.FAMILIES[2:]
+            else 0
             for i, f in zip(values["unified_levels"], values["terrain_families"], strict=True)
         ]
     )[slots]
@@ -295,7 +305,15 @@ def setup(env, config):
     ]
     binding = UsdShade.Material.Get(stage, env.cfg.ground_material_path)
     keys = list(zip(family.tolist(), grades.tolist(), strict=True))
-    geometry = {(f, g): mesh(m.FAMILIES[f - 1], g) for f, g in set(keys) if f}
+    geometry = {
+        (f, g): mesh(
+            m.FAMILIES[f - 1],
+            grade=g if f < 3 else 0,
+            rise=g / 1000.0 if f >= 3 and g > 0 else m.CURB_RISE,
+        )
+        for f, g in set(keys)
+        if f
+    }
     reference = next(i for i, (f, _) in enumerate(keys) if not f)
     baseline = articulation_solver(env, reference)
     matrix_iterations = (config["solver_position_iterations"], config["solver_velocity_iterations"])
@@ -347,7 +365,7 @@ def setup(env, config):
     env.motion_downhill_rigid_rows |= live
     env.motion_matrix_readback = dict(
         geometry_sha256={
-            f"{m.FAMILIES[f-1]}/{g}": json_digest(v) for (f, g), v in geometry.items()
+            f"{m.FAMILIES[f - 1]}/{g}": json_digest(v) for (f, g), v in geometry.items()
         },
         isolated_meshes=True,
         triangle_height_same_source=True,

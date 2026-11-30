@@ -160,12 +160,24 @@ def apply(env, scale_config):
     shaping += torch.where(high_launch, 1.5 * support * short_launch * speed_credit, 0.0)
     matrix = getattr(runtime, "matrix", None)
     if matrix is not None:
-        # Curb approach retains signed body-speed tracking. A small extra
-        # density rewards actual double support on the runout, not collision.
+        # Curb approach retains signed body-speed tracking, forward progress shaping,
+        # and an anti-turtle-crawl constraint that suppresses stall-in-front rewards.
         offset = data.root_pos_w.torch[:, 1] - env.scene.env_origins[:, 1]
         leg = u.matrix.CURB_RUNOUT_Y
         curb_return = (axis == u.CURB) & (offset > leg) & ~matrix.native_hit
         shaping += curb_return * 0.7 * support / (1 + ((s[:, 6] - c[:, 2]) / 0.04).square())
+        progress_reward, crawl_penalty, crawling = matrix.curb_shaping(axis, result["eligible"])
+        shaping += progress_reward + crawl_penalty
+        if crawling.any():
+            for name in ("linear_tracking", "upright"):
+                if name in result["fields"]:
+                    idx = result["fields"].index(name)
+                    col = result["density"][:, idx].clone()
+                    replace_density(
+                        result,
+                        name,
+                        torch.where(crawling, col.clamp_max(0.0) + 0.25 * col.clamp_min(0.0), col),
+                    )
     # Store the special reward in a live non-height column so the height
     # forgiveness window remains exact for inspection.
     prior = result["density"][:, result["fields"].index("upright")].clone()

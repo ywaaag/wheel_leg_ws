@@ -197,7 +197,10 @@ def validate_course(config):
         targets = OUTCOME_TARGETS if v7 else PROGRESSIVE_TARGETS
         weights, program = MIXED_WEIGHTS, OUTCOME_PROGRAM if v7 else PROGRESSIVE_PROGRAM
         if config["version"] == matrix.COURSE:
-            targets, weights, program = matrix.targets(targets), matrix.WEIGHTS, matrix.PROGRAM
+            include_curb = matrix.CURB in config.get("targets", {})
+            targets = matrix.targets(targets, include_curb=include_curb)
+            weights = matrix.WEIGHTS if include_curb else matrix.WEIGHTS_NO_CURB
+            program = matrix.PROGRAM
         if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
             raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
     if (

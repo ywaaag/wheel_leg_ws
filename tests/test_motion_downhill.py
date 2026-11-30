@@ -1,6 +1,5 @@
 """Regression for a ten-step downhill surface and its ordered real-load evidence."""
 
-import math
 from collections import Counter
 from types import SimpleNamespace
 
@@ -159,6 +158,10 @@ def test_downhill_composes_with_real_h1_query_without_masking_the_road_boundary(
 
 
 def test_single_tread_real_support_then_level_rolling_finish_passes():
+    from native_stand.tasks.motion import downhill as d
+
+    assert d.EXTENDED_RUNOUT_M == 8.0
+    assert d.geometry_configuration(extended_runout=True)["runout_m"] == 8.0
     p = Progress(torch.tensor([1]))
     p.reset(torch.tensor([0]), 0, torch.tensor([-1.0]))
     loads = torch.zeros(1, 2, 11)
@@ -167,7 +170,8 @@ def test_single_tread_real_support_then_level_rolling_finish_passes():
     weight = torch.tensor([100.0])
     invalid = torch.zeros(1, dtype=torch.bool)
     zero = torch.zeros(1)
-    for tick in range(1, 781):
+    for tick in range(1, 511):
+        # Single 1 ms unloading chatter must not reset the 500 ms landing window.
         p.native(
             tick,
             loads=loads * (tick != 275),
@@ -190,17 +194,41 @@ def test_single_tread_real_support_then_level_rolling_finish_passes():
                 valid=~invalid,
                 weight=weight,
             )
-        if tick == 520:
-            assert p.final_tick.item() == -1  # 1 ms unloading between Actor frames
+    assert p.final_tick.item() == 510
     passed, stats = p.summary(torch.tensor([0]), terminated=invalid)
     assert passed.item()
-    assert report(1, stats[0].tolist(), 1)["final_settle_time_s"] == pytest.approx(0.779)
-    assert p.reward_terms(
+    assert report(1, stats[0].tolist(), 1)["final_settle_time_s"] == pytest.approx(0.509)
+
+    # A sustained >15 ms unloading gap must still reset the landing support window.
+    p2 = Progress(torch.tensor([1]))
+    p2.reset(torch.tensor([0]), 0, torch.tensor([-1.0]))
+    for tick in range(1, 517):
+        p2.native(
+            tick,
+            loads=loads * (not (260 <= tick <= 275)),
+            body=zero,
+            guide=zero,
+            invalid=invalid,
+            base_y=speed * 0.2,
+            wheel_y=speed.expand(1, 2) * 0.2,
+            vz=zero,
+            weight=weight,
+        )
+        if tick % 10 == 0:
+            p2.observe(
+                tick,
+                position=speed * tick * 0.001,
+                speed=speed,
+                lateral=zero,
+                height=speed * 0.34,
+                posture=torch.zeros(1, 10),
+                valid=~invalid,
+                weight=weight,
+            )
+    assert p2.final_tick.item() == -1
+    assert p2.reward_terms(
         vz=zero, angular=torch.zeros(1, 2), leg_length=speed * 0.25, weight=weight
-    )[1].item() == pytest.approx(0.25 + 0.75 * math.exp(-(((0.779 - 0.50) / 0.35) ** 2)))
-    assert not p.reward_terms(
-        vz=zero, angular=torch.zeros(1, 2), leg_length=speed * 0.25, weight=weight
-    )[1].any()
+    )[1].item() == pytest.approx(0.25)
 
 
 def test_intended_drop_airtime_is_bounded_and_does_not_override_body_contact():

@@ -709,3 +709,145 @@ def test_matrix_mesh_is_watertight_and_query_uses_the_top_triangles(family):
             float((top - top.roll(1, dims=1)).norm(dim=-1).max())
             <= math.sqrt(2) * m.SINGLE_SIDE_MAX_CELL_M + 1e-5
         )
+
+
+def test_no_curb_tgs64_recipe_coverage_above_twenty_per_100_updates():
+    cfg = config()
+    over = read_json(
+        Path(__file__).resolve().parents[1]
+        / "configs/jobs/motion050_full_matrix_v8_no_curb_tgs64_overrides.json"
+    )["assets"]["branch_course"]
+    for key, value in over.items():
+        cfg[key] = value
+    course = SplitCourse(m.COURSE)
+    maxima = {a: len(levels) - 1 for a, levels in cfg["targets"].items()}
+    assert m.CURB not in maxima and len(maxima) == 12
+    for key in maxima:
+        for level in range(maxima[key] + 1):
+            base = copy.deepcopy(cfg)
+            base["initial_levels"] = {**maxima, key: level}
+            state = course.initial_state(base)
+            stage = course.stage_config(0, 2048, state=state)
+            for i, row in enumerate(course.task_rows(state, 2048)):
+                axis = row["axis"]
+                assert axis != m.CURB
+                horizon = 3000
+                if axis in u.AXES[:3]:
+                    horizon = u.SHORT_STEPS
+                elif axis in (
+                    m.SLOPE,
+                    *m.SPIN,
+                    "straight_micro_yaw",
+                    "multi_height",
+                    "rough_h1",
+                    "dynamic_speed",
+                ):
+                    horizon = 1500
+                elif axis == d.AXIS:
+                    horizon = d.episode_steps(
+                        stage["downhill_risers"][i],
+                        row["descent_start_tread"],
+                        row["target"][0],
+                        outcome=True,
+                    )
+                assert row["count"] * (6400 // horizon) >= 20, (key, level, row)
+
+
+@pytest.mark.parametrize("level,expected_rise", [(0, 0.02), (1, 0.035), (2, 0.05)])
+def test_progressive_curb_heights_and_anti_crawl_shaping(level, expected_rise):
+    from native_stand.simulation.isaac.motion_matrix_runtime import Runtime
+
+    assert m.curb_rise_for_level(level) == pytest.approx(expected_rise)
+    for family in m.FAMILIES[2:]:
+        vertices, triangles = mesh(family, rise=expected_rise)
+        assert max(v[2] for v in vertices) == pytest.approx(expected_rise)
+        lo, hi = curb_solid(family, rise=expected_rise)
+        assert hi[2] == pytest.approx(expected_rise) and lo[2] == 0.0 and len(triangles) > 0
+
+    env = SimpleNamespace(
+        num_envs=2,
+        device="cpu",
+        target_xy=torch.tensor([[1.5, 0.0], [1.5, 0.0]]),
+        scene=SimpleNamespace(env_origins=torch.zeros(2, 3)),
+        robot=SimpleNamespace(
+            data=SimpleNamespace(
+                root_pos_w=SimpleNamespace(
+                    torch=torch.tensor([[0.0, -0.5, 0.34], [0.0, -0.5, 0.34]])
+                ),
+                root_lin_vel_w=SimpleNamespace(
+                    torch=torch.tensor([[0.0, 1.4, 0.0], [0.0, 0.1, 0.0]])
+                ),
+            )
+        ),
+    )
+    rt = SimpleNamespace(
+        env=env,
+        native_hit=torch.zeros(2, dtype=torch.bool),
+        curb_max_progress=torch.full((2,), m.CURB_ENTRY),
+    )
+    prog, crawl, is_crawling = Runtime.curb_shaping(
+        rt, torch.tensor([u.CURB, u.CURB]), torch.ones(2, dtype=torch.bool)
+    )
+    assert not is_crawling[0].item() and is_crawling[1].item()
+    assert prog[0].item() > 0.0 and crawl[0].item() == 0.0
+    assert crawl[1].item() < -0.5
+
+
+def test_supported_ppo_entropy_average_ignores_kl_skipped_minibatches():
+    from rsl_rl.storage import RolloutStorage
+    from tensordict import TensorDict
+
+    from native_stand.learning.ppo.controlled import KEY
+    from native_stand.learning.ppo.supported import ppo_class
+    from native_stand.students.model import Student
+
+    torch.manual_seed(0)
+    obs = TensorDict(
+        {
+            "student_actor": torch.randn(8, 31) * 0.05,
+            "student_critic": torch.randn(8, 49) * 0.05,
+            KEY: torch.ones(8, 1, dtype=torch.bool),
+        },
+        batch_size=[8],
+    )
+    a = Student(True, version="multiskill_mcu_v2")
+    a.log_std.requires_grad_(False)
+    c = Student(
+        False, version="multiskill_mcu_v2", critic_privileged_version="motion_privileged49_v1"
+    )
+    st = RolloutStorage("rl", 8, 4, obs, [6], device="cpu")
+    ppo = ppo_class()(
+        a,
+        c,
+        st,
+        scale_config=SimpleNamespace(
+            learning_rate=3e-5,
+            critic_learning_rate=3e-5,
+            dq_gain_coefficient=0.0,
+            boundary_coefficient=0.0,
+            kl_limit=1e-9,
+            max_actor_backtracks=1,
+            leg_scale=0.15,
+            wheel_scale=0.0,
+        ),
+        learning_rate=3e-5,
+        schedule="fixed",
+        num_learning_epochs=4,
+        num_mini_batches=2,
+        entropy_coef=0.001,
+        value_loss_coef=0.5,
+        use_clipped_value_loss=False,
+        device="cpu",
+    )
+    with torch.inference_mode():
+        for _ in range(4):
+            _ = ppo.act(obs)
+            ppo.process_env_step(obs, torch.ones(8), torch.zeros(8, dtype=torch.bool), {})
+        ppo.compute_returns(obs)
+    expected_entropy = float(ppo.actor.output_entropy.mean())
+    out = ppo.update()
+    # Even when the KL guard rejects an early minibatch and skips the remaining minibatches,
+    # entropy must average only over actually evaluated actor minibatches (not drop to 1/8).
+    assert ppo.mask_summary["actor_evaluated_minibatches"] < 8
+    assert ppo.mask_summary["actor_skipped_minibatches"] > 0
+    assert out["entropy"] == pytest.approx(expected_entropy, abs=1e-4)

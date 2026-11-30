@@ -167,7 +167,8 @@ class ContactPairs:
         self.risers = wp.from_torch(self._risers)
         self.output = wp.from_torch(self.result)
         self.stream = wp.stream_from_torch(torch.cuda.current_stream(env.device))
-        self.geometry = (d.RISE_M, d.TREAD_M, d.WIDTH_M, d.APPROACH_M, d.RUNOUT_M, 0.018)
+        runout_m = getattr(env, "motion_downhill_runout_m", d.RUNOUT_M)
+        self.geometry = (d.RISE_M, d.TREAD_M, d.WIDTH_M, d.APPROACH_M, runout_m, 0.018)
         self.dt = env.physics_dt
         diagnostic = env.motion_matrix_readback if self.track_gaps else env.motion_downhill_readback
         diagnostic["contact_pairs"] = dict(
