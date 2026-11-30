@@ -95,7 +95,7 @@ def geometry_configuration(*, extended_runout=False):
     }
 
 
-def reward_configuration(*, progressive=False, outcome=False):
+def reward_configuration(*, progressive=False, outcome=False, jitter_tolerant=False):
     fields = {
         "version": "motion_downhill_contact_catch_v1",
         "speed_mps": SPEED_MPS,
@@ -130,7 +130,11 @@ def reward_configuration(*, progressive=False, outcome=False):
         ):
             del fields[key]
         fields.update(
-            version="motion_downhill_bidirectional_runout_catch_v5",
+            version=(
+                "motion_downhill_bidirectional_runout_catch_v5"
+                if jitter_tolerant
+                else "motion_downhill_bidirectional_runout_catch_v4"
+            ),
             stages=[list(x) for x in OUTCOME_STAGES],
             command_directions=[-1, 1],
             finish_deadline_ms=RUNOUT_DEADLINE_MS,
@@ -138,10 +142,13 @@ def reward_configuration(*, progressive=False, outcome=False):
             speed_tolerance_fraction=0.20,
             acceptance_surface="both_main_wheels_on_bottom_runout",
             skipped_treads_are_diagnostic=True,
-            finish_support_window_ms=FINISH_WINDOW_MS,
-            finish_support_min_ms=FINISH_MIN_SUPPORT_MS,
-            finish_max_unloaded_gap_ms=FINISH_MAX_UNLOADED_GAP_MS,
         )
+        if jitter_tolerant:
+            fields.update(
+                finish_support_window_ms=FINISH_WINDOW_MS,
+                finish_support_min_ms=FINISH_MIN_SUPPORT_MS,
+                finish_max_unloaded_gap_ms=FINISH_MAX_UNLOADED_GAP_MS,
+            )
     return fields
 
 
