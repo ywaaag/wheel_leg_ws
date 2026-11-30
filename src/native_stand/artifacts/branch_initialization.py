@@ -43,7 +43,7 @@ def _check_selected_stair_checkpoint(record, paths, state, selected):
     checkpoint_dir = Path(latest["checkpoint"]).resolve().parent
     if (
         record["version"] not in (PREPARATION, CONTINUED_COURSE)
-        or not record.get("reward_transition")
+        or (not record.get("reward_transition") and not record.get("downhill_reward_transition"))
         or type(update) is not int
         or not 0 <= update < latest["update"]
         or Path(path).resolve().parent != checkpoint_dir
@@ -525,6 +525,20 @@ def validate_source(job, loaded):
                     )
                 ):
                     raise ValueError("显式Stair奖励接续身份或允许差异不一致")
+                continue
+            if key == "reward" and record.get("downhill_reward_transition"):
+                expected = copy.deepcopy(original["reward"])
+                downhill_fields = current["reward"].get("fields", {}).get("downhill")
+                if not isinstance(downhill_fields, dict) or (
+                    downhill_fields.get("version")
+                    != "motion_downhill_bidirectional_runout_catch_v5"
+                ):
+                    raise ValueError(
+                        "Motion downhill reward transition requires v5 downhill reward"
+                    )
+                expected["fields"]["downhill"] = downhill_fields
+                if expected != current["reward"]:
+                    raise ValueError("Motion downhill reward transition may only update downhill")
                 continue
             if json_digest(original[key]) != json_digest(current[key]):
                 raise ValueError("课程准备不得改变来源合同: " + key)
