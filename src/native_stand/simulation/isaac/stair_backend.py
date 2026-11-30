@@ -23,7 +23,10 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_DENSE_REWARD,
     MOTION_RECEIVE_DENSE_TRANSFER,
     MOTION_RECEIVE_EARLY_REWARD,
+    MOTION_RECEIVE_EARLY_REWARDS,
     MOTION_RECEIVE_EARLY_TRANSFER,
+    MOTION_RECEIVE_QUICK_TUCK_REWARD,
+    MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_SYM_REWARD,
@@ -451,7 +454,8 @@ def atomic_dependencies(job):
     )
     reseed_receive = job.reward.version in (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD)
     new_receive_grant = job.reward.version == MOTION_RECEIVE_SYM_REWARD
-    early_receive = job.reward.version == MOTION_RECEIVE_EARLY_REWARD
+    early_receive = job.reward.version in MOTION_RECEIVE_EARLY_REWARDS
+    quick_tuck_receive = job.reward.version == MOTION_RECEIVE_QUICK_TUCK_REWARD
     receive = old["action"]["version"] == ATOMIC_ACTION and (
         old["reward"]["version"],
         job.reward.version,
@@ -460,6 +464,8 @@ def atomic_dependencies(job):
         (MOTION_RECEIVE_REWARD, MOTION_RECEIVE_DENSE_REWARD),
         (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD),
         (MOTION_RECEIVE_SYM_REWARD, MOTION_RECEIVE_EARLY_REWARD),
+        (MOTION_RECEIVE_EARLY_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD),
+        (MOTION_RECEIVE_QUICK_TUCK_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD),
     )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
@@ -484,6 +490,8 @@ def atomic_dependencies(job):
             version=(
                 MOTION_RECEIVE_SYM_TRANSFER
                 if new_receive_grant
+                else MOTION_RECEIVE_QUICK_TUCK_TRANSFER
+                if quick_tuck_receive
                 else MOTION_RECEIVE_EARLY_TRANSFER
                 if early_receive
                 else MOTION_RECEIVE_DENSE_TRANSFER

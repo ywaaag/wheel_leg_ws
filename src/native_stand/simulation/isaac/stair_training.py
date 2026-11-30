@@ -601,6 +601,7 @@ class StairAdapter(GenericPPOAdapter):
                 dense=True,
                 symmetric=True,
                 early=receive.early,
+                quick_tuck=receive.quick_tuck,
             )
             metrics["stair_settled_telemetry"] = {
                 "course_level": level,
@@ -608,19 +609,28 @@ class StairAdapter(GenericPPOAdapter):
                 **{k: v for k, v in summary["observations"].items() if k.startswith("trained_")},
             }
             if receive.early:
+                keys = (
+                    "ready_front_m",
+                    "ready_forward_mps",
+                    "impact_to_ready_s",
+                    "clear_to_ready_s",
+                    "post_clear_support_breaks",
+                    *(
+                        (
+                            "impact_to_clear_s",
+                            "pre_clear_max_stretch_m",
+                            "pre_clear_max_rear_m",
+                            "post_clear_peak_height_m",
+                            "ready_yaw_drift_deg",
+                        )
+                        if receive.quick_tuck
+                        else ()
+                    ),
+                )
                 metrics["stair_early_handoff"] = {
                     "ready_count": summary["ready_count"],
                     "impact_count": summary["impact_count"],
-                    **{
-                        k: summary["observations"][k]
-                        for k in (
-                            "ready_front_m",
-                            "ready_forward_mps",
-                            "impact_to_ready_s",
-                            "clear_to_ready_s",
-                            "post_clear_support_breaks",
-                        )
-                    },
+                    **{k: summary["observations"][k] for k in keys},
                 }
         startup = env.course.review_startup(
             context.updates_used, metrics, metrics["stair_ended_episodes"][0]

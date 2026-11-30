@@ -154,6 +154,8 @@ v9 首档无 DR；连续两窗、三档实速都达到安全越棱和末态质�
 
 `stair_atomic025_early_handoff_prepared.json` 的 v10 将 `stood` 改为连续 50 ms 的早接收状态：保持真承重、轮位回到机身下及 5/4 cm 对称门，允许台面相对高度 0.205–0.295 m、俯仰/横滚 ≤15°/12°、横速 ≤0.30 m/s、前速下限 −0.25 m/s。三个档位的前速上限为 0.45/0.35/0.25 m/s、角速上限 2.2/2.0/1.8 rad/s；每个速度桶同时满足越棱、安全和早接收率 75%/70%/70%，连续两窗推进 DR 0.00→0.10→0.25。越棱后惩罚反复脱载和向前再加速，连续奖励紧凑落位与更短的越棱到确认时间；0.44 m 是塑造参考。独立记录 50/60 ms 回位承重、越棱到确认和脱载次数，仍保留较低的训练兜底。由 `stair_early_handoff_balance_v1` 只接续已结算 v9 的余量，从最终完整保存做 Actor-only 初始化，重建 Critic/Adam 并保留 u40/u50 护栏。早接收是 PPO 训练终点，真实 Motion050 低姿接管和实体 0.50 m 两级仍需固定权重验收。
 
+`stair_atomic025_quick_tuck_stick_prepared.json` 的 v11（奖励 `stair020_quick_tuck_stick025_v11`、课程 `stair020_quick_tuck_stick025_v10`）沿用 v10 的 31D/562D 合同、50 ms 早接收框架、三级 DR 阶梯与 u40/u50 护栏，针对直腿大后摆、首触顶飞弹空与大偏航进行四项改造：① `TreadTransfer` 去除后摆诱导改为直接奖励收短上提，越棱前惩罚反向伸长与超过 18 cm 的过度后摆，首次双轮越棱按耗时给奖励；② 越棱后首拍起给予弱侧主轮实载密度与 50 ms 单调高水位承重进度，并强压超过 0.265 m 高度超调、脱载/双轮同时零载弹空（断载 0.45、失载 2.5/s、双轮零载额外 3.0/s）与底盘 ≥25% 车重托踏面（3.0/s）；③ 仅越棱后对相对撞阶与赛道 `+Y` 法线的航向偏离施加平滑代价并纳入质量、终态对齐与严格门控（Stage 0 ≤20°，Stage 1/2 ≤15°）；④ 前缘塑造收紧至 0.40 m 且终态对齐按越棱后最大前缘计分，窗口新增 `impact_to_clear_s`、`pre_clear_max_stretch_m`、`pre_clear_max_rear_m`、`post_clear_peak_height_m` 与 `ready_yaw_drift_deg` 五项体检直方图。由 `stair_quick_tuck_stick_balance_v1` 绑定已结算 v10 完整保存点与精确剩余预算做 Actor-only 初始化（`learning_rate=1.2e-5`、`exploration_leg_rad=0.018`），重建 Critic/Adam。
+
 #### 固件交接与短踏面课程
 
 `wheel-leg train --config configs/jobs/stair020_firmware_relay_prepared.json --dry-run` 查看零额度预备配方。目标是两级各高 20 cm、第一层踏面长 0.50 m，在原 C 检测和交接下完成 `Motion → Stair → Motion 抬高并起步 → Stair → Motion`。五档依次为 5 m 单阶交回并抬升，随后两阶首踏面 5.00、1.50、0.90、0.50 m，末踏面保留 5 m，后两档才扩展到 0.25 DR 强度。距离在下层 reset 时随机；平地对照与首阶使用同一升高及接近命令。目标速度指令为 1.60～2.20 m/s；撞击实速单列。固件的 `>1.50 m/s` 是进入检测的指令门槛。
