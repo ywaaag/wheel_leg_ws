@@ -36,8 +36,8 @@ def drop_masks(axis, touch_ms, now_ms):
     return drop & airborne, drop & absorbing
 
 
-def vertical_columns(*, height_error, vz, height_rate, deficit, air, buffer):
-    expose = ~(air | buffer)
+def vertical_columns(*, height_error, vz, height_rate, deficit, air, buffer, transition=False):
+    expose = ~(air | buffer | transition)
     return {
         "height": torch.where(expose, height_density(height_error), 0.0),
         "height_continuous_tail": torch.where(expose, -0.75 * huber(height_error / 0.04), 0.0),
@@ -66,6 +66,12 @@ def apply(env, scale_config):
         result["total"] += result["dt"].sum(-1) - before
     now = env.motion_timing.tick
     air, buffer = drop_masks(axis, t.touch_ms, now)
+    down = runtime.downhill
+    height_transition = False
+    if down is not None:
+        air |= down.expand(down.progress.air)
+        buffer |= down.expand(down.progress.buffer)
+        height_transition = down.expand(down.progress.height_transition)
     data = env.robot.data
     velocity = data.root_lin_vel_w.torch
     vz = velocity[:, 2]
@@ -74,6 +80,8 @@ def apply(env, scale_config):
 
         vz = velocity_from_env(env)
     special = (axis >= u.BRAKE) & (axis <= u.DROP)
+    if down is not None and not down.outcome:
+        special |= axis == u.DOWNHILL
     vx = torch.where(special, velocity[:, 1], s[:, 7])
     forces = runtime.loads()
     deficit = torch.relu(1 - forces / 2).clamp(0, 1).square().mean(-1)
@@ -84,6 +92,7 @@ def apply(env, scale_config):
         deficit=deficit,
         air=air,
         buffer=buffer,
+        transition=height_transition,
     )
     for key, value in columns.items():
         if key in result["fields"]:
@@ -122,8 +131,25 @@ def apply(env, scale_config):
     air_entry = 0.4 / (1 + ((desired_leg - 0.30) / 0.065).square())
     ground_speed = (1 / (1 + (vz / 0.45).square())) * support
     rebound = torch.relu(vz - 0.25).square()
-    shaping = torch.where(air, air_entry - 0.3 * angular, 0.0)
-    shaping += torch.where(buffer, 2.0 * compliance + ground_speed - 0.40 * angular - rebound, 0.0)
+    shaping = torch.where((axis == u.DROP) & air, air_entry - 0.3 * angular, 0.0)
+    shaping += torch.where(
+        (axis == u.DROP) & buffer,
+        2.0 * compliance + ground_speed - 0.40 * angular - rebound,
+        0.0,
+    )
+    if down is not None:
+        ids = down.ids
+        density, bonus = down.progress.reward_terms(
+            vz=vz[ids],
+            angular=data.root_ang_vel_w.torch[ids][:, :2],
+            leg_length=desired_leg[ids],
+            weight=runtime.weight[ids],
+            vx=vx[ids] if down.progressive else None,
+        )
+        shaping[ids] += density
+        bonus = down.expand(bonus) * result["eligible"]
+        result["events"][:, 2] += bonus
+        result["total"] += bonus
     quick = (axis == u.DROP) & ~(air | buffer) & (now - t.touch_ms <= 1000)
     shaping += torch.where(quick, 1.0 * support / (1 + ((s[:, 6] - c[:, 2]) / 0.04).square()), 0.0)
     high_launch = (axis == u.LAUNCH) & (t.launch_tick >= 0)
@@ -132,6 +158,26 @@ def apply(env, scale_config):
         1 + ((vx - c[:, 0]) / 0.35).square()
     )
     shaping += torch.where(high_launch, 1.5 * support * short_launch * speed_credit, 0.0)
+    matrix = getattr(runtime, "matrix", None)
+    if matrix is not None:
+        # Curb approach retains signed body-speed tracking, forward progress shaping,
+        # and an anti-turtle-crawl constraint that suppresses stall-in-front rewards.
+        offset = data.root_pos_w.torch[:, 1] - env.scene.env_origins[:, 1]
+        leg = u.matrix.CURB_RUNOUT_Y
+        curb_return = (axis == u.CURB) & (offset > leg) & ~matrix.native_hit
+        shaping += curb_return * 0.7 * support / (1 + ((s[:, 6] - c[:, 2]) / 0.04).square())
+        progress_reward, crawl_penalty, crawling = matrix.curb_shaping(axis, result["eligible"])
+        shaping += progress_reward + crawl_penalty
+        if crawling.any():
+            for name in ("linear_tracking", "upright"):
+                if name in result["fields"]:
+                    idx = result["fields"].index(name)
+                    col = result["density"][:, idx].clone()
+                    replace_density(
+                        result,
+                        name,
+                        torch.where(crawling, col.clamp_max(0.0) + 0.25 * col.clamp_min(0.0), col),
+                    )
     # Store the special reward in a live non-height column so the height
     # forgiveness window remains exact for inspection.
     prior = result["density"][:, result["fields"].index("upright")].clone()
@@ -139,4 +185,4 @@ def apply(env, scale_config):
     env.maneuver_swing_difference.copy_(
         result["symmetry_diagnostics"]["leg_swing_signed_difference_rad"].squeeze(-1)
     )
-    result["maneuver_reward_version"] = u.REWARD
+    result["maneuver_reward_version"] = runtime.reward_version

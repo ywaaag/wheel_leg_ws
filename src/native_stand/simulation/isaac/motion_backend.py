@@ -58,11 +58,53 @@ def validate_job(job):
             or type(optimization["compile_tensor_tick"]) is not bool
         ):
             raise ValueError("未知V4执行加速合同")
+    from native_stand.tasks.motion import complete_matrix, downhill
     from native_stand.tasks.motion.spec import build_task
 
     # The worker consumes this exact Task, not just the decoder JSON.
     build_task(job)
+    from native_stand.tasks.motion import unified_level as unified
     from native_stand.tasks.motion.course_strategy import LEGACY_VERSION, resolve
+
+    descending = job.curriculum.version in unified.DOWNHILL_COURSES
+    outcome = job.curriculum.version in unified.OUTCOME_COURSES
+    full_matrix = job.curriculum.version == complete_matrix.COURSE
+    matrix_scene = job.assets.get(complete_matrix.SCENE)
+    valid_scenes = complete_matrix.scene_configurations() if full_matrix else (None,)
+    if matrix_scene not in valid_scenes:
+        raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
+    grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))
+    if descending:
+        progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES
+        extended_runout = job.assets.get(downhill.SCENE_KEY) == downhill.geometry_configuration(
+            extended_runout=True
+        )
+        if (
+            job.assets.get(downhill.SCENE_KEY)
+            != downhill.geometry_configuration(extended_runout=extended_runout)
+            or job.reward.fields.get("downhill")
+            != downhill.reward_configuration(
+                progressive=progressive, outcome=outcome, jitter_tolerant=extended_runout
+            )
+            or job.assets.get("stair_scene")
+            or (
+                job.curriculum.version in unified.MIXED_COURSES
+                and not job.assets.get("terrain_scene")
+            )
+        ):
+            raise ValueError(
+                "Motion downhill requires its explicit collision and contact reward contract"
+            )
+    elif (
+        downhill.SCENE_KEY in job.assets
+        or downhill.EVIDENCE_KEY in job.assets
+        or "downhill" in job.reward.fields
+    ):
+        raise ValueError("Downhill is only supported by the explicit Motion v4 course")
+    if job.reward.fields.get("outcome_scoring") != (
+        unified.outcome_scoring_configuration() if outcome else None
+    ):
+        raise ValueError("Motion outcome course requires its explicit scoring contract")
 
     if job.curriculum.version != LEGACY_VERSION:
         strategy = resolve(job.curriculum.version)
@@ -114,23 +156,81 @@ def validate_job(job):
                 raise ValueError("Motion receive needs its independent reward version")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_bank(job, expected_asset_sha256=template["asset_sha256"])
-        from native_stand.tasks.motion import unified_level as unified
-
-        if job.curriculum.version == unified.COURSE:
+        if job.curriculum.version in unified.COURSE_REWARDS:
             from native_stand.tasks.motion.unified_reward import configuration as unified_reward
 
-            from .motion_unified_assets import read_banks, require_physical_evidence
+            from .motion_unified_assets import (
+                read_banks,
+                require_downhill_evidence,
+                require_physical_evidence,
+            )
 
             if (
-                job.reward.version != unified.REWARD
+                job.reward.version != unified.COURSE_REWARDS[job.curriculum.version]
                 or "stair" in job.reward.fields
                 or job.reward.fields.get("unified_level") != unified_reward()
             ):
                 raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
+            if descending:
+                from native_stand.experiments.config import job_from_record
+
+                paths = RuntimePaths.from_assets(job.assets)
+                parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
+                descent_donor = parent
+                fast_tgs_continuation = bool(
+                    matrix_scene
+                    and (
+                        matrix_scene.get("grade_impact_iterations")
+                        == list(complete_matrix.GRADE_IMPACT_ITERATIONS_FAST)
+                        or complete_matrix.CURB
+                        not in job.assets.get("branch_course", {}).get("targets", {})
+                    )
+                )
+                if fast_tgs_continuation:
+                    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
+
+                    if (
+                        branch["version"] != CONTINUED_COURSE
+                        or branch.get("preserve_course")
+                        or job.assets.get("new_independent_authorization") is not False
+                        or job.limits.smoke_updates
+                        or job.limits.formal_updates != branch["shared_remaining_updates"]
+                        or job.limits.chain_wall_s is not None
+                        or job.limits.sample_limit is not None
+                        or not job.notifications.enabled
+                    ):
+                        raise ValueError(
+                            "Motion TGS 64/8 continuation must keep remaining formal credit"
+                        )
+                elif grade_contact_repair:
+                    from .motion_unified_assets import validate_grade_contact_continuation
+
+                    descent_donor = validate_grade_contact_continuation(job, parent, branch)
+                elif (
+                    not branch.get("downhill_transition")
+                    or parent.curriculum.version
+                    != (unified.PROGRESSIVE_COURSE if outcome else unified.COURSE)
+                    or parent.assets[unified.ASSET_KEY] != job.assets[unified.ASSET_KEY]
+                ):
+                    raise ValueError("Motion downhill must retain its v3 flat drop plant evidence")
+                if outcome and not fast_tgs_continuation:
+                    require_downhill_evidence(descent_donor)
+                elif not outcome:
+                    require_physical_evidence(parent)
             if job.limits.smoke_updates or job.limits.formal_updates:
-                require_physical_evidence(job)
+                if descending:
+                    # The grade patch leaves the separately isolated descent
+                    # plant and its qualifications bound to the frozen donor.
+                    if not grade_contact_repair:
+                        require_downhill_evidence(job)
+                    if full_matrix:
+                        from .motion_unified_assets import require_matrix_evidence
+
+                        require_matrix_evidence(job, donor=parent if grade_contact_repair else None)
+                else:
+                    require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
 
@@ -753,6 +853,13 @@ class MotionProductionAdapter:
             for key in ("receive", "drop", "physical_evidence"):
                 if unified_assets.get(key):
                     references["motion_unified_" + key] = unified_assets[key]
+        if self.job.assets.get("motion_downhill_physical_evidence"):
+            gate = self.job.assets["motion_downhill_physical_evidence"]
+            references["motion_downhill_physical_evidence"] = gate
+            evidence_paths = RuntimePaths.from_assets(self.job.assets)
+            evidence = evidence_paths.read(gate["path"])
+            for name, ref in evidence.get("raw_receipts", {}).items():
+                references["motion_downhill_physics_" + name] = evidence_paths.view(ref)
         if branch is not None:
             paths = RuntimePaths.from_assets(self.job.assets)
             references["branch_initialization"] = paths.view(
@@ -1088,9 +1195,17 @@ class MotionProductionAdapter:
         ended = torch.zeros((), device=env.device, dtype=torch.long)
         channel_clips = torch.zeros(6, device=env.device)
         valid_samples = torch.zeros((), device=env.device)
+        from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAMS
+
+        # Let the common driver stop/save at a complete update. A partial
+        # Motion rollout is deliberately not a full-state checkpoint boundary.
+        abort_partial = (
+            not job.assets.get("stair_scene")
+            and stage_spec.get("command_program_version") not in OUTCOME_PROGRAMS
+        )
         with torch.inference_mode():
             for _step in range(job.runtime.steps_per_env):
-                if not job.assets.get("stair_scene") and context.stop_requested():
+                if abort_partial and context.stop_requested():
                     self.obs = obs
                     return {"incomplete": True}
                 valid = obs[KEY].squeeze(-1)
@@ -1601,6 +1716,11 @@ class MotionProductionAdapter:
             closure_fault_m=env.cfg.closure_fault_m,
             severe_penetration_m=env.recovery_config["initialization"]["severe_penetration_m"],
         )
+        matrix = getattr(env, "student_matrix_fault_components", None)
+        if matrix is not None:
+            detail["matrix_contact"] = {key: selected(value) for key, value in matrix.items()}
+            detail["matrix_contact"]["family"] = selected(env.motion_matrix_families)
+            detail["matrix_contact"]["grade_deg"] = selected(env.motion_matrix_grades)
         geometry = getattr(env, "student_stair_geometry_data", None)
         if geometry is not None:
             detail["stair_geometry"] = {
@@ -2092,7 +2212,9 @@ def _check_source_progress(job, source, resume_from) -> int:
             source.get("branch_initialization_record") != branch
             or online != branch["source_model_online_updates"]
             or historical
-            != branch["authorization_spent_updates"] + branch.get("prior_smoke_updates", 0)
+            != branch["authorization_spent_updates"]
+            + branch.get("prior_smoke_updates", 0)
+            + branch.get("prior_formal_updates", 0)
         ):
             raise ValueError("选中完整模型的新分支进度不一致")
         return 0

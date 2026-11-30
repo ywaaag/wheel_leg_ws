@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from native_stand.tasks.motion import complete_matrix as matrix
+from native_stand.tasks.motion import downhill as d
 from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.unified_progress import Progress
 from native_stand.tasks.motion.unified_reward import drop_masks
@@ -12,8 +14,17 @@ from native_stand.tasks.motion.unified_reward import drop_masks
 class UnifiedRuntime:
     def __init__(self, env, banks):
         self.env = env
-        self.progress = Progress(env.num_envs, device=env.device)
         stage = env.stage_spec
+        program = stage["command_program_version"]
+        self.progressive = program in u.PROGRESSIVE_PROGRAMS
+        self.outcome = program in u.OUTCOME_PROGRAMS
+        self.progress = Progress(
+            env.num_envs,
+            device=env.device,
+            progressive=self.progressive,
+            outcome=self.outcome,
+            complete_matrix=program == matrix.PROGRAM,
+        )
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
         self.level_table = make(stage["unified_levels"])
@@ -40,6 +51,30 @@ class UnifiedRuntime:
         self.probe_capture = None
         self.last_native_tick = -1
         self.expected_height = self.weight.new_zeros(env.num_envs)
+        self.downhill = None
+        self.matrix = None
+        self.reward_version = u.PROGRAM_REWARDS[program]
+        self.dynamic_kind = None
+        self.height_turn = None
+        if program in u.MIXED_PROGRAMS:
+            self.dynamic_kind = make(
+                [
+                    1 if "_ramp_" in p else 2 if "_burst_" in p else 0
+                    for p in stage["cohort_purposes"]
+                ]
+            )
+            if self.progressive:
+                self.height_turn = make(
+                    ["_turn025_" in p or "_turn040_" in p for p in stage["cohort_purposes"]]
+                ).bool()
+        if program in u.DOWNHILL_PROGRAMS:
+            from .motion_downhill_runtime import DownhillRuntime
+
+            self.downhill = DownhillRuntime(env)
+        if program == matrix.PROGRAM:
+            from .motion_matrix_runtime import Runtime
+
+            self.matrix = Runtime(self)
 
     def _bank(self, bank):
         names = self.env.robot.joint_names
@@ -144,21 +179,95 @@ class UnifiedRuntime:
                 yaw=yaw,
                 slip=slip,
             )
-        return torch.cat((ids[receive], ids[drops]))
+        seeded = [ids[receive], ids[drops]]
+        if self.downhill is not None:
+            down = (self.axis[ids] == u.DOWNHILL).nonzero(as_tuple=True)[0]
+            stair_ids = ids[down]
+            if len(stair_ids):
+                local = self.downhill.local[stair_ids]
+                low, high = d.SPAWN_DISTANCE_M
+                distance = low + (high - low) * (draw[down, 8] + 1) * 0.5
+                speed = d.SPEED_MPS + 0.10 * draw[down, 6]
+                zero = torch.zeros_like(speed)
+                surface_z = zero
+                forward_offset = -distance
+                if self.progressive:
+                    p = self.downhill.progress
+                    first = p.start_tread[local]
+                    lo, hi = d.TRANSITION_SPAWN_M
+                    near = lo + (hi - lo) * (draw[down, 8] + 1) * 0.5
+                    forward_offset = first * d.TREAD_M - torch.where(first > 0, near, distance)
+                    surface_z = -first * d.RISE_M
+                    speed = p.speed[local]
+                neutral = torch.full_like(level[down], 5)  # 0.275 m level leg pose
+                self._seed(
+                    stair_ids,
+                    self.banks[1],
+                    level[down] * 0,
+                    neutral,
+                    forward=speed,
+                    lateral=0.03 * draw[down, 7],
+                    vertical=zero,
+                    extra_height=zero,
+                    yaw=0.035 * draw[down, 9],
+                    slip=0.025 * draw[down, 3],
+                    forward_offset=forward_offset,
+                    surface_z=surface_z,
+                    reverse_heading=speed < 0 if self.outcome else None,
+                )
+                self.downhill.progress.reset(
+                    local,
+                    e.motion_timing.tick,
+                    e.scene.env_origins[stair_ids, 1] + forward_offset,
+                )
+            seeded.append(stair_ids)
+        if self.matrix is not None:
+            seeded.append(self.matrix.seed(ids, draw))
+        return torch.cat(seeded)
 
-    def _seed(self, ids, bank, level, row, *, forward, lateral, vertical, extra_height, yaw, slip):
+    def _seed(
+        self,
+        ids,
+        bank,
+        level,
+        row,
+        *,
+        forward,
+        lateral,
+        vertical,
+        extra_height,
+        yaw,
+        slip,
+        forward_offset=0.0,
+        surface_z=0.0,
+        reverse_heading=None,
+        heading=None,
+        plant_slope=None,
+    ):
         from isaaclab.utils.math import quat_mul
 
         e = self.env
-        base_angle = e.DR_static_ground_angle[ids]
+        base_angle = e.DR_static_ground_angle[ids] if plant_slope is None else plant_slope
         z = bank["height_m"][level, row] + extra_height
         nominal = bank["quaternion"][level, row]
+        if heading is not None:
+            zero = heading * 0
+            rotate = torch.stack((zero, zero, (heading / 2).sin(), (heading / 2).cos()), -1)
+            nominal = quat_mul(rotate, nominal)
         slope = torch.stack(
             (torch.sin(base_angle / 2), base_angle * 0, base_angle * 0, torch.cos(base_angle / 2)),
             -1,
         )
-        root = torch.cat((e.scene.env_origins[ids].clone(), quat_mul(slope, nominal)), -1)
-        root[:, 2] += z
+        orientation = quat_mul(slope, nominal)
+        if reverse_heading is not None:
+            # XYZW half turn about world Z: qz(π) * q. Rotate the complete
+            # attitude and root twist, keeping leg/channel conventions intact.
+            x, y, zq, w = orientation.unbind(-1)
+            flipped = torch.stack((-y, x, w, -zq), -1)
+            orientation = torch.where(reverse_heading[:, None], flipped, orientation)
+        root = torch.cat((e.scene.env_origins[ids].clone(), orientation), -1)
+        root[:, 1] += forward_offset
+        root[:, 2] += z + surface_z
         q = bank["q"][level, row]
         dq = bank["dq"][level, row]
         angular = bank["angular_w"][level, row]
@@ -174,6 +283,9 @@ class UnifiedRuntime:
             ),
             -1,
         )
+        if reverse_heading is not None:
+            flipped = velocity * velocity.new_tensor([-1, -1, 1, -1, -1, 1])
+            velocity = torch.where(reverse_heading[:, None], flipped, velocity)
         wheel = forward[:, None] * bank["wheel_gain"][level, row]
         dq[:, self.wheels] = wheel * torch.stack((1 + slip, 1 - slip), -1)
         e.robot.write_root_pose_to_sim_index(root_pose=root, env_ids=ids)
@@ -206,19 +318,26 @@ class UnifiedRuntime:
                 slot[seeded] = target
             b.targets[:, seeded] = target[None]
         self.weight[ids] = e.robot.data.body_mass.torch[ids].sum(-1) * 9.81
+        if self.matrix is not None:
+            self.matrix.reset_wrench(ids)
 
     def sample_native(self):
         ids = self.drop_ids
         e = self.env
         tick = e.motion_timing.tick
-        if self.last_native_tick == tick or not len(ids):
+        if self.last_native_tick == tick:
             return
         self.last_native_tick = tick
-        force = e.sensor.data.net_forces_w.torch
-        loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
-        body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
-        self.progress.native(ids, tick, loads, body)
-        if self.probe_capture is not None:
+        if len(ids):
+            force = e.sensor.data.net_forces_w.torch
+            loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
+            body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
+            self.progress.native(ids, tick, loads, body)
+        if self.downhill is not None:
+            self.downhill.sample(tick, self.weight)
+        if self.matrix is not None:
+            self.matrix.sample(tick)
+        if self.probe_capture is not None and len(ids):
             self.probe_capture(e, tick, loads, body)
 
     def modes(self, command):
@@ -227,34 +346,80 @@ class UnifiedRuntime:
             self.axis,
             asymmetric=self.progress.asymmetric(self.axis, self.env.motion_timing.tick),
             is_flat=getattr(self.env, "motion_flat_terrain", None),
+            progressive=self.progressive,
+            turning_height=(
+                self.height_turn[self.env.command_index] if self.height_turn is not None else None
+            ),
         )
 
     def exempt_height(self):
         air, buffer = drop_masks(self.axis, self.progress.touch_ms, self.env.motion_timing.tick)
-        return air | buffer
+        exempt = air | buffer
+        if self.downhill is not None:
+            down = self.downhill.progress
+            height = down.air | down.buffer | down.height_transition
+            if self.outcome:
+                # Height above the tread directly under the root jumps at
+                # each lip. The outcome uses actual runout height and load.
+                height |= down.started & (down.final_tick < 0)
+            exempt |= self.downhill.expand(height)
+        return exempt
 
     def loads(self):
         e = self.env
         ordinary = e.sensor.data.net_forces_w.torch[:, e.wheel_sensor_ids, 2].clamp_min(0)
-        return torch.where((self.axis == u.DROP)[:, None], self.progress.load, ordinary)
+        loads = torch.where((self.axis == u.DROP)[:, None], self.progress.load, ordinary)
+        if self.downhill is not None:
+            loads[self.downhill.ids] = self.downhill.progress.load
+        return loads
 
     def command(self, age, target, goals):
         r = self.progress
-        return u.schedule(
-            age, target, goals, self.axis, r.rise_tick * 0.01, r.launch_tick * 0.01, self.wave
+        cmd, rate = u.schedule(
+            age,
+            target,
+            goals,
+            self.axis,
+            r.rise_tick * 0.01,
+            r.launch_tick * 0.01,
+            self.wave,
+            outcome=self.outcome,
         )
+        if self.dynamic_kind is not None:
+            kind = self.dynamic_kind[self.env.command_index]
+            cmd[:, 0] = torch.where(
+                self.axis == u.DYNAMIC, u.dynamic_speed(age, target, kind), cmd[:, 0]
+            )
+        return cmd, rate
 
     def phase_flags(self, age, goals):
         r = self.progress
         settled = torch.where(self.axis == u.DROP, r.settle_ms >= 0, r.brake_tick >= 0)
-        return u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
+        if self.downhill is not None:
+            settled[self.downhill.ids] = self.downhill.progress.final_tick >= 0
+        quiet, ramp = u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
+        dynamic = self.axis == u.DYNAMIC
+        return quiet & ~dynamic, ramp & ~dynamic
 
     def finish(self, result):
         e = self.env
         short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
         terminal, truncated = result
         step = e.rise_hold.episode.steps
-        timeout = (truncated | (short & (step >= u.SHORT_STEPS))) & ~terminal
+        due = (short & (step >= u.SHORT_STEPS)) | (
+            (self.axis == u.DYNAMIC) & (step >= u.DYNAMIC_STEPS)
+        )
+        if self.outcome:
+            due |= u.short_focus(self.axis) & (step >= u.SHORT_FOCUS_STEPS)
+        if self.downhill is not None:
+            down = self.downhill
+            due[down.ids] = down.due(step)
+            e.recovery_snapshot[down.ids, 4] = (
+                e.recovery_snapshot[down.ids, 4].bool() | down.progress.invalid
+            ).to(e.recovery_snapshot)
+        if self.matrix is not None:
+            due |= (self.axis == u.CURB) & (step >= matrix.CURB_STEPS)
+        timeout = (truncated | due) & ~terminal
         e.rise_hold.normal_timeout.copy_(timeout)
         e.episode_result_snapshot[:, 1] = timeout
         e.episode_result_snapshot[:, 4] = terminal | timeout
@@ -283,11 +448,20 @@ class UnifiedRuntime:
             weight=self.weight,
             load=self.loads(),
         )
+        if self.downhill is not None:
+            self.downhill.observe(
+                e.motion_timing.tick,
+                valid=e.student_actor_valid & s[:, 29].bool() & ~result[0],
+                weight=self.weight,
+            )
+        if self.matrix is not None:
+            self.matrix.observe(e.student_actor_valid & s[:, 29].bool(), result[0])
 
     def readback(self):
         e = self.env
         r = self.progress
-        seeded = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
+        original_seeded = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
+        seeded = original_seeded | (self.axis == u.DOWNHILL)
         from ground_height import from_env
 
         entry = e.motion_timing.tick == 0
@@ -314,14 +488,21 @@ class UnifiedRuntime:
         )
         if entry and (not bool(seeded.any()) or not all(checks.values())):
             raise RuntimeError("Motion v3 physical reset/readback differs: " + str(checks))
-        return dict(
+        result = dict(
             checks=checks,
-            version=u.REWARD,
+            version=self.reward_version,
             Actor=31,
             Critic=881,
-            simulated_receive_rows=int(seeded.sum()) - len(self.drop_ids),
+            simulated_receive_rows=int(original_seeded.sum()) - len(self.drop_ids),
             drop_rows=len(self.drop_ids),
             native_contact_sample_ms=1,
             observed_drop_touch_rows=int((r.touch_ms >= 0).sum()),
             peak_combined_main_wheel_load_N=float(r.impact_max.max()),
         )
+        if self.downhill is not None:
+            self.downhill.open_contacts()
+            result["downhill"] = e.motion_downhill_readback
+        if self.matrix is not None:
+            self.matrix.open()
+            result["full_matrix"] = e.motion_matrix_readback
+        return result

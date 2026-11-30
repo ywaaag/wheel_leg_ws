@@ -40,6 +40,14 @@ def rebuild_inputs(spec, job, *, stage=None):
                 },
                 "terrain_scene": job.assets.get("terrain_scene"),
                 "terrain_families": stage.get("terrain_families"),
+                **(
+                    {
+                        "motion_downhill_scene": job.assets["motion_downhill_scene"],
+                        "downhill_risers": stage["downhill_risers"],
+                    }
+                    if job.assets.get("motion_downhill_scene")
+                    else {}
+                ),
             },
             physics={
                 **{

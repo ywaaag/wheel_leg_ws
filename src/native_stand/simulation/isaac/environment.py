@@ -56,6 +56,8 @@ def environment(
     maneuver = strategy is not None and strategy.maneuver
     stage = spec["curriculum"]["stages"][0]
     cfg = apply(CommandEnvCfg(), spec, envs=envs, mode="evaluation")
+    from native_stand.tasks.motion.complete_matrix import SCENE as MATRIX_SCENE
+    from native_stand.tasks.motion.downhill import SCENE_KEY
     from native_stand.tasks.motion.unified_level import ASSET_KEY as UNIFIED_KEY
 
     if job.assets.get(UNIFIED_KEY):
@@ -158,6 +160,8 @@ def environment(
                 else {}
             ),
             **({"stair_scene": job.assets["stair_scene"]} if job.assets.get("stair_scene") else {}),
+            **({SCENE_KEY: job.assets[SCENE_KEY]} if job.assets.get(SCENE_KEY) else {}),
+            **({MATRIX_SCENE: job.assets[MATRIX_SCENE]} if job.assets.get(MATRIX_SCENE) else {}),
         },
         spec["student_training"]["height_dr_state"],
         handover=router,
@@ -195,6 +199,13 @@ def environment(
         def forward(self, *args, **kwargs):
             raise RuntimeError("stand-policy execution forbidden")
 
+    quality = {}
+    if job.assets.get(SCENE_KEY):
+        # The legacy bundle still supplies the established base reward, but its
+        # quality implementation predates the downhill support clock.
+        from native_stand.tasks.motion.quality_termination import QualityTermination
+
+        quality["quality_termination_factory"] = QualityTermination
     env = cls(
         cfg,
         recovery_config=recovery,
@@ -211,6 +222,7 @@ def environment(
         student_command_height=spec["student_training"].get("target_height_m", 0.34),
         motion_training_config=spec["student_training"],
         runtime_stage=stage,
+        **quality,
     )
     if maneuver:
         from .maneuver_runtime import attach

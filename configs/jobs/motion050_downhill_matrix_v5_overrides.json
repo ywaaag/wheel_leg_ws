@@ -1,0 +1,28 @@
+{
+  "curriculum": {"version": "motion050_contact_downhill_matrix_branch_v5"},
+  "reward": {"version": "motion050_contact_downhill_matrix_reward_v5"},
+  "assets": {
+    "branch_course": {
+      "version": "motion050_contact_downhill_matrix_branch_v5",
+      "command_program_version": "motion050_contact_downhill_matrix_schedule_v5",
+      "focus_weights": {
+        "relay_brake025": 0.16,
+        "relay_brake_rise_launch": 0.15,
+        "drop_catch": 0.12,
+        "level_turn": 0.08,
+        "straight_micro_yaw": 0.06,
+        "downhill020": 0.18,
+        "dynamic_speed": 0.10,
+        "rough_h1": 0.08,
+        "multi_height": 0.07
+      },
+      "targets": {
+        "dynamic_speed": [[1.5, 0, 0.34], [2.2, 0, 0.34], [3, 0, 0.34], [3.6, 0, 0.34]],
+        "rough_h1": [[0.8, 0, 0.34], [1.4, 0, 0.34], [2, 0, 0.34], [2.6, 0, 0.34]],
+        "multi_height": [[0.8, 0.35, 0.25], [1.2, 0.50, 0.25], [1.8, 0.65, 0.25]]
+      },
+      "initial_levels": {"dynamic_speed": 0, "rough_h1": 0, "multi_height": 0},
+      "basis": "35% base rehearsal, 20.15% relay, 11.7% measured downhill, plus drops, turns, micro yaw, dynamic speed, four H1 lanes and 0.20–0.40 m height practice"
+    }
+  }
+}

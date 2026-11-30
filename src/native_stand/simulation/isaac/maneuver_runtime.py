@@ -70,6 +70,12 @@ class QualityAdapter:
             # Only the legacy target-height gate is inapplicable in flight
             # and during compression. All other channels see measured state.
             measured_height = torch.where(v3.exempt_height(), 0.34, measured_height)
+        downhill = None if v3 is None else v3.downhill
+        if downhill is not None:
+            support = downhill.progress.air
+            if v3.outcome:
+                support = downhill.progress.started
+            kw["support_grace"] = downhill.expand(support)
         decision = self.original.observe(
             **{
                 **kw,
@@ -87,8 +93,51 @@ class QualityAdapter:
         self.original.sent |= hard
         if v3 is not None:
             body = (v3.axis == unified.DROP) & v3.progress.body_hit & kw["controlled"] & kw["valid"]
-            decision["terminated"] |= body
-            self.original.sent |= body
+            failed = body
+            if downhill is not None:
+                active = kw["controlled"] & kw["valid"]
+                body = body | (downhill.expand(downhill.progress.body_hit) & active)
+                failed = body | (downhill.expand(downhill.progress.failed()) & active)
+                if not v3.outcome:
+                    decision["causes"][:, -1] |= (
+                        downhill.expand(downhill.progress.long_air) & active
+                    )
+            matrix = getattr(v3, "matrix", None)
+            if matrix is not None:
+                active = kw["controlled"] & kw["valid"]
+                body |= matrix.native_hit & active
+                fault = (
+                    matrix.invalid
+                    | (
+                        matrix.penetration
+                        < -self.env.recovery_config["initialization"]["severe_penetration_m"]
+                    )
+                ) & active
+                if getattr(self.env, "student_fault_diagnostics_enabled", False):
+                    self.env.student_matrix_fault_components = {
+                        "invalid_contact_stream": matrix.invalid.clone(),
+                        "minimum_native_gap_m": matrix.native_penetration.clone(),
+                        "minimum_protection_gap_m": matrix.penetration.clone(),
+                        "matrix_fault": fault,
+                    }
+                    if matrix.single_side_witness is not None:
+                        self.env.student_matrix_fault_components[
+                            "single_side_native_rejections"
+                        ] = matrix.single_side_witness.corrections.clone()
+                    if matrix.curb_witness is not None:
+                        self.env.student_matrix_fault_components["curb_native_rejections"] = (
+                            matrix.curb_witness.corrections.clone()
+                        )
+                        for i, key in enumerate(("gap_m", "previous_bound_m", "bound_m", "tick")):
+                            self.env.student_matrix_fault_components["curb_fault_sample_" + key] = (
+                                matrix.curb_fault_sample[:, i].clone()
+                            )
+                self.env.recovery_snapshot[:, 4] = (
+                    self.env.recovery_snapshot[:, 4].bool() | fault
+                ).to(self.env.recovery_snapshot)
+                failed |= body | fault
+            decision["terminated"] |= failed
+            self.original.sent |= failed
             self.env.recovery_cause_snapshot[:, 4] |= body
         return decision
 
@@ -157,6 +206,14 @@ def append_critic(env, value):
 
 def environment_class(base, config, *, reward_config=None):
     class ManeuverEnvironment(base):
+        def close(self):
+            runtime = getattr(self, "motion_unified", None)
+            if runtime is not None and runtime.downhill is not None:
+                runtime.downhill.close()
+            if runtime is not None and getattr(runtime, "matrix", None) is not None:
+                runtime.matrix.close()
+            return super().close()
+
         def _reset_idx(self, ids):
             result = super()._reset_idx(ids)
             if getattr(self, "maneuver_ready", False):
@@ -191,10 +248,13 @@ def environment_class(base, config, *, reward_config=None):
 
                     result = v3.finish(result)
                     age = self.rise_hold.episode.steps.float() * 0.01
+                    end = unified.scoring_end(v3.axis, outcome=v3.outcome)
                     scoring = (
                         age
                         >= unified.scoring_start(self.target_xy, self.maneuver_goal_height, v3.axis)
-                    ) & (age <= 31.0)
+                    ) & (age <= end)
+                    if v3.outcome:
+                        scoring &= (v3.axis != unified.TURN) | (age < end)
                     v3.observe(result, scoring)
                     v3_reward(self, config)
                 elif (
@@ -257,7 +317,7 @@ def attach(
             EXTENDED_VERSION,
             RELAY_RAISE_VERSION,
             RELAY_RECEIVE_VERSION,
-            unified.PROGRAM,
+            *unified.PROGRAMS,
         ):
             raise ValueError("Unknown maneuver timing version")
         command_function = (
@@ -280,7 +340,7 @@ def attach(
 
         env.motion_relay_receive = RelayRuntime(env, relay_bank)
         command_function = env.motion_relay_receive.command
-    elif command_program_version == unified.PROGRAM:
+    elif command_program_version in unified.PROGRAMS:
         from .motion_unified_runtime import UnifiedRuntime
 
         env.motion_unified = UnifiedRuntime(env, v3_banks)

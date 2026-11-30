@@ -6,12 +6,44 @@ import math
 
 import torch
 
+from . import complete_matrix as matrix
+from .downhill import AXIS as DOWNHILL_AXIS
+from .downhill import HEIGHT_M, OUTCOME_STAGES, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
 
 COURSE = "motion040_relay_brake_drop_level_branch_v3"
 PROGRAM = "motion040_relay_brake_drop_level_schedule_v3"
 REWARD = "motion_flat_relay_brake_drop_level_v3"
 ASSET_KEY = "motion_unified_level"
+DOWNHILL_COURSE = "motion040_relay_brake_drop_level_downhill_branch_v4"
+DOWNHILL_PROGRAM = "motion040_relay_brake_drop_level_downhill_schedule_v4"
+DOWNHILL_REWARD = "motion_flat_relay_brake_drop_level_downhill_v4"
+MIXED_COURSE = "motion050_contact_downhill_matrix_branch_v5"
+MIXED_PROGRAM = "motion050_contact_downhill_matrix_schedule_v5"
+MIXED_REWARD = "motion050_contact_downhill_matrix_reward_v5"
+PROGRESSIVE_COURSE = "motion050_progressive_downhill_matrix_branch_v6"
+PROGRESSIVE_PROGRAM = "motion050_progressive_downhill_matrix_schedule_v6"
+PROGRESSIVE_REWARD = "motion050_progressive_downhill_matrix_reward_v6"
+OUTCOME_COURSE = "motion050_runout_downhill_matrix_branch_v7"
+OUTCOME_PROGRAM = "motion050_runout_downhill_matrix_schedule_v7"
+OUTCOME_REWARD = "motion050_runout_downhill_matrix_reward_v7"
+OUTCOME_COURSES = (OUTCOME_COURSE, matrix.COURSE)
+OUTCOME_PROGRAMS = (OUTCOME_PROGRAM, matrix.PROGRAM)
+DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
+DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
+MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
+MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
+PROGRESSIVE_COURSES = (PROGRESSIVE_COURSE, *OUTCOME_COURSES)
+PROGRESSIVE_PROGRAMS = (PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
+COURSE_REWARDS = dict(
+    zip(
+        (COURSE, *DOWNHILL_COURSES),
+        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD, OUTCOME_REWARD, matrix.REWARD),
+        strict=True,
+    )
+)
+PROGRAM_REWARDS = dict(zip((PROGRAM, *DOWNHILL_PROGRAMS), COURSE_REWARDS.values(), strict=True))
+PROGRAMS = tuple(PROGRAM_REWARDS)
 
 AXES = (
     "relay_brake025",
@@ -21,7 +53,32 @@ AXES = (
     "straight_micro_yaw",
 )
 BRAKE, LAUNCH, DROP, TURN, MICRO = range(1, 6)
+DOWNHILL = 6
+DYNAMIC, ROUGH, MULTI_HEIGHT = range(7, 10)
+SLOPE, CURB, HIGH_SPIN = range(10, 13)
+ROUGH_FAMILIES = {
+    "waves": "steep_waves_H1",
+    "cobbles": "cobblestones_H1",
+    "rubble": "broken_rubble_H1",
+    "pitted": "pitted_road_H1",
+}
 SHORT_STEPS = 300
+DYNAMIC_STEPS = 1500
+SHORT_FOCUS_STEPS = 1500
+DYNAMIC_STEP_EDGES = (1.5, 4.5, 7.0, 10.0)
+DYNAMIC_BURST_EDGES = (1.5, 3.0, 7.0, 8.5)
+DYNAMIC_BURST_RAMP_S = 0.30
+DYNAMIC_RESPONSE_GRACE_S = 0.75
+DYNAMIC_RESPONSE_DWELL_STEPS = 5
+DYNAMIC_STOP_SPEED_MPS = 0.10
+DYNAMIC_TRANSITION_PITCH = math.radians(10)
+TURN_ENTER_S, TURN_STEADY_S, TURN_EXIT_S, TURN_RECOVERED_S = 4.5, 7.5, 23.0, 26.0
+TURN_TRANSITION_PEAK = math.radians(8)
+ROUGH_RMS_DEG = 5
+ROUGH_PEAK_DEG = 10
+BRAKE_TAIL_GOOD_FRACTION = 0.90
+BRAKE_TAIL_MAE_MPS = 0.05
+BRAKE_LAST_100MS_MAE_MPS = 0.08
 BUFFER_MS = 350
 ANGLE_PEAK = math.radians(5)
 ANGLE_RMS = math.radians(3)
@@ -64,35 +121,132 @@ ANCHORS = dict(
     approach040=[2, 0, 0.40],
     low_stand025=[0, 0, 0.25],
 )
+DOWNHILL_TARGETS = {**TARGETS, DOWNHILL_AXIS: [[1.0, 0.0, 0.34]] * len(RISERS)}
+MIXED_TARGETS = {
+    **DOWNHILL_TARGETS,
+    "dynamic_speed": [[v, 0.0, 0.34] for v in (1.5, 2.2, 3.0, 3.6)],
+    "rough_h1": [[v, 0.0, 0.34] for v in (0.8, 1.4, 2.0, 2.6)],
+    "multi_height": [[0.8, 0.35, 0.25], [1.2, 0.50, 0.25], [1.8, 0.65, 0.25]],
+}
+# Fractions are conditional on the .65 focus pool: .2015 relay, .117 downhill.
+MIXED_WEIGHTS = dict(
+    zip(MIXED_TARGETS, (0.16, 0.15, 0.12, 0.08, 0.06, 0.18, 0.10, 0.08, 0.07), strict=True)
+)
+PROGRESSIVE_TARGETS = {
+    **MIXED_TARGETS,
+    DOWNHILL_AXIS: [[speed, 0.0, HEIGHT_M] for _, speed in PROGRESSIVE_STAGES],
+}
+OUTCOME_TARGETS = {
+    **MIXED_TARGETS,
+    DOWNHILL_AXIS: [[speed, 0.0, HEIGHT_M] for _, speed in OUTCOME_STAGES],
+}
+MODERATE_DR = (0.25, 0.50)
+
+
+def descent_stage(course, level):
+    if course in OUTCOME_COURSES:
+        return OUTCOME_STAGES[level]
+    if course == PROGRESSIVE_COURSE:
+        return PROGRESSIVE_STAGES[level]
+    return RISERS[level], SPEED_MPS
+
+
+def short_focus(axis):
+    return (
+        (axis == MICRO)
+        | (axis == MULTI_HEIGHT)
+        | (axis == ROUGH)
+        | (axis == SLOPE)
+        | (axis == HIGH_SPIN)
+    )
+
+
+def outcome_scoring_configuration():
+    return {
+        "version": "motion050_segmented_outcomes_v2",
+        "short_focus_steps": SHORT_FOCUS_STEPS,
+        "dynamic_transition_grace_s": DYNAMIC_RESPONSE_GRACE_S,
+        "dynamic_minimum_stable_response_steps": DYNAMIC_RESPONSE_DWELL_STEPS,
+        "dynamic_stop_speed_mps": DYNAMIC_STOP_SPEED_MPS,
+        "dynamic_speed_tolerance": {"relative": 0.15, "floor_mps": 0.20},
+        "dynamic_transition_roll_pitch_peak_deg": [5, 10],
+        "dynamic_steady_rms_peak_deg": [3, 5],
+        "dynamic_steady_mirror_rms_rad": MIRROR_RMS,
+        "turn_transition_peak_deg": 8,
+        "turn_phase_edges_s": [TURN_ENTER_S, TURN_STEADY_S, TURN_EXIT_S, TURN_RECOVERED_S],
+        "rough_directions": [-1, 1],
+        "rough_roll_pitch_rms_deg": ROUGH_RMS_DEG,
+        "rough_roll_pitch_peak_deg": ROUGH_PEAK_DEG,
+        "rough_flat_support_and_height_scoring": False,
+        "brake_tail_s": 0.50,
+        "brake_tail_ready_fraction": BRAKE_TAIL_GOOD_FRACTION,
+        "brake_tail_vx_mae_mps": BRAKE_TAIL_MAE_MPS,
+        "brake_final_100ms_vx_mae_mps": BRAKE_LAST_100MS_MAE_MPS,
+    }
 
 
 def validate_course(config):
+    downhill = config["version"] in DOWNHILL_COURSES
+    targets = DOWNHILL_TARGETS if downhill else TARGETS
+    weights = {**WEIGHTS, "drop_catch": 0.12, DOWNHILL_AXIS: 0.14} if downhill else WEIGHTS
+    program = DOWNHILL_PROGRAM if downhill else PROGRAM
+    if config["version"] == MIXED_COURSE:
+        targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
+    elif config["version"] in PROGRESSIVE_COURSES:
+        v7 = config["version"] in OUTCOME_COURSES
+        targets = OUTCOME_TARGETS if v7 else PROGRESSIVE_TARGETS
+        weights, program = MIXED_WEIGHTS, OUTCOME_PROGRAM if v7 else PROGRESSIVE_PROGRAM
+        if config["version"] == matrix.COURSE:
+            include_curb = matrix.CURB in config.get("targets", {})
+            targets = matrix.targets(targets, include_curb=include_curb)
+            weights = matrix.WEIGHTS if include_curb else matrix.WEIGHTS_NO_CURB
+            program = matrix.PROGRAM
+        if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
+            raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
     if (
-        config["command_program_version"] != PROGRAM
-        or config["targets"] != TARGETS
+        config["command_program_version"] != program
+        or config["targets"] != targets
         or config["fractions"] != FRACTIONS
-        or config["focus_weights"] != WEIGHTS
+        or config["focus_weights"] != weights
         or config["anchors"] != ANCHORS
         or config["minimum_signed_yaw_gain"] != 0.75
-        or config["terrain_by_axis"]
+        or config["terrain_by_axis"] != ({DOWNHILL_AXIS: DOWNHILL_AXIS} if downhill else {})
     ):
-        raise ValueError("Unified Motion v3 must use its five explicit flat focus axes")
+        raise ValueError("Unified Motion course, sampling or terrain declaration differs")
 
 
 def axis_id(name):
+    extra = {
+        DOWNHILL_AXIS: DOWNHILL,
+        "dynamic_speed": DYNAMIC,
+        "rough_h1": ROUGH,
+        "multi_height": MULTI_HEIGHT,
+        matrix.SLOPE: SLOPE,
+        matrix.CURB: CURB,
+        **dict.fromkeys(matrix.SPIN, HIGH_SPIN),
+    }
+    if name in extra:
+        return extra[name]
     return AXES.index(name) + 1 if name in AXES else 0
 
 
-def variants(axis, target):
+def variants(axis, target, *, outcome=False, complete=False):
     """Fixed cohort keys for both DR profiles; coverage never inferred from commands alone."""
     vx, yaw, height = target
+    if complete:
+        expanded = matrix.variants(axis, target)
+        if expanded is not None:
+            return expanded
     if axis == "level_turn":
         return [(f"{i}_{j}", (i * vx, j * yaw, height), 0.25) for i in (-1, 1) for j in (-1, 1)]
     if axis == "straight_micro_yaw":
+        heights = (
+            ((0.34, 0.46), (0.25, 0.27), (0.40, 0.27))
+            if outcome
+            else ((0.34, 0.76), (0.25, 0.12), (0.40, 0.12))
+        )
         return [
-            (f"{i}_{h}", (i * vx, 0.25, h), weight * 0.5)
-            for i in (-1, 1)
-            for h, weight in ((0.34, 0.76), (0.25, 0.12), (0.40, 0.12))
+            (f"{i}_{h}", (i * vx, 0.25, h), weight * 0.5) for i in (-1, 1) for h, weight in heights
         ]
     if axis == "drop_catch":
         return [
@@ -100,22 +254,79 @@ def variants(axis, target):
             for h, weight in ((0.34, 0.8), (0.40, 0.2))
             for speed, sample in ((0.0, 0.17), (1.0, 0.23), (2.0, 0.36), (2.5, 0.24))
         ]
+    if axis == "rough_h1":
+        if outcome:
+            return [
+                (f"{family}_{sign}", (sign * vx, 0, height), 0.125)
+                for family in ROUGH_FAMILIES
+                for sign in (-1, 1)
+            ]
+        return [(tag, (vx, 0, height), 0.25) for tag in ROUGH_FAMILIES]
+    if axis == DOWNHILL_AXIS and outcome:
+        return descent_variants(target, transition=False)
+    if axis == "dynamic_speed":
+        return [(tag, (vx, 0, height), 1 / 3) for tag in ("step", "ramp", "burst")]
+    if axis == "multi_height":
+        return [
+            ("stand020", (0, 0, 0.20), 0.16),
+            ("straight020", (min(vx, 1.0), 0, 0.20), 0.16),
+            ("straight025", (vx, 0, 0.25), 0.18),
+            ("straight030", (vx, 0, 0.30), 0.18),
+            ("turn025", (min(vx, 1.4), yaw, 0.25), 0.16),
+            ("turn040", (min(vx, 1.8), -yaw, 0.40), 0.16),
+        ]
     return [("base", target, 1.0)]
+
+
+def descent_variants(target, *, transition):
+    vx, yaw, height = target
+    poses = (0.70, 0.15, 0.15) if transition else (1.0,)
+    return [
+        (f"{sign}_{tread}", (sign * vx, yaw, height), 0.5 * weight)
+        for sign in (-1, 1)
+        for tread, weight in enumerate(poses)
+    ]
+
+
+def dynamic_speed(age, target, kind):
+    """0–forward–brake–reverse, with visible step, ramp and burst variants."""
+    vx = target[:, 0]
+    zero = torch.zeros_like(age)
+    up, down, reverse, stop = DYNAMIC_STEP_EDGES
+    step = torch.where((age >= up) & (age < down), vx, zero)
+    step = torch.where((age >= reverse) & (age < stop), -vx, step)
+    ramp = ((age - 1.0) / 2.5).clamp(0, 1) - 2 * ((age - 5.0) / 4.0).clamp(0, 1)
+    ramp += ((age - 10.5) / 2.5).clamp(0, 1)
+    up, down, reverse, stop = DYNAMIC_BURST_EDGES
+    width = DYNAMIC_BURST_RAMP_S
+    burst = ((age - up) / width).clamp(0, 1) - ((age - down) / width).clamp(0, 1)
+    burst -= ((age - reverse) / width).clamp(0, 1) - ((age - stop) / width).clamp(0, 1)
+    return torch.where(kind == 1, vx * ramp, torch.where(kind == 2, vx * burst, step))
 
 
 def roll_target(command):
     return torch.zeros_like(command[:, 1])
 
 
-def modes(command, axis, *, asymmetric, is_flat):
+def modes(command, axis, *, asymmetric, is_flat, progressive=False, turning_height=None):
     moving = command[:, 0].abs() > 0.05
     turning = command[:, 1].abs() > 0.05
-    micro = (axis == MICRO) | ((axis != TURN) & (command[:, 1].abs() <= 0.25)) & moving
+    small_yaw = (axis != TURN) & (command[:, 1].abs() <= 0.25)
+    if progressive:
+        small_yaw &= axis != MULTI_HEIGHT
+    micro = (axis == MICRO) | (small_yaw & moving)
     travel = moving & turning & ~micro
+    if progressive and turning_height is not None:
+        # A named height-turn row stays asymmetric through its yaw ramp,
+        # even before the instantaneous yaw command crosses 0.05 rad/s.
+        travel |= moving & (command[:, 1].abs() > 1e-6) & (axis == MULTI_HEIGHT) & turning_height
     spin = ~moving & turning & (axis != MICRO)
     straight = moving & ~travel
     standing = ~moving & ~spin
-    symmetry = (straight | standing) & ~asymmetric
+    symmetry = (
+        (straight | standing) & ~asymmetric & (axis != DOWNHILL) & (axis != SLOPE) & (axis != CURB)
+    )
+    symmetry &= axis != HIGH_SPIN
     if is_flat is not None:
         symmetry &= is_flat
     return dict(
@@ -140,12 +351,17 @@ def drop_release(h, gap, injected):
     return clearance, vertical
 
 
-def schedule(age, target, goals, axis, rise, launch, wave):
+def schedule(age, target, goals, axis, rise, launch, wave, *, outcome=False):
     # For the ordinary 0.34/0.40/0.25 m anchors and real curves, use the
     # existing verified height-first ramp. Micro-yaw starts with translation.
     micro = axis == MICRO
     ordinary_xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
     cmd, rate = extended_tensor_program(age, ordinary_xy, goals)
+    if outcome:
+        # Retain the original straight approach and yaw entry ramp, then
+        # issue a real, visible exit. Never charge exit samples as steady turn.
+        turn_exit = ((age - TURN_EXIT_S) / 2.0).clamp(0, 1)
+        cmd[:, 1] *= torch.where(axis == TURN, 1 - turn_exit, 1.0)
     micro_yaw = wave[:, 0] * torch.where(
         wave[:, 3] > 0,
         torch.sin(age * wave[:, 1] + wave[:, 2]),
@@ -159,11 +375,12 @@ def schedule(age, target, goals, axis, rise, launch, wave):
     cmd[:, 2] = torch.where(halt, torch.where(climbing, h, 0.25), cmd[:, 2])
     v = torch.where(launch >= 0, ((age - launch) / 0.28).clamp(0, 1), 0)
     cmd[:, 0] = torch.where(halt, torch.where(axis == LAUNCH, v * target[:, 0], 0), cmd[:, 0])
-    cmd[:, 1] = torch.where(halt | (axis == DROP), 0, cmd[:, 1])
-    cmd[:, 0] = torch.where(axis == DROP, target[:, 0], cmd[:, 0])
-    cmd[:, 2] = torch.where(axis == DROP, goals, cmd[:, 2])
+    continuous = (axis == DROP) | (axis == DOWNHILL)
+    cmd[:, 1] = torch.where(halt | continuous, 0, cmd[:, 1])
+    cmd[:, 0] = torch.where(continuous, target[:, 0], cmd[:, 0])
+    cmd[:, 2] = torch.where(continuous, goals, cmd[:, 2])
     changing = climbing & (age - rise < 0.40 - 1e-5)
-    rate = torch.where(halt | (axis == DROP), torch.where(changing, 0.375, 0), rate)
+    rate = torch.where(halt | continuous, torch.where(changing, 0.375, 0), rate)
     return cmd, rate
 
 
@@ -171,16 +388,26 @@ def phase_flags(age, goals, axis, launch, special_settled):
     quiet, ramp = extended_phase_flags(age, goals)
     halt = (axis == BRAKE) | (axis == LAUNCH)
     return (
-        torch.where(halt | (axis == DROP), special_settled, quiet),
-        torch.where(halt | (axis == DROP), (launch >= 0) & (age - launch < 0.28), ramp),
+        torch.where(halt | (axis == DROP) | (axis == DOWNHILL), special_settled, quiet),
+        torch.where(
+            halt | (axis == DROP) | (axis == DOWNHILL),
+            (launch >= 0) & (age - launch < 0.28),
+            ramp,
+        ),
     )
 
 
 def scoring_start(target, goals, axis):
     micro = axis == MICRO
     xy = torch.stack((target[:, 0], torch.where(micro, 0, target[:, 1])), -1)
-    return torch.where(
-        (axis >= BRAKE) & (axis <= DROP),
+    start = torch.where(
+        (axis == DOWNHILL) | ((axis >= BRAKE) & (axis <= DROP)),
         torch.full_like(goals, 2.25),
         extended_scored_start(xy, goals),
     )
+    return torch.where(axis == DYNAMIC, 1.0, start)
+
+
+def scoring_end(axis, *, outcome=False):
+    end = torch.where(axis == DYNAMIC, 13.0, 31.0)
+    return torch.where(axis == TURN, TURN_EXIT_S, end) if outcome else end

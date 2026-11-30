@@ -329,6 +329,12 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 `simulation.stair_cuda_control` 提供同一 C ABI 的设备张量视图；`simulation.isaac.stair_relay_feedback` 将现有 V4 编码器、理想安装位置 IMU 和电机报告代理转换为该 ABI。`FirmwareStairProbe` 只用于最多四环境的零 PPO 工程验证，仍经原环境和物理时钟。独立 Motion 的抬升和起步档位沿 `SplitCourse`、`maneuver_program`、原 Motion 装配和普通 PPO 窗口消费，不建立第二个生命周期。两条任务使用同一指令斜坡定义，Motion 的独立平地课程没有 Stair 接管。
 
+### Motion连续下台阶
+
+`motion050_runout_downhill_matrix_branch_v7` 复用 `SplitCourse`、同一个 Motion050 Actor 和受控 PPO。`simulation.isaac.motion_downhill_scene` 按行装配单体水密台阶网格、原平面与H1表面；闭链复位、V4和目标队列沿用原链路。`motion_downhill_contacts` 按1 ms读取实际 PhysX 接触，`tasks.motion.downhill` 区分中间踏面诊断和底部跑出平台的真实双轮承重。Actor不读地形真值。`tasks.motion.dynamic_response` 复用实际命令时钟，单列动态速度各阶段的跟踪误差、响应时间和超调；课程继续消费正常PPO回合。v7覆盖文件为 `configs/jobs/motion050_runout_downhill_v7_overrides.json`，旧配方保留原合同。v6到v7仅从原run终态完整checkpoint接续学习状态，绑定实际剩额；新版零PPO物理收据使用同一来源run的固定权重，单独验证碰撞和求解。指标见[Motion能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md#m10连续下台阶)。
+
+`motion050_full_matrix_branch_v8` 在相同适配器上增加 `tasks.motion.complete_matrix` 的配额、定高变体与双向自转晋级。`simulation.isaac.motion_matrix_scene` 构建坡面和小坎网格并查询同源三角形；`motion_matrix_runtime` 使用本车道真实接触、V4 机体外力与原来的执行时钟，供 PPO 评分和保护使用。`wheel-leg train` 仍经统一 owner、不可变源码发布和原有 `full_motion_course_allocated_v2` 新授权协议；先结算旧 Motion 消耗和退役余额，再分配新额度。详情见[全面版接线](docs/MOTION_CAPABILITY_MATRIX.md#全面版-v8-的接线范围)。
+
 ### 历史Motion单Actor台阶
 
 单阶开发协议`motion_stair_probe_v1/v2`复用上述CLI与唯一MotionPlayer物理循环。`simulation.stair_scene`核验SHA绑定的水平实体盒、构造MuJoCo场景叠加和读取真实几何/接触；`tasks.motion.stair_curriculum`保留开发诊断的冻结评分，真值不进入31D Actor。v2聚焦0.40m、实际2m/s接近单级20cm，旧v1保留低速语义。MuJoCo场景身份为`motion_vm1_stair020_overlay_v1`，不与历史平地参考或PhysX混同。

@@ -148,6 +148,8 @@ def subclass(
                 z, _ = surface.sample(positions, check=False)
                 rough = (surface.family_ids > 0)[:, None]
                 gaps = torch.where(rough, points[..., 2] - z, gaps)
+                if hasattr(surface, "curb_gaps"):
+                    gaps = surface.curb_gaps(self, points, gaps, quat_apply_inverse, quat_apply)
                 chassis = gaps[:, helper.chassis].amin(-1)
             return gaps, chassis
 
@@ -155,16 +157,18 @@ def subclass(
             super()._setup_scene()
             from slope_tiles import setup
 
-            from native_stand.tasks.motion.unified_level import PROGRAM
+            from native_stand.tasks.motion import complete_matrix as matrix
+            from native_stand.tasks.motion.downhill import AXIS, SCENE_KEY
+            from native_stand.tasks.motion.unified_level import PROGRAMS
 
             stage = self.stage_spec
-            if stage.get("command_program_version") == PROGRAM:
+            if stage.get("command_program_version") in PROGRAMS:
                 # The frozen ground factory interprets the purpose "motion"
                 # as native horizontal Plane, independently of parameter DR.
                 self.stage_spec = {
                     **stage,
                     "cohort_purposes": [
-                        "motion" if a == "drop_catch" else p
+                        "motion" if a in ("drop_catch", AXIS, matrix.SLOPE, matrix.CURB) else p
                         for a, p in zip(
                             stage["maneuver_tasks"], stage["cohort_purposes"], strict=True
                         )
@@ -174,10 +178,23 @@ def subclass(
                 setup(self, info)
             finally:
                 self.stage_spec = stage
-            if info.get("terrain_scene") is not None:
+            if info.get("terrain_scene") is not None and (
+                info.get(SCENE_KEY) is None
+                or any(f not in ("flat", AXIS) for f in stage["terrain_families"])
+            ):
                 from .terrain_scene import setup as setup_terrain
 
-                setup_terrain(self, info["terrain_scene"])
+                setup_terrain(
+                    self, info["terrain_scene"], separate_families=(AXIS, *matrix.FAMILIES)
+                )
+            if info.get(SCENE_KEY) is not None:
+                from .motion_downhill_scene import setup as setup_downhill
+
+                setup_downhill(self, info[SCENE_KEY])
+            if info.get(matrix.SCENE) is not None:
+                from .motion_matrix_scene import setup as setup_matrix
+
+                setup_matrix(self, info[matrix.SCENE])
             if info.get("stair_scene") is not None:
                 from .stair_scene import setup as setup_stairs
 
@@ -327,6 +344,9 @@ def subclass(
                 return super()._pre_physics_step(actions)
 
             self.identified_dr.maybe_push()
+            runtime = getattr(self, "motion_unified", None)
+            if runtime is not None and runtime.matrix is not None:
+                runtime.matrix.before_policy()
             actual, student = handover.actions(self, actions)
             super()._pre_physics_step(actual)
             self.motion_timing.base.requested[:, [0, 1, 3, 4]] = self.leg_target

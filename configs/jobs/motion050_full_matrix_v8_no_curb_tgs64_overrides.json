@@ -1,0 +1,100 @@
+{
+  "reward": {
+    "version": "motion050_full_matrix_reward_v8",
+    "fields": {
+      "downhill": {
+        "version": "motion_downhill_bidirectional_runout_catch_v5",
+        "stages": [
+          [1, 2.0],
+          [3, 2.0],
+          [6, 2.0],
+          [10, 2.0]
+        ],
+        "command_directions": [-1, 1],
+        "transition_spawn_before_lip_m": [0.035, 0.067],
+        "wheel_contact": "rigid",
+        "height_m": 0.34,
+        "support_wheel_min_N": 2.0,
+        "support_weight_fraction": 0.6,
+        "support_dwell_ms": 20,
+        "absorption_ms": 180,
+        "long_air_diagnostic_ms": 500,
+        "finish_hold_ms": 500,
+        "finish_deadline_ms": 2000,
+        "speed_tolerance_mps": 0.2,
+        "speed_tolerance_fraction": 0.2,
+        "finish_roll_pitch_peak_deg": 5,
+        "rebound_window_ms": 350,
+        "rebound_limit_mps": 0.25,
+        "acceptance_surface": "both_main_wheels_on_bottom_runout",
+        "skipped_treads_are_diagnostic": true,
+        "finish_support_window_ms": 500,
+        "finish_support_min_ms": 470,
+        "finish_max_unloaded_gap_ms": 15
+      }
+    }
+  },
+  "assets": {
+    "branch_course": {
+      "version": "motion050_full_matrix_branch_v8",
+      "command_program_version": "motion050_full_matrix_schedule_v8",
+      "targets": {
+        "relay_brake025": [[0, 0, 0.25], [0, 0, 0.25], [0, 0, 0.25]],
+        "relay_brake_rise_launch": [[1.4, 0, 0.4], [1.7, 0, 0.4], [2.0, 0, 0.4]],
+        "drop_catch": [[2.0, 0, 0.34], [2.0, 0, 0.34], [2.0, 0, 0.34]],
+        "level_turn": [[1.5, 0.4, 0.34], [2.2, 0.6, 0.34], [3.0, 0.8, 0.34], [3.0, 1.0, 0.34], [3.6, 0.8, 0.34]],
+        "straight_micro_yaw": [[1.0, 0.0, 0.34], [2.0, 0.0, 0.34], [3.0, 0.0, 0.34]],
+        "downhill020": [[2.0, 0.0, 0.34], [2.0, 0.0, 0.34], [2.0, 0.0, 0.34], [2.0, 0.0, 0.34]],
+        "dynamic_speed": [[1.5, 0.0, 0.34], [2.2, 0.0, 0.34], [3.0, 0.0, 0.34], [3.6, 0.0, 0.34]],
+        "rough_h1": [[0.8, 0.0, 0.34], [1.4, 0.0, 0.34], [2.0, 0.0, 0.34], [2.6, 0.0, 0.34]],
+        "multi_height": [[0.8, 0.5, 0.25], [1.35, 0.5, 0.25], [1.8, 0.5, 0.25], [2.0, 0.5, 0.25]],
+        "slope_ramp": [[1.0, 0, 0.34], [1.5, 0, 0.34], [1.8, 0, 0.34], [2.0, 0, 0.34]],
+        "high_spin_negative": [[0, -2.0, 0.34], [0, -4.0, 0.34], [0, -6.0, 0.34], [0, -9.0, 0.34], [0, -12.0, 0.34], [0, -15.0, 0.34]],
+        "high_spin_positive": [[0, 2.0, 0.34], [0, 4.0, 0.34], [0, 6.0, 0.34], [0, 9.0, 0.34], [0, 12.0, 0.34], [0, 15.0, 0.34]]
+      },
+      "initial_levels": {
+        "relay_brake025": 0,
+        "relay_brake_rise_launch": 2,
+        "drop_catch": 1,
+        "level_turn": 1,
+        "straight_micro_yaw": 0,
+        "downhill020": 0,
+        "dynamic_speed": 0,
+        "rough_h1": 0,
+        "multi_height": 0,
+        "slope_ramp": 0,
+        "high_spin_negative": 0,
+        "high_spin_positive": 0
+      },
+      "focus_weights": {
+        "relay_brake025": 0.12,
+        "relay_brake_rise_launch": 0.11,
+        "drop_catch": 0.08,
+        "level_turn": 0.065,
+        "straight_micro_yaw": 0.06,
+        "downhill020": 0.12,
+        "dynamic_speed": 0.06,
+        "rough_h1": 0.08,
+        "multi_height": 0.19,
+        "slope_ramp": 0.07,
+        "high_spin_negative": 0.0225,
+        "high_spin_positive": 0.0225
+      },
+      "basis": "Full Matrix v5 P0/P1 without curb_step005: 8m downhill runout, jitter-tolerant 1kHz landing, TGS 64/8 regular slopes, and boosted spin/slope/rough quotas"
+    },
+    "motion_downhill_scene": {
+      "version": "motion_downhill020x030_v2",
+      "risers": [1, 3, 6, 10],
+      "rise_m": 0.2,
+      "tread_m": 0.3,
+      "width_m": 2.4,
+      "approach_m": 2.2,
+      "runout_m": 8.0,
+      "spawn_distance_m": [0.85, 1.3]
+    },
+    "motion_full_matrix_scene": {
+      "version": "motion050_slope_curb_spin_v4",
+      "grade_impact_iterations": [128, 8]
+    }
+  }
+}

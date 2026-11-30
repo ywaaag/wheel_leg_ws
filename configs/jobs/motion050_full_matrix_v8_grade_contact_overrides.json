@@ -1,0 +1,13 @@
+{
+  "assets": {
+    "motion_full_matrix_scene": {
+      "version": "motion050_slope_curb_spin_v2",
+      "wheel_material_write": "native_verified_wheel_material_grid_v1",
+      "grade_contact": {
+        "main_wheel_contact_offset_m": 0.030,
+        "rest_offset_m": 0.0,
+        "penetration_geometry": "exact_cylinder_against_regular_grade_top_v1"
+      }
+    }
+  }
+}

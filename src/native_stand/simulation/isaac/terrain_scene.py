@@ -13,7 +13,11 @@ def align_reset_height(env, ids):
         from .stair_scene import reset_position
 
         reset_position(env, ids)
-    selected = ids[~env.motion_flat_terrain[ids]]
+    rough = ~env.motion_flat_terrain[ids]
+    if (downhill := getattr(env, "motion_downhill_risers", None)) is not None:
+        # The downhill closed-chain reset writes position + ground lift once.
+        rough &= downhill[ids] == 0
+    selected = ids[rough]
     if len(selected):
         xy = data.root_pos_w.torch[:, :2]
         if not bool(env.motion_surface.contains(xy)[selected].all()):
@@ -24,7 +28,7 @@ def align_reset_height(env, ids):
         env.robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=selected.to(torch.int32))
 
 
-def setup(env, config):
+def setup(env, config, *, separate_families=()):
     import numpy as np
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
@@ -35,8 +39,9 @@ def setup(env, config):
     slots = torch.tensor(env.stage_spec["sampling_slots"], device=env.device)
     families = config["families"]
     rows = env.stage_spec["terrain_families"]
+    separate = ("flat", "stair020", *separate_families)
     ids = torch.tensor(
-        [0 if x in ("flat", "stair020") else families.index(x) + 1 for x in rows], device=env.device
+        [0 if x in separate else families.index(x) + 1 for x in rows], device=env.device
     )[slots]
     arrays = []
     for row in config["assets"]:
@@ -64,6 +69,16 @@ def setup(env, config):
     env.DR_static_ground_angle[rough] = 0
     env.DR_static_ground_normal[rough] = ids.new_tensor([0, 0, 1]).float()
     env.scene.env_origins[rough, 2] = 0
+    road_origins = env.scene.env_origins
+    from native_stand.tasks.motion.unified_level import OUTCOME_PROGRAMS
+
+    if env.stage_spec.get("command_program_version") in OUTCOME_PROGRAMS:
+        # A reverse row starts the same distance inside the far end of the
+        # same road. Collision and exact triangle height use the same shift.
+        road_origins = road_origins.clone()
+        reverse = rough & (road_origins.new_tensor(env.stage_spec["commands"])[slots, 0] < 0)
+        extent = config["length_m"] * config["repetitions"]
+        road_origins[:, 1] -= reverse * (extent - 2 * config["spawn_x_m"])
     groups = [
         UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{i}")
         for i in range(env.num_envs)
@@ -83,7 +98,7 @@ def setup(env, config):
             groups[i].GetFilteredGroupsRel().RemoveTarget(plane_group.GetPath())
         road_path = f"/World/MotionRoads/road_{i}"
         root = UsdGeom.Xform.Define(stage, road_path)
-        origin = env.scene.env_origins[i].cpu().tolist()
+        origin = road_origins[i].cpu().tolist()
         root.AddTranslateOp().Set(Gf.Vec3d(origin[0], origin[1] - config["spawn_x_m"], origin[2]))
         root.AddRotateZOp().Set(90.0)
         from pxr import UsdShade
@@ -109,7 +124,7 @@ def setup(env, config):
         groups[i].CreateFilteredGroupsRel().AddTarget(collision.GetPath())
     env.motion_surface = TriangleRoads(
         heights,
-        env.scene.env_origins,
+        road_origins,
         env.DR_static_ground_normal,
         ids,
         cell=config["cell_m"],

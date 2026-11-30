@@ -6,6 +6,7 @@ import copy
 
 from native_stand.artifacts.io import json_digest
 
+from .complete_matrix import SCENE
 from .course_strategy import resolve
 
 
@@ -65,6 +66,20 @@ def confirmation_execution_identity(job):
                 if v3
                 else {}
             ),
+            **(
+                {
+                    "motion_downhill_scene": record["assets"]["motion_downhill_scene"],
+                    "downhill_reward": record["reward"]["fields"].get("downhill"),
+                }
+                if record["assets"].get("motion_downhill_scene")
+                else {}
+            ),
+            **(
+                {"outcome_scoring": record["reward"]["fields"]["outcome_scoring"]}
+                if "outcome_scoring" in record["reward"]["fields"]
+                else {}
+            ),
+            **({SCENE: record["assets"][SCENE]} if SCENE in record["assets"] else {}),
             **(
                 {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),

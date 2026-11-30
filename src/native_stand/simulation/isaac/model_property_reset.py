@@ -11,11 +11,12 @@ VERSION = "motion_physx_property_reset_v1"
 class ModelPropertyReset:
     """Reuse native setter buffers; move only the selected GPU rows to the host."""
 
-    def __init__(self, dr, tensor, native, *, compliant=False):
+    def __init__(self, dr, tensor, native, *, compliant=False, contact_writer=None):
         import torch
 
         self.view = dr.env.robot.root_view
         self.tensor, self.native = tensor, native
+        self.contact_writer = contact_writer
         if dr.n > 2**24:
             raise ValueError("Motion model reset indices must fit exactly in a float32 row")
         self.buffers = {}
@@ -39,7 +40,7 @@ class ModelPropertyReset:
         )
         self.host = torch.empty(
             dr.n,
-            1 + self.dynamics_width + 4 + (4 if compliant else 0),
+            1 + self.dynamics_width + 4 + (4 if compliant else 0) + (contact_writer is not None),
             device="cpu",
             dtype=torch.float32,
         )
@@ -76,6 +77,11 @@ class ModelPropertyReset:
             inertia[:, bodies] *= ratio[:, None, None]
 
         parent = "motion.execution_reset"
+        material_scope = ()
+        if self.contact_writer is not None:
+            # Same profile selection as frozen V4's friction/restitution draw.
+            permit = (dr.profiles[ids] == 0) | (dr.profiles[ids] == 7)
+            material_scope = (dr.amplitude[ids, :1] * permit[:, None],)
         with section(measurement, "motion.model_property_transfer", parent=parent):
             # Small integer IDs are exactly representable in the float32 transfer.
             packed = torch.cat(
@@ -87,6 +93,7 @@ class ModelPropertyReset:
                     2 * dr.mu[ids] - 0.5,
                     2 * dr.restitution[ids],
                     *((expected_contact,) if expected_contact is not None else ()),
+                    *material_scope,
                 ),
                 dim=1,
             )
@@ -128,26 +135,37 @@ class ModelPropertyReset:
                 write_index = index[changed]
                 for name in ("masses", "coms", "inertias"):
                     self._set(name, write_index, measurement)
-            material[selected] = self._get("material_properties", selected, measurement)
-            material[selected[:, None], col, :2] = friction[..., None]
-            material[selected[:, None], col, 2] = bounce
-            self._set("material_properties", index, measurement)
+            if self.contact_writer is None:
+                material[selected] = self._get("material_properties", selected, measurement)
+                material[selected[:, None], col, :2] = friction[..., None]
+                material[selected[:, None], col, 2] = bounce
+                self._set("material_properties", index, measurement)
 
         with section(measurement, "motion.model_property_readback", parent=parent):
             actual_mass = self._get("masses", selected, measurement)
             actual_inertia = self._get("inertias", selected, measurement)
             actual_com = self._get("coms", selected, measurement)
-            actual_material = self._get("material_properties", selected, measurement)[:, col]
             if not torch.allclose(actual_mass, mass_host, atol=2e-6, rtol=1e-5) or (
                 not torch.allclose(actual_inertia, inertia_host, atol=2e-7, rtol=1e-5)
             ):
                 raise RuntimeError("sampled body mass/inertia readback differs")
             if not torch.allclose(actual_com[:, 0, :3], com_host[:, :3], atol=1e-6, rtol=0):
                 raise RuntimeError("sampled CoM readback differs")
-            if not torch.allclose(
-                actual_material[..., :2], friction[..., None], atol=1e-6, rtol=0
-            ) or (not torch.allclose(actual_material[..., 2], bounce, atol=1e-6, rtol=0)):
-                raise RuntimeError("wheel material readback differs")
+            if self.contact_writer is None:
+                actual_material = self._get("material_properties", selected, measurement)[:, col]
+                if not torch.allclose(
+                    actual_material[..., :2], friction[..., None], atol=1e-6, rtol=0
+                ) or (not torch.allclose(actual_material[..., 2], bounce, atol=1e-6, rtol=0)):
+                    expected = torch.stack((friction, friction, bounce), -1)
+                    bad = (~torch.isclose(actual_material, expected, atol=1e-6, rtol=0)).any(
+                        dim=(1, 2)
+                    )
+                    rows = bad.nonzero().flatten()[:8]
+                    raise RuntimeError(
+                        "wheel material readback differs: "
+                        f"rows={selected[rows].tolist()}, expected={expected[rows].tolist()}, "
+                        f"actual={actual_material[rows].tolist()}"
+                    )
             # Retain non-root mass frames as actually chosen by the solver.
             self.buffers["coms"][selected] = actual_com
             self.previous[selected] = desired
@@ -157,14 +175,16 @@ class ModelPropertyReset:
             rows=len(ids),
             all_named_body_mass_inertia_verified=True,
             CoM_verified=True,
-            material_static_dynamic_restitution_verified=True,
+            material_static_dynamic_restitution_verified=self.contact_writer is None,
             friction_combine="average",
             restitution_combine="average",
             motor_hard_caps_unchanged=True,
             model_property_reset=VERSION,
             model_property_written_rows=len(write),
         )
-        if expected_contact is not None:
+        if self.contact_writer is not None:
+            self.contact_writer(ids, selected, wheel[:, 4:8], friction, bounce, wheel[:, 8])
+        elif expected_contact is not None:
             return selected, wheel[:, 4:]
 
 
