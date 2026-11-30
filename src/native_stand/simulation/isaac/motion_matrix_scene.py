@@ -11,7 +11,7 @@ from native_stand.artifacts.io import json_digest
 from native_stand.tasks.motion import complete_matrix as m
 
 
-def grid(family, grade):
+def grid(family, grade, *, subdivide=True):
     t = math.tan(math.radians(grade))
     edge = m.ROAD_HALF
     if family == "grade":
@@ -30,8 +30,10 @@ def grid(family, grade):
 
     # Avoid long narrow triangles on the flat approach. The ramp and lateral
     # bevel share their grid edges; each interior triangle has local support.
-    x = split([-4.0, 0.0, 0.55, 4.0])
-    y = split([-edge, -1.3, -0.75, 0.75, 1.3, edge])
+    x = [-4.0, 0.0, 0.55, 4.0]
+    y = [-edge, -1.3, -0.75, 0.75, 1.3, edge]
+    if subdivide:
+        x, y = split(x), split(y)
     # Both gradients coexist on one triangle: cap their vector magnitude,
     # rather than accidentally creating a much steeper diagonal face.
     lift = 0.55 * t / math.sqrt(2)
@@ -260,7 +262,7 @@ def articulation_solver(env, row, *, override=None):
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if config not in (m.configuration(), m.configuration(grade_contact_repair=True)):
+    if config not in m.scene_configurations():
         raise ValueError("Motion matrix collision declaration differs")
     grade_contact = config.get("grade_contact")
     stage = env.sim.stage
@@ -334,6 +336,7 @@ def setup(env, config):
     env.motion_matrix_grades = grades
     env.motion_matrix_grade_contact = grade_contact
     env.motion_matrix_wheel_material_write = config.get("wheel_material_write")
+    env.motion_matrix_single_side_witness = config.get("single_side_witness")
     env.motion_downhill_rigid_rows |= live
     env.motion_matrix_readback = dict(
         geometry_sha256={

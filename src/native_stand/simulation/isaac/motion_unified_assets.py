@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
@@ -318,6 +319,8 @@ def require_matrix_evidence(job, *, donor=None):
         raise ValueError("Motion full terrain requires a SHA-bound zero-PPO qualification")
     obj = paths.read(ref["path"])
     settings = job.assets[matrix.SCENE].get("grade_contact")
+    if job.assets[matrix.SCENE].get("single_side_witness"):
+        return _require_single_side_witness(job, obj, paths, donor)
     rows = obj["geometry_cases"]
     expected = {
         (f, g, h, s)
@@ -393,6 +396,8 @@ def validate_grade_contact_continuation(job, donor, branch):
 
     previous = donor.assets["branch_course"]
     current = job.assets["branch_course"]
+    single_side = bool(job.assets.get(matrix.SCENE, {}).get("single_side_witness"))
+    donor_scene = matrix.configuration(grade_contact_repair=single_side)
     expected = {
         **previous,
         "confirmation_execution_sha256": current["confirmation_execution_sha256"],
@@ -403,7 +408,7 @@ def validate_grade_contact_continuation(job, donor, branch):
         or branch.get("preserve_course")
         or job.assets.get("new_independent_authorization") is not False
         or donor.curriculum.version != matrix.COURSE
-        or donor.assets.get(matrix.SCENE) != matrix.configuration()
+        or donor.assets.get(matrix.SCENE) != donor_scene
         or current != expected
         or current["confirmation_execution_sha256"] == previous["confirmation_execution_sha256"]
         or branch.get("new_authorization")
@@ -422,6 +427,100 @@ def validate_grade_contact_continuation(job, donor, branch):
         )
     ):
         raise ValueError("Motion grade repair must keep the v8 course and unused formal credit")
+
+
+def _require_single_side_witness(job, evidence, paths, donor):
+    """The prior physical scene is unchanged; qualify only the witness correction."""
+    from native_stand.artifacts.branch_initialization import read_branch
+    from native_stand.artifacts.source_identity import record
+    from native_stand.experiments.config import job_from_record
+
+    receipts = evidence.get("raw_receipts", {})
+    if (
+        donor is None
+        or evidence.get("version") != "motion_full_matrix_single_side_witness_zero_ppo_v1"
+        or evidence.get("ppo_updates") != 0
+        or evidence.get("physics_dt_ms") != 1
+        or evidence.get("source_sha256") != job.initialization.sha256
+        or evidence.get("modules_sha256") != record(job.source_root)["modules_sha256"]
+        or evidence.get("plant_sha256") != physical_identity(job)
+        or receipts.get("donor_physics") != donor.assets.get(matrix.EVIDENCE)
+        or set(receipts)
+        != {"donor_physics", "old_full", "repaired_full", "grade20", "saved_pose", "donor_fault"}
+    ):
+        raise ValueError("Motion single-side correction must be bound to its donor and both traces")
+    raw = {}
+    for key, artifact in receipts.items():
+        if (
+            set(artifact) != {"path", "sha256"}
+            or file_sha256(paths.resolve(artifact["path"])) != artifact["sha256"]
+        ):
+            raise ValueError("Motion single-side contact qualification receipt changed")
+        raw[key] = paths.read(artifact["path"])
+    parent = read_branch(donor.assets)["source_run"]["path"]
+    ancestor = job_from_record(paths.read(parent)["config"])
+    require_matrix_evidence(donor, donor=ancestor)
+    for key in ("repaired_full", "grade20"):
+        row = raw[key]
+        single = row.get("actual_scene", {}).get("single_side_witness", {})
+        if (
+            row.get("scope") != ("repair_full" if key == "repaired_full" else "repair")
+            or row.get("grade_deg") != (8 if key == "repaired_full" else 20)
+            or row.get("envs", 0) < (job.runtime.envs if key == "repaired_full" else 72)
+            or row.get("source_sha256") != job.initialization.sha256
+            or row.get("modules_sha256") != evidence["modules_sha256"]
+            or row.get("ppo_updates") != 0
+            or row.get("native_ticks", 0) < (2800 if key == "repaired_full" else 2000)
+            or row.get("raw_faults") is not None
+            or row.get("sample_counts_by_family", {}).get("single_side", 0) < 32
+            or row.get("contact_counts", [0, 0, 0])[2] < 32
+            or not 0 <= row.get("max_closure_m", math.inf) <= 0.002
+            or not -0.005
+            <= row.get("minimum_protection_gap_m", {}).get("single_side", -math.inf)
+            <= 0
+            or single.get("version") != matrix.SINGLE_SIDE_WITNESS
+            or single.get("same_episode_adjacent_ticks") is not True
+        ):
+            raise ValueError(
+                "Motion single-side needs safe full-scale and maximum grade contact readback"
+            )
+    old = raw["old_full"]
+    new = raw["repaired_full"]
+    replay = raw["saved_pose"]
+    control = replay.get("saved_pose_control") or {}
+    failure = raw["donor_fault"].get("matrix_contact", {})
+    native_gaps = failure.get("minimum_native_gap_m", ())
+    failure_path = Path(paths.resolve(receipts["donor_fault"]["path"])).resolve()
+    donor_run = Path(paths.resolve(read_branch(job.assets)["source_run"]["path"])).resolve()
+    if (
+        old.get("scope") != "faithful_exact"
+        or old.get("source_sha256") != job.initialization.sha256
+        or old.get("ppo_updates") != 0
+        or old.get("envs") != job.runtime.envs
+        or old.get("seed") != new.get("seed")
+        or new["native_ticks"] <= old["native_ticks"]
+        or failure_path != donor_run.parent / "runtime_fault_detail.json"
+        or failure.get("family") != [2]
+        or failure.get("matrix_fault") != [True]
+        or not native_gaps
+        or not math.isfinite(native_gaps[0])
+        or native_gaps[0] >= -0.005
+        or replay.get("scope") != "repair_replay"
+        or replay.get("source_sha256") != job.initialization.sha256
+        or replay.get("modules_sha256") != evidence["modules_sha256"]
+        or replay.get("ppo_updates") != 0
+        or replay.get("raw_faults") is not None
+        or abs(control.get("raw_fault_gap_m", math.inf) - native_gaps[0]) > 1e-8
+        or control.get("saved_pose_rows", 0) < 12
+        or control.get("safe_reconstructions") != control["saved_pose_rows"]
+        or control.get("real_penetration_cases") != control["saved_pose_rows"]
+        or control.get("incorrectly_ignored_true_cases") != 0
+        or (old.get("events") and not new.get("verified_single_side_corrections"))
+    ):
+        raise ValueError(
+            "Motion single-side needs a matched saved-pose control and the full layout"
+        )
+    return evidence
 
 
 def _require_grade_contact_stress(job, evidence, paths, settings):

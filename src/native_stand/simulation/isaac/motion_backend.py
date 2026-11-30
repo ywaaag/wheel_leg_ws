@@ -70,11 +70,7 @@ def validate_job(job):
     outcome = job.curriculum.version in unified.OUTCOME_COURSES
     full_matrix = job.curriculum.version == complete_matrix.COURSE
     matrix_scene = job.assets.get(complete_matrix.SCENE)
-    valid_scenes = (
-        (complete_matrix.configuration(), complete_matrix.configuration(grade_contact_repair=True))
-        if full_matrix
-        else (None,)
-    )
+    valid_scenes = complete_matrix.scene_configurations() if full_matrix else (None,)
     if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
     grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))

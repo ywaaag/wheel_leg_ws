@@ -7,6 +7,7 @@ SCENE = "motion_full_matrix_scene"
 EVIDENCE = "motion_full_matrix_physical_evidence"
 SLOPE, CURB = "slope_ramp", "curb_step005"
 VERIFIED_WHEEL_MATERIAL = "native_verified_wheel_material_grid_v1"
+SINGLE_SIDE_WITNESS = "single_side_cylinder_top_clearance_v1"
 SPIN = ("high_spin_negative", "high_spin_positive")
 FAMILIES = ("grade", "single_side", "threshold005", "step005")
 GRADES = (8, 12, 16, 20)
@@ -80,10 +81,14 @@ def variants(axis, target):
     return [(f"{tag}_{vx:+g}_{w:+g}", (vx, w, h), 1 / len(items)) for tag, vx, w, h in items]
 
 
-def configuration(*, grade_contact_repair=False):
+def configuration(*, grade_contact_repair=False, single_side_repair=False):
+    if single_side_repair and not grade_contact_repair:
+        raise ValueError("Single-side protection inherits the verified grade and material scope")
     result = {
         "version": (
-            "motion050_slope_curb_spin_v2"
+            "motion050_slope_curb_spin_v3"
+            if single_side_repair
+            else "motion050_slope_curb_spin_v2"
             if grade_contact_repair
             else "motion050_slope_curb_spin_v1"
         ),
@@ -108,4 +113,18 @@ def configuration(*, grade_contact_repair=False):
             "rest_offset_m": 0.0,
             "penetration_geometry": "exact_cylinder_against_regular_grade_top_v1",
         }
+    if single_side_repair:
+        result["single_side_witness"] = {
+            "version": SINGLE_SIDE_WITNESS,
+            "projection_margin_m": 0.0001,
+            "same_episode_adjacent_ticks": True,
+        }
     return result
+
+
+def scene_configurations():
+    return (
+        configuration(),
+        configuration(grade_contact_repair=True),
+        configuration(grade_contact_repair=True, single_side_repair=True),
+    )

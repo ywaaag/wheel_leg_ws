@@ -26,6 +26,11 @@ from native_stand.simulation.isaac.motion_matrix_runtime import (
     cylinder_plane_gaps,
 )
 from native_stand.simulation.isaac.motion_matrix_scene import Surface, mesh
+from native_stand.simulation.isaac.motion_matrix_witness import (
+    classify_witness,
+    clearance_bound,
+    single_side_top,
+)
 from native_stand.simulation.isaac.motion_unified_assets import validate_grade_contact_continuation
 from native_stand.simulation.terrain_surface import TriangleRoads
 from native_stand.tasks.motion import complete_matrix as m
@@ -34,6 +39,58 @@ from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.split_course import SplitCourse
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_single_side_crosscheck_requires_both_ticks_in_episode_and_proven_clearance():
+    top = tuple(t.unsqueeze(0).expand(4, *t.shape) for t in single_side_top(8))
+    center = torch.tensor(
+        [
+            [[0.2, -2.41, 0.059], [-0.2, -2.41, 0.062]],
+            [[0.2, -2.41, 0.052], [-0.2, -2.41, 0.062]],
+            [[3.995, -2.41, 0.062], [3.8, -2.41, 0.062]],
+            [[0.2, -2.41, 0.059], [-0.2, -2.41, 0.062]],
+        ]
+    )
+    axis = center.new_tensor([1, 0, 0]).expand_as(center)
+    gap = clearance_bound(center, axis, torch.full((2,), 0.06), torch.full((2,), 0.0165), top, 1e-4)
+    torch.testing.assert_close(gap, torch.tensor([-0.001, -0.008, -torch.inf, -0.001]))
+    raw = torch.full((4,), -0.0454)
+    value, verified = classify_witness(
+        raw,
+        torch.tensor([-0.002, -0.001, 0.0, -0.001]),
+        gap,
+        continuous=torch.tensor([True, True, True, False]),
+        limit=0.005,
+        margin=1e-4,
+    )
+    assert verified.tolist() == [True, False, False, False]
+    torch.testing.assert_close(value, torch.tensor([-0.002, -0.0454, -0.0454, -0.0454]))
+    _, restored_contact = classify_witness(
+        raw[:1],
+        torch.tensor([-0.009]),
+        gap[:1],
+        continuous=torch.tensor([True]),
+        limit=0.005,
+        margin=1e-4,
+    )
+    assert not restored_contact.item()
+
+
+@pytest.mark.parametrize("grade", m.GRADES)
+def test_single_side_coarse_planes_cover_every_authored_top_triangle(grade):
+    points, indices = mesh("single_side", grade)
+    p = torch.tensor(points)[torch.tensor(indices).reshape(-1, 3)]
+    n = torch.linalg.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    p, n = p[n[:, 2] > 0], n[n[:, 2] > 0]
+    n = n / n.norm(dim=-1, keepdim=True)
+    normals, supports, lo, hi = single_side_top(grade)
+    dots = torch.einsum("fvc,pc->fpv", p, normals)
+    inside = (
+        (p[..., None, :2] >= lo[None, None] - 1e-5) & (p[..., None, :2] <= hi[None, None] + 1e-5)
+    ).all(dim=(1, 3))
+    coplanar = (dots - supports[None, :, None]).abs().amax(-1) <= 1e-5
+    aligned = (n[:, None] - normals[None]).norm(dim=-1) <= 1e-5
+    assert (inside & coplanar & aligned).any(-1).all()
 
 
 def test_native_material_reselection_stays_inside_the_rows_original_dr_grid():

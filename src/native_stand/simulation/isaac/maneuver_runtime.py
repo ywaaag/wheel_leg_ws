@@ -120,6 +120,10 @@ class QualityAdapter:
                         "minimum_protection_gap_m": matrix.penetration.clone(),
                         "matrix_fault": fault,
                     }
+                    if matrix.single_side_witness is not None:
+                        self.env.student_matrix_fault_components[
+                            "single_side_native_rejections"
+                        ] = matrix.single_side_witness.corrections.clone()
                 self.env.recovery_snapshot[:, 4] = (
                     self.env.recovery_snapshot[:, 4].bool() | fault
                 ).to(self.env.recovery_snapshot)

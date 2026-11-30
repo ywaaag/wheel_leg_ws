@@ -10,6 +10,7 @@ from native_stand.tasks.motion import complete_matrix as m
 from native_stand.tasks.motion import unified_level as u
 
 from .motion_matrix_scene import collider
+from .motion_matrix_witness import SingleSideWitness, wheel_cylinders
 
 
 def configure_grade_wheel_contact(env, settings):
@@ -68,30 +69,11 @@ class GradeClearance:
     """Coplanar interior: cross-check seam witnesses using exact cylinder support."""
 
     def __init__(self, env, ids):
-        from native_stand.students.motion_runtime_reduction import GeometryGaps
-
         self.local = (env.motion_matrix_families[ids] == 1).nonzero().flatten()
         self.ids = ids[self.local]
         if not len(self.ids):
             return
-        helper = getattr(env, "DR_geometry_support", None)
-        if helper is None:
-            helper = GeometryGaps(
-                env.geometry, env.body_ids, env.device, env.robot.data.body_pos_w.torch.dtype
-            )
-            env.DR_geometry_support = helper
-        wheel = torch.as_tensor(env.wheel_body_ids, device=env.device)
-        cols = torch.isin(helper.ids, wheel).nonzero().flatten()
-        if len(cols) != 2 or not bool((helper.kind[cols] == 3).all()):
-            raise RuntimeError("Exact grade clearance expects one Cylinder per main wheel")
-        self.links = helper.ids[cols]
-        self.axis = (
-            helper.rotation[cols]
-            .gather(2, helper.axis[cols, None, None].expand(-1, 3, 1))
-            .squeeze(-1)
-        )
-        self.shift = helper.translation[cols]
-        self.radius, self.half = helper.radius[cols], helper.height[cols]
+        self.links, self.axis, self.shift, self.radius, self.half = wheel_cylinders(env)
         self.origins = env.scene.env_origins[self.ids, None]
         theta = torch.deg2rad(env.motion_matrix_grades[self.ids].to(self.origins))
         self.normal = torch.stack((theta * 0, -theta.sin(), theta.cos()), -1)[:, None, :]
@@ -156,6 +138,7 @@ class Runtime:
         self.push_direction = self.wrench.clone()
         contact_settings = getattr(e, "motion_matrix_grade_contact", None)
         self.grade_clearance = None
+        self.single_side_witness = None
         self.native_penetration = self.penetration
         if contact_settings is not None:
             e.motion_matrix_readback["grade_wheel_contact"] = configure_grade_wheel_contact(
@@ -166,6 +149,15 @@ class Runtime:
             ]
             self.grade_clearance = GradeClearance(e, self.ids)
             self.native_penetration = self.penetration.clone()
+        witness = getattr(e, "motion_matrix_single_side_witness", None)
+        if witness is not None:
+            self.single_side_witness = SingleSideWitness(
+                e, self.ids, margin=witness["projection_margin_m"]
+            )
+            e.motion_matrix_readback["single_side_witness"] = {
+                **witness,
+                "rows": len(self.single_side_witness.ids),
+            }
 
     def open(self):
         if self.contact is None and len(self.ids):
@@ -278,6 +270,10 @@ class Runtime:
                 fresh, torch.minimum(self.native_penetration[ids], gap), 0.0
             )
             gap = self.grade_clearance.resolve(self.env, gap)
+        if self.single_side_witness is not None:
+            gap = self.single_side_witness.resolve(
+                self.env, gap, tick=tick, fresh_tick=self.fresh_tick
+            )
         self.penetration[ids] = torch.where(fresh, torch.minimum(self.penetration[ids], gap), 0.0)
         self.load[ids] = torch.where((fresh & ~invalid)[:, None], pairs.main_raw, 0.0)
 
