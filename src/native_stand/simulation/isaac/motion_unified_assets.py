@@ -390,8 +390,9 @@ def require_matrix_evidence(job, *, donor=None):
 
 
 def validate_grade_contact_continuation(job, donor, branch):
-    """One explicit grade-plant correction of the settled, already allocated v8."""
-    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
+    """Validate the repair and return the frozen owner of the descent receipt."""
+    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE, read_branch
+    from native_stand.experiments.config import job_from_record
     from native_stand.tasks.motion import downhill
 
     previous = donor.assets["branch_course"]
@@ -427,6 +428,18 @@ def validate_grade_contact_continuation(job, donor, branch):
         )
     ):
         raise ValueError("Motion grade repair must keep the v8 course and unused formal credit")
+    if not single_side:
+        return donor
+
+    # The first repair reused the original v8 descent receipt. Its own source
+    # and terrain identity differ, so verify that earlier repair and use the
+    # original frozen spec to check the receipt, without relaxing its SHA.
+    lineage = read_branch(donor.assets)
+    if lineage is None or lineage["version"] != CONTINUED_COURSE:
+        raise ValueError("Motion single-side repair needs the settled grade repair lineage")
+    paths = RuntimePaths.from_assets(donor.assets)
+    original = job_from_record(paths.read(lineage["source_run"]["path"])["config"])
+    return validate_grade_contact_continuation(donor, original, lineage)
 
 
 def _require_single_side_witness(job, evidence, paths, donor):

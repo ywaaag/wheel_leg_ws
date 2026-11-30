@@ -2,6 +2,7 @@
 
 import copy
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from native_stand.artifacts.branch_initialization import (
     require_allocated,
 )
 from native_stand.artifacts.io import file_sha256, read_json, write_json
+from native_stand.experiments.config import load_job_config
 from native_stand.simulation.isaac.contact_materials import (
     rigid_material_grid,
     write_verified_rigid,
@@ -213,7 +215,7 @@ def test_grade_repair_continuation_preserves_course_and_spends_only_remaining_fo
     donor = copy.deepcopy(job)
     donor.assets.update(branch_course=course, **{m.SCENE: m.configuration()})
     record = dict(version=CONTINUED_COURSE, shared_remaining_updates=9993)
-    validate_grade_contact_continuation(job, donor, record)
+    assert validate_grade_contact_continuation(job, donor, record) is donor
     for key, value in (("formal_updates", 10000), ("sample_limit", 1)):
         mismatched = copy.deepcopy(job)
         setattr(mismatched.limits, key, value)
@@ -222,6 +224,114 @@ def test_grade_repair_continuation_preserves_course_and_spends_only_remaining_fo
     job.assets["branch_course"]["focus_weight"] = 0.70
     with pytest.raises(ValueError, match="keep the v8 course"):
         validate_grade_contact_continuation(job, donor, record)
+
+
+def test_second_terrain_repair_checks_descent_evidence_against_the_frozen_original(tmp_path):
+    def artifact(name, value):
+        path = write_json(tmp_path / name, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    job = load_job_config(
+        artifact("job.json", {"name": "grade_lineage", "preset": "motion48_supported_v1"})["path"]
+    )
+    limits = replace(job.limits, smoke_updates=0, formal_updates=10000, chain_wall_s=None)
+    base = replace(
+        job,
+        name="v8",
+        curriculum=replace(job.curriculum, version=m.COURSE),
+        notifications=replace(job.notifications, enabled=True, target="motion"),
+        limits=replace(limits, sample_limit=None),
+        assets={
+            m.SCENE: m.configuration(),
+            d.SCENE_KEY: d.geometry_configuration(),
+            d.EVIDENCE_KEY: artifact("descent.json", {"measured_by": "v8"}),
+            "branch_course": {"confirmation_execution_sha256": "a" * 64},
+            "historical_online_updates": 500,
+            "original_online_limit": 10500,
+            "new_independent_authorization": True,
+        },
+    )
+    source = artifact("run.json", {"run_id": "v8", "config": base.as_run_record()})
+    model = artifact("checkpoint", {"fixture": "v8 u3"})
+    state = artifact(
+        "state.json",
+        {
+            "run_id": "v8",
+            "status": "FAILED",
+            "updates_used": 7,
+            "latest_model": {"checkpoint": model["path"], "sha256": model["sha256"], "update": 3},
+        },
+    )
+    budget = artifact(
+        "budget.json",
+        {
+            "limits": {"formal": 10000},
+            "used": {"formal": 7},
+            "attempts": {"formal": {"status": "FAILED"}},
+        },
+    )
+    contract = artifact("contract.json", {})
+    previous = artifact(
+        "branch.json",
+        dict(
+            version=CONTINUED_COURSE,
+            branch="motion",
+            branch_updates=0,
+            budget_status="MOTION_TRAINING",
+            source_run=source,
+            observed_state=state,
+            observed_budget=budget,
+            output_contract=contract,
+            center_binding=contract,
+            source={**model, "model_local_update": 3, "full_checkpoint": True},
+            source_model_online_updates=503,
+            authorization_spent_updates=507,
+            shared_remaining_updates=9993,
+            rolled_back_updates_not_refunded=True,
+            settlement=artifact(
+                "settlement.json",
+                dict(state=state, budget=budget, consumed_total=507, retired_remaining_updates=0),
+            ),
+        ),
+    )
+    grade = replace(
+        base,
+        name="first_repair",
+        limits=replace(base.limits, formal_updates=9993),
+        assets={
+            **base.assets,
+            m.SCENE: m.configuration(grade_contact_repair=True),
+            "new_independent_authorization": False,
+            "branch_initialization": previous,
+            "branch_course": {"confirmation_execution_sha256": "b" * 64},
+        },
+    )
+    side = replace(
+        grade,
+        name="second_repair",
+        limits=replace(grade.limits, formal_updates=9990),
+        assets={
+            **grade.assets,
+            m.SCENE: m.configuration(grade_contact_repair=True, single_side_repair=True),
+            "branch_course": {"confirmation_execution_sha256": "c" * 64},
+        },
+    )
+    record = dict(version=CONTINUED_COURSE, shared_remaining_updates=9990)
+    assert (
+        validate_grade_contact_continuation(side, grade, record).as_run_record()
+        == base.as_run_record()
+    )
+
+    # Equal evidence references on the two repairs cannot replace the original.
+    for repaired in (side, grade):
+        repaired.assets[d.EVIDENCE_KEY] = artifact("substitute.json", {"measured_by": "other"})
+    with pytest.raises(ValueError, match="keep the v8 course"):
+        validate_grade_contact_continuation(side, grade, record)
+    for repaired in (side, grade):
+        repaired.assets[d.EVIDENCE_KEY] = base.assets[d.EVIDENCE_KEY]
+    artifact("run.json", {"run_id": "v8", "config": grade.as_run_record()})
+    with pytest.raises(ValueError, match="source_run"):
+        validate_grade_contact_continuation(side, grade, record)
 
 
 def test_full_matrix_grant_charges_v7_without_reusing_retired_balance(tmp_path):

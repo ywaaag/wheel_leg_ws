@@ -172,10 +172,11 @@ def validate_job(job):
 
                 paths = RuntimePaths.from_assets(job.assets)
                 parent = job_from_record(paths.read(branch["source_run"]["path"])["config"])
+                descent_donor = parent
                 if grade_contact_repair:
                     from .motion_unified_assets import validate_grade_contact_continuation
 
-                    validate_grade_contact_continuation(job, parent, branch)
+                    descent_donor = validate_grade_contact_continuation(job, parent, branch)
                 elif (
                     not branch.get("downhill_transition")
                     or parent.curriculum.version
@@ -184,7 +185,7 @@ def validate_job(job):
                 ):
                     raise ValueError("Motion downhill must retain its v3 flat drop plant evidence")
                 if outcome:
-                    require_downhill_evidence(parent)
+                    require_downhill_evidence(descent_donor)
                 else:
                     require_physical_evidence(parent)
             if job.limits.smoke_updates or job.limits.formal_updates:
