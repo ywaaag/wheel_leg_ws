@@ -17,6 +17,10 @@ from native_stand.artifacts.branch_initialization import (
     require_allocated,
 )
 from native_stand.artifacts.io import file_sha256, read_json, write_json
+from native_stand.simulation.isaac.contact_materials import (
+    rigid_material_grid,
+    write_verified_rigid,
+)
 from native_stand.simulation.isaac.motion_matrix_runtime import (
     configure_grade_wheel_contact,
     cylinder_plane_gaps,
@@ -30,6 +34,43 @@ from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.split_course import SplitCourse
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_native_material_reselection_stays_inside_the_rows_original_dr_grid():
+    samples = torch.tensor([[0.5, 0.5, 0.0], [0.8, 0.8, 0.0], [1.1, 1.1, 0.4]])
+    grid, allowed = rigid_material_grid(samples, torch.tensor([0.0, 0.25, 0.5]))
+    assert not allowed[0].any()
+    assert len(grid[1, allowed[1]]) == 9
+    assert len(grid[2, allowed[2]]) == 23
+    torch.testing.assert_close(grid[1, 0], torch.tensor([0.8, 0.8, 0.2]))
+    torch.testing.assert_close(grid[2, 0], torch.tensor([1.1, 1.1, 0.2]))
+
+
+def test_native_rigid_assignment_rejects_alias_and_checks_the_replacement():
+    class View:
+        def __init__(self):
+            self.rows = torch.tensor([[[0.7, 0.7, 0.0]], [[0.5, 0.5, 0.0]], [[0.6, 0.6, 0.0]]])
+            self.attempts = []
+
+        def get_material_properties(self):
+            return self.rows
+
+        def set_material_properties(self, values, ids):
+            self.attempts.append(ids.tolist())
+            self.rows[ids] = values[ids]
+            # Reproduce the SDK returning another tuple for this exact request.
+            if torch.isclose(self.rows[1, 0, 2], torch.tensor(0.4)):
+                self.rows[1] = self.rows.new_tensor([0.9, 0.9, 0.0])
+
+    view = View()
+    buffer = view.rows.clone()
+    buffer[1, 0] = torch.tensor([1.1, 1.1, 0.4])
+    actual, changed = write_verified_rigid(
+        view, buffer, torch.tensor([0, 1]), torch.tensor([0.0, 0.5]), measurement=None
+    )
+    assert changed == 1 and view.attempts == [[1], [1]]
+    torch.testing.assert_close(actual, torch.tensor([[0.7, 0.7, 0.0], [1.1, 1.1, 0.2]]))
+    torch.testing.assert_close(view.rows[2, 0], torch.tensor([0.6, 0.6, 0.0]))
 
 
 def test_grade_contact_install_updates_only_two_main_wheels_in_grade_rows():

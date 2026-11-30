@@ -425,6 +425,21 @@ def validate_grade_contact_continuation(job, donor, branch):
 
 
 def _require_grade_contact_stress(job, evidence, paths, settings):
+    material = paths.read(evidence["raw_receipts"]["material_reset_stress"]["path"])
+    if (
+        job.assets[matrix.SCENE]["wheel_material_write"] != matrix.VERIFIED_WHEEL_MATERIAL
+        or material.get("source_sha256") != job.initialization.sha256
+        or material.get("modules_sha256") != evidence["modules_sha256"]
+        or material.get("ppo_updates") != 0
+        or material.get("mixed") is not True
+        or material.get("repeated_reset_count", 0) < 600
+        or min(material.get(k, 0) for k in ("soft_to_rigid", "rigid_to_soft")) < 40
+        or not 0 < material.get("material_reselections", 0) < material.get("rigid_assignments", 0)
+        or material.get("failure") != []
+    ):
+        raise ValueError(
+            "Motion wheel material repair requires verified mixed-contact reset stress"
+        )
     rows = evidence.get("grade_contact_stress", [])
     if len(rows) < 2 or len({r.get("seed") for r in rows}) != len(rows):
         raise ValueError("Motion grade contact repair needs independent zero-PPO stress seeds")

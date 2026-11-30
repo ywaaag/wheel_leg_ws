@@ -6,6 +6,7 @@ REWARD = "motion050_full_matrix_reward_v8"
 SCENE = "motion_full_matrix_scene"
 EVIDENCE = "motion_full_matrix_physical_evidence"
 SLOPE, CURB = "slope_ramp", "curb_step005"
+VERIFIED_WHEEL_MATERIAL = "native_verified_wheel_material_grid_v1"
 SPIN = ("high_spin_negative", "high_spin_positive")
 FAMILIES = ("grade", "single_side", "threshold005", "step005")
 GRADES = (8, 12, 16, 20)
@@ -101,6 +102,7 @@ def configuration(*, grade_contact_repair=False):
         "push_recovery_deadline_s": 5.0,
     }
     if grade_contact_repair:
+        result["wheel_material_write"] = VERIFIED_WHEEL_MATERIAL
         result["grade_contact"] = {
             "main_wheel_contact_offset_m": 0.030,
             "rest_offset_m": 0.0,

@@ -333,6 +333,7 @@ def setup(env, config):
     env.motion_matrix_families = family
     env.motion_matrix_grades = grades
     env.motion_matrix_grade_contact = grade_contact
+    env.motion_matrix_wheel_material_write = config.get("wheel_material_write")
     env.motion_downhill_rigid_rows |= live
     env.motion_matrix_readback = dict(
         geometry_sha256={
