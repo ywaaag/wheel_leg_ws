@@ -436,6 +436,10 @@ def preflight(job):
             )
         )
     export = cfg["export"]
+    if export == {"kind": "actor_initialization"}:
+        if tuple(recipe.student["hidden_dims"]) != (2048, 1024, 512):
+            raise ValueError("Actor initialization delivery requires the wide Motion Actor")
+        return
     if (
         set(export) != {"onnx", "golden_per_scenario", "converter", "C_template"}
         or export["onnx"] is not True
@@ -583,8 +587,11 @@ class Iteration:
                     self.recipe.dataset,
                     self.recipe.initial_student,
                     self.cfg["cases"],
-                    self.cfg["export"]["converter"],
-                    self.cfg["export"]["C_template"],
+                    *(
+                        [self.cfg["export"]["converter"], self.cfg["export"]["C_template"]]
+                        if self.cfg["export"].get("kind") != "actor_initialization"
+                        else []
+                    ),
                     *(
                         [self.continuation["actor"], self.continuation["evidence"]]
                         if self.continuation
@@ -1426,7 +1433,14 @@ class Iteration:
         evaluation.register(
             self.context.run_dir / "evaluations", kind="final", path=evaluation_path, result=result
         )
-        if accepted:
+        if accepted and self.cfg["export"].get("kind") == "actor_initialization":
+            self.finish(
+                "ACCEPTED_LIMITED_MUJOCO",
+                freeze=freeze,
+                final=final_ref,
+                actor_initialization=self.state["best"],
+            )
+        elif accepted:
             self.guard()
             self.save("export")
             from native_stand.artifacts.checkpoint import load_actor_source

@@ -105,6 +105,8 @@ FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx
 
 专项模型选择、累计消耗及逐轮结果保存在数据根`motion050_turn_reteach_20261117/`的`automation_v10_handoff.json`、`automation_v11_handoff.json`和各run的`iteration/state.json`／`iteration/comparisons/`。已导出开发候选的合同、权重及golden见`motion050_firmware_v5b1r8_17aedf9f_20261117/`；开发通过、完整BC保存、部署包生成和独立能力验收各有独立身份，不能互相授予通过。
 
+宽 Motion Actor（31→2048→1024→512→6）可显式配置 `supervision.iteration.export: {"kind": "actor_initialization"}`。与小模型共用闭环选优和冻结留出，交付已选 Actor 与独立 BC 恢复状态；不调用 256 宽度的 C 部署导出。加载检查可用 `train --dry-run` 配合 `assets.motion_actor_init_preview=true`、`preparation_only=true` 和零 PPO 更新预算。
+
 CLI `export`保留checkpoint绑定的`inference_spec`数值表示。与run重建的推理合同逐值相同（例如100与100.0）时使用原声明；网络结构、输入归一化、输出包络或中心不同仍拒绝，底层模型SHA及部署包身份检查不放宽。该数值身份处理不修改权重、原合同或完整恢复状态。
 
 ## 全能力专项补教
