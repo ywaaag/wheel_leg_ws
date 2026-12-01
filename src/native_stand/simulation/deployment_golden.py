@@ -46,6 +46,7 @@ def export_motion_review(package, output, rows, config):
     import torch
     from onnx.reference import ReferenceEvaluator
 
+    from native_stand.artifacts.c_actor import tanh_mean_source
     from native_stand.artifacts.c_weights import weight_blob, write_template
     from native_stand.learning.inference import InferenceSpec, load_model
     from native_stand.tasks.motion.action_contract import ActionDecoder
@@ -113,9 +114,18 @@ def export_motion_review(package, output, rows, config):
     (temporary / "motion050_candidate_config.h").write_text(
         configuration_header(spec.output_contract, control)
     )
+    actor_source = temporary / "motion050_actor_host.c"
+    actor_source.write_text(
+        tanh_mean_source(model.actor, input_dim=31, symbol="Motion050GoldenMean")
+    )
     wrapper = temporary / "decode_wrapper.c"
     wrapper.write_text(
-        '#include "motion050_candidate_config.h"\nint Motion050GoldenDecode(const float *m, float h, float *t) { return RLPolicyDecode(&Motion050DecoderConfig,m,h,t); }\n'
+        '#include "motion050_candidate_config.h"\n'
+        "int Motion050GoldenMean(const float *, float *);\n"
+        "int Motion050GoldenDecode(const float *m, float h, float *t) "
+        "{ return RLPolicyDecode(&Motion050DecoderConfig,m,h,t); }\n"
+        "int Motion050GoldenInfer(const float *x, float *m, float *t) { "
+        "int r=Motion050GoldenMean(x,m); return r ? r : Motion050GoldenDecode(m,x[24]*.5f,t); }\n"
     )
     source = package / "control_source"
     library = temporary / "decode_host.so"
@@ -126,6 +136,7 @@ def export_motion_review(package, output, rows, config):
             "-fPIC",
             "-O2",
             str(wrapper),
+            str(actor_source),
             str(source / "rl_policy_core.c"),
             str(source / "rl_motion31.c"),
             "-I" + str(source),
@@ -139,9 +150,26 @@ def export_motion_review(package, output, rows, config):
     )
     compiled = ctypes.CDLL(str(library))
     compiled.Motion050GoldenDecode.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p]
+    compiled.Motion050GoldenInfer.argtypes = [ctypes.c_void_p] * 3
     flat = np.frombuffer(blob, dtype="<f4")
     golden = []
-    errors = dict(ONNX=0.0, C_blob=0.0, decode=0.0, PD=0.0, limited_PD=0.0, encode=0.0, header=0.0)
+    errors = dict.fromkeys(
+        (
+            "ONNX",
+            "C_blob",
+            "C_inference",
+            "C_end_to_end_leg",
+            "C_end_to_end_wheel",
+            "decode",
+            "PD",
+            "limited_PD",
+            "encode",
+            "header",
+            "previous",
+        ),
+        0.0,
+    )
+    previous_samples = 0
     for row in rows:
         trace = row["student"]["trace"]
         if file_sha256(trace) != row["student"]["trace_sha256"]:
@@ -173,6 +201,11 @@ def export_motion_review(package, output, rows, config):
                 ][0].numpy()
                 c = core.decode(mean[0], height)
                 header_target = np.empty(6, np.float32)
+                c_mean, c_target = np.empty(6, np.float32), np.empty(6, np.float32)
+                if compiled.Motion050GoldenInfer(
+                    x.ctypes.data, c_mean.ctypes.data, c_target.ctypes.data
+                ):
+                    raise ValueError("Compiled Motion Actor rejected real state")
                 if (
                     compiled.Motion050GoldenDecode(
                         mean.ctypes.data, height, header_target.ctypes.data
@@ -190,6 +223,15 @@ def export_motion_review(package, output, rows, config):
                 core.adopted = np.r_[
                     x[0, 16:18] * 1.5, x[0, 20] * 100, x[0, 18:20] * 1.5, x[0, 21] * 100
                 ].astype(np.float32)
+                previous_error = 0.0
+                if "previous" in data and "adopted" in data:
+                    adopted = np.ascontiguousarray(data["previous"][index], dtype=np.float32)
+                    if index > 0:
+                        np.testing.assert_array_equal(adopted, data["adopted"][index - 1])
+                    previous_error = float(np.max(abs(adopted - core.adopted)))
+                    if core.lib.RLPolicyAdopt(adopted.ctypes.data, core.adopted.ctypes.data):
+                        raise ValueError("C cache rejected an actually adopted target")
+                    previous_samples += 1
                 encoded = core.encode(
                     x[0, :3] * 4,
                     x[0, 3:6],
@@ -200,11 +242,15 @@ def export_motion_review(package, output, rows, config):
                 values = dict(
                     ONNX=np.max(abs(mean - actual)),
                     C_blob=np.max(abs(mean - cpu)),
+                    C_inference=np.max(abs(mean[0] - c_mean)),
+                    C_end_to_end_leg=np.max(abs(py[[0, 1, 3, 4]] - c_target[[0, 1, 3, 4]])),
+                    C_end_to_end_wheel=np.max(abs(py[[2, 5]] - c_target[[2, 5]])),
                     decode=np.max(abs(py - c)),
                     PD=np.max(abs(raw - expected)),
                     limited_PD=np.max(abs(limited - np.clip(expected, -caps, caps))),
                     encode=np.max(abs(encoded - x[0])),
                     header=np.max(abs(c - header_target)),
+                    previous=previous_error,
                 )
                 for key, value in values.items():
                     errors[key] = max(errors[key], float(value))
@@ -214,8 +260,10 @@ def export_motion_review(package, output, rows, config):
                         mean=mean[0],
                         ONNX=actual[0],
                         blob=cpu[0],
+                        C_mean=c_mean,
                         physical=py,
                         C_physical=c,
+                        C_end_to_end=c_target,
                         feedback_q=q,
                         feedback_dq=dq,
                         C_PD=raw,
@@ -226,7 +274,17 @@ def export_motion_review(package, output, rows, config):
     if not golden or any(
         errors[k] > limit
         for k, limit in dict(
-            ONNX=1e-5, C_blob=1e-5, decode=2e-6, PD=1e-4, limited_PD=1e-4, encode=2e-6, header=2e-6
+            ONNX=1e-5,
+            C_blob=1e-5,
+            C_inference=1e-5,
+            C_end_to_end_leg=5e-5,
+            C_end_to_end_wheel=1e-3,
+            decode=2e-6,
+            PD=1e-4,
+            limited_PD=1e-4,
+            encode=2e-6,
+            header=2e-6,
+            previous=1e-5,
         ).items()
     ):
         raise ValueError("Real-state numerical parity failed: " + str(errors))
@@ -237,6 +295,8 @@ def export_motion_review(package, output, rows, config):
     report = dict(
         dependencies=dependencies,
         samples=len(golden),
+        trajectory_previous_samples=previous_samples,
+        C_inference="compiled portable ELU/Tanh host reference; X-CUBE-AI runtime not executed",
         input_shape=[1, 31],
         max_abs_errors=errors,
         weight_bytes=len(blob),
