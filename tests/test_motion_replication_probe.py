@@ -42,6 +42,32 @@ def test_validate_limits_before_any_engine():
         validate(cfg)
 
 
+def test_pure_spin_high_yaw_requires_signed_plateau_and_keeps_ordinary_scope():
+    import math
+
+    row = dict(
+        name="spin_-10", scenario="spin_-10", role="development", seed=5,
+        duration_s=12, score_window_s=[5, 8], events=[], command_interpolation="linear",
+        commands=[[0, 0, 0, .34], [4, 0, -10, .34], [9, 0, -10, .34], [10, 0, 0, .34]],
+        capability=dict(version="motion_capability_acceptance_v3", ability="M03", mode="spin",
+                        limits=dict(roll_peak_rad=math.radians(5), yaw_mae_rad_s=.2)),
+    )
+    cfg = dict(version="motion_replication_probe_v2", plant={"motion_vm1_contract": {"path": "bound"}},
+               cases=[row], wall_s=60, max_physics_steps=12000, max_output_bytes=12*2**20)
+    with pytest.raises(ValueError, match="declared Motion scope"):
+        validate(cfg)
+    row["pure_spin_endpoint_rad_s"] = -10
+    validate(cfg)
+    assert command_at(row, 5)[1] == command_at(row, 8)[1] == -10
+    row["commands"][2][2] = -2
+    with pytest.raises(ValueError, match="scoring window"):
+        validate(cfg)
+    row["commands"][2][2] = -10
+    row["commands"][2][1] = .2
+    with pytest.raises(ValueError, match="signed pure spin"):
+        validate(cfg)
+
+
 def test_packet_stress_only_changes_Actor_age_in_existing_player_plan(tmp_path):
     import dataclasses
     from native_stand.experiments.config import load_job_config

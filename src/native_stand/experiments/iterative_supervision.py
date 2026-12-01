@@ -335,6 +335,8 @@ def _manifest(recipe):
     names = [c["scenario"] for c in cases]
     if not names or len(set(names)) != len(names) or set(names) != set(owners):
         raise ValueError("Unique scenario/Teacher mapping required")
+    if not set(names) <= recipe.iteration["sampling"].keys():
+        raise ValueError("Every declared scenario requires explicit DAgger sampling windows")
     if not set(owners.values()) <= {t.name for t in recipe.teachers}:
         raise ValueError("Unknown scenario reference Teacher")
     if not set(recipe.iteration["seeds"]["stress"]["scenarios"]) <= set(names):

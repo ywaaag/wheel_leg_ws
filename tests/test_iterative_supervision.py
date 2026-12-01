@@ -360,6 +360,10 @@ def test_recipe_preserves_old_identity_and_rejects_split_or_gate_changes(tmp_pat
         dataclasses.replace(job.supervision, iteration=cfg)
     assert job.supervision.rounds is None
     assert job.supervision.plan()["iteration"]["scenarios"] == 2
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["sampling"].pop("two")
+    with pytest.raises(ValueError, match="sampling windows"):
+        dataclasses.replace(job.supervision, iteration=cfg).plan()
 
 
 def test_unused_teacher_adapters_preserve_legacy_identity_and_active_adapter_is_bound(tmp_path):
