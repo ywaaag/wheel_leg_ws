@@ -69,7 +69,10 @@ def validate_recipe(recipe):
         "observation_envelopes",
         "export",
     }
-    if set(cfg) - {"teacher_selection", "continuation"} != required or cfg["version"] != VERSION:
+    if (
+        set(cfg) - {"teacher_selection", "continuation", "min_blocks"} != required
+        or cfg["version"] != VERSION
+    ):
         raise ValueError("Expected explicit motion_iterative_distillation_v1 recipe")
     if (
         recipe.repetitions != 1
@@ -92,6 +95,13 @@ def validate_recipe(recipe):
         raise ValueError("max_blocks must be positive or null")
     if type(cfg["patience"]) is not int or cfg["patience"] < 1:
         raise ValueError("Positive no-improvement patience required")
+    minimum = cfg.get("min_blocks", 0)
+    if (
+        type(minimum) is not int
+        or minimum < 0
+        or (cfg["max_blocks"] is not None and minimum > cfg["max_blocks"])
+    ):
+        raise ValueError("min_blocks must fit the declared DAgger block budget")
     if not cfg["relative_gates"].keys() >= RELATIVE_KEYS or any(
         not isinstance(cfg["relative_gates"][k], int | float)
         or not math.isfinite(cfg["relative_gates"][k])
@@ -357,6 +367,7 @@ def plan(recipe):
         rounds_per_block=sum(p.rounds for p in recipe.phases),
         physics_steps_per_student_collection=sum(round(c["duration_s"] * 1000) for c in cases),
         max_blocks=cfg["max_blocks"],
+        **({"min_blocks": cfg["min_blocks"]} if "min_blocks" in cfg else {}),
         patience=cfg["patience"],
         candidates=["offline_best", "latest_full"],
         selection="no new core task loss; rank core task/core fidelity/new task/new fidelity; ties retain incumbent",
@@ -1596,7 +1607,8 @@ class Iteration:
                 if qualified_only and not comparison["coverage_passed"]:
                     self.finish("SOURCE_GAP", source_failures=source_gaps)
                     return True
-            if comparison["all_passed"]:
+            minimum_met = self.state["completed_blocks"] >= self.cfg.get("min_blocks", 0)
+            if comparison["all_passed"] and minimum_met:
                 if self.stages and self.state["matrix_stage"] + 1 < len(self.stages):
                     self.state["matrix_stage"] += 1
                     self.state["no_improvement"] = 0
@@ -1609,7 +1621,7 @@ class Iteration:
                     self.save("capability_stage_unlocked")
                     continue
                 break
-            if self.state["no_improvement"] >= self.cfg["patience"]:
+            if minimum_met and self.state["no_improvement"] >= self.cfg["patience"]:
                 if self.adapt(comparison):
                     continue
                 if self.stages:

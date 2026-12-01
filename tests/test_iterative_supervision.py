@@ -552,6 +552,35 @@ def test_frozen_final_and_real_export_choose_latest_not_offline_loss(tmp_path):
     assert len(runner.paths) == before and ctx.budget.used()["distill"] == 1
 
 
+def test_predeclared_dagger_block_precedes_freeze_when_incumbent_already_passes(tmp_path):
+    pytest.importorskip("onnx")
+    job = fixture_job(tmp_path, max_blocks=1, rounds=1, width=256)
+    cfg = {**job.supervision.iteration, "min_blocks": 1}
+    teacher = job.supervision.teachers[0]
+    incumbent = dict(path=teacher.path, sha256=teacher.sha256)
+    job = dataclasses.replace(
+        job,
+        supervision=dataclasses.replace(job.supervision, iteration=cfg, initial_student=incumbent),
+    )
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics(latest_passes=True)
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    root = ctx.run_dir / "iteration"
+    assert read_json(root / "comparisons/baseline.json")["all_passed"]
+    assert read_json(root / "block_001/admission.json")["episodes"]
+    assert read_json(root / "candidate_freeze.json")["actor"]["sha256"] == teacher.sha256
+    assert ctx.budget.used()["distill"] == 1
+    roles = [read_json(path)["cases"][0]["role"] for path in runner.paths]
+    assert roles.index("train") < roles.index("holdout")
+
+
 def test_partial_diagnostic_is_preserved_then_retried_with_new_identity(tmp_path):
     charged = []
     protocol = dict(cases=[1])
