@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
+from bisect import bisect_right
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
@@ -223,16 +225,17 @@ def validate(cfg):
 
 def command_at(case, seconds):
     knots = case["commands"]
-    if case.get("command_interpolation") == "linear":
-        left = next((i for i in reversed(range(len(knots))) if seconds >= knots[i][0]), 0)
+    linear = case.get("command_interpolation") == "linear"
+    lookup = seconds if linear else seconds + 1e-9
+    left = max(0, bisect_right(knots, lookup, key=itemgetter(0)) - 1)
+    if linear:
         a = np.asarray(knots[left][1:], dtype=np.float64)
         if left == len(knots) - 1:
             return a.astype(np.float32)
         b = np.asarray(knots[left + 1][1:], dtype=np.float64)
         fraction = np.clip((seconds - knots[left][0]) / (knots[left + 1][0] - knots[left][0]), 0, 1)
         return (a + (b - a) * fraction).astype(np.float32)
-    chosen = next((row for row in reversed(knots) if seconds + 1e-9 >= row[0]), knots[0])
-    return np.asarray(chosen[1:], np.float32)
+    return np.asarray(knots[left][1:], np.float32)
 
 
 def event_torque(case, tick):
