@@ -449,6 +449,7 @@ class MujocoWorld:
                 restricted=row(
                     [(np.linalg.norm(self.ground_force[self.restricted_bodies], axis=-1) > 1).any()]
                 ),
+                support_force_N=row([self.ground_force[:, 2].clip(0).sum()]),
                 spring=row(spring),
                 knee_rad=row([d.qpos[m.jnt_qposadr[j]] for j in self.knees.values()]),
             )
@@ -480,6 +481,9 @@ class MujocoPlayer(RelayPlayer):
             :, [1, 2, 3, 0]
         ].copy()
 
+    def pose_packet(self):
+        return tuple(torch.as_tensor(value, dtype=torch.float32) for value in self.pose_sample())
+
 
 class NativeControls(Controls):
     """Read J release on X11; MuJoCo callbacks alone expose only key presses.
@@ -497,6 +501,7 @@ class NativeControls(Controls):
             raise ValueError(
                 "Native relay keyboard needs a usable X11 DISPLAY; use web controls otherwise"
             )
+
         self.x.XStringToKeysym.argtypes = [C.c_char_p]
         self.x.XStringToKeysym.restype = C.c_ulong
         self.x.XKeysymToKeycode.argtypes = [C.c_void_p, C.c_ulong]

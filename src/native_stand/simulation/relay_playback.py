@@ -430,12 +430,13 @@ class RelayPlayer:
             self.pose_rows.append((self.execution.tick, positions, quaternions))
 
     def pose_sample(self):
+        return tuple(t.cpu().numpy().copy() for t in self.pose_packet())
+
+    def pose_packet(self):
         from .jump_isaac_scene import tensor
 
         data = self.env.scene.robot.data
-        return tensor(data.body_link_pos_w)[0].cpu().numpy().copy(), tensor(data.body_link_quat_w)[
-            0
-        ].cpu().numpy().copy()
+        return tensor(data.body_link_pos_w)[0], tensor(data.body_link_quat_w)[0]
 
     def telemetry(self):
         m = self.env.sample
@@ -541,7 +542,9 @@ class RelayPlayer:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=False)
         write_npz(directory / "signals.npz", self.trace())
-        ticks, pos, quat = zip(*self.pose_rows, strict=True)
+        diagnostic = getattr(self, "diagnostic", None)
+        rows = diagnostic.poses if diagnostic is not None else self.pose_rows
+        ticks, pos, quat = zip(*rows, strict=True)
         # Same Isaac SDK tensor convention as existing jump_video_capture: xyzw.
         quat = np.asarray(quat)
         write_npz(
@@ -554,6 +557,7 @@ class RelayPlayer:
             ),
         )
         trace = directory / "trace.npz"
+        flat = self.plan.assets.get("flat_relay_capture")
         write_json(
             directory / "capture.json",
             dict(
@@ -565,6 +569,19 @@ class RelayPlayer:
                 original_usd=self.plan.assets["bindings"]["asset"],
                 ground_z_m=0.0,
                 root_body="robot",
+                **(
+                    {
+                        "flat_replay": flat,
+                        "actual_physics_ticks": int(ticks[-1] - ticks[0]),
+                        "engine": self.plan.assets["engine"],
+                        "models": {
+                            "jump": self.jump.source.sha256,
+                            "motion": self.motion_source_sha256,
+                        },
+                    }
+                    if flat is not None
+                    else {}
+                ),
                 relay=self.summary(),
             ),
         )

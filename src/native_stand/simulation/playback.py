@@ -676,6 +676,20 @@ def _run_player(
             from .relay_playback import ScheduledControls
 
             controls = ScheduledControls(vx=vx, yaw=yaw, jump_at_ms=jump_at_ms)
+        flat = prepared.assets.get("flat_relay_capture")
+        if flat is not None:
+            from time import monotonic
+
+            from .jump_relay_sim2sim import FlatControls
+
+            controls = FlatControls(
+                flat["speed"],
+                plant.execution.tick,
+                plant.env.scene,
+                trigger_ms=flat["trigger_ms"],
+                ramp_ms=flat["ramp_ms"],
+                deadline=monotonic() + flat["wall_s"],
+            )
         if panel_port is not None:
             if prepared.job.task != "motion" and not prepared.assets.get("relay_inputs"):
                 raise ValueError("网页交互目前只支持Motion")
@@ -769,7 +783,9 @@ def _run_player(
             write_json(folder / "result.json", result)
         return result
     except Exception as error:
-        if capture_dir is not None and hasattr(plant, "rows") and plant.rows:
+        if capture_dir is not None and (
+            getattr(plant, "rows", None) or getattr(plant, "diagnostic", None) is not None
+        ):
             from native_stand.artifacts.io import write_json
 
             plant.save_capture(capture_dir)

@@ -774,6 +774,57 @@ def cmd_diagnose(args) -> int:
 def cmd_play(args):
     from native_stand.simulation.playback import plan, run
 
+    if args.relay_capture_protocol is not None:
+        from native_stand.artifacts.io import read_json
+        from native_stand.simulation.jump_relay_sim2sim import capture_plan
+
+        if (
+            not args.headless
+            or args.scene != "source"
+            or args.engine is None
+            or args.capture_dir is None
+            or args.capture_dir.exists()
+            or args.vx
+            or args.yaw
+            or args.terrain_map
+            or any(
+                x is not None
+                for x in (
+                    args.steps,
+                    args.jump_at_ms,
+                    args.solver_profile,
+                    args.panel_port,
+                    args.run,
+                    args.relay_inputs,
+                    args.path_mapping,
+                    args.checkpoint_sha256,
+                    args.stair_pin,
+                    args.telemetry_dir,
+                )
+            )
+        ):
+            raise CommandError(
+                "平地接力录制须显式指定引擎及新capture目录，时序与场景参数由协议绑定", EXIT_INVALID
+            )
+        config = read_json(args.relay_capture_protocol)
+        if config is None:
+            raise FileNotFoundError(args.relay_capture_protocol)
+        prepared = capture_plan(config, args.engine, args.checkpoint)
+        schedule = prepared.assets["flat_relay_capture"]
+        payload = (
+            dict(prepared.record(), replay=schedule, writes=False, starts_engine=False)
+            if args.dry_run
+            else run(
+                prepared,
+                headless=True,
+                steps=schedule["steps"],
+                no_save=True,
+                capture_dir=args.capture_dir,
+            )
+        )
+        _emit(args, payload)
+        return EXIT_OK
+
     if args.jump_at_ms is not None and args.panel_port is not None:
         raise CommandError("定时J回归与网页输入只能选择一个控制归属", EXIT_INVALID)
     if args.jump_at_ms is not None and (args.jump_at_ms < 40 or args.jump_at_ms % 10):
@@ -1148,6 +1199,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument(
         "--capture-dir", type=Path, help="显式保存接力原始轨迹和位姿供record生成视频；拒绝覆盖"
+    )
+    play.add_argument(
+        "--relay-capture-protocol",
+        type=Path,
+        help="用单速度平地 sim2sim 协议录制指定引擎；需 --scene source --headless 与新 --capture-dir",
     )
     play.add_argument("--headless", action="store_true")
     play.add_argument("--steps", type=int, default=None)

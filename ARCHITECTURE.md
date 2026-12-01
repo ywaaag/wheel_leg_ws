@@ -255,6 +255,8 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 
 公共 RelayPlayer 按显式协议启用 `relay_diagnostic.RelayTrace`；普通播放继续用原采集路径。MuJoCo 的 `MujocoWorld` 从同源几何和同一次 `mj_step` 读取轮/导轮与外部触地、闭链、弹簧和膝止挡；接触力是上一 1 ms 求解区间的读回，位姿是该步结束态。平地对照配置属于 MuJoCo，Isaac 继续原生 Plane TGS128/8。物理门触发记 `PHYSICAL_FAULT`；墙钟截断保留部分轨迹，不将其记为任务失败。
 
+`play --relay-capture-protocol` 从单速度平地协议选择一个引擎，复用 `FlatControls` 与同一个播放器执行有界重放。录制显式打开 `RelayTrace` 的逐物理步位姿，连同故障帧一起供离线 `record --trace` 使用；普通播放的位姿采样方式不变。把重放的整车几何用于正式成绩时，先对照原采集的状态、接触、控制与实际步数。
+
 ## 公共性能观测接口
 
 复用`learning/ppo/performance.py::Measurement`。driver在adapter.build前注入同一`context.measurement`和`adapter.measurement`，GenericPPO再传给ControlledPPO与环境的`set_measurement`。需覆盖构造/reset的后端可声明`Backend.make_measured_env(job, measurement)`，原单参数factory仍有效。计时不参与预算、模型状态、RNG或课程决策。

@@ -281,6 +281,8 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 平地有界自动回归去掉网页参数，使用`--scene source --steps 4000 --jump-at-ms 1770`；dry-run再追加`--dry-run --json`，不开引擎或端口。`--vx`直接设置命令，不暗加ramp。显式`--capture-dir NEW_DIR`保存该次真实播放的信号和位姿，之后沿原`record --trace NEW_DIR/trace.npz --capture NEW_DIR/capture.json --speed 1 --output VIDEO.mp4`生成1×视频。无capture参数不保存这些数据，网页会话拒绝capture。暂停不推进物理、历史或接力时钟；只有reset重建初态。
 
+要录制平地 sim2sim 的同条件回放，使用 `wheel-leg play --checkpoint CHECKPOINT --relay-capture-protocol PROTOCOL.json --engine isaac|mujoco --scene source --headless --capture-dir NEW_DIR`。协议须为单速度；它绑定斜坡、触发、时序和步数，不能另给 `--vx` 或 `--jump-at-ms`。这是一次独立重放，保存 1 ms 实际刚体位姿与故障前的部分轨迹；`record --trace` 随后只渲染这些位姿。
+
 MuJoCo接力默认`--robot-visuals collision`显示轻量机器人外形；`--robot-visuals cad`才加载SHA绑定USD原始视觉网格与基础色，不导入纹理。场地始终显示完整OBJ，并隐藏重复的三角flex绘制。GPU负责OpenGL绘制；碰撞与闭链求解在CPU。GUI仅等待下一物理tick剩余的墙钟。播放结束的`real_time_factor`为仿真时长除以循环墙钟，包含暂停，不含模型构建和窗口初始化。
 
 播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。

@@ -129,6 +129,25 @@ def plan(config):
     )
 
 
+def capture_plan(config, engine, checkpoint):
+    """Select one recorded replay from an existing flat protocol."""
+    if config.get("version") != VERSION or len(config.get("speeds_m_s", ())) != 1:
+        raise ValueError("Flat relay capture requires a single-speed sim2sim protocol")
+    plans, _ = _plans(config)
+    prepared = next((p for p in plans if p.assets["engine"] == engine), None)
+    if prepared is None or prepared.checkpoint != Path(checkpoint).resolve():
+        raise ValueError("Capture engine or checkpoint differs from the sim2sim protocol")
+    capture = dict(
+        speed=config["speeds_m_s"][0],
+        ramp_ms=config["ramp_ms"],
+        trigger_ms=config["trigger_ms"],
+        steps=config["steps_per_case"],
+        wall_s=config["limits"]["wall_s"],
+        protocol_sha256=json_digest(config),
+    )
+    return replace(prepared, assets={**prepared.assets, "flat_relay_capture": capture})
+
+
 def _trace_error(trace, active, *, complete):
     needed = {"tick", *FRAME_WIDTHS}
     needed.update(f"{owner}_{key}" for owner in ("jump", "motion") for key in POLICY_SIGNALS)
