@@ -90,6 +90,17 @@ def cmd_train(args) -> int:
     from native_stand.experiments.plan import build_plan
 
     plan = build_plan(job)
+    if job.assets.get("motion_actor_init_preview") is True:
+        from native_stand.learning.ppo.actor_initialization import verify_preview
+
+        if not args.dry_run or job.task != "motion" or job.backend != "isaac":
+            raise CommandError("Motion Actor 初始化预检只接受 train --dry-run", EXIT_INVALID)
+        try:
+            preview = verify_preview(job)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise CommandError(str(exc), EXIT_INVALID) from exc
+        _emit(args, {"action": "plan", **plan, "actor_initialization_preview": preview})
+        return EXIT_OK
     from native_stand.simulation.dispatch import execution_service
 
     service = execution_service(job)
