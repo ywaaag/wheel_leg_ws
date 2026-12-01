@@ -100,7 +100,7 @@ class ModelIndex:
             fcntl.flock(handle, fcntl.LOCK_EX)
             data = self._load()
             result = operation(data)
-            write_json(self.path, data)
+            write_json(self.path, data, compact=True)
             return result
 
     @staticmethod
@@ -256,7 +256,7 @@ class ModelIndex:
                 raise ValueError("删除文件身份不一致")
             record = data.setdefault("deletions", {}).setdefault(key, {})
             record.update(status="intent", owner=str(run_dir.resolve()))
-            write_json(self.path, data)
+            write_json(self.path, data, compact=True)
             stat = path.stat()
             path.unlink()
             record.update(

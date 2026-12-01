@@ -40,13 +40,17 @@ def read_json(path: str | Path, default: Any = None) -> Any:
     return json.loads(file.read_text())
 
 
-def write_json(path: str | Path, value: Any) -> Path:
+def write_json(path: str | Path, value: Any, *, compact: bool = False) -> Path:
     """原子写入JSON：同目录临时文件、fsync、replace。"""
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     temporary = file.with_name(f".{file.name}.{os.getpid()}.tmp")
     with temporary.open("w") as stream:
-        json.dump(value, stream, indent=2, allow_nan=False)
+        if compact:
+            # No indentation enables the standard library's C encoder.
+            stream.write(json.dumps(value, separators=(",", ":"), allow_nan=False))
+        else:
+            json.dump(value, stream, indent=2, allow_nan=False)
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())

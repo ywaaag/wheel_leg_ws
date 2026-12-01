@@ -25,7 +25,7 @@ def validate(config):
                 or not region
                 or not region.keys() <= set(REGION_FIELDS)
                 or any(
-                    not isinstance(bounds, (list, tuple))
+                    not isinstance(bounds, list | tuple)
                     or len(bounds) != 2
                     or any(type(n) not in (int, float) or not math.isfinite(n) for n in bounds)
                     or bounds[0] > bounds[1]
