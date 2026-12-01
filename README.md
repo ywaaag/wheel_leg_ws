@@ -184,7 +184,7 @@ live结果绑定开始时实际加载的Actor与源码/协议身份，结束重�
 
 该协议要求播放器为所选后端、场景和求解器声明 `jump_relay_flat_readback_v1`，无读回的组合在 dry-run 拒绝。MuJoCo 默认 `closure_contact_tight_v1`；`mujoco_solver=relay_flat_contact_halfmm_v1` 为显式平地对照，采用 0.5 mm 主轮/导轮接触预留、椭圆摩擦锥和 2 ms 膝止挡约束，不改原膝角限位。旧 `relay_contact_stop_guard_v1` 保留 4 mm 对照。平地诊断关闭 MuJoCo 额外自碰撞配对，按原生几何净空、闭链残差和弹簧行程守门，并记录生效参数。输出保留逐档的实际步数、控制权和部分 NPZ；1 ms 轨迹含接触、几何、采用目标、力矩和外载，10 ms 轨迹分开保存 Motion/Jump 实际推理的观测与 raw mean。`COMPLETE` 表示采集完整，`task_outcome` 仍为 `UNKNOWN`，能力须用模型来源对应的 Jump 判据评分。各端声明实际接触和净空定义；该对照不代表 Isaac TGS 与 MuJoCo 求解等价。
 
-高速下蹲后重新接地可显式对照 `mujoco_solver=relay_flat_recontact_2mm_v1`：仅主轮使用 2 mm 接触预留，导轮沿原设置，使用椭圆摩擦锥和 2 ms 膝止挡约束，保留 1/5/10 ms 时钟、原关节行程与 1 mm 穿透门槛。该配置只适用于源平地，不能继承为 RM 地图、默认播放或实机物理配置。
+高速下蹲后重新接地可显式对照 `mujoco_solver=relay_flat_recontact_damped_2mm_v1`：仅主轮使用 2 mm 接触预留，地面与主轮 `solref=(0.002, 1.2)`，膝止挡时间常数 2 ms。导轮几何与预留、原摩擦锥、1/5/10 ms 时钟、关节行程和 1 mm 穿透门槛保持。该配置只适用于源平地，不作为 RM 地图、默认播放或实机物理配置。
 
 ## 故障与恢复操作
 

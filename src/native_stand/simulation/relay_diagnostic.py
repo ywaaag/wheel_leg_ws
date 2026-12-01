@@ -8,7 +8,7 @@ import torch
 
 READBACK = "jump_relay_flat_readback_v1"
 FLAT_CONTACT_SOLVER = "relay_flat_contact_halfmm_v1"
-FLAT_RECONTACT_SOLVER = "relay_flat_recontact_2mm_v1"
+FLAT_RECONTACT_SOLVER = "relay_flat_recontact_damped_2mm_v1"
 FLAT_RELAY_SOLVERS = (FLAT_CONTACT_SOLVER, FLAT_RECONTACT_SOLVER)
 
 FRAME_WIDTHS = dict(

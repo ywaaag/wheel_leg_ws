@@ -73,7 +73,12 @@ def _relay_contact_solver(m, refs, profile, guides, knees):
         # Cylinder contact must engage before a single closed-chain motion
         # steps through it; leave the guide clearance and stop angles authored.
         m.geom_margin[wheels] = 0.002
-        delta = dict(main_wheel_margin_m=0.002, cone="elliptic", knee_stop_solref_s=0.002)
+        m.geom_solref[np.r_[refs["ground"], wheels]] = [0.002, 1.2]
+        delta = dict(
+            main_wheel_margin_m=0.002,
+            ground_and_main_wheel_solref=[0.002, 1.2],
+            knee_stop_solref_s=0.002,
+        )
     else:
         margin = 0.0005 if profile == FLAT_CONTACT_SOLVER else 0.004
         m.geom_margin[np.r_[wheels, guides]] = margin
@@ -81,6 +86,7 @@ def _relay_contact_solver(m, refs, profile, guides, knees):
     m.jnt_solref[knees] = [0.002, 1.0]
     if profile in FLAT_RELAY_SOLVERS:
         m.jnt_solimp[knees] = [0.999, 0.9999, 0.0001, 0.5, 2.0]
+    if profile == FLAT_CONTACT_SOLVER:
         m.opt.cone = mjtCone.mjCONE_ELLIPTIC
     solver.update(
         version=profile,
