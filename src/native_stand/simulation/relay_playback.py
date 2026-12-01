@@ -17,7 +17,7 @@ from native_stand.tasks.jump.relay_playback import Handover
 from native_stand.tasks.motion.action_contract import ActionDecoder
 
 from .playback import Controls, PlaybackPlan
-from .relay_diagnostic import FLAT_CONTACT_SOLVER, READBACK, RelayTrace
+from .relay_diagnostic import FLAT_RELAY_SOLVERS, READBACK, RelayTrace
 
 
 def _verified(ref):
@@ -171,10 +171,10 @@ def prepare(
         if assets["solver_profile"] not in (
             *PROFILES,
             "relay_contact_stop_guard_v1",
-            FLAT_CONTACT_SOLVER,
+            *FLAT_RELAY_SOLVERS,
         ):
             raise ValueError("Unknown MuJoCo relay solver profile")
-        if arena and assets["solver_profile"] == FLAT_CONTACT_SOLVER:
+        if arena and assets["solver_profile"] in FLAT_RELAY_SOLVERS:
             raise ValueError("The relay flat contact profile requires the source plane")
         assets["backend_differences"] = [
             "MuJoCo Newton closure/contact constraints are not PhysX TGS128/8",

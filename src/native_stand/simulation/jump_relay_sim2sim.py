@@ -14,7 +14,7 @@ from native_stand.artifacts.io import file_sha256, json_digest, write_json, writ
 
 from .playback import create_player, run_loop
 from .playback import plan as playback_plan
-from .relay_diagnostic import FLAT_CONTACT_SOLVER, FRAME_WIDTHS, READBACK, PhysicalFault
+from .relay_diagnostic import FLAT_RELAY_SOLVERS, FRAME_WIDTHS, READBACK, PhysicalFault
 from .relay_playback import ScheduledControls
 
 VERSION = "jump_relay_flat_sim2sim_v1"
@@ -57,7 +57,7 @@ def _plans(config):
     ):
         raise ValueError("Relay schedule requires bounded 10ms-grid times")
     solver = config.get("mujoco_solver", BASE_SOLVER)
-    if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1", FLAT_CONTACT_SOLVER):
+    if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1", *FLAT_RELAY_SOLVERS):
         raise ValueError("Unknown flat relay MuJoCo solver")
     planned = steps * len(engines) * len(speeds)
     limits = config["limits"]
