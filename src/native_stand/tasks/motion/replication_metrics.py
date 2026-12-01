@@ -7,6 +7,46 @@ import numpy as np
 LEGS = [0, 1, 3, 4]
 
 
+def transition_fidelity(trace, spec):
+    """Score each declared hold and transient independently at 1 kHz."""
+    time = np.asarray(trace["time"])
+    roll, pitch = (np.asarray(trace[key]) for key in ("roll", "pitch"))
+    command, vx = np.asarray(trace["command"]), np.asarray(trace["vx"])
+    rows = []
+    for start, stop in spec["windows_s"]:
+        used = (time >= start) & (time < stop)
+        expected = int(round((stop - start) * 1000))
+        reached = int(used.sum())
+        if reached < expected - 1 or reached < 10:
+            rows.append(dict(window_s=[start, stop], samples=reached, passed=False))
+            continue
+        r, p = roll[used], pitch[used]
+        checks = dict(
+            roll_peak=float(np.abs(r).max()),
+            pitch_peak=float(np.abs(p).max()),
+            vx_mae=float(np.abs(vx[used] - command[used, 0]).mean()),
+        )
+        passed = checks["roll_peak"] <= spec["roll_peak_rad"] and (
+            checks["pitch_peak"] <= spec["pitch_peak_rad"]
+        )
+        if spec.get("steady"):
+            q = np.asarray(trace["q"])[used][:, LEGS]
+            mirror = q[:, :2] - q[:, 2:] * [-1, 1]
+            target = command[used, 0]
+            checks.update(
+                roll_rms=float(np.sqrt(np.mean(r**2))),
+                pitch_rms=float(np.sqrt(np.mean(p**2))),
+                mirror_rms=float(np.sqrt(np.mean(mirror**2, axis=0)).max()),
+            )
+            passed &= (
+                max(checks["roll_rms"], checks["pitch_rms"]) <= np.deg2rad(3)
+                and checks["mirror_rms"] <= 0.06
+                and checks["vx_mae"] <= max(0.20, 0.15 * float(np.abs(target).mean()))
+            )
+        rows.append(dict(window_s=[start, stop], samples=reached, passed=bool(passed), **checks))
+    return dict(passed=bool(rows) and all(row["passed"] for row in rows), windows=rows)
+
+
 def validate_turn_fidelity(config):
     """Opt-in contract; frozen cases without it retain their original meaning."""
     keys = {
@@ -257,4 +297,8 @@ def summarize(trace, case, termination, gates):
 
         result["capability"] = metrics(trace, case, result)
         result["teacher_eligible"] = result["teacher_eligible"] and result["capability"]["passed"]
+    if "transition_checks" in case:
+        transitions = [transition_fidelity(trace, s) for s in case["transition_checks"]]
+        result["transitions"] = transitions
+        result["teacher_eligible"] &= all(row["passed"] for row in transitions)
     return result

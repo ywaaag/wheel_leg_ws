@@ -153,6 +153,8 @@ Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34
 后继任务可以SHA绑定`motion_replication_development_reuse_v1`证据。原run、已结算budget、Teacher资格回执、完整开发比较和物理/评分消费者源码清单必须一致。只复用相同seed/角色/场景/动作/物理/门槛的开发参考；最终seed与0/30ms应力重新独立执行。旧回执保持原identity，新run保存显式来源链；原消耗记录为prior_consumption，复用的物理结果不重新计费。源合同、源码或trace SHA变化立即拒绝复用。这个导入不是完整BC恢复，也不是将旧最终结果改名为开发数据。
 
 
+对 v5 矩阵的专项 Teacher 可用 `motion_command_regions_v1` 声明当前指令区间，并可限定本拍 IMU 或真实 dq 的范围。多个命中时按已声明的优先次序选择整组六路；全部未命中则拒标。地形、后续命令和 DR 不参与选择。先用同一路由确定性闭环复核，再将其用于 BC／DAgger；部署包中不运行路由。MuJoCo 探针的可选 `transition_checks` 将起停、平台段或进出弯的 1 kHz 姿态和跟踪分开评分，未声明该项的历史协议保留原判定。
+
 ## Stair 电控 Actor
 
 `stair_atomic_isaac_replay_v1` 经 `wheel-leg diagnose --config PROTOCOL --dry-run --json` 只读核对。实际执行用 SHA 绑定的 Stair Isaac 源码发布、同一个 Motion 接近 Actor 和 20 cm 台阶。每组固定复位编号和课程扰动，逐个比较完整 checkpoint 的首次结束回合；安全终止、越棱、支撑、带速确认、1 秒达成率和承重次序分别记录。排名先看安全和带速完成，再看确认耗时。历史录像与训练窗不参与评分。

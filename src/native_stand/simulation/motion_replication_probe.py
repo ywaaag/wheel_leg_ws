@@ -97,6 +97,23 @@ def validate(cfg):
             from native_stand.tasks.motion.capability_matrix import validate as validate_capability
 
             validate_capability(c["capability"])
+        if "transition_checks" in c:
+            rows = c["transition_checks"]
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("Explicit physical transition windows required")
+            for spec in rows:
+                if (
+                    set(spec) != {"windows_s", "roll_peak_rad", "pitch_peak_rad", "steady"}
+                    or type(spec["steady"]) is not bool
+                    or not 0 < spec["roll_peak_rad"] <= math.radians(8)
+                    or not 0 < spec["pitch_peak_rad"] <= math.radians(10)
+                    or not spec["windows_s"]
+                    or any(
+                        not 0 <= start < stop <= c["duration_s"] or stop - start < 0.01
+                        for start, stop in spec["windows_s"]
+                    )
+                ):
+                    raise ValueError("Invalid physical transition window")
         if "terrain" in c:
             from .playback_terrain import FAMILIES
 
