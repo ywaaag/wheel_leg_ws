@@ -104,7 +104,6 @@ def validate(cfg):
             cfg["version"] != "motion_replication_probe_v2"
             or type(spin_limit) not in (int, float)
             or not 2 < abs(spin_limit) <= 15
-            or c["role"] == "train"
             or c.get("terrain")
             or c.get("events")
             or c.get("capability", {}).get("ability") != "M03"

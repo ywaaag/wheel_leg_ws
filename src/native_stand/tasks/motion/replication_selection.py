@@ -56,6 +56,7 @@ def compare(student, teacher, groups, relative):
                     "turn_fidelity",
                     "transition_checks",
                     "capability",
+                    "pure_spin_endpoint_rad_s",
                     "terrain",
                     "execution_stress",
                 )
