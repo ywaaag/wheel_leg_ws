@@ -69,7 +69,16 @@ class MotionPlayer:
 
             self.terrain = Arena(plan.assets["arena_scene"])
             self.ground_height = self.terrain.height
-        self.spawn = "flat"
+        downhill = plan.assets.get("downhill_scene")
+        if downhill:
+            if self.terrain is not None:
+                raise ValueError("Choose one explicitly bound collision scene")
+            from .motion_downhill_playback import DownhillLane
+
+            self.terrain = DownhillLane(downhill)
+            self.ground_height = self.terrain.height
+            self.follow_camera = True
+        self.spawn = self.terrain.default_spawn if downhill else "flat"
         self.recording = True
         self.reset_count = -1
         construction = dict(
@@ -120,6 +129,8 @@ class MotionPlayer:
         self.solver_readback = apply_solver(
             self.model, solver_refs, plan.assets.get("solver_profile", "legacy_xml_v1")
         )
+        if downhill:
+            self.solver_readback["downhill_flex_contact"] = self.terrain.apply_contact_profile()
         self.data = mujoco.MjData(self.model)
         self.qids = np.array([self.model.jnt_qposadr[self.refs[n]] for n in CHANNELS])
         self.vids = np.array([self.model.jnt_dofadr[self.refs[n]] for n in CHANNELS])
@@ -147,7 +158,7 @@ class MotionPlayer:
             self.actor.load_state_dict(payload["actor"], strict=True)
         self.teacher = None
         self.teacher_core = None
-        if plan.job.task == "motion" and plan.job.assets.get("prefix_onnx"):
+        if not downhill and plan.job.task == "motion" and plan.job.assets.get("prefix_onnx"):
             import onnx
 
             from native_stand.learning.ppo.onnx_prefix import from_onnx

@@ -61,6 +61,14 @@ class PlaybackPlan:
             result["stair_manual"] = {
                 k: v for k, v in manual.items() if k not in ("stair_spec", "logical_runs")
             }
+        if downhill := self.assets.get("downhill_scene"):
+            result.update(
+                scene=downhill["scene"],
+                spawn=downhill["spawn"],
+                downhill=downhill,
+                checkpoint_sha256=self.assets["checkpoint_sha256"],
+                motion_vm1_contract=self.assets["motion_vm1_contract"],
+            )
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -99,6 +107,7 @@ def plan(
     terrain_map=False,
     relay_inputs=None,
     stair_pin=None,
+    downhill=False,
     robot_visuals="collision",
     engine=None,
     arena_directory=None,
@@ -108,6 +117,15 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
+    if downhill and (
+        stair_pin is not None
+        or relay_inputs is not None
+        or terrain_map
+        or arena
+        or arena_directory is not None
+        or engine not in (None, "mujoco")
+    ):
+        raise ValueError("十级下阶仅支持独立的 MuJoCo Motion 播放场景")
     if stair_pin is not None:
         if (
             run is not None
@@ -148,6 +166,12 @@ def plan(
         )
     if engine not in (None, "mujoco"):
         raise ValueError("Isaac play currently requires explicit --relay-inputs")
+    if downhill:
+        from .motion_vm1_plant import SOLVER_PROFILE
+
+        if solver_profile not in (None, SOLVER_PROFILE):
+            raise ValueError("十级下阶须沿用 vM1 的 closure_contact_tight_v1")
+        solver_profile = SOLVER_PROFILE
     solver_profile = solver_profile or "legacy_xml_v1"
     deployment = None
     if run is None:
@@ -168,6 +192,8 @@ def plan(
             },
         )
     job = execution_job(job_from_record(config))
+    if downhill and job.task != "motion":
+        raise ValueError("十级下阶需要 Motion checkpoint")
     path = Path(checkpoint)
     if not path.is_absolute():
         path = run / path
@@ -303,13 +329,35 @@ def plan(
     if arena:
         assets.pop("stair_scene", None)
     assets.update(model_assets)
-    if job.assets.get("motion_vm1_contract"):
+    reference = job.assets.get("motion_vm1_contract")
+    if downhill:
+        import os
+
+        from native_stand.tasks.motion.downhill import SCENE_KEY
+
+        from .motion_downhill_playback import scene_binding
+        from .motion_vm1_plant import data_reference
+
+        source_v4 = template.get("motion_identified_response", {}).get("contract_sha256")
+        if source_v4 != assets["bindings"]["V4"]["sha256"]:
+            raise ValueError("十级下阶的执行 V4 与来源 Motion 合同不一致")
+        assets["downhill_scene"] = scene_binding(job.assets.get(SCENE_KEY))
+        assets["backend_differences"] = [
+            "使用冻结下阶几何，MuJoCo vM1 接触求解与原 Isaac PhysX 不等价"
+        ]
+        if reference is None:
+            root = os.environ.get(
+                "WHEEL_LEG_DATA_ROOT", str(Path.home() / "wheel_leg_training_data")
+            )
+            reference = RuntimePaths.from_assets(job.assets).view(data_reference(root))
+    if reference:
         from .motion_vm1_plant import load_contract
 
-        reference = job.assets["motion_vm1_contract"]
         contract = load_contract(reference)
         if solver_profile != contract["solver_profile"]:
             raise ValueError("vM1 playback solver must match frozen contract")
+        if downhill and contract["V4_sha256"] != assets["bindings"]["V4"]["sha256"]:
+            raise ValueError("十级下阶的 vM1 与模型的冻结 V4 不一致")
         assets["motion_vm1_contract"] = reference
     return PlaybackPlan(run, path, job, assets, output, timing)
 
@@ -326,6 +374,7 @@ class Controls:
     height: float | None = None
     quit_requested: bool = False
     model_selection: str | None = None
+    teacher_supported: bool = True
 
     def clear_motion(self, *, height=None):
         self.vx = self.yaw = 0.0
@@ -339,7 +388,7 @@ class Controls:
             self.reset_requested = True
         elif keycode in (ord("J"), ord("j")):
             self.jump_requested = True
-        elif keycode in (ord("T"), ord("t")):
+        elif self.teacher_supported and keycode in (ord("T"), ord("t")):
             self.teacher = not self.teacher
         elif keycode == 265:
             self.vx += 0.25
@@ -612,7 +661,8 @@ def _run_player(
     server = None
     try:
         arena = prepared.assets.get("arena_scene")
-        controls = Controls(vx=vx, yaw=yaw)
+        downhill = prepared.assets.get("downhill_scene")
+        controls = Controls(vx=vx, yaw=yaw, teacher_supported=not downhill)
         if (
             not headless
             and prepared.assets.get("relay_inputs")
@@ -660,9 +710,8 @@ def _run_player(
                         viewer.opt.geomgroup[2] = cad
                         viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
                         viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
-                    if arena and plant.model.nflex == 1:
-                        # The static OBJ already renders the full arena. Avoid rebuilding
-                        # the same surface from the physics flex on every rendered frame.
+                    if downhill or (arena and plant.model.nflex == 1):
+                        # The static display mesh already renders the collision surface.
                         for flag in (
                             mujoco.mjtVisFlag.mjVIS_FLEXVERT,
                             mujoco.mjtVisFlag.mjVIS_FLEXEDGE,
@@ -670,7 +719,11 @@ def _run_player(
                             mujoco.mjtVisFlag.mjVIS_FLEXSKIN,
                         ):
                             viewer.opt.flags[flag] = False
-                    viewer.cam.distance = 4.7 if prepared.assets.get("stair_manual") else 2.5
+                    if downhill:
+                        viewer.cam.distance = 4.7
+                        viewer.cam.azimuth = 140
+                    else:
+                        viewer.cam.distance = 4.7 if prepared.assets.get("stair_manual") else 2.5
                     viewer.cam.elevation = -20
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
                 result = run_loop(

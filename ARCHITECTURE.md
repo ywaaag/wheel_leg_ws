@@ -275,6 +275,10 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 选择出生区域显式reset，平地与四块H1仍在同一model；不另建场景切换循环。
 4.8 N·m为Motion/Recovery播放器的明确轮限矩边界；求解器profile复用已有实现并显式展示非等价范围。
 
+`downhill10` 由 `motion_downhill_playback` 装入 Motion 来源的场景合同，仍使用同一个 `MotionPlayer`。
+`motion_downhill_geometry` 提供 Isaac 和 MuJoCo 共用的三角几何；MuJoCo 用固定 flex 取代原平面，显示网格取自相同三角面，反馈高度查询实际碰撞。
+场景沿用 vM1 机器人与求解器配置，并核对来源 V4 的 SHA。只执行指定的 Motion Actor，不启用训练 Teacher 或下阶评分。
+
 网页监听由同一播放器`--panel-host/--panel-port`显式配置，默认loopback；无需新增代理或控制循环。
 本机路径映射留数据根，不提交机器运行配置；源码示例只指向已核验的数据材料。
 

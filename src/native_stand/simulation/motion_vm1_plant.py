@@ -14,13 +14,23 @@ from native_stand.tasks.motion.encoding import CHANNELS
 
 VERSION = "motion_vm1_mujoco_v1"
 XML_SHA = "663e121ef9aed4bfab09ff0d3d98321b7ce77d80b63584235e4da691bd3aebf3"
+SOLVER_PROFILE = "closure_contact_tight_v1"
+
+
+def data_reference(data_root):
+    return dict(
+        path=str(
+            Path(data_root) / "motion_multiteacher050_20261116/vm1_mujoco_plant_v1/contract.json"
+        ),
+        sha256="9ae012adbeb675aa3c44930f830aa12ef05279486a00be013cfe95f1c173c6c0",
+    )
 
 
 def load_contract(reference):
     if file_sha256(reference["path"]) != reference["sha256"]:
         raise ValueError("Motion vM1 plant contract SHA differs")
     contract = read_json(reference["path"])
-    if contract["version"] != VERSION or contract["solver_profile"] != "closure_contact_tight_v1":
+    if contract["version"] != VERSION or contract["solver_profile"] != SOLVER_PROFILE:
         raise ValueError("Explicit historical vM1 plant required")
     names = set()
     for member in contract["members"]:
@@ -116,9 +126,12 @@ def make_model(
     mujoco.mj_setConst(model, mujoco.MjData(model))
     metadata = dict(version=VERSION, contract=reference, loop_sites=pairs)
     if terrain is not None:
+        from .motion_downhill_playback import DownhillLane
         from .stair_scene import SingleStair
 
-        if isinstance(terrain, SingleStair):
+        if isinstance(terrain, DownhillLane):
+            metadata["terrain_extension"] = terrain.binding["scene"]
+        elif isinstance(terrain, SingleStair):
             metadata.update(
                 effective_version="motion_vm1_stair020_overlay_v1",
                 terrain_overlay=terrain.config,

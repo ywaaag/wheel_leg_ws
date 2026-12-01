@@ -808,6 +808,7 @@ def cmd_play(args):
         checkpoint_sha256=args.checkpoint_sha256,
         terrain_map=args.terrain_map,
         arena=scene == "rmuc2027" and not args.terrain_map,
+        downhill=scene == "downhill10",
         relay_inputs=args.relay_inputs,
         stair_pin=args.stair_pin,
         robot_visuals=args.robot_visuals,
@@ -1155,8 +1156,11 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("--checkpoint-sha256", help="加载时核对实际checkpoint SHA256")
     play.add_argument(
         "--scene",
-        choices=("rmuc2027", "source", "stair-two-step"),
-        help="默认RMUC 2027；source沿来源；stair-two-step随--stair-pin；--terrain-map改用H1",
+        choices=("rmuc2027", "source", "stair-two-step", "downhill10"),
+        help=(
+            "默认RMUC 2027；source沿来源；stair-two-step随--stair-pin；"
+            "downhill10为兼容Motion合同的十级下阶；--terrain-map改用H1"
+        ),
     )
     play.add_argument(
         "--map-assets-dir",

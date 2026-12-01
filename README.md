@@ -250,6 +250,18 @@ Motion的`motion_multiheight020_support_center_050_80_v1`是独立±0.50rad/±80
 网页仅复用已有`students.motion_panel.Plan`锁与HTTP命令/遥测服务，不创建第二个物理循环。
 Motion／Recovery播放器只接受轮限矩4.8 N·m，旧轮限矩合同明确拒绝，不静默覆盖。
 
+Motion 下阶模型（例如 r2 u800）可显式选择 `--scene downhill10`：
+
+```bash
+wheel-leg play --checkpoint CHECKPOINT --scene downhill10 --panel-port 8765 --no-save
+```
+
+从 checkpoint 的来源 run 核对下阶场景、Actor、动作和 V4 合同；使用数据根中的 vM1。
+每级落差 0.20 m、踏面 0.30 m，出生时车头朝向首棱，距首棱 1.10 m。
+使用网页时默认暂停、零杆；点击「继续」后用控杆或启用键盘，R 回到顶部。
+网页是唯一命令来源，断开可能保持最后命令，退出前请暂停。
+`--headless --steps 20 --no-save` 可替换网页参数做有界启动检查；MuJoCo 手动播放不构成 Isaac 或实机能力验证。
+
 Jump v7 u400 使用 `history/jump_relay_v7_u400_sim2sim_handoff_20261128/playback_inputs.json`，模型SHA为 `413d1062…`，不同于v6 u400的`4d1f72a7…`。v7从冻结合同读取800ms接管时间；不能按同115D沿用v6的700ms。平地可视化选择 `--scene source`；显式 `--solver-profile relay_contact_stop_guard_v1`复用sim2sim原型的主轮／导轮4mm margin与膝止挡2ms solref，其余沿closure_contact_tight_v1，不声称与Isaac等价或模型通过全部门槛。名义profile保留，guard不默认启用。
 
 115D Jump 接力通过同一 `play` 入口，显式提供 `--relay-inputs HANDOFF/playback_inputs.json`，默认同样使用MuJoCo及RM地图；`--scene source`改用平地，`--engine isaac --scene source`选择原生Isaac参考。它消费已核验的 Jump Actor 与冻结 Motion050，按显式输入／动作合同派发，不使用37D ABI4 JumpPlayer，不恢复Critic、优化器、课程或训练预算。Isaac参考为同源原生Plane、机械止挡和TGS128/8；MuJoCo适配复用USD几何、止挡、惯量、完整V4和C电机算式，默认`closure_contact_tight_v1`。MuJoCo闭链与接触求解不能等价为PhysX TGS，两者结果分别记录。

@@ -218,7 +218,7 @@ function render(data) {
   $('contacts').textContent=[t.contact_geometric_left,t.contact_geometric_right].map(v=>v===true?'接触':v===false?'离地':'不可用').join(' / ');
   const sceneKey=JSON.stringify(data.scenes);
   if(sceneKey!==state.scenes){
-    const labels={flat:'平地',platform_drop:'平台下坡'};
+    const labels={flat:'平地',platform_drop:'平台下坡',downhill_top:'十级下阶 · 顶层'};
     const options=data.scenes.map(s=>{const o=document.createElement('option');o.value=s;o.textContent=labels[s]??s;return o;});
     $('scene').replaceChildren(...options);
     if(data.scenes.includes(t.spawn))$('scene').value=t.spawn;

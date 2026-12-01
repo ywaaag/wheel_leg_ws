@@ -23,7 +23,7 @@ from native_stand.tasks.stair.manual_playback import (
 )
 from native_stand.tasks.stair.spec import MOTION_RECEIVE_EARLY_REWARD
 
-from .motion_vm1_plant import load_contract
+from .motion_vm1_plant import SOLVER_PROFILE, data_reference, load_contract
 from .stair_scene import TWO_STEP, TwoStepReadback, load_scene
 
 PINNED_RUNS = {
@@ -31,9 +31,6 @@ PINNED_RUNS = {
     "motion": ("motion050_unified_v3_remaining8940_20261127", 2900),
 }
 MODEL_LABELS = {"Motion": "Motion v3 u2900", "Stair": "Stair v10 u4200"}
-VM1_FILE = "motion_multiteacher050_20261116/vm1_mujoco_plant_v1/contract.json"
-VM1_SHA = "9ae012adbeb675aa3c44930f830aa12ef05279486a00be013cfe95f1c173c6c0"
-SOLVER = "closure_contact_tight_v1"
 SAMPLE_MS = 20
 
 
@@ -78,7 +75,7 @@ def _pinned_inputs(pin_file):
 def prepare(pin_file, *, path_mapping=None, solver_profile=None):
     from .playback import plan
 
-    if solver_profile not in (None, SOLVER):
+    if solver_profile not in (None, SOLVER_PROFILE):
         raise ValueError("Stair 手动播放沿用 vM1 的 closure_contact_tight_v1")
     pin_file = Path(pin_file).resolve()
     rows, records = _pinned_inputs(pin_file)
@@ -88,7 +85,7 @@ def prepare(pin_file, *, path_mapping=None, solver_profile=None):
         rows["motion"]["checkpoint"],
         path_mapping=path_mapping,
         checkpoint_sha256=rows["motion"]["sha256"],
-        solver_profile=SOLVER,
+        solver_profile=SOLVER_PROFILE,
     )
     if (
         {k: v for k, v in motion["control"].items() if k != "height_command_m"}
@@ -123,7 +120,7 @@ def prepare(pin_file, *, path_mapping=None, solver_profile=None):
         raise ValueError("Stair v10 最高档 50 ms 承重门不同")
     paths = RuntimePaths.from_assets(base.job.assets)
     data_root = resolve_runs_root()
-    vm1 = paths.view(dict(path=str(data_root / VM1_FILE), sha256=VM1_SHA))
+    vm1 = paths.view(data_reference(data_root))
     load_contract(vm1)
     scene = paths.view(stair["assets"]["stair_scene"])
     load_scene(scene, two_step=True)
