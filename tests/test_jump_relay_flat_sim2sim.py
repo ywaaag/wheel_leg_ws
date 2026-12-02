@@ -43,7 +43,7 @@ def test_cli_checks_readback_before_engine_and_retains_actual_failed_step(tmp_pa
         assert relay_inputs == handoff
         return PlaybackPlan(
             tmp_path / "source",
-            checkpoint,
+            (tmp_path / checkpoint).resolve(),
             Job(
                 task="motion",
                 action=SimpleNamespace(version="relay"),
@@ -146,3 +146,39 @@ def test_cli_checks_readback_before_engine_and_retains_actual_failed_step(tmp_pa
     identity = read_json(out / "mujoco" / "plan.json")
     assert identity["jump_loaded_sha256"] == "jump-open-file-sha"
     assert identity["motion_loaded_sha256"] == "motion-open-file-sha"
+
+    # The recorder must replay the same command schedule. An interactive
+    # constant speed or another checkpoint must not silently override it.
+    from native_stand.simulation import playback
+
+    config["speeds_m_s"] = [2.0]
+    write_json(path, config)
+    capture = tmp_path / "capture"
+    cmd = [
+        "play",
+        "--checkpoint",
+        str(tmp_path / "test-actor.pt"),
+        "--relay-capture-protocol",
+        str(path),
+        "--engine",
+        "mujoco",
+        "--scene",
+        "source",
+        "--headless",
+        "--capture-dir",
+        str(capture),
+        "--json",
+    ]
+    captures = []
+
+    def capture_run(prepared, **options):
+        captures.append((prepared.assets["flat_relay_capture"], options))
+        return {"capture": str(capture)}
+
+    monkeypatch.setattr(playback, "run", capture_run)
+    assert main([*cmd, "--dry-run"]) == 0 and not captures and not capture.exists()
+    assert main([*cmd, "--vx", "2"]) != 0 and not captures
+    assert main(cmd) == 0
+    schedule, options = captures[0]
+    assert (schedule["speed"], schedule["ramp_ms"], schedule["trigger_ms"]) == (2, 250, 1800)
+    assert options == dict(headless=True, steps=3900, no_save=True, capture_dir=capture)

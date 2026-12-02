@@ -26,6 +26,15 @@ def scene_config(directory=None, *, collision="original", relay=False):
         )
         / config["relative_directory"]
     )
+    mjcf = "rmuc_2027.mjcf.xml"
+    mjcf_sha = file_sha256(folder / mjcf)
+    if directory and mjcf_sha != config["files"][mjcf]:
+        # The explicit directory can choose another known scene by content.
+        # Both versions share the same XY coordinates and reset points.
+        original = read_json(Path(__file__).with_name("rmuc_scene_verified_triangle_v2.json"))
+        if mjcf_sha != original["files"][mjcf]:
+            raise ValueError("RM地图MJCF SHA未登记；支持 flat_base_v4 和 verified_triangle_v2")
+        config = {**config, **original}
     result = dict(
         config,
         directory=str(folder.resolve()),
@@ -33,7 +42,7 @@ def scene_config(directory=None, *, collision="original", relay=False):
         default_spawn=config["relay_default_spawn"] if relay else "flat",
     )
     for name, sha in config["files"].items():
-        if file_sha256(folder / name) != sha:
+        if (mjcf_sha if name == mjcf else file_sha256(folder / name)) != sha:
             raise ValueError("RM地图资产SHA不同: " + name)
     return result
 

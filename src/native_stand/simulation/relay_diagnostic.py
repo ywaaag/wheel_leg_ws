@@ -8,6 +8,8 @@ import torch
 
 READBACK = "jump_relay_flat_readback_v1"
 FLAT_CONTACT_SOLVER = "relay_flat_contact_halfmm_v1"
+FLAT_RECONTACT_SOLVER = "relay_flat_recontact_damped_2mm_v1"
+FLAT_RELAY_SOLVERS = (FLAT_CONTACT_SOLVER, FLAT_RECONTACT_SOLVER)
 
 FRAME_WIDTHS = dict(
     jump_owner=0,
@@ -42,6 +44,13 @@ DRIVE_SIGNALS = dict(
 
 class PhysicalFault(ValueError):
     """A measured physical limit, independent of task capability."""
+
+
+def check_wheel_clearance(clearance):
+    from .jump_isaac_scene import PHYSICAL_CONTRACT
+
+    if clearance.min() < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]:
+        raise PhysicalFault("main_wheel_penetration_over_1mm")
 
 
 class RelayNonfiniteFault(RuntimeError):
@@ -117,6 +126,8 @@ class RelayTrace:
         self.control_clock = self.drive.tick
         self.rows = []
         self.policies = []
+        self.pose_reader = player.pose_packet if getattr(player, "capture_enabled", False) else None
+        self.poses = []
         self.record()
 
     def policy(self, observation, raw):
@@ -140,14 +151,36 @@ class RelayTrace:
             "command": e.command,
             **{key: getattr(v, attr) for key, attr in DRIVE_SIGNALS.items()},
         }
-        packed = torch.cat(tuple(packet[k][0].reshape(-1) for k in names)).detach().cpu().numpy()
-        if packed.size != sum(FRAME_WIDTHS.values()):
+        fields = [packet[k][0].reshape(-1) for k in names]
+        width = sum(field.numel() for field in fields)
+        if width != sum(FRAME_WIDTHS.values()):
             raise ValueError("Relay physical readback width differs")
-        chunks = np.split(packed, np.cumsum([FRAME_WIDTHS[k] for k in names])[:-1])
+        optional = tuple(k for k in ("knee_rad", "support_force_N") if k in packet)
+        extras = [packet[k][0].reshape(-1) for k in optional]
+        extra_width = sum(field.numel() for field in extras)
+        pos, quat = self.pose_reader() if self.pose_reader is not None else (None, None)
+        if pos is not None:
+            extras.extend((pos.reshape(-1), quat.reshape(-1)))
+        packed = torch.cat((*fields, *extras)).detach().cpu().numpy()
+        chunks = np.split(packed[:width], np.cumsum([FRAME_WIDTHS[k] for k in names])[:-1])
         row = dict(zip(names, chunks, strict=True))
-        row.update(tick=self.scene.actual_ticks - self.clock, jump_owner=bool(v.jump_owned))
-        if "knee_rad" in packet:
-            row["knee_rad"] = packet["knee_rad"][0].detach().cpu().numpy().copy()
+        tick = self.scene.actual_ticks - self.clock
+        row.update(tick=tick, jump_owner=bool(v.jump_owned))
+        if optional:
+            rest = np.split(
+                packed[width : width + extra_width],
+                np.cumsum([a.numel() for a in extras[: len(optional)]])[:-1],
+            )
+            row.update(zip(optional, rest, strict=True))
+        if pos is not None:
+            i = width + extra_width
+            self.poses.append(
+                (
+                    tick,
+                    packed[i : i + pos.numel()].reshape(pos.shape),
+                    packed[i + pos.numel() :].reshape(quat.shape),
+                )
+            )
         self.rows.append(row)
         return row
 
@@ -158,8 +191,7 @@ class RelayTrace:
             raise PhysicalFault("nonfinite_physics_readback")
         if row["closure"].max() > PHYSICAL_CONTRACT["maximum_closure_residual_m"]:
             raise PhysicalFault("closure_residual_over_2mm")
-        if row["clearance"].min() < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]:
-            raise PhysicalFault("main_wheel_penetration_over_1mm")
+        check_wheel_clearance(row["clearance"])
         if row["spring"].min() < 0.15499 or row["spring"].max() > 0.21501:
             raise PhysicalFault("spring_stroke_outside_155_215mm")
         if row["restricted"][0]:

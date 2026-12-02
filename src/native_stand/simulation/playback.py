@@ -69,6 +69,23 @@ class PlaybackPlan:
                 checkpoint_sha256=self.assets["checkpoint_sha256"],
                 motion_vm1_contract=self.assets["motion_vm1_contract"],
             )
+        if relay_inputs := self.assets.get("relay_inputs"):
+            packet = self.assets["relay_packet"]
+            result["relay_inputs"] = relay_inputs
+            result["relay_pair"] = {
+                role: dict(
+                    path=packet[role]["path"],
+                    sha256=packet[role]["sha256"],
+                    input_dim=packet[role]["inference_spec"]["input_dim"],
+                    output_dim=packet[role]["inference_spec"]["output_dim"],
+                )
+                for role in ("jump", "motion")
+            }
+        if models := self.assets.get("relay_manual_models"):
+            result["relay_manual_models"] = {
+                role: dict(checkpoint=row["checkpoint"], sha256=row["sha256"])
+                for role, row in models.items()
+            }
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -95,7 +112,7 @@ def resolve_model_run(checkpoint):
     for parent in provenance.parents:
         if (parent / "run.json").is_file():
             return parent, path, manifest
-    raise ValueError("模型没有可验证的run来源；请提供--run或完整部署manifest")
+    raise ValueError("模型没有可验证的run来源；请提供--run、完整部署manifest或Jump的--relay-inputs")
 
 
 def plan(
@@ -107,6 +124,8 @@ def plan(
     terrain_map=False,
     relay_inputs=None,
     stair_pin=None,
+    recovery_checkpoint=None,
+    recovery_sha256=None,
     downhill=False,
     robot_visuals="collision",
     engine=None,
@@ -117,6 +136,11 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
+    manual_relay = relay_inputs is not None and (stair_pin is not None or recovery_checkpoint)
+    if recovery_sha256 is not None and recovery_checkpoint is None:
+        raise ValueError("--recovery-sha256 需要 --recovery-checkpoint")
+    if recovery_checkpoint is not None and relay_inputs is None:
+        raise ValueError("--recovery-checkpoint 用于带 --relay-inputs 的 RM 手动选模")
     if downhill and (
         stair_pin is not None
         or relay_inputs is not None
@@ -126,7 +150,7 @@ def plan(
         or engine not in (None, "mujoco")
     ):
         raise ValueError("十级下阶仅支持独立的 MuJoCo Motion 播放场景")
-    if stair_pin is not None:
+    if stair_pin is not None and relay_inputs is None:
         if (
             run is not None
             or checkpoint is not None
@@ -154,7 +178,7 @@ def plan(
             raise ValueError("播放checkpoint SHA不同")
         if terrain_map:
             raise ValueError("115D relay reference requires native Plane, not H1")
-        return prepare(
+        prepared = prepare(
             checkpoint,
             relay_inputs,
             arena=arena,
@@ -164,6 +188,16 @@ def plan(
             solver_profile=solver_profile,
             robot_visuals=robot_visuals,
         )
+        if manual_relay:
+            from .relay_manual_models import bind
+
+            return bind(
+                prepared,
+                stair_pin=stair_pin,
+                recovery_checkpoint=recovery_checkpoint,
+                recovery_sha256=recovery_sha256,
+            )
+        return prepared
     if engine not in (None, "mujoco"):
         raise ValueError("Isaac play currently requires explicit --relay-inputs")
     if downhill:
@@ -408,6 +442,7 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
     render_at = 0.0
     model_overlay = None
     controller = getattr(plant, "playback_controller", None)
+    discard_jump_input = getattr(plant, "discard_jump_input", None)
     started_at = next_tick_at = time.monotonic()
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
@@ -419,7 +454,10 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
         if controls.reset_requested:
             plant.reset()
             controls.reset_requested = False
-        if not controls.paused:
+        if controls.paused:
+            if discard_jump_input is not None:
+                discard_jump_input(controls)
+        else:
             try:
                 plant.step(controls)
                 completed += 1
@@ -580,6 +618,10 @@ def run(
     manual = prepared.assets.get("stair_manual")
     if manual and (panel_port is None or vx or yaw or jump_at_ms is not None):
         raise ValueError("Stair 手动播放须用网页控杆且从零杆暂停启动")
+    if prepared.assets.get("relay_manual_models") and (
+        panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None
+    ):
+        raise ValueError("RM 手动选模须用网页并从零杆暂停启动")
     if telemetry_dir is not None:
         if not manual or no_save:
             raise ValueError("操控遥测只为显式保存的 Stair 会话启用")
@@ -676,6 +718,20 @@ def _run_player(
             from .relay_playback import ScheduledControls
 
             controls = ScheduledControls(vx=vx, yaw=yaw, jump_at_ms=jump_at_ms)
+        flat = prepared.assets.get("flat_relay_capture")
+        if flat is not None:
+            from time import monotonic
+
+            from .jump_relay_sim2sim import FlatControls
+
+            controls = FlatControls(
+                flat["speed"],
+                plant.execution.tick,
+                plant.env.scene,
+                trigger_ms=flat["trigger_ms"],
+                ramp_ms=flat["ramp_ms"],
+                deadline=monotonic() + flat["wall_s"],
+            )
         if panel_port is not None:
             if prepared.job.task != "motion" and not prepared.assets.get("relay_inputs"):
                 raise ValueError("网页交互目前只支持Motion")
@@ -684,7 +740,11 @@ def _run_player(
             controls = WebControls(plant)
             controls.plan.apply(dict(vx=vx, yaw=yaw))
             server, _ = start(controls.plan, panel_port, host=panel_host)
-            label = "Stair" if prepared.assets.get("stair_manual") else "Motion"
+            label = (
+                "Jump relay"
+                if prepared.assets.get("relay_inputs")
+                else ("Stair" if prepared.assets.get("stair_manual") else "Motion")
+            )
             print(f"{label} panel http://{panel_host}:{server.server_port}", flush=True)
         if hasattr(plant, "bind_controls"):
             plant.bind_controls(controls)
@@ -769,7 +829,9 @@ def _run_player(
             write_json(folder / "result.json", result)
         return result
     except Exception as error:
-        if capture_dir is not None and hasattr(plant, "rows") and plant.rows:
+        if capture_dir is not None and (
+            getattr(plant, "rows", None) or getattr(plant, "diagnostic", None) is not None
+        ):
             from native_stand.artifacts.io import write_json
 
             plant.save_capture(capture_dir)

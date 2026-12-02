@@ -14,7 +14,7 @@ from native_stand.artifacts.io import file_sha256, json_digest, write_json, writ
 
 from .playback import create_player, run_loop
 from .playback import plan as playback_plan
-from .relay_diagnostic import FLAT_CONTACT_SOLVER, FRAME_WIDTHS, READBACK, PhysicalFault
+from .relay_diagnostic import FLAT_RELAY_SOLVERS, FRAME_WIDTHS, READBACK, PhysicalFault
 from .relay_playback import ScheduledControls
 
 VERSION = "jump_relay_flat_sim2sim_v1"
@@ -57,7 +57,7 @@ def _plans(config):
     ):
         raise ValueError("Relay schedule requires bounded 10ms-grid times")
     solver = config.get("mujoco_solver", BASE_SOLVER)
-    if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1", FLAT_CONTACT_SOLVER):
+    if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1", *FLAT_RELAY_SOLVERS):
         raise ValueError("Unknown flat relay MuJoCo solver")
     planned = steps * len(engines) * len(speeds)
     limits = config["limits"]
@@ -127,6 +127,25 @@ def plan(config):
         writes=False,
         capability_accepted=False,
     )
+
+
+def capture_plan(config, engine, checkpoint):
+    """Select one recorded replay from an existing flat protocol."""
+    if config.get("version") != VERSION or len(config.get("speeds_m_s", ())) != 1:
+        raise ValueError("Flat relay capture requires a single-speed sim2sim protocol")
+    plans, _ = _plans(config)
+    prepared = next((p for p in plans if p.assets["engine"] == engine), None)
+    if prepared is None or prepared.checkpoint != Path(checkpoint).resolve():
+        raise ValueError("Capture engine or checkpoint differs from the sim2sim protocol")
+    capture = dict(
+        speed=config["speeds_m_s"][0],
+        ramp_ms=config["ramp_ms"],
+        trigger_ms=config["trigger_ms"],
+        steps=config["steps_per_case"],
+        wall_s=config["limits"]["wall_s"],
+        protocol_sha256=json_digest(config),
+    )
+    return replace(prepared, assets={**prepared.assets, "flat_relay_capture": capture})
 
 
 def _trace_error(trace, active, *, complete):
