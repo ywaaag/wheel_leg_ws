@@ -579,7 +579,6 @@
     "historical_online_updates": 1251,
     "original_online_limit": 10000,
     "source_policy_retention": {
-      "version": "motion48_per_command_nominal_source_KL_v4",
       "coefficient": 0.02,
       "source_sha256": "ac48c2a1e260f88b12f636fa50ab6bf7a5f0054ca4db0d42618bff744d298478",
       "commands": [
@@ -597,19 +596,7 @@
         ]
       ],
       "maximum_states_per_cohort": 64,
-      "bank_states_per_command": 64,
       "record_first_gradient": true,
-      "bank": {
-        "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261116_wide050_pause/backup/wide050_ppo_ready_20261115_final/payload/source_train_bank.npz",
-        "sha256": "70678c644bdaa8429b08d84fc95228e2a068896022c52e71f08ac4f34a43521c"
-      },
-      "bank_metadata": {
-        "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261116_wide050_pause/backup/wide050_ppo_ready_20261115_final/payload/source_train_bank.json",
-        "sha256": "1aa90accaa21dbd6e61a1e6fb48f3d615ef5f84fb4f463662c80c929177e2bb1"
-      },
-      "mask": "onpolicy student/nominal/no-event/posture/support,height.34; additional balanced qualified nominal train-only source bank",
-      "bank_fraction_when_onpolicy": 0.5,
-      "task_reduction": "mean_over_declared_commands",
       "physical_output_scales": [
         0.5,
         0.5,
@@ -618,7 +605,9 @@
         0.5,
         80.0
       ],
-      "output_contract_sha256": "787199ffdaeb273bf8a98fb69370aac4b7902706964e7cd12eae5e75dc648536"
+      "output_contract_sha256": "787199ffdaeb273bf8a98fb69370aac4b7902706964e7cd12eae5e75dc648536",
+      "version": "supported_C0_qualified_nominal_source_KL_v2",
+      "mask": "on-policy student/nominal/no-event/level/supported at .34 m; no replay bank"
     },
     "branch_course": {
       "version": "motion050_full_matrix_branch_v9",
@@ -647,7 +636,7 @@
       ],
       "height_020_decoder": "EXPLICIT_BC_LOADED_CENTER",
       "evidence": "normal ended on-policy episodes only; no independent certificate",
-      "source_retention_scope": "unchanged qualified .34 nominal [zero,+3.6,-3.6] bank; no stair/rough/DR pullback",
+      "source_retention_scope": "qualified on-policy .34 nominal [zero,+3.6,-3.6]; no mismatched old Actor labels or stair/rough/DR pullback",
       "fractions": {
         "clean": 0.08,
         "combined": 0.07,
@@ -1003,11 +992,11 @@
     },
     "wide_actor_admission": {
       "path": "motion050_full_matrix_v9_actor_preparation.json",
-      "sha256": "5962a4b9a45c18ee19810aeafa54af69a3317d7d87e2ce7c6379923769d1c4db"
+      "sha256": "c2a4e750b6a483c8a45158dc7a1fe44ec10cbe3beeb12b9b049dc232c10e5fd4"
     },
     "branch_initialization": {
       "path": "motion050_full_matrix_v9_actor_preparation.json",
-      "sha256": "5962a4b9a45c18ee19810aeafa54af69a3317d7d87e2ce7c6379923769d1c4db"
+      "sha256": "c2a4e750b6a483c8a45158dc7a1fe44ec10cbe3beeb12b9b049dc232c10e5fd4"
     }
   },
   "ppo": {
@@ -1054,7 +1043,7 @@
         ],
         "height_020_decoder": "EXPLICIT_BC_LOADED_CENTER",
         "evidence": "normal ended on-policy episodes only; no independent certificate",
-        "source_retention_scope": "unchanged qualified .34 nominal [zero,+3.6,-3.6] bank; no stair/rough/DR pullback",
+        "source_retention_scope": "qualified on-policy .34 nominal [zero,+3.6,-3.6]; no mismatched old Actor labels or stair/rough/DR pullback",
         "fractions": {
           "clean": 0.08,
           "combined": 0.07,

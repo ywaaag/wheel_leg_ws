@@ -38,6 +38,9 @@ def _check_preparation(job, record, paths):
         or job.ppo.exploration_wheel_rad_s <= 0
         or job.assets.get("output_contract_sha256") != record["output_contract"]["sha256"]
         or job.assets["branch_course"]["version"] != "motion050_full_matrix_branch_v9"
+        or job.assets["source_policy_retention"]["version"]
+        != "supported_C0_qualified_nominal_source_KL_v2"
+        or {"bank", "bank_metadata"} & job.assets["source_policy_retention"].keys()
         or json_digest(job.assets["branch_course"]) != record["target_course_sha256"]
         or record["source"]["sha256"] != job.initialization.sha256
         or paths.resolve(record["source"]["path"]) != str(job.initialization.checkpoint)
@@ -173,8 +176,13 @@ def validate_payload(payload, job, contract):
     ):
         raise ValueError("BC Actor inference, physical output or timing differs")
     retention = job.assets["source_policy_retention"]
+    retention_version = (
+        "supported_C0_qualified_nominal_source_KL_v2"
+        if record["version"] == PREPARED
+        else "motion48_per_command_nominal_source_KL_v4"
+    )
     if (
-        retention.get("version") != "motion48_per_command_nominal_source_KL_v4"
+        retention.get("version") != retention_version
         or retention.get("physical_output_scales") != [0.5, 0.5, 80.0, 0.5, 0.5, 80.0]
         or retention.get("output_contract_sha256") != record["output_contract"]["sha256"]
     ):
