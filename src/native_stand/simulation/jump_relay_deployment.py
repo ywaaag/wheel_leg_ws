@@ -105,6 +105,11 @@ def export_execution(job, spec):
         hardware_output=False,
         target_kind="request_before_transport_and_adoption",
         actuation="external; no PD, motor, C contact FSM, or V4 queue in this module",
+        **(
+            {"onnx_profile": "mcu_fp32_batch1_v1"}
+            if relay.whole_height(job) and spec.hidden_dims in relay_history.MCU_HIDDEN_DIMS
+            else {}
+        ),
     )
 
 
@@ -413,6 +418,11 @@ def build_host(directory, model, execution, copied, inputs, expected, seq):
     host = HostRelay(build["path"])
     actual = host.means(inputs)
     np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=1e-5)
+    if execution.get("onnx_profile") == "mcu_fp32_batch1_v1":
+        write_npz(
+            directory / "relay_network_golden.npz",
+            dict(inputs=inputs, torch_outputs=expected, C_outputs=actual),
+        )
     checks = _replay(host, seq, model, motion, decoder, execution["jump_ms"], directory)
     return dict(build, path="control.so", source="control_core_source"), dict(
         **checks,

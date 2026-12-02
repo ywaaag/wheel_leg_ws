@@ -43,6 +43,8 @@ wheel-leg distill --config configs/jobs/motion050_iterative_auto.json
 
 `supervision.iteration`选择自动跨块编排；普通监督仍使用原有有序phase流程。两者共用BC数学循环、预算、停止恢复和产物协议。用法与能力边界见[自动蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md)。
 
+Jump v8 的 115D MCU Actor 用原 `distill` 接收 `precomputed_jump_relay_history_labels_v2`：完整 850 ms 回合按 episode 分集，标签是冻结 Jump Teacher 在实际访问状态上的插值前均值。更换采集分布时，新 BC 块可从上一块选中的 Actor 初始化；完整 BC 恢复仍限原块。播放清单保留原物理 run，并用独立的 `student_run` SHA 绑定小 Actor 的 BC 配方；只允许声明的隐层变化。`sim2sim` 的 `capture_poses` 可在同一次正式积分中保存每毫秒位姿。Jump v8 MCU 导出使用 `[1,115] → [1,6]` FP32 ONNX，`observation` / `mean_action`，并保留实测状态的 PyTorch、ONNX 和主机 C 核对件；板端编译与实机验收另计。
+
 ## 模块职责
 
 | 模块 | 职责 | 不做什么 |

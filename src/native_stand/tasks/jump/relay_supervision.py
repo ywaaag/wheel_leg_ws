@@ -180,6 +180,7 @@ def validate_label_batch(job, data, valid, roles):
 def _validate_history_job(job, recipe, rule):
     from native_stand.artifacts.io import identified_digest
 
+    critic_width = sum(width for _, width in relay.critic_fields(job))
     if (
         (job.task, job.algorithm, job.backend, job.runtime.device)
         != ("jump", "distillation", "cpu", "cpu")
@@ -187,14 +188,14 @@ def _validate_history_job(job, recipe, rule):
         != (
             relay_history.INTERFACE,
             relay_history.ACTOR_DIM,
-            relay.TEACHER_CRITIC_DIM,
+            critic_width,
             relay_history.ACTION,
         )
         or vars(job.observation)
         != dict(
             frame_dim=22,
             actor_dim=115,
-            critic_dim=relay.TEACHER_CRITIC_DIM,
+            critic_dim=critic_width,
             leg_input_scale_rad=1.5,
             wheel_input_scale_rad_s=100.0,
         )
@@ -205,6 +206,7 @@ def _validate_history_job(job, recipe, rule):
         or type(rule.get("jump_ms")) is not int
         or not 550 <= rule["jump_ms"] <= relay.TEACHER_MAX_JUMP_MS
         or rule["jump_ms"] % relay.POLICY_MS
+        or (relay.whole_height(job) and rule["jump_ms"] != 850)
         or job.initialization.mode != "scratch"
         or job.limits.formal_updates
         or job.limits.smoke_updates
@@ -251,6 +253,11 @@ def _validate_history_job(job, recipe, rule):
         or output["schedule"]["jump_ms"] != rule["jump_ms"]
     ):
         raise ValueError("Jump history labels must identify a qualified same-timing relay Teacher")
+    if relay.whole_height(job) and (
+        key != (relay_history.INTERFACE, relay_history.ACTION)
+        or identified_digest(output) != identified_digest(student)
+    ):
+        raise ValueError("Whole-height Jump labels require the identical deployed relay contract")
     sources = [s["name"] for s in recipe.dataset.get("label_sources", ())]
     if len(sources) != len(set(sources)) or not {"physical_evidence", "causal_trace"} <= set(
         sources

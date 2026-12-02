@@ -59,6 +59,9 @@ def _plans(config):
     solver = config.get("mujoco_solver", BASE_SOLVER)
     if solver not in (BASE_SOLVER, "relay_contact_stop_guard_v1", *FLAT_RELAY_SOLVERS):
         raise ValueError("Unknown flat relay MuJoCo solver")
+    capture = config.get("capture_poses", False)
+    if type(capture) is not bool:
+        raise ValueError("capture_poses must be boolean")
     planned = steps * len(engines) * len(speeds)
     limits = config["limits"]
     if (
@@ -68,7 +71,7 @@ def _plans(config):
         or not math.isfinite(limits["wall_s"])
         or limits["wall_s"] <= 0
         or type(limits["storage_bytes"]) is not int
-        or limits["storage_bytes"] < planned * 1024 + 16 * 1024**2
+        or limits["storage_bytes"] < planned * (3072 if capture else 1024) + 16 * 1024**2
     ):
         raise ValueError("Explicit relay physical, wall and storage bounds required")
 
@@ -126,6 +129,7 @@ def plan(config):
         starts_engine=False,
         writes=False,
         capability_accepted=False,
+        **({"capture_poses": True} if config.get("capture_poses") else {}),
     )
 
 
@@ -231,6 +235,10 @@ def run(config, output):
         engine = prepared.assets["engine"]
         engine_path = output / engine
         engine_path.mkdir()
+        if config.get("capture_poses"):
+            prepared = replace(
+                prepared, assets={**prepared.assets, "capture_dir": str(engine_path)}
+            )
         try:
             source, player, binding, _ = create_player(prepared, directory=engine_path)
         except (OSError, ValueError, RuntimeError) as error:
@@ -297,6 +305,14 @@ def run(config, output):
                     )
                 trace = engine_path / f"case_{i}.npz"
                 write_npz(trace, arrays)
+                capture = None
+                if config.get("capture_poses"):
+                    capture_dir = engine_path / f"capture_{i}"
+                    player.save_capture(capture_dir)
+                    capture = dict(
+                        path=str(capture_dir / "capture.json"),
+                        sha256=file_sha256(capture_dir / "capture.json"),
+                    )
                 final_command = arrays["command"][-1] if not trace_issue else None
                 rows.append(
                     dict(
@@ -320,6 +336,7 @@ def run(config, output):
                         trace_issue=trace_issue,
                         trace=str(trace),
                         trace_sha256=file_sha256(trace),
+                        **({"capture": capture} if capture is not None else {}),
                     )
                 )
                 write_json(output / "cases.json", rows)
