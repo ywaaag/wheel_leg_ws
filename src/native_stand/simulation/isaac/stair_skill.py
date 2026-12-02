@@ -38,6 +38,15 @@ from .observability import section
 from .stair_runtime import StairGeometry
 
 
+def heading_from_quat(orient):
+    """Horizontal forward heading relative to the single lane's +Y normal (rad, xyzw quat)."""
+    x, y, z, w = orient.unbind(-1)
+    # Rotate native local forward [0, 0, -1] into world XY using SDK xyzw convention.
+    fx = -2.0 * (x * z + w * y)
+    fy = 2.0 * (w * x - y * z)
+    return torch.atan2(-fx, fy)
+
+
 def stair_packet_tick(impact_tick, target_delay_ms, draw):
     """Uniformly select a 10 ms packet whose adoption is 15–40 ms after impact."""
     # The frozen V4 target ring is sampled at a 5 ms PD boundary. Count
@@ -212,6 +221,7 @@ class StairSkill(StairGeometry):
                 "dense": self.progress.receive_dense,
                 "symmetric": self.progress.receive_symmetric,
                 "early": self.progress.receive_early,
+                "quick_tuck": self.progress.receive_quick_tuck,
             }
             env.motion_stair_readback["motion_receive"] = {
                 **reward_fields(**mode),
@@ -411,7 +421,7 @@ class StairSkill(StairGeometry):
         epoch = getattr(env, "_motion_reset_epoch", 0)
         if self.geometry_cache is not None and self.geometry_cache[:2] == (tick, epoch):
             return self.geometry_cache[2]
-        from isaaclab.utils.math import quat_apply_inverse
+        from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
         data = env.robot.data
         low, high = self.bounds()
@@ -472,6 +482,9 @@ class StairSkill(StairGeometry):
             result["tilt_speed_rad_s"] = data.root_ang_vel_w.torch[:, :2].norm(dim=-1)
         if self.progress.atomic:
             result["body_weight_N"] = self.body_weight_N
+        if self.progress.receive_quick_tuck:
+            fwd = quat_apply(orient, self.local_forward.expand(len(orient), 3))
+            result["heading_rad"] = torch.atan2(-fwd[:, 0], fwd[:, 1])
         self.geometry_cache = (tick, epoch, result)
         return result
 

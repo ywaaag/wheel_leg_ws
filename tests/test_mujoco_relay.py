@@ -1,6 +1,7 @@
 """CPU C/V4 and input consumers for the shared MuJoCo relay; no mj_step."""
 
 import ctypes as C
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +10,9 @@ from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_relay_execution import RelayDrive
 from native_stand.simulation.jump_shared_c import Frame
 from native_stand.simulation.mujoco_relay import HostControl, NativeControls
+from native_stand.simulation.playback_panel import WebControls
+from native_stand.simulation.relay_playback import RelayPlayer
+from native_stand.tasks.motion.encoding import encode_task
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 
@@ -115,3 +119,141 @@ def test_native_j_release_and_focus_loss_do_not_repeat():
     controls.x.held = True
     controls.sync(None)
     assert not controls.jump_key
+
+
+def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_path):
+    drive = RelayDrive(
+        fit(),
+        build(tmp_path / "control.so"),
+        tmp_path / "unused",
+        1,
+        "cpu",
+        [40.0, 40.0, 4.8, 40.0, 40.0, 4.8],
+        track_hp10=False,
+        control_factory=HostControl,
+    )
+    q = torch.tensor([[0.21, 0.23, 0.0, -0.57, 0.54, 0.0]])
+    dq = torch.zeros_like(q)
+    sample = dict(
+        length=torch.tensor([[0.28, 0.28]]),
+        omega=torch.zeros(1, 3),
+        gravity=torch.tensor([[0.0, -1.0, 0.0]]),
+        root=torch.zeros(1, 13),
+        COMv=torch.zeros(1, 3),
+        tilt=torch.zeros(1, 2),
+        normal=torch.zeros(1, 2),
+        clearance=torch.zeros(1, 2),
+    )
+    world = SimpleNamespace(
+        device="cpu",
+        drive=drive,
+        jump_ms=850,
+        command=torch.tensor([[0.0, 0.0, 0.34]]),
+        control_fault=torch.zeros(1, dtype=torch.bool),
+        _begin=lambda *, nominal: drive.fresh_episode(q, dq, torch.ones(1, 1)),
+        _binding_packet=lambda: (q, dq),
+        _motion_target=lambda: q,
+        sample=sample,
+        leg_center=torch.zeros(1, 4),
+        action_scale=torch.tensor([[1.5, 1.5, 80.0] * 2]),
+        action_cap=torch.tensor([[1.5, 1.5, 80.0] * 2]),
+    )
+    physics = []
+    world.scene = SimpleNamespace(
+        measured=lambda: sample, apply_effort=lambda motor, net: physics.append(drive.tick)
+    )
+    world._motion_obs = lambda: (
+        torch.cat((drive.report(torch.zeros(1, 16), q, dq)[:, :22], encode_task(world.command)), 1),
+        None,
+    )
+    inputs = {}
+    targets = {role: q + delta for role, delta in (("stair", 0.1), ("recovery", 0.2))}
+
+    def actor(role):
+        def infer(packet):
+            inputs[role] = packet["student_actor"].clone()
+            return targets[role]
+
+        return infer
+
+    p = RelayPlayer.__new__(RelayPlayer)
+    p._initialize(
+        SimpleNamespace(
+            assets=dict(
+                relay_inputs="fixture",
+                relay_manual_models=targets,
+                solver_profile="closure_contact_tight_v1",
+            ),
+            job=SimpleNamespace(control=SimpleNamespace(height_command_m=0.34)),
+            output_contract={},
+        ),
+        SimpleNamespace(actor=torch.nn.Identity(), mean=lambda obs: q.new_zeros(1, 6)),
+        world,
+        manual_models={role: actor(role) for role in targets},
+    )
+    key = WebControls(p)
+    rings = (drive.targets, drive.packet, drive.leg.queue, p.handover.history.frames)
+
+    def sync():
+        key.next_read = key.next_publish = 0
+        key.sync(p)
+
+    def advance(to):
+        while drive.tick < to:
+            sync()
+            p.step(key)
+
+    key.plan.apply({"model_selection": "Stair", "vx": 1.0})
+    sync()
+    assert key.paused and not p.active_owner and drive.tick == 0
+    key.plan.apply({"paused": False})
+    advance(5)
+    assert not p.active_owner and p.handover.owner == "stair"
+    advance(6)
+    assert p.telemetry()["owner"] == "stair"
+    assert p.telemetry()["adopted_command"] == [0.0, 0.0, 0.25]
+    torch.testing.assert_close(drive.adopted, targets["stair"])
+    assert inputs["stair"][0, 22:].tolist() == [0, 0, 0.5, 0, 1, 0, 1, 0, 0]
+    assert not key.plan.apply({"jump": True})["jump_accepted"]
+    key.plan.apply({"model_selection": "Recovery"})
+    advance(15)
+    assert p.active_owner == "stair" and p.handover.owner == "recovery"
+    previous = inputs["recovery"][0, 16:22]
+    torch.testing.assert_close(previous[:4], targets["stair"][0, [0, 1, 3, 4]] / 1.5)
+    torch.testing.assert_close(previous[4:], targets["stair"][0, [2, 5]] / 100)
+    torch.testing.assert_close(
+        inputs["recovery"][0, 22:], q.new_tensor([0, 0, 0.68, 0, 1, 0, 1, 0, 0])
+    )
+    advance(16)
+    assert p.telemetry()["owner"] == "recovery"
+    key.plan.apply({"model_selection": "Motion"})
+    advance(61)
+    assert p.active_owner == "motion" and p.jump_block() is None
+    sync()
+    assert key.plan.apply({"jump": True})["jump_accepted"]
+    advance(77)
+    assert p.active_owner == "jump"
+    with pytest.raises(ValueError, match="Jump 接管"):
+        key.plan.apply({"model_selection": "Recovery"})
+    advance(927)
+    assert p.active_owner == "motion"
+    with pytest.raises(ValueError, match="回切"):
+        key.plan.apply({"model_selection": "Stair"})
+    advance(951)
+    assert p.jump_block() is None and p.resets == 1
+    assert [(e["tick"], e["owner"]) for e in p.model_events] == [
+        (5, "stair"),
+        (15, "recovery"),
+        (25, "motion"),
+        (75, "jump"),
+        (925, "motion"),
+    ]
+    assert all(
+        a is b
+        for a, b in zip(
+            rings,
+            (drive.targets, drive.packet, drive.leg.queue, p.handover.history.frames),
+            strict=True,
+        )
+    )
+    assert physics == list(range(1, 952))

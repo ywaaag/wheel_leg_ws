@@ -16,7 +16,8 @@ from .spec import (
     CONTINUOUS_REWARDS,
     DELAYED_HANDOFF_REWARDS,
     EDGE_CATCH_REWARDS,
-    MOTION_RECEIVE_EARLY_REWARD,
+    MOTION_RECEIVE_EARLY_REWARDS,
+    MOTION_RECEIVE_QUICK_TUCK_REWARD,
     MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_SYMMETRIC_REWARDS,
     MOTION_RECEIVE_TRAINING_REWARDS,
@@ -54,7 +55,8 @@ def gain_response(gain, goal, wide, narrow):
 class TreadTransfer:
     """Track the actual dual-wheel load, independently of how the robot lifts."""
 
-    def __init__(self, age, bilateral):
+    def __init__(self, age, bilateral, *, quick_tuck=False):
+        self.quick_tuck = quick_tuck
         self.entry_up = torch.zeros_like(bilateral)
         self.dwell = torch.zeros_like(age)
         self.peak = self.dwell.clone()
@@ -80,8 +82,12 @@ class TreadTransfer:
         active = valid & safe
         below = ~across & ~self.held[:, None]
         fold_guide = fold * below * near
-        back_guide = fold_guide * swing
-        lift_guide = fold * near * scoop_up * (0.50 + 0.50 * swing) * ~self.held[:, None]
+        if self.quick_tuck:
+            back_guide = fold * scoop_up * below * near
+            lift_guide = fold * near * scoop_up * ~self.held[:, None]
+        else:
+            back_guide = fold_guide * swing
+            lift_guide = fold * near * scoop_up * (0.50 + 0.50 * swing) * ~self.held[:, None]
         lift_guide *= gain_response(lifted, 0.15, 0.10, 0.035)
         geometry_hint = (
             ((sample["wheel_rear_rel_edge_m"] + 0.10) / 0.15).clamp(0, 1)
@@ -229,7 +235,8 @@ class Progress:
         self.motion_receive = reward_version in MOTION_RECEIVE_REWARDS
         self.receive_dense = reward_version in MOTION_RECEIVE_TRAINING_REWARDS
         self.receive_symmetric = reward_version in MOTION_RECEIVE_SYMMETRIC_REWARDS
-        self.receive_early = reward_version == MOTION_RECEIVE_EARLY_REWARD
+        self.receive_early = reward_version in MOTION_RECEIVE_EARLY_REWARDS
+        self.receive_quick_tuck = reward_version == MOTION_RECEIVE_QUICK_TUCK_REWARD
         self.delayed_handoff = reward_version in DELAYED_HANDOFF_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
@@ -258,7 +265,7 @@ class Progress:
         self.ended = torch.zeros(len(levels), len(self.fields), dtype=torch.float64, device=device)
         self.weights = f.new_tensor(self.reward_weights[:6])
         self.tread = (
-            TreadTransfer(self.stair_ticks, self.anchor_length)
+            TreadTransfer(self.stair_ticks, self.anchor_length, quick_tuck=self.receive_quick_tuck)
             if reward_version in (TREAD_REWARD, RECENTER_REWARD, *CONTINUOUS_REWARDS)
             else None
         )
@@ -278,6 +285,7 @@ class Progress:
                 receive_dense=self.receive_dense,
                 receive_symmetric=self.receive_symmetric,
                 receive_early=self.receive_early,
+                receive_quick_tuck=self.receive_quick_tuck,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None

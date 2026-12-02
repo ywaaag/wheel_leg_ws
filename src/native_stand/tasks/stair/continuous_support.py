@@ -428,6 +428,7 @@ class ContinuousSupport:
         receive_dense=False,
         receive_symmetric=False,
         receive_early=False,
+        receive_quick_tuck=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
@@ -454,6 +455,7 @@ class ContinuousSupport:
                 dense=receive_dense,
                 symmetric=receive_symmetric,
                 early=receive_early,
+                quick_tuck=receive_quick_tuck,
             )
             if receive_levels
             else None
@@ -645,6 +647,9 @@ class ContinuousSupport:
                     wheel_over=wheel_over,
                     carries=carries,
                     foreground=foreground,
+                    touch=touch,
+                    anchor_length=p.anchor_length,
+                    share=share,
                 )
                 standing = self.motion_receive.present
         if self.rolling_finish:

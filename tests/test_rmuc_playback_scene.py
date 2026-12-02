@@ -45,6 +45,42 @@ def test_rm_relay_defaults_to_platform_and_keeps_original_flat_spawn(tmp_path, m
     assert list(relay.spawns)[0] == "platform_drop"
 
 
+def test_rm_explicit_directory_accepts_verified_triangles_but_rejects_mixed_assets(
+    tmp_path, monkeypatch
+):
+    flat_dir, source_dir = tmp_path / "flat_base_v4", tmp_path / "verified_triangle_v2"
+    flat_dir.mkdir()
+    source_dir.mkdir()
+    flat = {**fixture_scene(flat_dir), "relative_directory": flat_dir.name}
+    fixture_scene(source_dir)
+    xml = source_dir / "rmuc_2027.mjcf.xml"
+    xml.write_text(xml.read_text().replace(".11", ".09"))
+    obj = source_dir / "rmuc_2027.obj"
+    obj.write_text("original triangles fixture")
+    source = dict(
+        version="rmuc_2027_verified_triangle_v2",
+        relative_directory=source_dir.name,
+        files={p.name: file_sha256(p) for p in source_dir.iterdir()},
+    )
+    manifests = {"rmuc_scene.json": flat, "rmuc_scene_verified_triangle_v2.json": source}
+    monkeypatch.setattr(rmuc_scene, "read_json", lambda path: manifests[path.name])
+    monkeypatch.setenv("WHEEL_LEG_DATA_ROOT", str(tmp_path))
+    assert rmuc_scene.scene_config()["version"] == flat["version"]
+    result = rmuc_scene.scene_config(source_dir, collision="static-cache", relay=True)
+    assert (result["version"], result["collision"], result["default_spawn"]) == (
+        source["version"],
+        "static-cache",
+        "platform_drop",
+    )
+    assert result["files"] == source["files"]
+    obj.write_text((flat_dir / obj.name).read_text())
+    with pytest.raises(ValueError, match=r"资产SHA不同: rmuc_2027\.obj"):
+        rmuc_scene.scene_config(source_dir)
+    xml.write_text("unknown geometry")
+    with pytest.raises(ValueError, match="MJCF SHA未登记"):
+        rmuc_scene.scene_config(source_dir)
+
+
 def test_arena_geometry_import_preserves_clock_and_has_no_plane(tmp_path):
     config = fixture_scene(tmp_path)
     terrain = rmuc_scene.Arena(config)

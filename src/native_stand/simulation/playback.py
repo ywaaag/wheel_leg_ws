@@ -56,6 +56,36 @@ class PlaybackPlan:
                 from .rmuc_scene import STATIC_CACHE_RUNTIME
 
                 result["mujoco_runtime_required"] = STATIC_CACHE_RUNTIME
+        if manual := self.assets.get("stair_manual"):
+            result.update(task="stair_manual", scene=manual["scene"])
+            result["stair_manual"] = {
+                k: v for k, v in manual.items() if k not in ("stair_spec", "logical_runs")
+            }
+        if downhill := self.assets.get("downhill_scene"):
+            result.update(
+                scene=downhill["scene"],
+                spawn=downhill["spawn"],
+                downhill=downhill,
+                checkpoint_sha256=self.assets["checkpoint_sha256"],
+                motion_vm1_contract=self.assets["motion_vm1_contract"],
+            )
+        if relay_inputs := self.assets.get("relay_inputs"):
+            packet = self.assets["relay_packet"]
+            result["relay_inputs"] = relay_inputs
+            result["relay_pair"] = {
+                role: dict(
+                    path=packet[role]["path"],
+                    sha256=packet[role]["sha256"],
+                    input_dim=packet[role]["inference_spec"]["input_dim"],
+                    output_dim=packet[role]["inference_spec"]["output_dim"],
+                )
+                for role in ("jump", "motion")
+            }
+        if models := self.assets.get("relay_manual_models"):
+            result["relay_manual_models"] = {
+                role: dict(checkpoint=row["checkpoint"], sha256=row["sha256"])
+                for role, row in models.items()
+            }
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -82,7 +112,7 @@ def resolve_model_run(checkpoint):
     for parent in provenance.parents:
         if (parent / "run.json").is_file():
             return parent, path, manifest
-    raise ValueError("模型没有可验证的run来源；请提供--run或完整部署manifest")
+    raise ValueError("模型没有可验证的run来源；请提供--run、完整部署manifest或Jump的--relay-inputs")
 
 
 def plan(
@@ -93,6 +123,10 @@ def plan(
     checkpoint_sha256=None,
     terrain_map=False,
     relay_inputs=None,
+    stair_pin=None,
+    recovery_checkpoint=None,
+    recovery_sha256=None,
+    downhill=False,
     robot_visuals="collision",
     engine=None,
     arena_directory=None,
@@ -102,6 +136,37 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
+    manual_relay = relay_inputs is not None and (stair_pin is not None or recovery_checkpoint)
+    if recovery_sha256 is not None and recovery_checkpoint is None:
+        raise ValueError("--recovery-sha256 需要 --recovery-checkpoint")
+    if recovery_checkpoint is not None and relay_inputs is None:
+        raise ValueError("--recovery-checkpoint 用于带 --relay-inputs 的 RM 手动选模")
+    if downhill and (
+        stair_pin is not None
+        or relay_inputs is not None
+        or terrain_map
+        or arena
+        or arena_directory is not None
+        or engine not in (None, "mujoco")
+    ):
+        raise ValueError("十级下阶仅支持独立的 MuJoCo Motion 播放场景")
+    if stair_pin is not None and relay_inputs is None:
+        if (
+            run is not None
+            or checkpoint is not None
+            or checkpoint_sha256 is not None
+            or relay_inputs is not None
+            or terrain_map
+            or arena
+            or arena_directory is not None
+            or engine not in (None, "mujoco")
+            or rm_collision != "original"
+            or robot_visuals != "collision"
+        ):
+            raise ValueError("Stair pin 使用固定模型、vM1 实体两级场景和 MuJoCo")
+        from .stair_manual_playback import prepare
+
+        return prepare(stair_pin, path_mapping=path_mapping, solver_profile=solver_profile)
     if rm_collision not in COLLISION_MODES:
         raise ValueError("未知RM碰撞模式")
     if rm_collision == "static-cache" and (not arena or terrain_map or engine == "isaac"):
@@ -113,7 +178,7 @@ def plan(
             raise ValueError("播放checkpoint SHA不同")
         if terrain_map:
             raise ValueError("115D relay reference requires native Plane, not H1")
-        return prepare(
+        prepared = prepare(
             checkpoint,
             relay_inputs,
             arena=arena,
@@ -123,8 +188,24 @@ def plan(
             solver_profile=solver_profile,
             robot_visuals=robot_visuals,
         )
+        if manual_relay:
+            from .relay_manual_models import bind
+
+            return bind(
+                prepared,
+                stair_pin=stair_pin,
+                recovery_checkpoint=recovery_checkpoint,
+                recovery_sha256=recovery_sha256,
+            )
+        return prepared
     if engine not in (None, "mujoco"):
         raise ValueError("Isaac play currently requires explicit --relay-inputs")
+    if downhill:
+        from .motion_vm1_plant import SOLVER_PROFILE
+
+        if solver_profile not in (None, SOLVER_PROFILE):
+            raise ValueError("十级下阶须沿用 vM1 的 closure_contact_tight_v1")
+        solver_profile = SOLVER_PROFILE
     solver_profile = solver_profile or "legacy_xml_v1"
     deployment = None
     if run is None:
@@ -145,6 +226,8 @@ def plan(
             },
         )
     job = execution_job(job_from_record(config))
+    if downhill and job.task != "motion":
+        raise ValueError("十级下阶需要 Motion checkpoint")
     path = Path(checkpoint)
     if not path.is_absolute():
         path = run / path
@@ -280,13 +363,35 @@ def plan(
     if arena:
         assets.pop("stair_scene", None)
     assets.update(model_assets)
-    if job.assets.get("motion_vm1_contract"):
+    reference = job.assets.get("motion_vm1_contract")
+    if downhill:
+        import os
+
+        from native_stand.tasks.motion.downhill import SCENE_KEY
+
+        from .motion_downhill_playback import scene_binding
+        from .motion_vm1_plant import data_reference
+
+        source_v4 = template.get("motion_identified_response", {}).get("contract_sha256")
+        if source_v4 != assets["bindings"]["V4"]["sha256"]:
+            raise ValueError("十级下阶的执行 V4 与来源 Motion 合同不一致")
+        assets["downhill_scene"] = scene_binding(job.assets.get(SCENE_KEY))
+        assets["backend_differences"] = [
+            "使用冻结下阶几何，MuJoCo vM1 接触求解与原 Isaac PhysX 不等价"
+        ]
+        if reference is None:
+            root = os.environ.get(
+                "WHEEL_LEG_DATA_ROOT", str(Path.home() / "wheel_leg_training_data")
+            )
+            reference = RuntimePaths.from_assets(job.assets).view(data_reference(root))
+    if reference:
         from .motion_vm1_plant import load_contract
 
-        reference = job.assets["motion_vm1_contract"]
         contract = load_contract(reference)
         if solver_profile != contract["solver_profile"]:
             raise ValueError("vM1 playback solver must match frozen contract")
+        if downhill and contract["V4_sha256"] != assets["bindings"]["V4"]["sha256"]:
+            raise ValueError("十级下阶的 vM1 与模型的冻结 V4 不一致")
         assets["motion_vm1_contract"] = reference
     return PlaybackPlan(run, path, job, assets, output, timing)
 
@@ -297,10 +402,18 @@ class Controls:
     reset_requested: bool = False
     teacher: bool = False
     jump_requested: bool = False
+    raise_requested: bool = False
     vx: float = 0.0
     yaw: float = 0.0
     height: float | None = None
     quit_requested: bool = False
+    model_selection: str | None = None
+    teacher_supported: bool = True
+
+    def clear_motion(self, *, height=None):
+        self.vx = self.yaw = 0.0
+        if height is not None:
+            self.height = height
 
     def key(self, keycode):
         if keycode == 32:
@@ -309,7 +422,7 @@ class Controls:
             self.reset_requested = True
         elif keycode in (ord("J"), ord("j")):
             self.jump_requested = True
-        elif keycode in (ord("T"), ord("t")):
+        elif self.teacher_supported and keycode in (ord("T"), ord("t")):
             self.teacher = not self.teacher
         elif keycode == 265:
             self.vx += 0.25
@@ -327,6 +440,9 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
 
     completed = 0
     render_at = 0.0
+    model_overlay = None
+    controller = getattr(plant, "playback_controller", None)
+    discard_jump_input = getattr(plant, "discard_jump_input", None)
     started_at = next_tick_at = time.monotonic()
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
@@ -338,7 +454,10 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
         if controls.reset_requested:
             plant.reset()
             controls.reset_requested = False
-        if not controls.paused:
+        if controls.paused:
+            if discard_jump_input is not None:
+                discard_jump_input(controls)
+        else:
             try:
                 plant.step(controls)
                 completed += 1
@@ -353,6 +472,11 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
                     getattr(plant, "web_owner", False) or getattr(plant, "follow_camera", False)
                 ) and hasattr(plant, "data"):
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
+                if controller is not None and hasattr(viewer, "set_texts"):
+                    label = controller.active_model or "Waiting for first policy packet"
+                    if label != model_overlay:
+                        viewer.set_texts((None, None, "Active model", label))
+                        model_overlay = label
                 if viewer_state_only:
                     viewer.sync(state_only=True)
                 else:
@@ -458,12 +582,18 @@ def create_player(prepared, *, directory=None, diagnostic_target_transform=None)
     from native_stand.learning.inference import from_source, spec_for_job
 
     inference = from_source(source, spec_for_job(prepared.job, prepared.output_contract))
+    controller = None
+    if prepared.assets.get("stair_manual"):
+        from .stair_manual_playback import build_controller
+
+        controller = build_controller(prepared, source)
     plant = MotionPlayer(
         prepared,
         source.payload,
         core,
         actor=inference.actor,
         diagnostic_target_transform=diagnostic_target_transform,
+        playback_controller=controller,
     )
     return source, plant, binding, folder
 
@@ -480,10 +610,29 @@ def run(
     yaw=0.0,
     jump_at_ms=None,
     capture_dir=None,
+    telemetry_dir=None,
 ):
     import shutil
     import tempfile
 
+    manual = prepared.assets.get("stair_manual")
+    if manual and (panel_port is None or vx or yaw or jump_at_ms is not None):
+        raise ValueError("Stair 手动播放须用网页控杆且从零杆暂停启动")
+    if prepared.assets.get("relay_manual_models") and (
+        panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None
+    ):
+        raise ValueError("RM 手动选模须用网页并从零杆暂停启动")
+    if telemetry_dir is not None:
+        if not manual or no_save:
+            raise ValueError("操控遥测只为显式保存的 Stair 会话启用")
+        telemetry_dir = Path(telemetry_dir).resolve()
+        inputs = (
+            Path(manual["pin"]).parent.parent,
+            prepared.run,
+            Path(manual["models"]["stair"]["run_spec"]).resolve().parent,
+        )
+        if telemetry_dir.exists() or any(telemetry_dir.is_relative_to(p) for p in inputs):
+            raise ValueError("操控遥测需要在冻结输入之外的新目录")
     if capture_dir is not None:
         if not prepared.assets.get("relay_inputs"):
             raise ValueError("Live pose capture currently requires the explicit relay adapter")
@@ -496,13 +645,23 @@ def run(
         prepared.assets.update(
             gui=not headless, capture_dir=str(capture_dir) if capture_dir else None
         )
-    # Web sessions are always ephemeral, regardless of the recording default for batch playback.
+    # Web sessions do not save play traces; explicit Stair telemetry has its own output.
     no_save = no_save or panel_port is not None
     # Build products are ephemeral; no-save never writes trajectory/result/log files.
     folder = Path(tempfile.mkdtemp(prefix="wheel-leg-play-", dir="/dev/shm" if no_save else None))
     try:
         source, plant, binding, _ = create_player(prepared, directory=folder)
         plant.recording = not no_save
+        if telemetry_dir is not None:
+            from native_stand.artifacts.playback_telemetry import PlaybackJournal
+
+            try:
+                plant.playback_controller.attach_journal(
+                    plant, PlaybackJournal(telemetry_dir, prepared.record())
+                )
+            except Exception:
+                plant.close()
+                raise
         return _run_player(
             prepared,
             source,
@@ -544,7 +703,8 @@ def _run_player(
     server = None
     try:
         arena = prepared.assets.get("arena_scene")
-        controls = Controls(vx=vx, yaw=yaw)
+        downhill = prepared.assets.get("downhill_scene")
+        controls = Controls(vx=vx, yaw=yaw, teacher_supported=not downhill)
         if (
             not headless
             and prepared.assets.get("relay_inputs")
@@ -558,6 +718,20 @@ def _run_player(
             from .relay_playback import ScheduledControls
 
             controls = ScheduledControls(vx=vx, yaw=yaw, jump_at_ms=jump_at_ms)
+        flat = prepared.assets.get("flat_relay_capture")
+        if flat is not None:
+            from time import monotonic
+
+            from .jump_relay_sim2sim import FlatControls
+
+            controls = FlatControls(
+                flat["speed"],
+                plant.execution.tick,
+                plant.env.scene,
+                trigger_ms=flat["trigger_ms"],
+                ramp_ms=flat["ramp_ms"],
+                deadline=monotonic() + flat["wall_s"],
+            )
         if panel_port is not None:
             if prepared.job.task != "motion" and not prepared.assets.get("relay_inputs"):
                 raise ValueError("网页交互目前只支持Motion")
@@ -566,10 +740,12 @@ def _run_player(
             controls = WebControls(plant)
             controls.plan.apply(dict(vx=vx, yaw=yaw))
             server, _ = start(controls.plan, panel_port, host=panel_host)
-            print(
-                f"Motion panel http://{panel_host}:{server.server_port} (no-save={no_save})",
-                flush=True,
+            label = (
+                "Jump relay"
+                if prepared.assets.get("relay_inputs")
+                else ("Stair" if prepared.assets.get("stair_manual") else "Motion")
             )
+            print(f"{label} panel http://{panel_host}:{server.server_port}", flush=True)
         if hasattr(plant, "bind_controls"):
             plant.bind_controls(controls)
         if not headless and prepared.assets.get("engine") == "isaac":
@@ -594,9 +770,8 @@ def _run_player(
                         viewer.opt.geomgroup[2] = cad
                         viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
                         viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
-                    if arena and plant.model.nflex == 1:
-                        # The static OBJ already renders the full arena. Avoid rebuilding
-                        # the same surface from the physics flex on every rendered frame.
+                    if downhill or (arena and plant.model.nflex == 1):
+                        # The static display mesh already renders the collision surface.
                         for flag in (
                             mujoco.mjtVisFlag.mjVIS_FLEXVERT,
                             mujoco.mjtVisFlag.mjVIS_FLEXEDGE,
@@ -604,7 +779,11 @@ def _run_player(
                             mujoco.mjtVisFlag.mjVIS_FLEXSKIN,
                         ):
                             viewer.opt.flags[flag] = False
-                    viewer.cam.distance = 2.5
+                    if downhill:
+                        viewer.cam.distance = 4.7
+                        viewer.cam.azimuth = 140
+                    else:
+                        viewer.cam.distance = 4.7 if prepared.assets.get("stair_manual") else 2.5
                     viewer.cam.elevation = -20
                     viewer.cam.lookat[:] = plant.data.qpos[:3]
                 result = run_loop(
@@ -636,6 +815,10 @@ def _run_player(
         if capture_dir is not None:
             result["capture"] = plant.save_capture(capture_dir)
             result["saved"] = True
+        if prepared.assets.get("stair_manual"):
+            journal = plant.playback_controller.journal
+            if journal is not None:
+                result.update(saved=True, telemetry_dir=str(journal.path))
         if hasattr(plant, "summary"):
             result["relay"] = plant.summary()
         if not no_save:
@@ -646,7 +829,9 @@ def _run_player(
             write_json(folder / "result.json", result)
         return result
     except Exception as error:
-        if capture_dir is not None and hasattr(plant, "rows") and plant.rows:
+        if capture_dir is not None and (
+            getattr(plant, "rows", None) or getattr(plant, "diagnostic", None) is not None
+        ):
             from native_stand.artifacts.io import write_json
 
             plant.save_capture(capture_dir)

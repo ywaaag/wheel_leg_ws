@@ -72,6 +72,7 @@ def test_web_jump_key_is_a_level_and_gui_cannot_steal_owner():
 
     plant = NS(
         plan=NS(
+            assets={"relay_inputs": "fixture"},
             control=NS(height_command_m=0.34),
             job=NS(control=NS(height_command_m=0.34)),
             output_contract={},
@@ -79,16 +80,23 @@ def test_web_jump_key_is_a_level_and_gui_cannot_steal_owner():
         terrain=None,
         recording=False,
         telemetry=lambda: {},
+        jump_block=lambda: None,
     )
     controls = WebControls(plant)
-    controls.plan.apply({"jump_key": True, "vx": 2.0, "yaw": 0.0, "paused": False})
-    controls.key(ord("j"))
     controls.sync(plant)
-    assert controls.jump_key and not controls.jump_requested and controls.vx == 2.0
+    accepted = controls.plan.apply({"jump_key": True, "vx": 2.0, "yaw": 0.0, "paused": False})
+    assert accepted["jump_accepted"]
+    # A tap can release before the player polls. The accepted edge still survives.
     controls.plan.apply({"jump_key": False})
+    controls.key(ord("j"))
     controls.next_read = 0.0
     controls.sync(plant)
-    assert not controls.jump_key
+    assert controls.jump_requested and controls.vx == 2.0
+    controls.jump_requested = False
+    controls.key(ord("j"))
+    controls.next_read = 0.0
+    controls.sync(plant)
+    assert not controls.jump_requested
 
 
 def test_web_spawn_selection_is_applied_by_relay_reset():
@@ -178,16 +186,32 @@ def test_headless_web_pause_waits_for_input_without_advancing_tick():
     assert p.execution.tick == 1 and c.reads == 2
 
 
-def test_v7_800ms_contract_does_not_reuse_v6_700ms_turnback():
-    h = Handover(torch.zeros(1, 6), jump_ms=800)
+@pytest.mark.parametrize("jump_ms", [700, 800, 850])
+def test_timed_turnback_keeps_its_own_contract_and_drops_requests_during_blend(jump_ms):
+    h = Handover(torch.zeros(1, 6), jump_ms=jump_ms)
+    turnback = 50 + jump_ms
     for tick in range(0, 50, 10):
         h.observe(torch.zeros(1, 22), tick, False, torch.zeros(1, 6))
     assert h.observe(torch.zeros(1, 22), 50, True, torch.zeros(1, 6)) == "jump"
-    for tick in range(60, 850, 10):
+    for tick in range(60, turnback, 10):
         assert h.observe(torch.zeros(1, 22), tick, False, torch.zeros(1, 6)) is None
-    obs = h.jump_observation(torch.tensor([[2.0, 0.0, 0.34]]), 840)
-    torch.testing.assert_close(obs[0, -2:], torch.tensor([0.79, 0.9875]))
-    assert h.observe(torch.zeros(1, 22), 850, False, torch.zeros(1, 6)) == "motion"
+    obs = h.jump_observation(torch.tensor([[2.0, 0.0, 0.34]]), turnback - 10)
+    torch.testing.assert_close(
+        obs[0, -2:], torch.tensor([(jump_ms - 10) / 1000, (jump_ms - 10) / jump_ms])
+    )
+    q = torch.full((1, 6), 0.5)
+    frame = torch.zeros(1, 22)
+    assert h.observe(frame, turnback, False, q, requested=True) == "motion"
+    assert h.trigger_block(turnback) == "return_blend"
+    torch.testing.assert_close(
+        h.target(torch.ones_like(q), turnback), q.lerp(torch.ones_like(q), 1 / 3)
+    )
+    assert h.observe(frame, turnback + 10, True, q, requested=True) is None
+    assert h.observe(frame, turnback + 20, True, q) is None
+    assert h.observe(frame, turnback + 30, True, q) is None
+    assert h.trigger_block(turnback + 30) is None
+    h.observe(frame, turnback + 40, False, q)
+    assert h.observe(frame, turnback + 50, True, q) == "jump"
 
 
 def test_keyboard_interrupt_closes_viewer_before_plant(monkeypatch, tmp_path):
@@ -219,9 +243,10 @@ def test_keyboard_interrupt_closes_viewer_before_plant(monkeypatch, tmp_path):
     assert events == ["viewer", "plant"]
 
 
-def test_visible_jump_button_command_is_consumed_once_without_losing_a_click():
+def test_web_button_and_held_key_do_not_queue_ineligible_jumps():
     from native_stand.simulation.playback_panel import WebControls
 
+    block = ["history"]
     plant = NS(
         plan=NS(
             assets={"relay_inputs": "fixture"},
@@ -231,19 +256,69 @@ def test_visible_jump_button_command_is_consumed_once_without_losing_a_click():
         terrain=None,
         recording=False,
         telemetry=lambda: {},
+        jump_block=lambda: block[0],
     )
     c = WebControls(plant)
     assert c.plan.snapshot()["jump_supported"]
-    c.plan.apply({"jump": True})
-    c.sync(plant)
+    c.plan.apply({"paused": False})
+
+    def sync():
+        c.next_read = 0
+        c.sync(plant)
+
+    sync()
+    assert not c.plan.apply({"jump": True})["jump_accepted"]
+    block[0] = None
+    sync()
+    assert not c.jump_requested
+    assert c.plan.apply({"jump": True})["jump_accepted"]
+    assert not c.plan.apply({"jump": True})["jump_accepted"]
+    sync()
     assert c.jump_requested
     c.jump_requested = False
-    c.next_read = 0
-    c.sync(plant)
+    for state in ("jump", "return_blend"):
+        block[0] = state
+        sync()
+        assert not c.plan.apply({"jump": True})["jump_accepted"]
+        c.plan.apply({"jump_key": False})
+        assert not c.plan.apply({"jump_key": True})["jump_accepted"]
+    block[0] = None
+    sync()
+    assert not c.jump_requested
+    assert "jump_accepted" not in c.plan.apply({"jump_key": True})  # Still held.
+    c.plan.apply({"jump_key": False})
+    assert c.plan.apply({"jump_key": True})["jump_accepted"]
+    c.plan.apply({"paused": True})
+    c.plan.apply({"paused": False})
+    sync()
     assert not c.jump_requested
     c.plan.jump_supported = False
     with pytest.raises(ValueError, match="不支持"):
         c.plan.apply({"jump": True})
+
+
+def test_relay_preflight_names_missing_pair_and_rejects_a_changed_model(tmp_path):
+    import json
+
+    from native_stand.artifacts.io import file_sha256
+    from native_stand.simulation.relay_playback import prepare
+
+    fixture = tmp_path / "bound"
+    fixture.write_text("fixture")
+    ref = {"path": str(fixture), "sha256": file_sha256(fixture)}
+    packet = dict.fromkeys(("run_record", "source_release", "runtime_paths", "jump"), ref)
+    manifest = tmp_path / "playback_inputs.json"
+    manifest.write_text(json.dumps(packet))
+    with pytest.raises(ValueError, match="handoff lacks motion"):
+        prepare(fixture, manifest)
+    packet["motion"] = {**ref, "sha256": "0" * 64}
+    manifest.write_text(json.dumps(packet))
+    with pytest.raises(ValueError, match="Relay input SHA differs"):
+        prepare(fixture, manifest)
+    with pytest.raises(ValueError, match="mujoco --scene source"):
+        prepare(
+            fixture, manifest, engine="isaac", solver_profile="relay_flat_recontact_damped_2mm_v1"
+        )
 
 
 def test_gui_pacing_does_not_add_dt_after_slow_physics(monkeypatch):

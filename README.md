@@ -120,6 +120,8 @@ Jump v6 可在已绑定的 v5 Isaac 配方上应用 `configs/jobs/jump_launch_sh
 
 五帧接力 v7 的零额度配方为 `configs/jobs/jump_relay_height_v7_isaac_prepared.json`。它从停存的 v6 Actor 开始，配合新 687D Critic 先练带速高跳，再逐档开放更强的域随机化。接管窗口、接稳评分及旧额度移交见 [v7 带速高跳课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v7-带速高跳课程)。
 
+平地双高度 v8 的零额度配方为 `configs/jobs/jump_relay_whole_height_v8_isaac_prepared.json`。它绑定通过同源 Isaac 对照的 Motion v3 u2900，从 v7 u400 初始化五帧 Actor，采用 850 ms 接管及独立 694D Critic。接稳后按质心增高和首飞的整车最低点峰值结算。配置、门槛及验证范围见 [v8 平地双高度课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v8-平地双高度课程)。
+
 与 Motion／Recovery 对齐的 V4 等效执行可应用 `configs/jobs/jump_v4_pd_only_isaac_overrides.json`：沿实测接触 Isaac 配方使用原 C/FSM、V4 和限矩，送入 V4 的电机请求取补偿前的 PD。此覆盖项不分配更新，旧补偿执行版本的完整 checkpoint 不跨用。
 
 PPO更新、监督round、实际监督优化步和物理子步分别记账。compare未配置物理步数时只读已有开发数据；显式闭环配方按实际物理子步记账。训练候选使用正常PPO窗口，不需要独立评估。历史evaluate入口和证据保留，不构成训练或选模依赖。
@@ -182,6 +184,8 @@ live结果绑定开始时实际加载的Actor与源码/协议身份，结束重�
 
 该协议要求播放器为所选后端、场景和求解器声明 `jump_relay_flat_readback_v1`，无读回的组合在 dry-run 拒绝。MuJoCo 默认 `closure_contact_tight_v1`；`mujoco_solver=relay_flat_contact_halfmm_v1` 为显式平地对照，采用 0.5 mm 主轮/导轮接触预留、椭圆摩擦锥和 2 ms 膝止挡约束，不改原膝角限位。旧 `relay_contact_stop_guard_v1` 保留 4 mm 对照。平地诊断关闭 MuJoCo 额外自碰撞配对，按原生几何净空、闭链残差和弹簧行程守门，并记录生效参数。输出保留逐档的实际步数、控制权和部分 NPZ；1 ms 轨迹含接触、几何、采用目标、力矩和外载，10 ms 轨迹分开保存 Motion/Jump 实际推理的观测与 raw mean。`COMPLETE` 表示采集完整，`task_outcome` 仍为 `UNKNOWN`，能力须用模型来源对应的 Jump 判据评分。各端声明实际接触和净空定义；该对照不代表 Isaac TGS 与 MuJoCo 求解等价。
 
+高速下蹲后重新接地可显式对照 `mujoco_solver=relay_flat_recontact_damped_2mm_v1`：仅主轮使用 2 mm 接触预留，地面与主轮 `solref=(0.002, 1.2)`，膝止挡时间常数 2 ms。导轮几何与预留、原摩擦锥、1/5/10 ms 时钟、关节行程和 1 mm 穿透门槛保持。该配置只适用于源平地，不作为 RM 地图、默认播放或实机物理配置。
+
 ## 故障与恢复操作
 
 完整优化成功先按真实更新计费；任务后处理完成后才是可补存完整状态边界。rollout/后处理失败不发布当前半完成状态；保存失败不重试覆盖最后有效点。清理异常不得掩盖原始工程故障。若最新有效模型早于已耗额度，普通resume继续拒绝计数不符，需显式的新attempt/分支交接记录模型进度与已耗差异，不退款、不补造缺失更新。旧失败run和账本只读保留。
@@ -217,6 +221,16 @@ checkpoint 入口需要已发布的 Isaac CUDA Jump 运行、对应 SDK 和原 G
 
 Motion／Stair 的录制可复用 `--trace`；由各自的 MuJoCo／Isaac 后端提供实际位姿。NPZ 包含递增的物理 `ticks[N]`、刚体名 `body_names[B]`、世界坐标 `body_position_m[N,B,3]`、`body_quaternion_xyzw[N,B,4]`；`capture.json` 声明 `version="wheel_leg_pose_capture_v1"`、`task`、`trace_sha256`、`pose_quaternion_order="xyzw"`、`physics_dt_s`、`original_usd={path,sha256}`。默认根名 `robot`、地面高度 0；可用 `root_body`、`ground_z_m`，并以同坐标系 `scene_boxes=[{center_m,size_m},...]` 表达实际台阶。支持三角化刚体视觉网格和已有 Jump 轨迹格式。输出 `--fps`、`--speed`、`--camera side|follow` 只改变显示；保留采集的最后一帧。录像不作为模型能力认证。
 
+## Stair 手动两级台阶播放
+
+`wheel-leg play --stair-pin PIN.json --panel-port 8765 --telemetry-dir NEW_DIR` 以暂停、零杆启动 MuJoCo。使用 `WHEEL_LEG_DATA_ROOT` 下已验证的 vM1 模型和原 V4，并从 `pin.json` 只读核对 Stair v10 u4200 与 Motion v3 u2900 的 SHA、run 和 Actor 合同。场景为两个真实 20 cm 碰撞台阶，首踏面 0.50 m；不需要指定 `--checkpoint` 或 `--run`。`--dry-run` 可查看解析结果，不开端口、不写遥测。
+
+网页点「继续」，拖动控杆或启用键盘后用 W/S 前后、A/D 转向（方向键同义）。松杆归零；Space 停止，Esc 停止并暂停，R 重置。首次主轮触到第一立面才接管。撞到第二立面会记录，仍须满足原 50 ms 双主轮承重门才交回 Motion。交回首包为 `[0,0,0.25]`，旧杆量清零。
+
+网页顶部和 MuJoCo 画面显示 V4 最后实际采用的模型。「直接切到 Motion」与「直接切到 Stair」会锁定所选模型，下一策略包按原 5 ms 目标运输采用，不等待触阶或承重，也不执行自动交棒的 30 ms 插值。切回 Motion 的首包仍为 `[0,0,0.25]`。直切不 reset、不计台阶完成；暂停时可以排队，继续后才采用。「恢复自动」从当前模型重新按自动门工作；R 重置为自动模式。
+
+交回后手动倒离第二立面并对正。后轮最小余量进入 5–8 cm、杆量回中且低姿双轮站稳后，点击「抬升到 0.40 m」或按 H。500 ms 指令斜坡结束后，重新前推，下一次真实主轮触第二立面才触发第二阶 Stair。页面显示实际采用的策略、速度、机体高度、相对台阶法线的航向及距首棱后轮最小余量。使用新的 `--telemetry-dir` 时保存 `session.json`、碰撞/交棒 `events.jsonl` 和 50 Hz `telemetry.jsonl`；关闭播放器时写 `closed.json`。其余网页模式仍默认不写盘。
+
 ## Motion MuJoCo网页交互播放
 
 固定Actor承重与腿包络对照使用`wheel-leg diagnose --config PROTOCOL.json --dry-run --json`检查，再去掉`--dry-run`执行有界headless诊断。协议版本为`motion_support_probe_v1`，必须显式声明`run`、`checkpoint`、`checkpoint_sha256`、`path_mapping`、`solver_profile`、新建`output`、`wall_s`（最多1800秒）、`max_output_bytes`（最多512MiB）及`cases`。每个case给出唯一`name`、`height_m`（0.20～0.40）、`vx_mps`、`yaw_rad_s`、`leg_scale_rad`（0.15/0.30/0.50）、`duration_s`（15～40）及`mapping=rescale_source_raw`；可选`center_delta_rad`是四腿偏移。复用原播放器物理循环及高度优先命令，输出原始目标、实际目标和承重统计。放大旧Actor raw是诊断干预，不可当作兼容迁移或已通过的新模型；MuJoCo结果不等同PhysX能力。
@@ -238,11 +252,35 @@ Motion的`motion_multiheight020_support_center_050_80_v1`是独立±0.50rad/±80
 网页仅复用已有`students.motion_panel.Plan`锁与HTTP命令/遥测服务，不创建第二个物理循环。
 Motion／Recovery播放器只接受轮限矩4.8 N·m，旧轮限矩合同明确拒绝，不静默覆盖。
 
+Motion 下阶模型（例如 r2 u800）可显式选择 `--scene downhill10`：
+
+```bash
+wheel-leg play --checkpoint CHECKPOINT --scene downhill10 --panel-port 8765 --no-save
+```
+
+从 checkpoint 的来源 run 核对下阶场景、Actor、动作和 V4 合同；使用数据根中的 vM1。
+每级落差 0.20 m、踏面 0.30 m，出生时车头朝向首棱，距首棱 1.10 m。
+使用网页时默认暂停、零杆；点击「继续」后用控杆或启用键盘，R 回到顶部。
+网页是唯一命令来源，断开可能保持最后命令，退出前请暂停。
+`--headless --steps 20 --no-save` 可替换网页参数做有界启动检查；MuJoCo 手动播放不构成 Isaac 或实机能力验证。
+
 Jump v7 u400 使用 `history/jump_relay_v7_u400_sim2sim_handoff_20261128/playback_inputs.json`，模型SHA为 `413d1062…`，不同于v6 u400的`4d1f72a7…`。v7从冻结合同读取800ms接管时间；不能按同115D沿用v6的700ms。平地可视化选择 `--scene source`；显式 `--solver-profile relay_contact_stop_guard_v1`复用sim2sim原型的主轮／导轮4mm margin与膝止挡2ms solref，其余沿closure_contact_tight_v1，不声称与Isaac等价或模型通过全部门槛。名义profile保留，guard不默认启用。
 
 115D Jump 接力通过同一 `play` 入口，显式提供 `--relay-inputs HANDOFF/playback_inputs.json`，默认同样使用MuJoCo及RM地图；`--scene source`改用平地，`--engine isaac --scene source`选择原生Isaac参考。它消费已核验的 Jump Actor 与冻结 Motion050，按显式输入／动作合同派发，不使用37D ABI4 JumpPlayer，不恢复Critic、优化器、课程或训练预算。Isaac参考为同源原生Plane、机械止挡和TGS128/8；MuJoCo适配复用USD几何、止挡、惯量、完整V4和C电机算式，默认`closure_contact_tight_v1`。MuJoCo闭链与接触求解不能等价为PhysX TGS，两者结果分别记录。
 
-接力在Motion期间每10ms积累22D实际传感器／实际采用目标，五帧真实历史齐全后，J上升沿触发Jump。Jump按冻结合同700／800／850ms后回切Motion，两次交棒从当时实际目标插值30ms；物理世界、V4、观测及运输队列不中断，接触力不参与控制权切换。GUI中上下键调整前进命令、左右键调整yaw，J按下／释放触发一次，空格暂停、R重置。网页可显式加`--panel-port 8765`，GUI键盘让出归属；网页可直接点击“跳跃 · J”按钮，无需启用键盘；也可启用键盘后按J，按住不连跳，失焦释放J。网页退出仍保持最后运动命令，应先停止或暂停。
+接力每10 ms采集一帧22D实际传感器及已采用目标；五帧齐备后，J上升沿触发Jump。Jump按清单中的700／800／850 ms回切Motion，两次交棒从当时实际目标插值30 ms。物理世界、V4和历史队列不中断；接触力不参与交棒。GUI上下键调整前进命令、左右键调整yaw，空格暂停、R重置。
+
+加 `--panel-port 8765` 后，网页独占输入，启动时暂停。点「继续」，等待读回显示「可触发」，可直接点「跳跃 · J」，或启用网页键盘后按 J。按住不连跳；暂停、Jump 接管或回切插值中的请求不排队。顶部显示当前执行模型，接力提示显示真实历史、剩余接管时间和回切插值时间；计时使用仿真时钟。网页断开可能保持最后运动指令，退出前先停止或暂停。
+
+Jump v8 u1100 与 Motion v3 u2900 平地配对用各自 SHA 绑定的交接清单：
+
+```bash
+wheel-leg play --checkpoint CHECKPOINT --relay-inputs PLAYBACK_INPUTS.json \
+  --engine mujoco --scene source --solver-profile relay_flat_recontact_damped_2mm_v1 \
+  --panel-port 8765 --no-save
+```
+
+平地接触配置须显式指定，交互和录制都保留 1 mm 主轮穿透门。默认接触配置和 RM 地图选择保持原样。手动网页的速度指令直接采用；需要复现 2 m/s 对照的 250 ms 斜坡时使用 `--relay-capture-protocol`。
 
 ```bash
 cd /home/kellen/wheel_leg_worktrees/playback
@@ -257,15 +295,29 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 平地有界自动回归去掉网页参数，使用`--scene source --steps 4000 --jump-at-ms 1770`；dry-run再追加`--dry-run --json`，不开引擎或端口。`--vx`直接设置命令，不暗加ramp。显式`--capture-dir NEW_DIR`保存该次真实播放的信号和位姿，之后沿原`record --trace NEW_DIR/trace.npz --capture NEW_DIR/capture.json --speed 1 --output VIDEO.mp4`生成1×视频。无capture参数不保存这些数据，网页会话拒绝capture。暂停不推进物理、历史或接力时钟；只有reset重建初态。
 
+要录制平地 sim2sim 的同条件回放，使用 `wheel-leg play --checkpoint CHECKPOINT --relay-capture-protocol PROTOCOL.json --engine isaac|mujoco --scene source --headless --capture-dir NEW_DIR`。协议须为单速度；它绑定斜坡、触发、时序和步数，不能另给 `--vx` 或 `--jump-at-ms`。这是一次独立重放，保存 1 ms 实际刚体位姿与故障前的部分轨迹；`record --trace` 随后只渲染这些位姿。
+
 MuJoCo接力默认`--robot-visuals collision`显示轻量机器人外形；`--robot-visuals cad`才加载SHA绑定USD原始视觉网格与基础色，不导入纹理。场地始终显示完整OBJ，并隐藏重复的三角flex绘制。GPU负责OpenGL绘制；碰撞与闭链求解在CPU。GUI仅等待下一物理tick剩余的墙钟。播放结束的`real_time_factor`为仿真时长除以循环墙钟，包含暂停，不含模型构建和窗口初始化。
 
-播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。
+播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`。显式 `--map-assets-dir` 可指向原始几何 `verified_triangle_v2` 或搬迁后的任一版本目录；按已登记的资产指纹识别版本，三个文件须来自同一版本。
 
 MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，出生高度依据同源三角面射线计算。全RM的115D Jump接力默认从「平台下坡」（13.66, 9.20）m、台面Z约0.720m出生，车头沿场地+Y，向前即可下坡。网页可选择「平地」（1.0, 3.5）m并点击「重置到此区域」回到原起点。其余RM播放器仍从平地出生。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载；两引擎接触求解不宣称等价，摩擦0.5为地图原占位值。机器人全场通行与跳跃能力尚未验收。
 
-完整RM地图可加 `--rm-collision static-cache`。它保留原SHA、376,996个三角面和全部碰撞参数，仅缓存固定场地的顶点与碰撞树；GUI同步积分状态，无需每帧复制碰撞模型。此模式只支持MuJoCo的RM场景。Linux需使用3.8.0 Python绑定和专用原生库 `3.8.0+wheelleg.rm1`，缺库时启动会报错；dry-run只检查计划。
+两种RM地图都可加 `--rm-collision static-cache`。它保留所选资产的全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面），仅缓存固定场地的顶点与碰撞树；GUI同步积分状态，无需每帧复制碰撞模型。此模式只支持MuJoCo的RM场景。Linux需使用3.8.0 Python绑定和专用原生库 `3.8.0+wheelleg.rm1`，缺库时启动会报错；dry-run只检查计划。
 
 本机已构建专用库：`$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v1/lib`（`WHEEL_LEG_DATA_ROOT` 未设时为 `$HOME/wheel_leg_training_data`）。把对应目录作为**本次命令**的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击“继续”后计时和控制才推进。回退时去掉专用库环境参数并使用 `--rm-collision original`。
+
+在同一张 RM 全场地图手动选模，可在 Jump／Motion 配对后加 `--stair-pin` 和 `--recovery-checkpoint`：
+
+```bash
+wheel-leg play --checkpoint JUMP.pt --relay-inputs HANDOFF.json --scene rmuc2027 \
+  --stair-pin PIN.json --recovery-checkpoint RECOVERY.pt --recovery-sha256 SHA256 \
+  --panel-port 8765 --no-save
+```
+
+Stair pin 复用固定 v10 u4200，并核对配对中的 Motion 导出源和 pin 中的 v3 u2900 相同。Recovery 使用原 1 ms 完整来源 checkpoint 的 Actor，例如 Recovery u2100；不加载 0.5 ms 的监督部署包。网页「模型切换」可直接选 Motion、Stair 或 Recovery。切换保持姿态、接触和 V4 队列，清空前进和转向指令。Stair 用固定 0.25 m，Recovery 用固定 0.34 m；切回 Motion 后再发运动指令。暂停时可以先选，继续后采用；面板按实际采用的 V4 包显示模型。
+
+Jump 从 Motion 发起，需五帧历史；点击「Jump · J」或启用网页键盘按 J。保留合同接管时间和双向 30 ms 插值，接管和回切期间禁用直切。RM 版 Stair 与 Recovery 共用 Jump 的机器人、膝止挡和场地，不开启两级 Stair 自动门或 Recovery 自动起身后的交回判定。这个入口用于手动测试；原两级场景仍然单独使用 `--stair-pin`。
 
 需要在其他机器重建时，在源码根执行 `PYTHONPATH=src python -B scripts/build_rm_mujoco.py --output NEW_RUNTIME_DIR`（Python 3.12、C 编译器、CMake、Ninja）。工具验证对应上游源码SHA，输出独立库、依赖许可证及清单；已有压缩包可用 `--archives` 离线构建。不要将该库安装到训练环境。
 

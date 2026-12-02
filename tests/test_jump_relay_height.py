@@ -26,14 +26,109 @@ from native_stand.simulation.dispatch import require_supported
 from native_stand.simulation.engine import GenericPPOAdapter
 from native_stand.simulation.jump_relay_backend import (
     REQUIRED,
+    RelayAdapter,
     allocation,
     learner_binding,
     validate_height_source,
 )
 from native_stand.simulation.jump_relay_isaac import IsaacRelay, MotionFrameBank
+from native_stand.simulation.relay_diagnostic import RelayNonfiniteFault, RelayNonfiniteTrace
 from native_stand.tasks.jump import relay, relay_height
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+@pytest.mark.parametrize("source", ["physx_root_state", "motion_raw_mean"])
+def test_relay_worker_keeps_the_first_nonfinite_packet(tmp_path, source):
+    # The root error disappears before the policy boundary and a lower row
+    # number fails later. A final read or a minimum row index would misdiagnose it.
+    env = IsaacRelay.__new__(IsaacRelay)
+    env._nonfinite_trace = RelayNonfiniteTrace()
+    env.tuck_enabled, env.fast_tick = True, None
+    env.sample_level, env.mode, env.approach_replayed = 3, "approach", True
+    env.num_envs, env.substeps = 3, 0
+    env.command_v = torch.zeros(3)
+    env.control_fault = torch.zeros(3, dtype=torch.bool)
+    env.failed = env.control_fault.clone()
+    env.plant_fault = env.control_fault.clone()
+    env.measurement = SimpleNamespace(section=lambda *_, **__: nullcontext(), count=lambda *_: None)
+    drive = env.drive = SimpleNamespace(
+        tick=600, fault=env.control_fault.clone(), pd_ok=~env.control_fault
+    )
+    scene = env.scene = SimpleNamespace(actual_ticks=100)
+    armed = False
+
+    def measured():
+        root = torch.zeros(3, 13)
+        if armed and source == "physx_root_state" and scene.actual_ticks == 112:
+            root[2, 7] = torch.nan
+        return dict(
+            root=root,
+            gravity=torch.zeros(3, 3),
+            spring=torch.full((3, 2), 0.18),
+            closure=torch.zeros(3, 4),
+            clearance=torch.zeros(3, 2),
+            restricted=torch.zeros(3, dtype=torch.bool),
+        )
+
+    def joint_state():
+        q = torch.zeros(3, 6)
+        if armed and source == "physx_root_state" and scene.actual_ticks == 115:
+            q[0, 3] = torch.inf
+        return q, torch.zeros_like(q)
+
+    def drive_step(*_):
+        drive.tick += 1
+        return (torch.zeros(3, 6),) * 3
+
+    def apply(*_):
+        scene.actual_ticks += 1
+
+    def submit(target, *, fault_mask):
+        assert fault_mask is env.control_fault and torch.isfinite(target).all()
+
+    env._binding_packet = joint_state
+    env.sample = measured()
+    drive.step_relay, drive.submit = drive_step, submit
+    scene.measured, scene.apply_effort = measured, apply
+    env._interval(torch.zeros(3, 6), 1700)
+    assert (
+        not env._nonfinite_trace.samples and not (tmp_path / "runtime_fault_detail.json").exists()
+    )
+    armed = True
+
+    if source == "motion_raw_mean":
+        raw = torch.zeros(3, 6)
+        raw[1, 4] = -torch.inf
+        env._motion_obs = lambda: (torch.zeros(3, 31), torch.zeros(3, 16))
+        env.motion = SimpleNamespace(mean=lambda _: raw)
+        env.motion_center, env.motion_scale = torch.zeros(3, 6), torch.ones(3, 6)
+        target = env._motion_target()  # The decoder clamps the Inf, but the raw evidence survives.
+    else:
+        target = torch.zeros(3, 6)
+    env.prepare_rollout = lambda: env._interval(target, 1710)
+    adapter = RelayAdapter(backend=None)
+    adapter.env = env
+    adapter.job = load_job_config(
+        Path(__file__).parents[1] / "configs/jobs/jump_relay_isaac_prepared.json"
+    )
+    with pytest.raises(RelayNonfiniteFault, match=source) as error:
+        adapter.update_once(SimpleNamespace(updates_used=1049, output=tmp_path), 1050)
+    receipt = read_json(tmp_path / "runtime_fault_detail.json")
+    first = receipt["first"]
+    assert receipt == dict(update_before_fault=1049, failure=str(error.value), **error.value.detail)
+    assert receipt["approach_replayed"] and receipt["phase"] == "approach"
+    assert receipt["detection_physics_tick"] == 120 and receipt["detection_control_tick"] == 620
+    assert first["field"] == source
+    example = first["examples"][0]
+    if source == "physx_root_state":
+        assert receipt["flagged_rows"] == 2
+        assert (first["physics_tick"], first["control_tick"], example["row"]) == (112, 612, 2)
+        assert example["nonfinite_columns"] == [7] and example["values"][7] == "nan"
+    else:
+        assert receipt["flagged_rows"] == 1
+        assert (first["physics_tick"], first["control_tick"], example["row"]) == (110, 610, 1)
+        assert example["nonfinite_columns"] == [4] and example["values"][4] == "-inf"
 
 
 def height_job(ms=800):

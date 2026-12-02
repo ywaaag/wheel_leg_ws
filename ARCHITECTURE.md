@@ -255,6 +255,12 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 
 公共 RelayPlayer 按显式协议启用 `relay_diagnostic.RelayTrace`；普通播放继续用原采集路径。MuJoCo 的 `MujocoWorld` 从同源几何和同一次 `mj_step` 读取轮/导轮与外部触地、闭链、弹簧和膝止挡；接触力是上一 1 ms 求解区间的读回，位姿是该步结束态。平地对照配置属于 MuJoCo，Isaac 继续原生 Plane TGS128/8。物理门触发记 `PHYSICAL_FAULT`；墙钟截断保留部分轨迹，不将其记为任务失败。
 
+`play --relay-capture-protocol` 从单速度平地协议选择一个引擎，复用 `FlatControls` 与同一个播放器执行有界重放。录制显式打开 `RelayTrace` 的逐物理步位姿，连同故障帧一起供离线 `record --trace` 使用；普通播放的位姿采样方式不变。把重放的整车几何用于正式成绩时，先对照原采集的状态、接触、控制与实际步数。
+
+`RelayPlayer` 从执行器读出当前 owner，从同一接力状态读出历史齐备、接管倒计时和回切插值。网页线程只持有输入和读回快照，由播放线程发布触发门；按钮和键盘边沿经同一请求通道进入策略周期。暂停、接管和回切的请求不延后执行，物理积分、目标运输和接触诊断仍走原链。
+
+RM 手动选模通过 `relay_manual_models` 绑定 Stair pin、Motion 导出来源与 Recovery checkpoint。核对来源机械资产、V4、观测、动作和名义时序后，Stair／Recovery 将同一 22D 本体帧与各自 9D 任务字段组成输入，输出物理目标直接进入 `RelayDrive`。Stair Actor 读取 0.25 m；C op5 使用 0.34 m 校验 Motion 元数据，PD 只读实际采用目标与关节反馈。同一 `RelayPlayer` 以已采用包的来源 tick 更新模型标志。选模不重建世界或运输队列；平地接力和两级 Stair 仍用各自入口。
+
 ## 公共性能观测接口
 
 复用`learning/ppo/performance.py::Measurement`。driver在adapter.build前注入同一`context.measurement`和`adapter.measurement`，GenericPPO再传给ControlledPPO与环境的`set_measurement`。需覆盖构造/reset的后端可声明`Backend.make_measured_env(job, measurement)`，原单参数factory仍有效。计时不参与预算、模型状态、RNG或课程决策。
@@ -262,6 +268,8 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 `section(name, parent=None, synchronize=None)`记录inclusive墙钟；嵌套默认不CUDA同步，hotpath显式False。`count(name, amount=1, reason=None)`累计已知主机计数；`reset()`只在update边界清空窗口，启动摘要另存。域内记录reset行数/full/partial、材质与mass/COM/inertia调用、整池/使用行数、已知传输字节、重建原因、编译和缓存失效；不得为计数新增设备同步。环境重建保持先关闭旧环境，再构造/读回，不能以缓存请求值代替实际后端核验。
 
 ## 公共播放器网页与H1碰撞地图
+
+手动 Stair 从 `play --stair-pin` 经 `playback.plan/create_player` 加载两份已验证的 Actor，复用 `MotionPlayer/PlaybackExecution/run_loop`。实体两级碰撞在 `stair_scene` 中装入原 vM1，使用已积分状态的几何和刚解算的 1 ms 接触力。任务层 `tasks.stair.manual_playback` 用接触和飞手输入判定换主，不把接触、台阶距离或内部阶段写入 Actor 观测。V4 目标环携带包身份，接管和网页、GUI 的模型标志都按实际采用更新。自动回切待采用包在承重门失效时丢弃；飞手直切绕过自动门和插值，用路由代次淘汰旧模式未采用的包，保留实际目标和物理状态。网页复用原输入归属；交回增加杆量代次，拒绝在途旧命令。明确指定的事件和 50 Hz 实时样本经 `artifacts.playback_telemetry` 保存，训练与原诊断均不用该入口。
 
 `cli play`通过`playback.plan`读取原run及可选只读RuntimePaths视图，核对模型/资产/动作合同；
 `create_player`复用`learning.inference.from_source`，`run_loop`仍是唯一GUI/headless物理循环。
@@ -272,6 +280,10 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 碰撞射线是反馈高度唯一来源；不将旧NPZ vertices副本或平面当作rough。
 选择出生区域显式reset，平地与四块H1仍在同一model；不另建场景切换循环。
 4.8 N·m为Motion/Recovery播放器的明确轮限矩边界；求解器profile复用已有实现并显式展示非等价范围。
+
+`downhill10` 由 `motion_downhill_playback` 装入 Motion 来源的场景合同，仍使用同一个 `MotionPlayer`。
+`motion_downhill_geometry` 提供 Isaac 和 MuJoCo 共用的三角几何；MuJoCo 用固定 flex 取代原平面，显示网格取自相同三角面，反馈高度查询实际碰撞。
+场景沿用 vM1 机器人与求解器配置，并核对来源 V4 的 SHA。只执行指定的 Motion Actor，不启用训练 Teacher 或下阶评分。
 
 网页监听由同一播放器`--panel-host/--panel-port`显式配置，默认loopback；无需新增代理或控制循环。
 本机路径映射留数据根，不提交机器运行配置；源码示例只指向已核验的数据材料。
@@ -385,6 +397,8 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 可选的 Jump 收腿配方起点复用由 `IsaacRelay` 调度：同一环境池复用最后一个 Motion 控制帧前的运动学状态及 V4 环形队列，`IsaacScene` 通过原 reset 写入边界复位，随后推进一个 10 ms Motion 帧再交棒。物理 tick 保持累计；V4 恢复缓存帧的逻辑时钟。缓存与 DR 同期、仅存在进程 GPU 内；课程只消费完整新逼近回合，学习状态保存仍只记录课程和 RNG，不宣称恢复 PhysX 接触流形。
 
+Jump 接力训练在现有 10 ms 非有限值保护触发时，将第一个观测到的异常字段、环境行、物理与控制时钟写入该 attempt 的 `runtime_fault_detail.json`。正常执行只暂留本区间的设备读回引用，不新增主机同步。先出现的异常字段有助于定位来源，不等于已确认根因。
+
 热接力用上一回合的真实 Motion 接稳结果划分保留与复位行。接稳行的 PhysX 和 V4 历史连续推进；仅需复位的行以同批实测 Motion 帧初始化，并按全池设备时钟重定位其传输和传感队列。物理积分和两项硬门每毫秒都执行；批量力矩保留原通道顺序，Motion 段省略只在 Jump 奖励及策略边界使用的几何列。
 
 正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。
@@ -410,6 +424,8 @@ Jump 33D 接力的离线补教使用独立的 `precomputed_jump_relay_labels_v1`
 五帧接力通过 registry 的独立 Actor 合同复用同一 `RelayAdapter`、`IsaacRelay`、V4 和公共 PPO。`tasks.jump.relay_history` 保存 10 ms 的部署可读帧，与 `relay_supervision` 的完整轨迹重叠校验共用编码；`MotionFrameBank` 恢复同一批物理随机化和 V4 历史，课程仍只消费完全新逼近。115D Actor 和 675D Critic 不与 33D 旧接力做全状态恢复。`jump_cuda_build` 读取选中设备能力和编译器目标列表，拒绝隐式跨架构回退。监督热启及轻量 Student 复用同一 `distill`，部署前仍需独立验收。
 
 v7 继续使用五帧 Actor、通用 PPO 与帧池。`tasks.jump.relay_height` 定义支撑电机作功、短／长接稳窗和高度晋级；`IsaacRelay` 把逐毫秒实际读回和接稳结果送入评分，687D Critic 增加蓄力记忆及接稳窗。`learning.ppo.jump_relay` 校验 v6 Actor 来源并换算归一化时钟权重；`GenericPPOAdapter` 区分完整文件供 Actor 初始化与同 run 完整恢复。短窗只用于复用更，完整逼近的同轨迹短窗用于诊断，晋级只看完整窗。详见 [v7 高跳课程](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v7-带速高跳课程)。
+
+v8 沿用同一 adapter、场景与完整恢复。设备上的 `simulation.jump_body_clearance` 用碰撞体支撑函数和预处理的 CAD 凸包顶点计算全车最低点，接稳段只在首飞未结束时追加读回。任务层维护双高度、30 ms 带入偏差、冲击软罚和短窗回退，694D Critic 使用新布局。前序 v7 u400 均值、v7 最终计费和冻结 Motion v3 u2900 对照证据分别绑定。部署、回放从 Actor 输出合同读取 850 ms 时钟与 Motion 引用。
 
 同一五帧合同的主机预验通过 `wheel-leg export` 和 `artifacts.deployment` 发布。`simulation.jump_relay_deployment` 绑定 Motion050、验证以 SHA 指定的时序 golden，复用 `control_core` 编码、Motion 解码与 C 构建，以及共享 ELU／Tanh 网络生成器。专用 `rl_jump_relay` 维护历史、按键上升沿和两次定时插值，只返回采用前的请求，不进入旧 37D C/FSM 或板端发送链。接口和时序证据限度见 [Jump 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#五帧-teacher-与小模型部署路线)。
 

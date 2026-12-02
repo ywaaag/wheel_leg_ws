@@ -47,7 +47,13 @@ def setup_exploration(ppo, job, level):
 
     from .networks import exploration_std
 
-    schedule = relay.HEIGHT_EXPLORATION if relay.height_course(job) else relay.TEACHER_EXPLORATION
+    schedule = (
+        relay.WHOLE_EXPLORATION
+        if relay.whole_height(job)
+        else relay.HEIGHT_EXPLORATION
+        if relay.height_course(job)
+        else relay.TEACHER_EXPLORATION
+    )
     leg, wheel = schedule[level]
     std = exploration_std(
         job.action.order,
@@ -86,9 +92,11 @@ def bootstrap_actor(job, source):
     ):
         raise ValueError("Jump relay needs its declared Actor source")
     payload = source.payload
-    high = relay.height_course(job)
+    whole = relay.whole_height(job)
+    high = relay.height_course(job) or whole
     contract = relay.contract(job)
     observation = dict(job.as_run_record()["observation"])
+    old_clock = 800 if whole else 700
     if high:
         from native_stand.artifacts.checkpoint import FULL_STATE_KEYS, SCHEMA_VERSION
 
@@ -97,20 +105,32 @@ def bootstrap_actor(job, source):
         if (
             payload.get("schema_version") != SCHEMA_VERSION
             or not set(FULL_STATE_KEYS) <= payload.keys()
-            or update not in (400, 500)
+            or update not in ((400,) if whole else (400, 500))
             or payload["counters"].get("updates") != update
-            or payload.get("critic_privileged_version") != relay.TEACHER_CRITIC
+            or payload.get("critic_privileged_version")
+            != (relay.HEIGHT_CRITIC if whole else relay.TEACHER_CRITIC)
             or payload.get("action_version") != relay_history.ACTION
             or payload.get("interface_version") != relay_history.INTERFACE
             or runtime.get("version") != relay.EXECUTION
-            or runtime.get("course", {}).get("version") != relay.TEACHER_COURSE
+            or runtime.get("course", {}).get("version")
+            != (relay.HEIGHT_COURSE if whole else relay.TEACHER_COURSE)
             or payload.get("output_contract") is None
         ):
-            raise ValueError("Jump v7 needs an identified v6 full u400/u500 checkpoint")
-        observation["critic_dim"] = relay.TEACHER_CRITIC_DIM
+            need = "v7 full u400" if whole else "v6 full u400/u500"
+            raise ValueError(f"Jump needs an identified {need} checkpoint")
+        observation["critic_dim"] = relay.HEIGHT_CRITIC_DIM if whole else relay.TEACHER_CRITIC_DIM
         schedule = contract["schedule"]
-        schedule["jump_ms"] = 700
-        del schedule["training_reused_catch_ms"], schedule["training_reused_catch_stable_ms"]
+        schedule["jump_ms"] = old_clock
+        if whole:
+            original = payload["output_contract"]
+            for k in ("motion_actor_sha256", "motion_export_sha256"):
+                contract[k] = original[k]
+            contract["training_form"]["quality_window"] = relay.LEGACY_FORM_WINDOW
+            schedule["training_reused_catch_stable_ms"] = original["schedule"][
+                "training_reused_catch_stable_ms"
+            ]
+        else:
+            del schedule["training_reused_catch_ms"], schedule["training_reused_catch_stable_ms"]
     elif {
         "critic",
         "optimizer",
@@ -137,10 +157,10 @@ def bootstrap_actor(job, source):
     if high:
         import torch
 
-        # Re-express the t/700 column in the new t/T units. With the same
+        # Re-express the old t/T column in the new units. With the same
         # elapsed time and sensed history, the initial mean is unchanged.
         with torch.no_grad():
-            loaded.actor.mlp[0].weight[:, -1].mul_(job.assets["jump_relay"]["jump_ms"] / 700.0)
+            loaded.actor.mlp[0].weight[:, -1].mul_(job.assets["jump_relay"]["jump_ms"] / old_clock)
     if any(not value.isfinite().all() for value in loaded.actor.state_dict().values()):
         raise ValueError("Nonfinite Jump relay bootstrap Actor")
     return loaded.actor

@@ -1,13 +1,16 @@
 """Regression for a ten-step downhill surface and its ordered real-load evidence."""
 
+import xml.etree.ElementTree as ET
 from collections import Counter
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from native_stand.simulation.isaac.motion_downhill_scene import Surface, mesh_geometry
-from native_stand.tasks.motion.downhill import Progress, report
+from native_stand.simulation.motion_downhill_playback import DownhillLane, scene_binding
+from native_stand.tasks.motion.downhill import Progress, geometry_configuration, report
 
 FROZEN_TEST_SCOPE = "PORTABLE"
 
@@ -42,6 +45,39 @@ def test_closed_collision_mesh_agrees_with_queries_and_preserves_the_other_plane
         assert gradient[0].tolist() == [0, 0]
     assert not surface.contains(torch.tensor([[31.3, 40], [1e3, 2e3]]))[0]
     assert surface.contains(torch.tensor([[31.3, 40], [1e3, 2e3]]))[1]
+
+
+def test_mujoco_lane_has_ten_colliding_risers_and_queries_the_same_surface():
+    import mujoco
+
+    lane = DownhillLane(scene_binding(geometry_configuration(extended_runout=True)))
+    tree = ET.fromstring(
+        '<mujoco><worldbody><body pos="0 0 1"><freejoint/>'
+        '<geom name="probe" type="sphere" size=".03" contype="1" conaffinity="2"/>'
+        "</body></worldbody></mujoco>"
+    )
+    lane.author(tree, tree.find("worldbody"), None)
+    model = mujoco.MjModel.from_xml_string(ET.tostring(tree, encoding="unicode"))
+    lane.install(model)
+    assert not (model.geom_type == mujoco.mjtGeom.mjGEOM_PLANE).any()
+    assert model.geom_contype[lane.ground_ids[0]] == model.geom_conaffinity[lane.ground_ids[0]] == 0
+    ys = [-1.1, *(0.30 * i + 0.15 for i in range(10)), 10.9]
+    assert lane.height(np.column_stack((np.zeros(len(ys)), ys))) == pytest.approx(
+        [*(-0.20 * i for i in range(11)), -2.0], abs=1e-9
+    )
+    with pytest.raises(ValueError, match="离开"):
+        lane.height([[1.21, -1.1]])
+
+    # Check the actual vertical collision faces without integrating any dynamics.
+    data = mujoco.MjData(model)
+    probe = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "probe")
+    for riser in range(10):
+        data.qpos[:3] = [0.23, 0.30 * riser + 0.015, -0.20 * riser - 0.10]
+        mujoco.mj_forward(model, data)
+        assert any(
+            lane.robot_geom(contact) == probe and abs(contact.frame[1]) > 0.99 and contact.dist < 0
+            for contact in data.contact
+        )
 
 
 def test_ten_treads_require_ordered_same_tread_dual_support_and_final_speed():

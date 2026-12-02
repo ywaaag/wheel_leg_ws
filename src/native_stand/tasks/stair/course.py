@@ -18,6 +18,7 @@ from .spec import (
     MOTION_RECEIVE_COURSE,
     MOTION_RECEIVE_DENSE_COURSE,
     MOTION_RECEIVE_EARLY_COURSE,
+    MOTION_RECEIVE_QUICK_TUCK_COURSE,
     MOTION_RECEIVE_SYM_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
@@ -74,7 +75,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, MOTION_RECEIVE_EARLY_COURSE)
+RECEIVE_EARLY_COURSES = (MOTION_RECEIVE_EARLY_COURSE, MOTION_RECEIVE_QUICK_TUCK_COURSE)
+RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, *RECEIVE_EARLY_COURSES)
 RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, *RECEIVE_SYMMETRIC_COURSES)
 MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, *RECEIVE_TRAINING_COURSES)
 EDGE_CATCH_COURSES = (EDGE_CATCH_COURSE, SHORT_TREAD_STOP_COURSE, *MOTION_RECEIVE_COURSES)
@@ -111,6 +113,10 @@ COURSES = {
         motion_receive.LEVELS,
         (*DENSE_RECEIVE_FIELDS, *motion_receive.EARLY_FIELDS),
     ),
+    MOTION_RECEIVE_QUICK_TUCK_COURSE: (
+        motion_receive.LEVELS,
+        (*DENSE_RECEIVE_FIELDS, *motion_receive.EARLY_FIELDS),
+    ),
     firmware_relay.COURSE: (
         tuple(
             (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
@@ -135,7 +141,8 @@ class Course:
         self.window_start = 1
         self.receive_options = {
             "symmetric": version in RECEIVE_SYMMETRIC_COURSES,
-            "early": version == MOTION_RECEIVE_EARLY_COURSE,
+            "early": version in RECEIVE_EARLY_COURSES,
+            "quick_tuck": version == MOTION_RECEIVE_QUICK_TUCK_COURSE,
         }
         self.receive_histograms = self._new_receive_histograms()
         self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None

@@ -43,7 +43,11 @@ MOTION_RECEIVE_SYM_TRANSFER = "stair_motion_receive_sym_reseed_new_grant_v1"
 MOTION_RECEIVE_EARLY_REWARD = "stair020_early_handoff025_v10"
 MOTION_RECEIVE_EARLY_COURSE = "stair020_early_handoff025_v9"
 MOTION_RECEIVE_EARLY_TRANSFER = "stair_early_handoff_balance_v1"
-MOTION_RECEIVE_SYMMETRIC_REWARDS = (MOTION_RECEIVE_SYM_REWARD, MOTION_RECEIVE_EARLY_REWARD)
+MOTION_RECEIVE_QUICK_TUCK_REWARD = "stair020_quick_tuck_stick025_v11"
+MOTION_RECEIVE_QUICK_TUCK_COURSE = "stair020_quick_tuck_stick025_v10"
+MOTION_RECEIVE_QUICK_TUCK_TRANSFER = "stair_quick_tuck_stick_balance_v1"
+MOTION_RECEIVE_EARLY_REWARDS = (MOTION_RECEIVE_EARLY_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD)
+MOTION_RECEIVE_SYMMETRIC_REWARDS = (MOTION_RECEIVE_SYM_REWARD, *MOTION_RECEIVE_EARLY_REWARDS)
 MOTION_RECEIVE_TRAINING_REWARDS = (MOTION_RECEIVE_DENSE_REWARD, *MOTION_RECEIVE_SYMMETRIC_REWARDS)
 MOTION_RECEIVE_REWARDS = (MOTION_RECEIVE_REWARD, *MOTION_RECEIVE_TRAINING_REWARDS)
 SHORT_TREAD_GRANT_KEY = "stair_short_tread_grant"
@@ -137,6 +141,7 @@ REWARD_CONTRACTS = {
     MOTION_RECEIVE_DENSE_REWARD: (MOTION_RECEIVE_DENSE_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_SYM_REWARD: (MOTION_RECEIVE_SYM_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_EARLY_REWARD: (MOTION_RECEIVE_EARLY_COURSE, ATOMIC_WEIGHTS),
+    MOTION_RECEIVE_QUICK_TUCK_REWARD: (MOTION_RECEIVE_QUICK_TUCK_COURSE, ATOMIC_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -224,11 +229,13 @@ def build_task(job):
         fields, stages = firmware_relay.reward_fields(), firmware_relay.stages()
     receive = job.reward.version in MOTION_RECEIVE_REWARDS
     symmetric = job.reward.version in MOTION_RECEIVE_SYMMETRIC_REWARDS
+    quick_tuck = job.reward.version == MOTION_RECEIVE_QUICK_TUCK_REWARD
     if receive:
         options = {
             "dense": job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS,
             "symmetric": symmetric,
-            "early": job.reward.version == MOTION_RECEIVE_EARLY_REWARD,
+            "early": job.reward.version in MOTION_RECEIVE_EARLY_REWARDS,
+            "quick_tuck": quick_tuck,
         }
         fields, stages = (
             motion_receive.reward_fields(**options),
@@ -324,7 +331,13 @@ def build_task(job):
                 job.ppo.exploration_leg_rad,
                 job.ppo.exploration_wheel_rad_s,
             )
-            != ((1e-5, 0.015, 2.0) if symmetric else (7.5e-6, 0.012, 1.5))
+            != (
+                (1.2e-5, 0.018, 2.0)
+                if quick_tuck
+                else (1e-5, 0.015, 2.0)
+                if symmetric
+                else (7.5e-6, 0.012, 1.5)
+            )
         )
         or (
             symmetric

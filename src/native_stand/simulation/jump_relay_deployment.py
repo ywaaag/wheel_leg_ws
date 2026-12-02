@@ -92,6 +92,7 @@ def export_execution(job, spec):
         or not 550 <= jump_ms <= relay.TEACHER_MAX_JUMP_MS
         or jump_ms % relay.POLICY_MS
         or (relay.height_course(job) and jump_ms not in relay.HEIGHT_WINDOWS_MS)
+        or (relay.whole_height(job) and jump_ms != 850)
         or not all(spec.output_contract[k] for k in ("motion_actor_sha256", "motion_export_sha256"))
     ):
         raise ValueError("Jump host export needs the exact five-frame timed relay contract")

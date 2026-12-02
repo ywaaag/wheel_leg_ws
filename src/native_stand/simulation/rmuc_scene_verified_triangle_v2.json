@@ -1,0 +1,9 @@
+{
+  "version": "rmuc_2027_verified_triangle_v2",
+  "relative_directory": "assets/terrains/RM/verified_triangle_v2",
+  "files": {
+    "rmuc_2027.usdc": "39e6e66e103e31d1301a796ba4267f55922967a2889e61e103fcf42278c7a793",
+    "rmuc_2027.mjcf.xml": "24403a59fdc94844288085e1f04da6dc4ed4bc9c0a2c8c40d68f696a431d5ecc",
+    "rmuc_2027.obj": "d638441433664a38a4991c2b8832658147484fd397266a4206e7285c0ad95d24"
+  }
+}

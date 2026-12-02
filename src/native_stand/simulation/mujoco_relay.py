@@ -20,7 +20,7 @@ from native_stand.tasks.motion.encoding import encode_frame, encode_task
 from .jump_cuda_control import CudaControl
 from .jump_shared_c import Frame, Input
 from .playback import Controls
-from .relay_diagnostic import FLAT_CONTACT_SOLVER
+from .relay_diagnostic import FLAT_CONTACT_SOLVER, FLAT_RECONTACT_SOLVER, FLAT_RELAY_SOLVERS
 from .relay_playback import RelayPlayer
 
 
@@ -58,6 +58,46 @@ def _contact_geoms(model, bodies):
     return np.flatnonzero(enabled & np.isin(model.geom_bodyid, bodies))
 
 
+def _relay_contact_solver(m, refs, profile, guides, knees):
+    from mujoco import mjtCone
+
+    from native_stand.students.mujoco_solver import apply, readback
+
+    adjusted = profile in ("relay_contact_stop_guard_v1", *FLAT_RELAY_SOLVERS)
+    base = "closure_contact_tight_v1"
+    solver = apply(m, refs, base if adjusted else profile)
+    if not adjusted:
+        return solver
+    wheels = refs["wheel_geoms"]
+    if profile == FLAT_RECONTACT_SOLVER:
+        # Cylinder contact must engage before a single closed-chain motion
+        # steps through it; leave the guide clearance and stop angles authored.
+        m.geom_margin[wheels] = 0.002
+        m.geom_solref[np.r_[refs["ground"], wheels]] = [0.002, 1.2]
+        delta = dict(
+            main_wheel_margin_m=0.002,
+            ground_and_main_wheel_solref=[0.002, 1.2],
+            knee_stop_solref_s=0.002,
+        )
+    else:
+        margin = 0.0005 if profile == FLAT_CONTACT_SOLVER else 0.004
+        m.geom_margin[np.r_[wheels, guides]] = margin
+        delta = dict(main_and_guide_margin_m=margin, knee_stop_solref_s=0.002)
+    m.jnt_solref[knees] = [0.002, 1.0]
+    if profile in FLAT_RELAY_SOLVERS:
+        m.jnt_solimp[knees] = [0.999, 0.9999, 0.0001, 0.5, 2.0]
+    if profile == FLAT_CONTACT_SOLVER:
+        m.opt.cone = mjtCone.mjCONE_ELLIPTIC
+    solver.update(
+        version=profile,
+        base=base,
+        effective=readback(m, refs),
+        explicit_delta=delta,
+        physical_equivalence=False,
+    )
+    return solver
+
+
 class MujocoWorld:
     """Existing USD-derived plant with actual measurements and one effort step."""
 
@@ -66,8 +106,6 @@ class MujocoWorld:
 
     def __init__(self, prepared, motion, folder):
         import mujoco
-
-        from native_stand.students.mujoco_solver import apply
 
         from .jump_build import build
         from .jump_relay_execution import RelayDrive
@@ -102,7 +140,7 @@ class MujocoWorld:
             terrain=self.terrain,
             scene=SceneConfig(),
             visual_asset=refs["asset"] if prepared.assets.get("robot_visuals") == "cad" else None,
-            self_collision=not (self.diagnostic or profile == FLAT_CONTACT_SOLVER),
+            self_collision=not (self.diagnostic or profile in FLAT_RELAY_SOLVERS),
         )
         self.data = mujoco.MjData(self.model)
         self.loop_sites = np.asarray(
@@ -161,32 +199,16 @@ class MujocoWorld:
             if self.terrain
             else [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground")]
         )
-        resolved = profile in ("relay_contact_stop_guard_v1", FLAT_CONTACT_SOLVER)
         self.solver_refs = dict(
             ground=self.ground_ids, wheel_geoms=np.concatenate(self.wheel_geoms)
         )
-        self.solver = apply(
+        self.solver = _relay_contact_solver(
             self.model,
             self.solver_refs,
-            "closure_contact_tight_v1" if resolved else profile,
+            profile,
+            self.guide_geoms,
+            list(self.knees.values()),
         )
-        if resolved:
-            from native_stand.students.mujoco_solver import readback
-
-            margin = 0.0005 if profile == FLAT_CONTACT_SOLVER else 0.004
-            knees = list(self.knees.values())
-            self.model.geom_margin[np.concatenate([*self.wheel_geoms, self.guide_geoms])] = margin
-            self.model.jnt_solref[knees] = [0.002, 1.0]
-            if profile == FLAT_CONTACT_SOLVER:
-                self.model.jnt_solimp[knees] = [0.999, 0.9999, 0.0001, 0.5, 2.0]
-                self.model.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
-            self.solver.update(
-                version=profile,
-                base="closure_contact_tight_v1",
-                effective=readback(self.model, self.solver_refs),
-                explicit_delta=dict(main_and_guide_margin_m=margin, knee_stop_solref_s=0.002),
-                physical_equivalence=False,
-            )
 
         self.physical_contract = dict(
             backend="mujoco",
@@ -449,6 +471,7 @@ class MujocoWorld:
                 restricted=row(
                     [(np.linalg.norm(self.ground_force[self.restricted_bodies], axis=-1) > 1).any()]
                 ),
+                support_force_N=row([self.ground_force[:, 2].clip(0).sum()]),
                 spring=row(spring),
                 knee_rad=row([d.qpos[m.jnt_qposadr[j]] for j in self.knees.values()]),
             )
@@ -467,10 +490,10 @@ class MujocoWorld:
 class MujocoPlayer(RelayPlayer):
     follow_camera = True
 
-    def __init__(self, prepared, jump, motion, folder):
+    def __init__(self, prepared, jump, motion, folder, *, manual_models=None):
         world = MujocoWorld(prepared, motion, folder)
         self.model, self.data = world.model, world.data
-        self._initialize(prepared, jump, world)
+        self._initialize(prepared, jump, world, manual_models=manual_models)
 
     def bind_controls(self, controls):
         pass  # Existing MuJoCo viewer callback / NativeControls own input.
@@ -479,6 +502,9 @@ class MujocoPlayer(RelayPlayer):
         return self.data.xpos[self.env.body_ids].copy(), self.data.xquat[self.env.body_ids][
             :, [1, 2, 3, 0]
         ].copy()
+
+    def pose_packet(self):
+        return tuple(torch.as_tensor(value, dtype=torch.float32) for value in self.pose_sample())
 
 
 class NativeControls(Controls):
@@ -497,6 +523,7 @@ class NativeControls(Controls):
             raise ValueError(
                 "Native relay keyboard needs a usable X11 DISPLAY; use web controls otherwise"
             )
+
         self.x.XStringToKeysym.argtypes = [C.c_char_p]
         self.x.XStringToKeysym.restype = C.c_ulong
         self.x.XKeysymToKeycode.argtypes = [C.c_void_p, C.c_ulong]

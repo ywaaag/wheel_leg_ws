@@ -20,6 +20,7 @@ from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
 from native_stand.tasks.recovery.cubic_randomization import draw
 
 from .jump_relay_execution import RelayDrive
+from .relay_diagnostic import RelayNonfiniteTrace
 
 CATCH_CHECK_MS = 50
 
@@ -67,21 +68,28 @@ class MotionFrameBank:
 
 class IsaacRelay:
     infinite_horizon = False
+    _nonfinite_trace = None
 
-    def __init__(self, job, resources, motion, decoder, output, measurement):
+    def __init__(
+        self, job, resources, motion, decoder, output, measurement, *, track_nonfinite=False
+    ):
         self.job, self.measurement = job, measurement
         self.num_envs, self.device = job.runtime.envs, job.runtime.device
         self.motion, self.decoder = motion, decoder
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
+        self._nonfinite_trace = RelayNonfiniteTrace() if track_nonfinite else None
         rule = job.assets["jump_relay"]
         self.jump_ms, self.catch_ms = rule["jump_ms"], rule["catch_ms"]
         self.approach_range = (rule["approach_min_ms"], rule["approach_max_ms"])
         self.tuck_enabled = relay.tuck_course(job)
         self.extended_tuck = relay.extended_tuck(job)
         self.history_teacher = relay.history_teacher(job)
-        self.height_enabled = relay.height_course(job)
-        if self.height_enabled:
+        self.whole_enabled = relay.whole_height(job)
+        self.height_enabled = relay.height_course(job) or self.whole_enabled
+        if self.whole_enabled:
+            self.course = relay_height.WholeHeightCourseWindow()
+        elif self.height_enabled:
             self.course = relay_height.HeightCourseWindow()
         elif self.history_teacher:
             self.course = relay.TeacherCourseWindow()
@@ -153,6 +161,7 @@ class IsaacRelay:
             relay_readback=self.tuck_enabled,
             relay_fast_tick=self.fast_tick is not None,
             relay_light_motion_readback=self.fast_tick == {"version": "batched_relay_tick_v2"},
+            measure_whole_height=self.whole_enabled,
         )
         self.form_joint_cols = torch.tensor(
             [self.scene.all_ids.index(self.scene.ids[k]) for k in LEGS],
@@ -220,6 +229,11 @@ class IsaacRelay:
                 state_restore="fresh physical cohort",
                 training_start=self.job.assets.get("jump_relay_start", "fresh_motion"),
                 fast_tick=self.fast_tick,
+                **(
+                    {"whole_height_geometry": self.scene.whole_height.coverage}
+                    if self.whole_enabled
+                    else {}
+                ),
             ),
         )
 
@@ -234,13 +248,19 @@ class IsaacRelay:
         dq = tensor(r.joint_vel)[:, self.scene.ids]
         return q, dq
 
+    def _remember_fault_inputs(self, **fields):
+        trace = self._nonfinite_trace
+        if trace is not None:
+            trace.remember(self.scene.actual_ticks, self.drive.tick, fields)
+
     def _sample_dr(self, nominal):
         n = self.num_envs
         r = self.rng
         stage = self.course.level
         self.sample_level = stage
         hard = stage == self.course.hard_level
-        s0, s1 = (0.7, 1.3) if hard else (0.85, 1.15)
+        whole = getattr(self, "whole_enabled", False)
+        s0, s1 = relay.WHOLE_SPRING_RANGES[stage] if whole else (0.7, 1.3) if hard else (0.85, 1.15)
         scale = np.ones(n) if nominal else r.uniform(s0, s1, n)
         if nominal:
             speed = np.zeros(n)
@@ -259,8 +279,8 @@ class IsaacRelay:
         else:
             speed = self.course.commands(r, n)
             rows = [
-                draw(1.0, r)
-                if hard
+                draw(1.0 if hard else 0.25, r)
+                if hard or (whole and stage == 1)
                 else dict(
                     root_mass_scale=r.uniform(0.97, 1.03),
                     root_inertia_scale=1.0,
@@ -293,7 +313,13 @@ class IsaacRelay:
         m = self.drive.last_q.new_tensor(matrices)
         v = self.drive
         if getattr(self, "history_teacher", False):
-            dr = relay.HEIGHT_DR if self.height_enabled else relay.TEACHER_DR
+            dr = (
+                relay.WHOLE_DR
+                if whole
+                else relay.HEIGHT_DR
+                if self.height_enabled
+                else relay.TEACHER_DR
+            )
             perturb, self.observation_noise, yaw = dr[stage]
             if nominal or not perturb:
                 v.drive_variation.fill_(1.0)
@@ -328,13 +354,17 @@ class IsaacRelay:
         self.phase_ms = 0
         self.mode = "approach"
         high = getattr(self, "height_enabled", False)
-        self.air = relay.AirProgress(
-            self.command_v,
-            tuck_course=getattr(self, "tuck_enabled", False),
-            extended_tuck=getattr(self, "extended_tuck", False),
-            teacher=getattr(self, "history_teacher", False),
-            high=high,
-        )
+        if getattr(self, "whole_enabled", False):
+            self.air = relay_height.WholeHeightProgress(self.command_v)
+            self.measure_return_flight = False
+        else:
+            self.air = relay.AirProgress(
+                self.command_v,
+                tuck_course=getattr(self, "tuck_enabled", False),
+                extended_tuck=getattr(self, "extended_tuck", False),
+                teacher=getattr(self, "history_teacher", False),
+                high=high,
+            )
         self.catch = relay.Catch(self.command_v)
         if high:
             self.launch = relay_height.LaunchProgress(self.command_v)
@@ -345,6 +375,8 @@ class IsaacRelay:
         self.plant_fault = self.control_fault.clone().zero_()
         self.failed = self.plant_fault.clone()
         self.control_fault.zero_()
+        if self._nonfinite_trace is not None:
+            self._nonfinite_trace.clear()
         self.command[:, 0].zero_()
         self.anchor.copy_(v.adopted)
         self.sensor = None
@@ -458,7 +490,7 @@ class IsaacRelay:
         v = self.drive
         q, dq = self._binding_packet()
         tuck = getattr(self, "tuck_enabled", False)
-        true = encode_frame(
+        frame = encode_frame(
             m["omega"],
             m["gravity"] if tuck else self.scene.inverse(m["root"][:, 3:7], self.gravity),
             q,
@@ -467,7 +499,9 @@ class IsaacRelay:
             v.adopted[:, [2, 5]],
             self.reference_q,
             finite_fault_mask=self.control_fault if tuck else None,
-        )[:, :16]
+        )
+        self._remember_fault_inputs(motion_encoded_frame=frame)
+        true = frame[:, :16]
         sensed = v.report(true, q, dq)[:, :22]
         noise = getattr(self, "observation_noise", 0.0)
         if noise:
@@ -506,6 +540,7 @@ class IsaacRelay:
         obs, _ = self._motion_obs()
         raw = self.motion.mean(obs)
         if self.tuck_enabled:
+            self._remember_fault_inputs(motion_observation=obs, motion_raw_mean=raw)
             self.control_fault |= ~torch.isfinite(raw).all(-1)
             target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
         else:
@@ -515,7 +550,10 @@ class IsaacRelay:
     def _physics(self, elapsed_ms, *, jumping=False, catching=False):
         scene, v = self.scene, self.drive
         high = getattr(self, "height_enabled", False)
+        whole = getattr(self, "whole_enabled", False)
+        first_flight_readback = whole and (jumping or (catching and self.measure_return_flight))
         q, dq = self._binding_packet()
+        self._remember_fault_inputs(physx_joint_position_rad=q, physx_joint_velocity_rad_s=dq)
         a = self.sample
         if v.tick % 5 == 0 and "gravity" not in a:
             a = {**a, "gravity": scene.inverse(a["root"][:, 3:7], self.gravity)}
@@ -533,11 +571,27 @@ class IsaacRelay:
             with self.measurement.section("jump_relay_device_readback", synchronize=False):
                 if self.fast_tick is not None and not jumping:
                     m = scene.measured(
-                        motion_phase="catch" if catching else "approach", pd_length=v.tick % 5 == 0
+                        motion_phase="catch" if catching else "approach",
+                        pd_length=v.tick % 5 == 0,
+                        **({"whole_height": True} if first_flight_readback else {}),
                     )
                 else:
-                    m = scene.measured()
+                    m = scene.measured(**({"whole_height": True} if first_flight_readback else {}))
                 self.sample = m
+        if whole and (jumping or catching):
+            fields = dict(
+                physx_root_state=m["root"],
+                physx_COM_velocity_m_s=m["COMv"],
+                physx_support_force_N=m["support_force_N"][:, None],
+            )
+            if first_flight_readback:
+                fields.update(
+                    physx_whole_clearance_m=m["whole_clearance"][:, None],
+                    physx_COM_position_m=m["COM"],
+                )
+            self._remember_fault_inputs(**fields)
+        else:
+            self._remember_fault_inputs(physx_root_state=m["root"])
         self.substeps += 1
         self.measurement.count("jump_actual_engine_ticks", self.num_envs)
         numeric = (m["closure"].amax(-1) > PHYSICAL_CONTRACT["maximum_closure_residual_m"]) | (
@@ -546,29 +600,42 @@ class IsaacRelay:
         numeric |= ((m["spring"] < 0.15499) | (m["spring"] > 0.21501)).any(-1)
         numeric |= ~v.pd_ok | v.fault
         self.control_fault |= ~torch.isfinite(m["root"]).all(-1) | ~torch.isfinite(q).all(-1)
+        if first_flight_readback:
+            self.control_fault |= ~torch.isfinite(m["whole_clearance"]) | ~torch.isfinite(
+                m["COM"]
+            ).all(-1)
+        if whole and (jumping or catching):
+            self.control_fault |= ~torch.isfinite(m["COMv"]).all(-1) | ~torch.isfinite(
+                m["support_force_N"]
+            )
         self.plant_fault |= numeric
         contact_failure = m["restricted"]  # only scoring/termination, never a switch signal
         if jumping:
             observed = self.live & ~self.failed & ~self.control_fault
+        elif catching and whole:
+            # Retain the first impact sample if its contact disqualifies the row.
+            valid = self.eligible & ~self.failed & ~self.control_fault & ~numeric
         self.failed |= contact_failure | numeric
         reward = None
         if jumping:
             forward, _ = self._speed(m)
-            travel = (
-                (m["root"][:, :2] * self.entry_heading).sum(-1)
+            extras = (
+                {"launch": self.launch}
+                if whole
+                else {"travel": (m["root"][:, :2] * self.entry_heading).sum(-1)}
                 if getattr(self, "turning", False)
-                else None
+                else {}
             )
             reward = self.air.tick(
                 m,
                 elapsed_ms,
                 self.jump_ms,
-                observed & ~self.failed,
+                observed & ~numeric if whole else observed & ~self.failed,
                 forward,
                 self.command_v,
                 leg_q=m["joint"][:, 0].index_select(1, self.form_joint_cols),
                 observed=observed,
-                travel=travel,
+                **extras,
             )
             if high:
                 self.launch.tick(
@@ -579,8 +646,19 @@ class IsaacRelay:
                     dq.index_select(1, self.launch_channels),
                 )
         elif catching:
-            self.air.track_landing(m, self.jump_ms + elapsed_ms, self.eligible & ~self.failed)
             forward, lateral = self._speed(m)
+            if first_flight_readback:
+                self.air.return_flight(
+                    m,
+                    self.jump_ms + elapsed_ms,
+                    valid,
+                    forward,
+                    m["joint"][:, 0].index_select(1, self.form_joint_cols),
+                )
+            else:
+                self.air.track_landing(
+                    m, self.jump_ms + elapsed_ms, valid if whole else self.eligible & ~self.failed
+                )
             if high:
                 self.catch.tick(
                     m,
@@ -598,6 +676,7 @@ class IsaacRelay:
 
     def _interval(self, target, ms, *, jumping=False, catching=False):
         if getattr(self, "tuck_enabled", False):
+            self._remember_fault_inputs(submitted_physical_target=target)
             self.drive.submit(target, fault_mask=self.control_fault)
         else:
             self.drive.submit(target)
@@ -606,8 +685,21 @@ class IsaacRelay:
             earned = self._physics(ms + i + 1, jumping=jumping, catching=catching)
             if out is not None:
                 out.add_(earned)
+        trace = self._nonfinite_trace
         if bool(self.control_fault.any()):
+            if trace is not None:
+                raise trace.error(
+                    self.control_fault,
+                    phase=self.mode,
+                    interval_start_ms=ms,
+                    detection_physics_tick=self.scene.actual_ticks,
+                    detection_control_tick=self.drive.tick,
+                    course_level=self.sample_level,
+                    approach_replayed=self.approach_replayed,
+                )
             raise RuntimeError("Jump relay got a nonfinite plant state")
+        if trace is not None:
+            trace.clear()
         return out
 
     @_on_tensor_stream
@@ -642,15 +734,17 @@ class IsaacRelay:
                 self._replay_motion_frame(frame)
         else:
             self._approach_motion()
-        if self.fast_tick is not None:
-            self.sample = self.scene.measured()
+        whole = getattr(self, "whole_enabled", False)
+        if self.fast_tick is not None or whole:
+            self.sample = self.scene.measured(**({"whole_height": True} if whole else {}))
         self.command[:, 0].copy_(self.command_v)
         self.sensor = None
         self.eligible &= ~self.failed
         self.live &= self.eligible
         if not bool(self.live.any()):
             raise RuntimeError("No physical Jump cohort after frozen Motion approach")
-        self.air.observe_form(
+        observe = self.air.observe_entry if whole else self.air.observe_form
+        observe(
             self.sample,
             self.sample["joint"][:, 0].index_select(1, self.form_joint_cols),
             self.eligible,
@@ -659,7 +753,10 @@ class IsaacRelay:
         if getattr(self, "height_enabled", False):
             self.launch.start(self.sample)
             self.catch = relay_height.DualCatch(
-                self.command_v, self.job.assets["jump_relay"], reused=self.approach_replayed
+                self.command_v,
+                self.job.assets["jump_relay"],
+                reused=self.approach_replayed,
+                force_full=whole and self.course.force_full_catch,
             )
             self.catch_window_ms = self.catch.selected.end_ms
         self.mode = "jump"
@@ -678,14 +775,22 @@ class IsaacRelay:
         at_switch = self.sample
         self.catch_executed_ms = 0
         horizon = getattr(self, "catch_window_ms", self.catch_ms)
+        whole = getattr(self, "whole_enabled", False)
         with self.measurement.section("jump_relay_motion_catch"):
             for ms in range(0, horizon, 10):
-                if ms % CATCH_CHECK_MS == 0 and not bool(
-                    (self.eligible & ~self.failed & self.air.taken).any()
-                ):
-                    # Only skip a tail whose terminal outcome is already
-                    # determined. Never skip a live candidate's score window.
-                    break
+                if ms % CATCH_CHECK_MS == 0:
+                    valid = self.eligible & ~self.failed
+                    if whole:
+                        flying = valid & self.air.pending_flight()
+                        promising = (valid & self.air.taken) | flying
+                        live, self.measure_return_flight = torch.stack(
+                            (promising.any(), flying.any())
+                        ).tolist()
+                    else:
+                        live = bool((valid & self.air.taken).any())
+                    if not live:
+                        # Never skip a live candidate's window or its first flight.
+                        break
                 target = relay.blend_target(self.anchor, self._motion_target(), ms)
                 self._interval(target, ms, catching=True)
                 self.catch_executed_ms = ms + 10
@@ -697,6 +802,7 @@ class IsaacRelay:
 
     def _record_outcomes(self, handoff, success):
         air = self.air
+        whole = getattr(self, "whole_enabled", False)
         entered = self.eligible
         took_off, landed = air.taken & entered, air.landed & entered
         failed_outcome = entered & ~success
@@ -704,7 +810,11 @@ class IsaacRelay:
         entry_error = (self.trigger_speed - self.command_v).abs()
         high_speed = entered & (self.command_v >= 1.8)
         form_measured = entered & (air.form_ticks > 0)
-        full_jump = air.form_ticks == self.jump_ms + 1
+        full_jump = (
+            air.form_ticks >= self.jump_ms - relay.BLEND_MS
+            if whole
+            else air.form_ticks == self.jump_ms + 1
+        )
         symmetric, level, form_quality = air.form_quality()
         quality_caught = success & symmetric & level & full_jump
         virtual = took_off & (air.span >= 0.10)
@@ -834,8 +944,34 @@ class IsaacRelay:
                     landed & exact_high_speed,
                 ),
             )
+        if whole:
+            del stats["virtual_5cm_span_m"], stats["caught_clearance_span_m"]
+            del stats["aligned_clearance_m"], stats["caught_aligned_clearance_m"]
+            marks.update(
+                height_anchor_caught_dual_height=(
+                    anchor
+                    & quality_caught
+                    & (air.rise >= self.course.target_m)
+                    & (air.whole >= self.course.clearance_target_m)
+                ),
+                short_shadow_paired=torch.full_like(entered, paired),
+                moving_command_attempted=self.command_v >= 1.0,
+            )
+            impact_BW = air.land_peak / (9.81 * self.scene.physics.mass.sum(-1))
+            stats.update(
+                whole_clearance_m=(air.whole, took_off),
+                caught_whole_clearance_m=(air.whole, success),
+                impact_peak_BW=(impact_BW, landed),
+                supported_launch_lead_reward=(air.lead_paid, took_off),
+                **{
+                    "entry_blend_" + key: (peak, entered)
+                    for key, peak in zip(
+                        relay.FORM_PEAK_FIELDS, air.entry_peak.unbind(-1), strict=True
+                    )
+                },
+            )
         scope, summary = relay.summarise_outcomes(
-            self.speed_band, marks, stats, tuck_course=tuck, height_course=high
+            self.speed_band, marks, stats, tuck_course=tuck, height_course=high, whole=whole
         )
         if high:
             counts = summary["counts"]
@@ -845,8 +981,20 @@ class IsaacRelay:
             )
             summary.update(
                 height_target_m=self.course.target_m,
-                catch_window="full_1200" if full_window else "reused_750",
+                catch_window=(
+                    "reused_full_1200"
+                    if full_window and self.approach_replayed
+                    else "full_1200"
+                    if full_window
+                    else "reused_750"
+                ),
                 short_shadow_measured=paired,
+            )
+        if whole:
+            summary.update(
+                whole_clearance_target_m=self.course.clearance_target_m,
+                short_window_guard_active=self.course.force_full_catch,
+                form_blend_ms=relay.BLEND_MS,
             )
         self.last = dict(
             **summary,
@@ -872,12 +1020,17 @@ class IsaacRelay:
                 self.last["rolling_retained_rows"] = len(success) - self._rolling_reset_rows
         else:
             self.course.record(scope)
+        if whole:
+            self.last["short_window_guard_next"] = self.course.force_full_catch
 
     @_on_tensor_stream
     def step(self, raw):
         if self.mode != "jump" or not 0 <= self.phase_ms < self.jump_ms:
             raise RuntimeError("Jump action outside the timed slot")
         if getattr(self, "tuck_enabled", False):
+            if self._nonfinite_trace is not None and self.obs is not None:
+                self._remember_fault_inputs(jump_actor_observation=self.obs[ACTOR_KEY])
+            self._remember_fault_inputs(jump_raw_action=raw)
             self.control_fault |= ~torch.isfinite(raw).all(-1)
         active = self.live.clone()
         decoded = relay.jump_target(raw, self.jump_reference, self.action_scale, self.action_cap)
@@ -998,7 +1151,8 @@ class IsaacRelay:
         )
         if self.tuck_enabled:
             vals = (*vals, self.air.tuck_memory())
-        if self.extended_tuck:
+        whole = getattr(self, "whole_enabled", False)
+        if self.extended_tuck and not whole:
             vals = (*vals, self.air.aligned_clearance[:, None])
         if self.history_teacher:
             vals = (*vals, d.drive_variation, torch.cat((self._heading(m), self.entry_heading), -1))
@@ -1007,6 +1161,11 @@ class IsaacRelay:
                 *vals,
                 self.launch.memory(self.air.departure_vz),
                 self.command_v.new_full((n, 1), self.catch_window_ms * 0.001),
+            )
+        if whole:
+            vals = (
+                *vals,
+                self.air.whole_memory(m.get("whole_clearance", torch.zeros_like(self.command_v))),
             )
         if not getattr(self, "_critic_verified", False):
             for (name, width), v in zip(self.critic_fields, vals, strict=True):
