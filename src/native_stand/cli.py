@@ -1246,7 +1246,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument("--terrain-map", action="store_true", help="Motion平地＋四种H1真实碰撞地图")
     play.add_argument(
-        "--panel-port", type=int, help="本机网页独占控制端口；断线保持最后命令；默认不保存"
+        "--panel-port",
+        type=int,
+        help="本机网页独占控制端口；键盘加减速斜坡，断线保持最后目标；默认不保存",
     )
     play.add_argument(
         "--panel-host",

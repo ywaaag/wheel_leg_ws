@@ -8,6 +8,14 @@ from native_stand.students.motion_panel import Plan, ThreadingHTTPServer, handle
 
 from .playback import Controls
 
+KEYBOARD_ACCEL_M_S2 = 4.0
+KEYBOARD_YAW_ACCEL_RAD_S2 = 4.0
+
+
+def _ramp_value(start, target, travel):
+    delta = target - start
+    return target if abs(delta) <= travel else start + math.copysign(travel, delta)
+
 
 class PlaybackCommands(Plan):
     def __init__(self, plant):
@@ -24,6 +32,7 @@ class PlaybackCommands(Plan):
         self.bounds = plant.plan.output_contract.get("height_command_range_m", [0.34, 0.34])
         self.spawns = list(plant.terrain.spawns) if plant.terrain else ["flat"]
         self._scene_request = None
+        self._keyboard_drive = False
         self._quit = False
         self._jump_key = False
         self._jump_pending = False
@@ -53,10 +62,15 @@ class PlaybackCommands(Plan):
         )
         self.error = None
 
+    def _zero_motion(self):
+        self._target = [0.0, 0.0]
+        self._keyboard_drive = False
+
     def apply(self, payload):
         allowed = {
             "vx",
             "yaw",
+            "keyboard_drive",
             "height",
             "paused",
             "stop",
@@ -71,12 +85,22 @@ class PlaybackCommands(Plan):
         }
         if not isinstance(payload, dict) or set(payload) - allowed:
             raise ValueError("播放器收到不支持的命令")
-        # Explicit raw setpoints: no hidden clamp, ramp, filter or compensation.
-        for k in ("vx", "yaw", "height"):
-            if k in payload and (
-                isinstance(payload[k], bool)
-                or not isinstance(payload[k], float | int)
-                or not math.isfinite(payload[k])
+        keyboard = payload.get("keyboard_drive")
+        if "keyboard_drive" in payload and (
+            not isinstance(keyboard, dict)
+            or set(keyboard) != {"vx", "yaw"}
+            or "vx" in payload
+            or "yaw" in payload
+        ):
+            raise ValueError("keyboard_drive 需要独立的 vx/yaw 目标")
+        values = {k: payload[k] for k in ("vx", "yaw", "height") if k in payload}
+        if keyboard is not None:
+            values.update(keyboard)
+        for k, value in values.items():
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, float | int)
+                or not math.isfinite(value)
             ):
                 raise ValueError(k + "必须为有限数值")
         if "height" in payload and not self.bounds[0] <= payload["height"] <= self.bounds[1]:
@@ -97,7 +121,7 @@ class PlaybackCommands(Plan):
             if "model_selection" in payload and not self._model_switch_ready:
                 raise ValueError("Jump 接管或回切插值尚未完成")
             if self.stair_manual and (
-                (payload.get("vx") or payload.get("yaw") or "height" in payload)
+                (values.get("vx") or values.get("yaw") or "height" in payload)
                 and (
                     type(payload.get("drive_epoch")) is not int
                     or payload["drive_epoch"] != self._drive_epoch
@@ -112,21 +136,22 @@ class PlaybackCommands(Plan):
                 self._model_selection = self._model_selection_pending = payload["model_selection"]
             for i, k in enumerate(("vx", "yaw")):
                 if k in payload:
+                    self._keyboard_drive = False
                     self._target[i] = float(payload[k])
             if "height" in payload:
                 self._height = float(payload["height"])
             if "paused" in payload:
                 self._paused = payload["paused"]
             if payload.get("stop"):
-                self._target = [0.0, 0.0]
+                self._zero_motion()
             if payload.get("reset"):
                 self._pending["reset"] = True
             if "scene" in payload:
                 self._scene_request = payload["scene"]
-                self._target = [0.0, 0.0]
+                self._zero_motion()
                 self._pending["reset"] = True
             if self.stair_manual and (payload.get("reset") or "scene" in payload):
-                self._target = [0.0, 0.0]
+                self._zero_motion()
                 self._height = 0.34
                 self._raise_pending = False
                 self._model_selection = "Auto"
@@ -137,10 +162,23 @@ class PlaybackCommands(Plan):
                     self._model_selection = "Motion"
                     self._model_selection_pending = None
                 if self._pending["reset"] or "model_selection" in payload:
-                    self._target = [0.0, 0.0]
+                    self._zero_motion()
                     self._jump_pending = False
             if payload.get("quit"):
                 self._quit = True
+            if (
+                self._paused
+                or self._pending["reset"]
+                or self._quit
+                or payload.get("stop")
+                or "model_selection" in payload
+                or (self.relay_manual and self._model_selection != "Motion")
+            ):
+                if self._keyboard_drive:
+                    self._zero_motion()
+            elif keyboard is not None:
+                self._target = [float(keyboard["vx"]), float(keyboard["yaw"])]
+                self._keyboard_drive = True
             key = payload.get("jump_key", self._jump_key)
             requested = payload.get("jump") or (key and not self._jump_key)
             self._jump_key = key
@@ -181,6 +219,9 @@ class PlaybackCommands(Plan):
             recording=self.recording,
             error=self.error,
             stair_manual=self.stair_manual,
+            keyboard_ramp=dict(
+                vx_accel_m_s2=KEYBOARD_ACCEL_M_S2, yaw_accel_rad_s2=KEYBOARD_YAW_ACCEL_RAD_S2
+            ),
         )
         if self.stair_manual:
             with self._lock:
@@ -194,7 +235,7 @@ class PlaybackCommands(Plan):
 
     def clear_motion(self, *, height=None):
         with self._lock:
-            self._target = [0.0, 0.0]
+            self._zero_motion()
             if height is not None:
                 self._height = height
             self._drive_epoch += 1
@@ -204,6 +245,7 @@ class PlaybackCommands(Plan):
             row = dict(
                 vx=self._target[0],
                 yaw=self._target[1],
+                keyboard_drive=self._keyboard_drive,
                 height=self._height,
                 paused=self._paused,
                 reset=self._pending["reset"],
@@ -230,20 +272,27 @@ class WebControls(Controls):
         self.plan = PlaybackCommands(plant)
         self.next_read = 0.0
         self.next_publish = 0.0
+        self._keyboard_ramp = None
 
     def key(self, keycode):
         # GLFW keyboard never competes with the web command owner.
         pass
 
     def clear_motion(self, *, height=None):
+        self._keyboard_ramp = None
         super().clear_motion(height=height)
         self.plan.clear_motion(height=height)
         self.next_publish = 0.0
 
     def fault(self, error):
         self.paused = True
+        if self._keyboard_ramp is not None:
+            self._keyboard_ramp = None
+            super().clear_motion()
         with self.plan._lock:
             self.plan._paused = True
+            if self.plan._keyboard_drive:
+                self.plan._zero_motion()
             self.plan._jump_pending = False
             self.plan.error = error
 
@@ -254,9 +303,21 @@ class WebControls(Controls):
                 not self.plan.relay_manual or plant.model_switch_block() is None,
             )
         now = time.monotonic()
+        if self._keyboard_ramp is not None:
+            tick, start, goal = self._keyboard_ramp
+            elapsed = (plant.execution.tick - tick) * plant.physics_dt
+            self.vx = _ramp_value(start[0], goal[0], KEYBOARD_ACCEL_M_S2 * elapsed)
+            self.yaw = _ramp_value(start[1], goal[1], KEYBOARD_YAW_ACCEL_RAD_S2 * elapsed)
         if now >= self.next_read:
             row = self.plan.consume()
-            self.vx, self.yaw, self.height = row["vx"], row["yaw"], row["height"]
+            target = (row["vx"], row["yaw"])
+            if row["keyboard_drive"]:
+                if self._keyboard_ramp is None or target != self._keyboard_ramp[2]:
+                    self._keyboard_ramp = (plant.execution.tick, (self.vx, self.yaw), target)
+            else:
+                self._keyboard_ramp = None
+                self.vx, self.yaw = target
+            self.height = row["height"]
             self.paused, self.quit_requested = row["paused"], row["quit"]
             self.jump_requested = (self.jump_requested or row["jump"]) and not (
                 row["paused"] or row["reset"]
@@ -273,7 +334,10 @@ class WebControls(Controls):
                 self.plan.error = None
             self.next_read = now + 0.02
         if now >= self.next_publish:
-            self.plan.publish(plant.telemetry())
+            telemetry = plant.telemetry()
+            if self._keyboard_ramp is not None:
+                telemetry = dict(telemetry, keyboard_command=[self.vx, self.yaw])
+            self.plan.publish(telemetry)
             self.next_publish = now + 0.1
 
 
