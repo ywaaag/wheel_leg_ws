@@ -774,12 +774,15 @@ def cmd_diagnose(args) -> int:
 def cmd_play(args):
     from native_stand.simulation.playback import plan, run
 
+    if args.checkpoint is None and (args.stair_pin is None or args.relay_inputs is not None):
+        raise CommandError("请指定 --checkpoint 或两级台阶的 --stair-pin", EXIT_INVALID)
     if args.relay_capture_protocol is not None:
         from native_stand.artifacts.io import read_json
         from native_stand.simulation.jump_relay_sim2sim import capture_plan
 
         if (
             not args.headless
+            or args.checkpoint is None
             or args.scene != "source"
             or args.engine is None
             or args.capture_dir is None
@@ -799,6 +802,8 @@ def cmd_play(args):
                     args.path_mapping,
                     args.checkpoint_sha256,
                     args.stair_pin,
+                    args.recovery_checkpoint,
+                    args.recovery_sha256,
                     args.telemetry_dir,
                 )
             )
@@ -833,10 +838,11 @@ def cmd_play(args):
         raise CommandError("capture须新目录且不能用于网页会话", EXIT_INVALID)
     if args.relay_inputs is not None and (args.run is not None or args.path_mapping is not None):
         raise CommandError("接力来源与RuntimePaths由显式handoff绑定，不接受覆盖", EXIT_INVALID)
-    scene = args.scene or ("stair-two-step" if args.stair_pin else "rmuc2027")
-    if (scene == "stair-two-step") != bool(args.stair_pin):
-        raise CommandError("stair-two-step 与 --stair-pin 必须配套", EXIT_INVALID)
-    if args.stair_pin and (
+    stair_only = args.stair_pin is not None and args.relay_inputs is None
+    scene = args.scene or ("stair-two-step" if stair_only else "rmuc2027")
+    if (scene == "stair-two-step") != stair_only:
+        raise CommandError("stair-two-step 仅用于单独的 --stair-pin 播放", EXIT_INVALID)
+    if stair_only and (
         args.vx
         or args.yaw
         or args.jump_at_ms is not None
@@ -847,7 +853,7 @@ def cmd_play(args):
             "Stair 手动播放从零杆暂停开始，实际运行须设置 --panel-port", EXIT_INVALID
         )
     if args.telemetry_dir is not None and (
-        not args.stair_pin or args.no_save or args.telemetry_dir.exists()
+        not stair_only or args.no_save or args.telemetry_dir.exists()
     ):
         raise CommandError(
             "--telemetry-dir 只用于 Stair 手动播放，须新目录且不可与 --no-save 同用", EXIT_INVALID
@@ -862,6 +868,8 @@ def cmd_play(args):
         downhill=scene == "downhill10",
         relay_inputs=args.relay_inputs,
         stair_pin=args.stair_pin,
+        recovery_checkpoint=args.recovery_checkpoint,
+        recovery_sha256=args.recovery_sha256,
         robot_visuals=args.robot_visuals,
         engine=args.engine,
         arena_directory=args.map_assets_dir,
@@ -1171,13 +1179,18 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[json_flag],
     )
     play.add_argument("--run", help="可选：默认从模型祖先run或部署manifest解析")
-    play_inputs = play.add_mutually_exclusive_group(required=True)
-    play_inputs.add_argument("--checkpoint")
-    play_inputs.add_argument(
+    play.add_argument("--checkpoint", help="播放模型；单独使用 --stair-pin 时可省略")
+    play.add_argument(
         "--stair-pin",
         type=Path,
-        help="固定 Stair v10 u4200 与 Motion v3 u2900 的 pin.json；选用手动两级20cm",
+        help="固定 Stair v10 u4200 与 Motion v3 u2900；单用选两级台阶，配合 RM 接力启用 Stair 直切",
     )
+    play.add_argument(
+        "--recovery-checkpoint",
+        type=Path,
+        help="为 MuJoCo RM 接力启用 Recovery 直切；使用兼容的 1ms 完整 checkpoint",
+    )
+    play.add_argument("--recovery-sha256", help="显式锁定 RM 手动选模的 Recovery checkpoint SHA256")
     play.add_argument(
         "--robot-visuals",
         choices=("collision", "cad"),
@@ -1214,7 +1227,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scene",
         choices=("rmuc2027", "source", "stair-two-step", "downhill10"),
         help=(
-            "默认RMUC 2027；source沿来源；stair-two-step随--stair-pin；"
+            "默认RMUC 2027；source沿来源；stair-two-step用于单独的--stair-pin；"
             "downhill10为兼容Motion合同的十级下阶；--terrain-map改用H1"
         ),
     )

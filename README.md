@@ -307,6 +307,18 @@ MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠�
 
 本机已构建专用库：`$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v1/lib`（`WHEEL_LEG_DATA_ROOT` 未设时为 `$HOME/wheel_leg_training_data`）。把对应目录作为**本次命令**的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击“继续”后计时和控制才推进。回退时去掉专用库环境参数并使用 `--rm-collision original`。
 
+在同一张 RM 全场地图手动选模，可在 Jump／Motion 配对后加 `--stair-pin` 和 `--recovery-checkpoint`：
+
+```bash
+wheel-leg play --checkpoint JUMP.pt --relay-inputs HANDOFF.json --scene rmuc2027 \
+  --stair-pin PIN.json --recovery-checkpoint RECOVERY.pt --recovery-sha256 SHA256 \
+  --panel-port 8765 --no-save
+```
+
+Stair pin 复用固定 v10 u4200，并核对配对中的 Motion 导出源和 pin 中的 v3 u2900 相同。Recovery 使用原 1 ms 完整来源 checkpoint 的 Actor，例如 Recovery u2100；不加载 0.5 ms 的监督部署包。网页「模型切换」可直接选 Motion、Stair 或 Recovery。切换保持姿态、接触和 V4 队列，清空前进和转向指令。Stair 用固定 0.25 m，Recovery 用固定 0.34 m；切回 Motion 后再发运动指令。暂停时可以先选，继续后采用；面板按实际采用的 V4 包显示模型。
+
+Jump 从 Motion 发起，需五帧历史；点击「Jump · J」或启用网页键盘按 J。保留合同接管时间和双向 30 ms 插值，接管和回切期间禁用直切。RM 版 Stair 与 Recovery 共用 Jump 的机器人、膝止挡和场地，不开启两级 Stair 自动门或 Recovery 自动起身后的交回判定。这个入口用于手动测试；原两级场景仍然单独使用 `--stair-pin`。
+
 需要在其他机器重建时，在源码根执行 `PYTHONPATH=src python -B scripts/build_rm_mujoco.py --output NEW_RUNTIME_DIR`（Python 3.12、C 编译器、CMake、Ninja）。工具验证对应上游源码SHA，输出独立库、依赖许可证及清单；已有压缩包可用 `--archives` 离线构建。不要将该库安装到训练环境。
 
 显式 `--scene source` 使用原run场景；`--terrain-map` 改用原H1地图。诊断、sim2sim和训练不继承此交互CLI默认，不改冻结spec或历史执行条件。以下u1500命令显式选择H1：

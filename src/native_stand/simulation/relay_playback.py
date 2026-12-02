@@ -253,7 +253,12 @@ def create(prepared, source, *, directory=None):
     if prepared.assets["engine"] == "mujoco":
         from .mujoco_relay import MujocoPlayer
 
-        plant = MujocoPlayer(prepared, jump, motion, folder)
+        if refs := prepared.assets.get("relay_manual_models"):
+            from .relay_manual_models import load_actors
+
+            plant = MujocoPlayer(prepared, jump, motion, folder, manual_models=load_actors(refs))
+        else:
+            plant = MujocoPlayer(prepared, jump, motion, folder)
     else:
         plant = IsaacPlayer(prepared, jump, motion, folder)
     plant.motion_source_sha256 = motion.source.sha256
@@ -303,11 +308,12 @@ class RelayPlayer:
         self._initialize(prepared, jump, self.env)
         self.env.scene.sim.set_camera_view(eye=(2.0, -2.0, 1.2), target=(0.0, 0.5, 0.3))
 
-    def _initialize(self, prepared, jump, world):
+    def _initialize(self, prepared, jump, world, *, manual_models=None):
         self.plan = prepared
         self.env = world
         self.execution = world.drive
         self.jump = jump
+        self.manual_models = manual_models or {}
         jump.actor.to(world.device)
         self.recording = False
         self.terrain = getattr(world, "terrain", None)
@@ -363,6 +369,8 @@ class RelayPlayer:
         e.drive.jump_owned = False
         self.handover = Handover(e.drive.adopted, e.jump_ms)
         self.pending_jump = False
+        self.submitted_owner = self.active_owner = self.model_submission_tick = None
+        self.model_events = deque(maxlen=12)
         self.rows.clear()
         self.pose_rows.clear()
         if diagnostic:
@@ -374,6 +382,9 @@ class RelayPlayer:
         return self.handover.trigger_block(self.execution.tick) or (
             "pending" if self.pending_jump else None
         )
+
+    def model_switch_block(self):
+        return self.handover.switch_block(self.execution.tick)
 
     def discard_jump_input(self, controls):
         """While paused, consume input state without advancing history or clocks."""
@@ -388,19 +399,37 @@ class RelayPlayer:
         key = bool(getattr(controls, "jump_key", False))
         requested = controls.jump_requested
         controls.jump_requested = False
+        policy_tick = t % relay.POLICY_MS == 0
+        if self.manual_models and controls.model_selection is not None:
+            if self.model_switch_block() is not None:
+                controls.model_selection = None
+            elif policy_tick:
+                role = controls.model_selection.lower()
+                controls.model_selection = None
+                if role != "motion" and role not in self.manual_models:
+                    raise ValueError("RM 播放没有绑定该模型")
+                self.handover.select_manual(role, t)
+                self.pending_jump = requested = False
+                controls.clear_motion()
         # Observe native key edges between policy ticks so a busy press cannot
         # survive until the next eligible policy tick. Scheduled edges on the
         # policy boundary can use the frame captured on that boundary.
-        if t % relay.POLICY_MS:
+        if not policy_tick:
             requested |= self.handover.key_edge(key)
         if requested and self.handover.trigger_block(t) is None:
             self.pending_jump = True
-        if t % relay.POLICY_MS == 0:
+        if policy_tick:
             if controls.height not in (None, 0.34):
                 raise ValueError("Relay only supports the frozen .34m command")
             if not np.isfinite([controls.vx, controls.yaw]).all():
                 raise ValueError("Nonfinite relay command")
-            e.command[:] = e.command.new_tensor([controls.vx, controls.yaw, 0.34])
+            command = (controls.vx, controls.yaw, relay.HEIGHT)
+            if self.handover.owner in self.manual_models:
+                # C op5 validates Motion command metadata. Its PD uses the
+                # adopted physical target, not this height. Stair's own 0.25 m
+                # command is encoded by its Actor adapter below.
+                command = (0.0, 0.0, relay.HEIGHT)
+            e.command[:] = e.command.new_tensor(command)
             e.sensor = None
             observation, _ = e._motion_obs()
             switched = self.handover.observe(
@@ -409,17 +438,28 @@ class RelayPlayer:
             self.pending_jump = False
             if switched:
                 self.handover.events[-1]["actual_forward_m_s"] = float(e.sample["COMv"][0, 1])
-            if self.handover.owner == "jump":
+            owner = self.handover.owner
+            if owner == "jump":
                 observation = self.handover.jump_observation(e.command, t)
                 raw = self.jump.mean(observation)
                 reference = relay.jump_reference(e.leg_center, e.command[:, 0])
                 target = relay.jump_target(raw, reference, e.action_scale, e.action_cap)
+            elif owner in self.manual_models:
+                from .relay_manual_models import actor_input
+
+                observation = actor_input(owner, observation, e.command)
+                target = self.manual_models[owner]({"student_actor": observation})
             elif diagnostic is not None:
                 target, raw = e._motion_target(return_mean=True)
             else:
                 target = e._motion_target()
-            v.jump_owned = self.handover.owner == "jump"
+            v.jump_owned = owner == "jump"
             v.submit(self.handover.target(target, t), fault_mask=e.control_fault)
+            if self.manual_models:
+                if bool(e.control_fault.any()):
+                    raise FloatingPointError("RM model did not produce a finite physical target")
+                if owner != self.submitted_owner:
+                    self.submitted_owner, self.model_submission_tick = owner, t
             if diagnostic is not None:
                 diagnostic.policy(observation, raw)
         q, dq = e._binding_packet()
@@ -438,6 +478,15 @@ class RelayPlayer:
                 diagnostic.record()
             raise
         e.sample = e.scene.measured()
+        if (
+            self.manual_models
+            and self.submitted_owner is not None
+            and self.active_owner != self.submitted_owner
+            and t - self.model_submission_tick >= int(v.target_delay[0])
+            and int(v.adopted_origin[0]) >= self.model_submission_tick
+        ):
+            self.active_owner = self.submitted_owner
+            self.model_events.append(dict(tick=t, owner=self.active_owner))
         if diagnostic is None:
             self._record()
             if self.plan.assets["solver_profile"] in FLAT_RELAY_SOLVERS:
@@ -480,11 +529,16 @@ class RelayPlayer:
         v, handover = self.execution, self.handover
         block = self.jump_block()
         elapsed = v.tick - handover.phase_tick
-        return dict(
+        command = self.env.command[0].cpu().tolist()
+        if handover.owner in self.manual_models:
+            from .relay_manual_models import STATIONARY_HEIGHT_M
+
+            command = [0.0, 0.0, STATIONARY_HEIGHT_M[handover.owner]]
+        result = dict(
             simulation_time_s=self.execution.tick * 0.001,
             steps=self.execution.tick,
             resets=self.resets,
-            adopted_command=self.env.command[0].cpu().tolist(),
+            adopted_command=command,
             vx_world=float(m["COMv"][0, 0]),
             vy_world=float(m["COMv"][0, 1]),
             vx=float(m["COMv"][0, 1]),
@@ -519,6 +573,14 @@ class RelayPlayer:
             solver_profile=self.plan.assets["solver_profile"],
             recording=self.recording,
         )
+        if self.manual_models:
+            result.update(
+                owner=self.active_owner,
+                policy_owner=handover.owner,
+                model_events=list(self.model_events),
+                model_switch_block=self.model_switch_block(),
+            )
+        return result
 
     def summary(self):
         events = self.handover.events

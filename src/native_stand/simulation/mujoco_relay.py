@@ -490,10 +490,10 @@ class MujocoWorld:
 class MujocoPlayer(RelayPlayer):
     follow_camera = True
 
-    def __init__(self, prepared, jump, motion, folder):
+    def __init__(self, prepared, jump, motion, folder, *, manual_models=None):
         world = MujocoWorld(prepared, motion, folder)
         self.model, self.data = world.model, world.data
-        self._initialize(prepared, jump, world)
+        self._initialize(prepared, jump, world, manual_models=manual_models)
 
     def bind_controls(self, controls):
         pass  # Existing MuJoCo viewer callback / NativeControls own input.

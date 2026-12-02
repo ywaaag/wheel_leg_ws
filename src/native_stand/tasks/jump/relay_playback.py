@@ -18,14 +18,28 @@ class Handover:
         self.anchor = None
         self.events = []
 
-    def trigger_block(self, tick):
+    def switch_block(self, tick):
         if self.owner == "jump":
             return "jump"
         if self.anchor is not None and tick - self.phase_tick < relay.BLEND_MS:
             return "return_blend"
+        return None
+
+    def trigger_block(self, tick):
+        if block := self.switch_block(tick):
+            return block
+        if self.owner != "motion":
+            return "select_motion"
         if self.count < relay_history.FRAMES:
             return "history"
         return None
+
+    def select_manual(self, owner, tick):
+        if self.switch_block(tick) or self.owner == owner:
+            return
+        self.owner, self.phase_tick, self.anchor = owner, tick, None
+        # Keep the real sensor ring; wait for five current Motion frames on re-entry.
+        self.count = 0
 
     def key_edge(self, key):
         rising = key and not self.last_key
@@ -35,7 +49,8 @@ class Handover:
     def observe(self, frame, tick, key, adopted, *, requested=False):
         before = self.history.last_tick
         self.history.push(frame, tick)
-        self.count = min(relay_history.FRAMES, self.count + int(before != tick))
+        if self.owner in ("motion", "jump"):
+            self.count = min(relay_history.FRAMES, self.count + int(before != tick))
         rising = self.key_edge(key)
         switch = None
         if self.owner == "jump" and tick - self.phase_tick >= self.jump_ms:

@@ -34,7 +34,7 @@ MODEL_LABELS = {"Motion": "Motion v3 u2900", "Stair": "Stair v10 u4200"}
 SAMPLE_MS = 20
 
 
-def _pinned_inputs(pin_file):
+def pinned_inputs(pin_file):
     pin = read_json(pin_file)
     if not isinstance(pin, dict) or not isinstance(pin.get("models"), list):
         raise ValueError("Stair 手动播放需要 pin.json 内的两份模型")
@@ -78,7 +78,7 @@ def prepare(pin_file, *, path_mapping=None, solver_profile=None):
     if solver_profile not in (None, SOLVER_PROFILE):
         raise ValueError("Stair 手动播放沿用 vM1 的 closure_contact_tight_v1")
     pin_file = Path(pin_file).resolve()
-    rows, records = _pinned_inputs(pin_file)
+    rows, records = pinned_inputs(pin_file)
     motion, stair = (records[role]["config"] for role in ("motion", "stair"))
     base = plan(
         Path(rows["motion"]["run_spec"]).parent,
@@ -154,27 +154,31 @@ def prepare(pin_file, *, path_mapping=None, solver_profile=None):
     )
 
 
+def check_pinned_actor(loaded, pinned, logical_run_id):
+    payload = loaded.payload
+    if (
+        loaded.sha256 != pinned["sha256"]
+        or payload.get("logical_run_id") != logical_run_id
+        or payload.get("update") != pinned["update"]
+        or payload.get("action_version") != pinned["action_contract"]["version"]
+        or payload.get("interface_version") != pinned["model_contract"]["interface"]
+    ):
+        raise ValueError(f"实际 {pinned['role']} checkpoint 语义或身份不同")
+
+
+def load_stair_actor(pinned, logical_run_id, spec):
+    source = load_actor_source(pinned["checkpoint"])
+    check_pinned_actor(source, pinned, logical_run_id)
+    return from_source(source, InferenceSpec.from_record(spec))
+
+
 def build_controller(prepared, motion_source):
     cfg = prepared.assets["stair_manual"]
-    stair = cfg["models"]["stair"]
-    if file_sha256(stair["checkpoint"]) != stair["sha256"]:
-        raise ValueError("Stair checkpoint 在计划后变化")
-    source = load_actor_source(stair["checkpoint"])
-    for role, loaded in (("stair", source), ("motion", motion_source)):
-        pinned = cfg["models"][role]
-        payload = loaded.payload
-        if (
-            loaded.sha256 != pinned["sha256"]
-            or payload.get("logical_run_id") != cfg["logical_runs"][role]
-            or payload.get("update") != pinned["update"]
-            or payload.get("action_version") != pinned["action_contract"]["version"]
-            or payload.get("interface_version") != pinned["model_contract"]["interface"]
-        ):
-            raise ValueError(f"实际 {role} checkpoint 语义或身份不同")
+    check_pinned_actor(motion_source, cfg["models"]["motion"], cfg["logical_runs"]["motion"])
     if motion_source.payload["output_contract"] != prepared.output_contract:
         raise ValueError("实际 Motion 高度中心表或输出合同不同")
     return Controller(
-        from_source(source, InferenceSpec.from_record(cfg["stair_spec"])),
+        load_stair_actor(cfg["models"]["stair"], cfg["logical_runs"]["stair"], cfg["stair_spec"]),
         ReturnGate(**cfg["return_gate"]),
     )
 

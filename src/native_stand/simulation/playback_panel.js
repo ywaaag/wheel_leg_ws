@@ -6,7 +6,7 @@
 const $ = id => document.getElementById(id);
 const state = {enabled:false, connected:false, paused:true, held:new Set(), pending:null,
   sending:false, resets:null, lastTime:null, scenes:'', stopping:false, driveEpoch:null,
-  pointer:null};
+  pointer:null, motionEnabled:true};
 const history = [];
 const aliases = {KeyW:'forward',ArrowUp:'forward',KeyS:'backward',ArrowDown:'backward',
   KeyA:'left',ArrowLeft:'left',KeyD:'right',ArrowRight:'right'};
@@ -99,7 +99,7 @@ for(const type of ['pointerup','pointercancel','lostpointercapture']){
   });
 }
 $('raise').addEventListener('click',()=>command({raise_height:true}));
-const modelButtons={Motion:'model-motion',Stair:'model-stair',Auto:'model-auto'};
+const modelButtons={Motion:'model-motion',Stair:'model-stair',Recovery:'model-recovery',Auto:'model-auto'};
 for(const [model,id] of Object.entries(modelButtons)){
   $(id).addEventListener('click',()=>command({model_selection:model,stop:true}));
 }
@@ -113,7 +113,7 @@ document.addEventListener('keydown',event=>{
     event.preventDefault();if(!event.repeat&&!$('raise').disabled)command({raise_height:true});return;
   }
   if(aliases[event.code]) {
-    event.preventDefault();if(event.repeat||state.held.has(event.code)||state.pointer!==null)return;
+    event.preventDefault();if(!state.motionEnabled||event.repeat||state.held.has(event.code)||state.pointer!==null)return;
     state.held.add(event.code);sendHeld();
   } else if(event.code==='Space'||event.code==='Escape'||event.code==='KeyR') {
     event.preventDefault();if(event.repeat)return;
@@ -207,7 +207,14 @@ function render(data) {
       t.passed_steps===1&&t.rise_remaining_ms===0?'抬升指令完成；松杆后重新前推':
       t.raise_block??'可以抬升；按 H 或点击按钮';
   }
-  const jumpOwner={motion:'Motion',jump:'Jump'}[t.owner];
+  const relayModels={motion:'Motion',jump:'Jump',stair:'Stair',recovery:'Recovery'};
+  const jumpOwner=relayModels[t.owner];
+  const mixed=Array.isArray(data.model_selections);
+  $('jump').hidden=mixed;
+  $('model-jump').hidden=!mixed;
+  $('model-control').hidden=!mixed&&!data.stair_manual;
+  $('model-auto').hidden=mixed;
+  $('model-recovery').hidden=!mixed;
   $('jump').disabled=!data.jump_supported||state.paused||t.jump_ready!==true;
   if($('jump').disabled&&state.pending?.jump){
     delete state.pending.jump;
@@ -215,7 +222,7 @@ function render(data) {
   }
   if(data.jump_supported){
     $('model-badge').hidden=false;
-    $('active-model').textContent=jumpOwner??'等待读回';
+    $('active-model').textContent=jumpOwner??'等待首包';
     $('model-badge').dataset.owner=jumpOwner??'';
     $('title-actor').textContent='Jump 接力';
     document.title='Jump 接力 · '+data.backend;
@@ -225,11 +232,29 @@ function render(data) {
     const hint=t.jump_block==='jump'?'Jump 接管剩余 '+t.jump_remaining_ms+' ms':
       t.jump_block==='return_blend'?'Motion 已接回 · 插值剩余 '+t.return_blend_remaining_ms+' ms':
       t.jump_block==='history'?'等待真实历史 '+t.jump_history_frames+'/5':
+      t.jump_block==='select_motion'?'先切回 Motion，再等待五帧历史':
       t.jump_block==='pending'?'等待下一个策略周期':
       t.jump_ready===true?'可触发：点击跳跃，或启用键盘后按 J':'等待播放器读回';
     $('jump-hint').textContent=state.paused
       ?(t.jump_ready===true?'已暂停 · 继续后可触发':'已暂停 · '+hint):hint;
   } else $('jump-hint').textContent='当前模型未启用接力跳跃';
+  const desired=data.requested_model_selection;
+  state.motionEnabled=!mixed||(desired==='Motion'&&(t.policy_owner==='motion'||t.policy_owner==='jump'));
+  for(const id of ['vx','yaw','send'])$(id).disabled=!state.motionEnabled;
+  document.querySelectorAll('[data-drive]').forEach(b=>{b.disabled=!state.motionEnabled;});
+  if(mixed){
+    $('model-jump').disabled=$('jump').disabled;
+    const switchingBlocked=!!t.model_switch_block;
+    for(const [model,id] of Object.entries(modelButtons)){
+      const b=$(id);
+      b.hidden=!data.model_selections.includes(model);
+      b.disabled=switchingBlocked;
+      b.setAttribute('aria-pressed',String(jumpOwner===model));
+    }
+    $('model-switch-note').textContent=switchingBlocked?'等待 Jump 自动交回与插值完成':
+      desired!==jumpOwner?(data.paused?'已选 '+desired+'；继续后采用':'等待 V4 采用 '+desired+' 首包'):
+      '在同一场地切换，速度指令归零；Stair / Recovery 使用固定指令';
+  }
   $('mode').textContent=data.paused?'已暂停 · 点击继续':'运行中';
   $('mode').style.color=data.paused?'var(--amber)':'var(--green)';
   $('pause').disabled=data.paused;$('resume').disabled=!data.paused;
@@ -252,6 +277,8 @@ function render(data) {
     ['控制归属',data.stair_manual?(t.active_model??'等待首包'):(jumpOwner??t.owner)],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
   if(data.jump_supported)rows.push(['最近接棒',t.events?.map(e=>
     ({motion:'Motion',jump:'Jump'}[e.owner]??e.owner)+' @ '+fmt(e.tick/1000)+' s').join(' → ')||'尚未触发']);
+  if(mixed)rows.push(['最近采用模型',t.model_events?.slice(-4).map(e=>
+    relayModels[e.owner]+' @ '+fmt(e.tick/1000)+' s').join(' → ')||'等待首包']);
   if(data.stair_manual)rows.push(
     ['已交回的台阶数',t.passed_steps],['相对台阶法线航向 °',t.heading_deg],
     ['距首棱后轮最小余量 cm',Number.isFinite(t.rear_margin_m)?100*t.rear_margin_m:null],
@@ -265,8 +292,9 @@ function render(data) {
   paintKeys();curves();
 }
 async function poll(){try{const response=await fetch('/telemetry',{cache:'no-store'});if(!response.ok)throw Error(response.status);render(await response.json());}
-  catch(error){if(state.connected)releaseKeys();state.connected=false;$('jump').disabled=true;$('mode').textContent='连接断开';if(!$('model-badge').hidden){$('active-model').textContent='读回断开';$('model-badge').dataset.owner='';}report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
+  catch(error){if(state.connected)releaseKeys();state.connected=false;$('jump').disabled=$('model-jump').disabled=true;$('mode').textContent='连接断开';if(!$('model-badge').hidden){$('active-model').textContent='读回断开';$('model-badge').dataset.owner='';}report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}
 window.addEventListener('resize',curves);void poll();
 
 function requestJump() {if(state.connected&&!$('jump').disabled)enqueue({jump:true});}
 $('jump').onclick=()=>{requestJump();$('jump').blur();};
+$('model-jump').onclick=()=>{requestJump();$('model-jump').blur();};

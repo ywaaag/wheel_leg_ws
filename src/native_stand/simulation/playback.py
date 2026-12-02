@@ -81,6 +81,11 @@ class PlaybackPlan:
                 )
                 for role in ("jump", "motion")
             }
+        if models := self.assets.get("relay_manual_models"):
+            result["relay_manual_models"] = {
+                role: dict(checkpoint=row["checkpoint"], sha256=row["sha256"])
+                for role, row in models.items()
+            }
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -119,6 +124,8 @@ def plan(
     terrain_map=False,
     relay_inputs=None,
     stair_pin=None,
+    recovery_checkpoint=None,
+    recovery_sha256=None,
     downhill=False,
     robot_visuals="collision",
     engine=None,
@@ -129,6 +136,11 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
+    manual_relay = relay_inputs is not None and (stair_pin is not None or recovery_checkpoint)
+    if recovery_sha256 is not None and recovery_checkpoint is None:
+        raise ValueError("--recovery-sha256 需要 --recovery-checkpoint")
+    if recovery_checkpoint is not None and relay_inputs is None:
+        raise ValueError("--recovery-checkpoint 用于带 --relay-inputs 的 RM 手动选模")
     if downhill and (
         stair_pin is not None
         or relay_inputs is not None
@@ -138,7 +150,7 @@ def plan(
         or engine not in (None, "mujoco")
     ):
         raise ValueError("十级下阶仅支持独立的 MuJoCo Motion 播放场景")
-    if stair_pin is not None:
+    if stair_pin is not None and relay_inputs is None:
         if (
             run is not None
             or checkpoint is not None
@@ -166,7 +178,7 @@ def plan(
             raise ValueError("播放checkpoint SHA不同")
         if terrain_map:
             raise ValueError("115D relay reference requires native Plane, not H1")
-        return prepare(
+        prepared = prepare(
             checkpoint,
             relay_inputs,
             arena=arena,
@@ -176,6 +188,16 @@ def plan(
             solver_profile=solver_profile,
             robot_visuals=robot_visuals,
         )
+        if manual_relay:
+            from .relay_manual_models import bind
+
+            return bind(
+                prepared,
+                stair_pin=stair_pin,
+                recovery_checkpoint=recovery_checkpoint,
+                recovery_sha256=recovery_sha256,
+            )
+        return prepared
     if engine not in (None, "mujoco"):
         raise ValueError("Isaac play currently requires explicit --relay-inputs")
     if downhill:
@@ -596,6 +618,10 @@ def run(
     manual = prepared.assets.get("stair_manual")
     if manual and (panel_port is None or vx or yaw or jump_at_ms is not None):
         raise ValueError("Stair 手动播放须用网页控杆且从零杆暂停启动")
+    if prepared.assets.get("relay_manual_models") and (
+        panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None
+    ):
+        raise ValueError("RM 手动选模须用网页并从零杆暂停启动")
     if telemetry_dir is not None:
         if not manual or no_save:
             raise ValueError("操控遥测只为显式保存的 Stair 会话启用")
