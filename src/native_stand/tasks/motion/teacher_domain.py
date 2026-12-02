@@ -10,7 +10,7 @@ MATRIX_ROLES = ("retained_vm1", "extended_u2200")
 REPLICATION_VERSION = "motion_replication_teacher_domain_v3"
 COMMAND_REGIONS = "motion_command_regions_v1"
 COMMAND_FIELDS = ("vx", "yaw", "height")
-REGION_FIELDS = (*COMMAND_FIELDS, "gyro", "leg_dq", "wheel_dq", "upright")
+REGION_FIELDS = (*COMMAND_FIELDS, "gyro", "leg_dq", "wheel_dq", "wheel_dq_mean", "upright")
 
 
 def validate(config):
@@ -120,10 +120,12 @@ def mask(observation, config):
     if config["version"] == COMMAND_REGIONS:
         accepted = torch.zeros(len(observation), dtype=torch.bool, device=observation.device)
         values = dict(zip(COMMAND_FIELDS, command.T, strict=True))
+        wheels = observation[:, [12, 15]] * 20
         values.update(
             gyro=torch.linalg.vector_norm(observation[:, :3] * 4, dim=1),
             leg_dq=(observation[:, [10, 11, 13, 14]] * 20).abs().amax(1),
-            wheel_dq=(observation[:, [12, 15]] * 20).abs().amax(1),
+            wheel_dq=wheels.abs().amax(1),
+            wheel_dq_mean=wheels.mean(1),
             upright=-observation[:, 4],
         )
         for region in config["regions"]:

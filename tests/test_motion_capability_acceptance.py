@@ -292,3 +292,21 @@ def test_replication_three_teacher_partition_preserves_spin_and_uses_signed_comm
     disturbed = obs.clone()
     disturbed[:, 12] = 10  # wheel speed cannot choose the high-speed command Teacher
     assert torch.equal(mask(disturbed, dict(common, role="new_u2200")), result[2])
+
+
+def test_brake_teacher_uses_signed_mean_of_actual_wheel_dq_only():
+    config = dict(
+        version="motion_command_regions_v1",
+        regions=[dict(vx=[-0.02, 0.02], yaw=[-0.02, 0.02], wheel_dq_mean=[-70, -6])],
+    )
+    validate_domain(config)
+    obs = torch.zeros(6, 31)
+    obs[:, [12, 15]] = (
+        torch.tensor(
+            [[-38.0, -42.0], [38.0, 42.0], [-40.0, 40.0], [-6.0, -6.0], [-40.0, -40.0], [0.0, 0.0]]
+        )
+        / 20
+    )
+    obs[4, 22] = 3 / 4  # cruise command, not a brake request
+    obs[5, 20:22] = -0.4  # previous target alone is not measured speed
+    assert mask(obs, config).tolist() == [True, False, False, True, False, False]

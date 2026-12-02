@@ -161,6 +161,8 @@ Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34
 
 对 v5 矩阵的专项 Teacher 可用 `motion_command_regions_v1` 声明当前指令区间，并可限定本拍 IMU 或真实 dq 的范围。多个命中时按已声明的优先次序选择整组六路；全部未命中则拒标。地形、后续命令和 DR 不参与选择。先用同一路由确定性闭环复核，再将其用于 BC／DAgger；部署包中不运行路由。MuJoCo 探针的可选 `transition_checks` 将起停、平台段或进出弯的 1 kHz 姿态和跟踪分开评分，未声明该项的历史协议保留原判定。
 
+`wheel_dq_mean` 是 31D 中第 12、15 列（从 0 开始）还原到 rad/s 后的有符号平均。急刹 Teacher 可同时限定零前速指令、小 yaw 与轮速方向；模型轮速符号以实际编码为准。轮速不用于推定高速度指令。未声明该字段的路由保持原判定。
+
 ## Stair 电控 Actor
 
 `stair_atomic_isaac_replay_v1` 经 `wheel-leg diagnose --config PROTOCOL --dry-run --json` 只读核对。实际执行用 SHA 绑定的 Stair Isaac 源码发布、同一个 Motion 接近 Actor 和 20 cm 台阶。每组固定复位编号和课程扰动，逐个比较完整 checkpoint 的首次结束回合；安全终止、越棱、支撑、带速确认、1 秒达成率和承重次序分别记录。排名先看安全和带速完成，再看确认耗时。历史录像与训练窗不参与评分。
