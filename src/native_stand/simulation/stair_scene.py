@@ -11,10 +11,11 @@ from native_stand.artifacts.io import file_sha256, read_json
 
 VERSION = "motion_single_stair020_scene_v1"
 TWO_STEP = "two_stairs020_first_tread050_v1"
+TWO_STEP_080 = "two_stairs020_first_tread080_v1"
 STEP_NAMES = ("motion_stair020", "motion_stair020_second")
 
 
-def load_scene(config, *, two_step=False):
+def load_scene(config, *, two_step=False, overlay=None):
     if (
         config.get("version") != VERSION
         or config.get("selected_steps") != [1]
@@ -58,7 +59,11 @@ def load_scene(config, *, two_step=False):
             or not np.allclose(pos, [2.5 + i * 5, 0, (i + 1) * 0.1], atol=1e-12, rtol=0)
         ):
             raise ValueError("Source MJCF is not the declared horizontal box geometry")
-    return TwoStepStair(config) if two_step else SingleStair(config)
+    if overlay not in (None, TWO_STEP, TWO_STEP_080):
+        raise ValueError("Unknown Stair overlay identity")
+    if two_step or overlay is not None:
+        return TwoStepStair(config, overlay=overlay or TWO_STEP)
+    return SingleStair(config)
 
 
 class SingleStair:
@@ -145,19 +150,27 @@ class SingleStair:
 
 
 class TwoStepStair(SingleStair):
-    """Original 20 cm lower box plus the exact second box of the 0.50 m trial."""
+    """Versioned 20 cm × 2 overlay, leaving the vM1 reference plant intact."""
 
     step_names = STEP_NAMES
     max_y = 5.5
 
-    def __init__(self, config):
+    def __init__(self, config, *, overlay=TWO_STEP):
         super().__init__(config)
+        self.overlay = overlay
+        self.first_tread_m = {TWO_STEP: 0.50, TWO_STEP_080: 0.80}[overlay]
+        self.max_y = 5.0 + self.first_tread_m
         self.spawns = {"flat": [0.0, -3.4]}
 
     def author(self, xml, world, scene):
         super().author(xml, world, scene)
         attrs = dict(world.find("geom[@name='motion_stair020']").attrib)
-        attrs.update(name=STEP_NAMES[1], pos="0 3 .30", size="2.5 2.5 .10", rgba=".27 .43 .55 1")
+        attrs.update(
+            name=STEP_NAMES[1],
+            pos=f"0 {2.5 + self.first_tread_m:g} .30",
+            size="2.5 2.5 .10",
+            rgba=".27 .43 .55 1",
+        )
         ET.SubElement(world, "geom", attrib=attrs)
 
     def install(self, model):
@@ -165,7 +178,12 @@ class TwoStepStair(SingleStair):
         ids = self.ground_ids[1:]
         self.edges = model.geom_pos[ids, 1] - model.geom_size[ids, 1]
         self.tops = model.geom_pos[ids, 2] + model.geom_size[ids, 2]
-        if not np.allclose([self.edges, self.tops], [[0.0, 0.5], [0.2, 0.4]], rtol=0, atol=1e-12):
+        if not np.allclose(
+            [self.edges, self.tops],
+            [[0.0, self.first_tread_m], [0.2, 0.4]],
+            rtol=0,
+            atol=1e-12,
+        ):
             raise ValueError("Two-step collision geometry differs")
 
     def region(self, xy):

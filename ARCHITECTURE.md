@@ -145,6 +145,8 @@ PPO 后台保存沿用同一 `simulation/driver` 和 `experiments/worker`。周�
 
 `calibrate_stair_firmware.py` 是固定配对权重的有界 Isaac 测量工具，调用已有 Stair 环境和 C 执行链，仅为诊断注入配对场景、固定策略和原始记录；不调用训练入口或更新账本。`score_stair_calibration.py` 从 PhysX 接触对和 C/包序号重建事件，`replay_stair_calibration.py` 复用同一 Git blob 构建的 host/CUDA C 检查反馈、包与采用；控制权分叉后的反馈不用于预测闭环成绩。
 
+`wheel-leg sim2sim` 的 `stair_mujoco_capability_probe_v2` 复用 MotionPlayer/V4，在冻结 vM1 上装入版本化 0.80 m 两级实体场景或 20 cm 宽单阶。明确绑定两份权重和 C host 库；同种子可分别运行实际 C 与真值 50 ms 承重回切。场景与接触读回在 `simulation`，ST01–ST07 的物理判据在 `tasks.stair.capability_v2`。1 ms 数据保存已解算接触、位姿与实际采用包，同时保留 C 的 5 ms 估算载荷。短闪断修正只用于离线评分；柔顺接触仅为显式诊断副本，不改变 vM1 基线或默认 0.50 m 手动播放。
+
 ## 已提交源码发布边界
 
 正式新run路径：CLI解析与只读plan → owner原任务preflight → `artifacts.source_release.prepare` → 内容寻址发布 → create_run与唯一ModelIndex登记 → worker。PPO与BC复用同一次准备，不增加launcher。`RuntimeConfig`的发布根、挂载点和可选UUID属于执行配置；缺失或设备不符拒绝实际写入，plan只报告状态。
