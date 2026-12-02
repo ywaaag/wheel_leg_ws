@@ -46,6 +46,13 @@ class PhysicalFault(ValueError):
     """A measured physical limit, independent of task capability."""
 
 
+def check_wheel_clearance(clearance):
+    from .jump_isaac_scene import PHYSICAL_CONTRACT
+
+    if clearance.min() < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]:
+        raise PhysicalFault("main_wheel_penetration_over_1mm")
+
+
 class RelayNonfiniteFault(RuntimeError):
     """The existing relay nonfinite guard tripped; detail is diagnostic only."""
 
@@ -184,8 +191,7 @@ class RelayTrace:
             raise PhysicalFault("nonfinite_physics_readback")
         if row["closure"].max() > PHYSICAL_CONTRACT["maximum_closure_residual_m"]:
             raise PhysicalFault("closure_residual_over_2mm")
-        if row["clearance"].min() < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]:
-            raise PhysicalFault("main_wheel_penetration_over_1mm")
+        check_wheel_clearance(row["clearance"])
         if row["spring"].min() < 0.15499 or row["spring"].max() > 0.21501:
             raise PhysicalFault("spring_stroke_outside_155_215mm")
         if row["restricted"][0]:

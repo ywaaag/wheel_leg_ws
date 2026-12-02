@@ -18,16 +18,29 @@ class Handover:
         self.anchor = None
         self.events = []
 
-    def observe(self, frame, tick, key, adopted):
-        before = self.history.last_tick
-        self.history.push(frame, tick)
-        self.count = min(5, self.count + int(before != tick))
+    def trigger_block(self, tick):
+        if self.owner == "jump":
+            return "jump"
+        if self.anchor is not None and tick - self.phase_tick < relay.BLEND_MS:
+            return "return_blend"
+        if self.count < relay_history.FRAMES:
+            return "history"
+        return None
+
+    def key_edge(self, key):
         rising = key and not self.last_key
         self.last_key = key
+        return rising
+
+    def observe(self, frame, tick, key, adopted, *, requested=False):
+        before = self.history.last_tick
+        self.history.push(frame, tick)
+        self.count = min(relay_history.FRAMES, self.count + int(before != tick))
+        rising = self.key_edge(key)
         switch = None
         if self.owner == "jump" and tick - self.phase_tick >= self.jump_ms:
             switch = "motion"
-        elif self.owner == "motion" and rising and self.count == 5:
+        elif (rising or requested) and self.trigger_block(tick) is None:
             switch = "jump"
         if switch:
             self.owner, self.phase_tick = switch, tick
@@ -41,7 +54,7 @@ class Handover:
         return relay.blend_target(self.anchor, requested, tick - self.phase_tick)
 
     def jump_observation(self, command, tick):
-        if self.count < 5:
+        if self.count < relay_history.FRAMES:
             raise ValueError("Five real 10ms sensor frames are required before Jump")
         return self.history.observation(
             command / command.new_tensor([4.0, 4.0, 0.5]), tick - self.phase_tick, self.jump_ms

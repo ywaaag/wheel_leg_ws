@@ -69,6 +69,18 @@ class PlaybackPlan:
                 checkpoint_sha256=self.assets["checkpoint_sha256"],
                 motion_vm1_contract=self.assets["motion_vm1_contract"],
             )
+        if relay_inputs := self.assets.get("relay_inputs"):
+            packet = self.assets["relay_packet"]
+            result["relay_inputs"] = relay_inputs
+            result["relay_pair"] = {
+                role: dict(
+                    path=packet[role]["path"],
+                    sha256=packet[role]["sha256"],
+                    input_dim=packet[role]["inference_spec"]["input_dim"],
+                    output_dim=packet[role]["inference_spec"]["output_dim"],
+                )
+                for role in ("jump", "motion")
+            }
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -95,7 +107,7 @@ def resolve_model_run(checkpoint):
     for parent in provenance.parents:
         if (parent / "run.json").is_file():
             return parent, path, manifest
-    raise ValueError("模型没有可验证的run来源；请提供--run或完整部署manifest")
+    raise ValueError("模型没有可验证的run来源；请提供--run、完整部署manifest或Jump的--relay-inputs")
 
 
 def plan(
@@ -408,6 +420,7 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
     render_at = 0.0
     model_overlay = None
     controller = getattr(plant, "playback_controller", None)
+    discard_jump_input = getattr(plant, "discard_jump_input", None)
     started_at = next_tick_at = time.monotonic()
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
@@ -419,7 +432,10 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
         if controls.reset_requested:
             plant.reset()
             controls.reset_requested = False
-        if not controls.paused:
+        if controls.paused:
+            if discard_jump_input is not None:
+                discard_jump_input(controls)
+        else:
             try:
                 plant.step(controls)
                 completed += 1
@@ -698,7 +714,11 @@ def _run_player(
             controls = WebControls(plant)
             controls.plan.apply(dict(vx=vx, yaw=yaw))
             server, _ = start(controls.plan, panel_port, host=panel_host)
-            label = "Stair" if prepared.assets.get("stair_manual") else "Motion"
+            label = (
+                "Jump relay"
+                if prepared.assets.get("relay_inputs")
+                else ("Stair" if prepared.assets.get("stair_manual") else "Motion")
+            )
             print(f"{label} panel http://{panel_host}:{server.server_port}", flush=True)
         if hasattr(plant, "bind_controls"):
             plant.bind_controls(controls)

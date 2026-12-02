@@ -1187,7 +1187,7 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument(
         "--relay-inputs",
         type=Path,
-        help="只读115D Jump/Motion接力清单；默认MuJoCo，Isaac参考须--scene source",
+        help="只读115D Jump／31D Motion配对清单；网页跳跃按钮或启用键盘后按J",
     )
     play.add_argument(
         "--engine", choices=("isaac", "mujoco"), help="默认mujoco；isaac为显式接力参考"
@@ -1246,7 +1246,10 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument(
         "--solver-profile",
         default=None,
-        help="显式MuJoCo求解器profile；closure_tight_v1改变闭链柔度，不是PhysX标定",
+        help=(
+            "显式MuJoCo求解器profile；relay_flat_recontact_damped_2mm_v1"
+            "仅用于--scene source的Jump接力"
+        ),
     )
     play.set_defaults(func=cmd_play)
 

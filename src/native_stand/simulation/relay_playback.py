@@ -11,16 +11,22 @@ import torch
 from native_stand.artifacts.io import file_sha256, read_json, write_json, write_npz
 from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.experiments.config import job_from_record
-from native_stand.learning.inference import InferenceSpec, from_source, load_model
+from native_stand.learning.inference import InferenceSpec, from_source, load_model, spec_for_job
 from native_stand.tasks.jump import relay, relay_history
 from native_stand.tasks.jump.relay_playback import Handover
 from native_stand.tasks.motion.action_contract import ActionDecoder
+from native_stand.tasks.motion.encoding import ACTOR_DIM as MOTION_ACTOR_DIM
+from native_stand.tasks.motion.encoding import INPUT_VERSION as MOTION_INPUT
 
 from .playback import Controls, PlaybackPlan
-from .relay_diagnostic import FLAT_RELAY_SOLVERS, READBACK, RelayTrace
+from .relay_diagnostic import FLAT_RELAY_SOLVERS, READBACK, RelayTrace, check_wheel_clearance
 
 
 def _verified(ref):
+    if not isinstance(ref, dict) or not isinstance(ref.get("path"), str):
+        raise ValueError("Relay handoff requires an explicit local file path")
+    if not isinstance(ref.get("sha256"), str):
+        raise ValueError("Relay handoff lacks a SHA256 for " + ref["path"])
     if file_sha256(ref["path"]) != ref["sha256"]:
         raise ValueError("Relay input SHA differs: " + ref["path"])
     return Path(ref["path"])
@@ -44,10 +50,19 @@ def prepare(
         raise ValueError(
             "Isaac relay reference needs --scene source; MuJoCo supports source or RM arena"
         )
+    if solver_profile in FLAT_RELAY_SOLVERS and (engine != "mujoco" or arena):
+        raise ValueError("The relay flat contact profile requires --engine mujoco --scene source")
     inputs = Path(inputs).resolve()
     packet = read_json(inputs)
+    if packet is None:
+        raise FileNotFoundError(f"Relay handoff missing: {inputs}")
     for name in ("run_record", "source_release", "runtime_paths", "jump", "motion"):
+        if not isinstance(packet, dict) or name not in packet:
+            raise ValueError(f"Relay handoff lacks {name}: {inputs}")
         _verified(packet[name])
+    for name in ("jump", "motion"):
+        if "inference_spec" not in packet[name]:
+            raise ValueError(f"Relay handoff lacks the {name} inference contract: {inputs}")
     if Path(checkpoint).resolve() != Path(packet["jump"]["path"]).resolve():
         raise ValueError("Relay checkpoint differs from explicit handoff")
     from native_stand.artifacts.source_release import verify
@@ -95,6 +110,16 @@ def prepare(
         6,
     ):
         raise ValueError("Unsupported declared relay network")
+    if spec != spec_for_job(job, relay.contract(job)):
+        raise ValueError("Jump inference contract differs from the frozen run")
+    if (motion.kind, motion.input_dim, motion.output_dim) != ("tanh", MOTION_ACTOR_DIM, 6) or (
+        motion.input_contract.get("version"),
+        motion.output_contract.get("input_version"),
+        motion.output_contract.get("input_leg_q_and_previous_scale_rad"),
+        motion.output_contract.get("input_wheel_previous_scale_rad_s"),
+    ) != (MOTION_INPUT, MOTION_INPUT, 1.5, 100.0):
+        raise ValueError("Relay Motion requires the explicit 31D observation and mean contract")
+    ActionDecoder.from_contract(motion.output_contract)
     if (job.control.physics_dt_s, job.control.pd_dt_s, job.control.policy_dt_s) != (
         0.001,
         0.005,
@@ -106,23 +131,19 @@ def prepare(
         or packet["execution"]["solver"] != "native_plane_tgs128_v2"
     ):
         raise ValueError("Relay requires the native Plane TGS128/8 reference")
-    schedule, rule = output["schedule"], job.assets["jump_relay"]
-    jump_ms = schedule["jump_ms"]
+    rule = job.assets["jump_relay"]
+    jump_ms = output["schedule"]["jump_ms"]
     if (
         type(jump_ms) is not int
         or jump_ms not in (700, 800, 850)
-        or jump_ms != rule["jump_ms"]
-        or schedule["blend_ms"] != relay.BLEND_MS
-        or schedule["training_catch_ms"] != rule["catch_ms"]
-        or schedule["training_approach_ms"] != [rule["approach_min_ms"], rule["approach_max_ms"]]
         or rule["version"] != relay.EXECUTION
-        or output["equivalent_exec"] != relay.EXECUTION
+        or packet["execution"].get("relay") != rule
+        or packet["execution"].get("control") != job.as_run_record()["control"]
     ):
         raise ValueError("Relay timed handoff differs")
-    if (
-        output["motion_actor_sha256"] != packet["motion"]["sha256"]
-        or output["motion_export_sha256"] != packet["motion"]["manifest"]["sha256"]
-    ):
+    if output["motion_actor_sha256"] != packet["motion"]["sha256"] or output[
+        "motion_export_sha256"
+    ] != packet["motion"].get("manifest", {}).get("sha256"):
         raise ValueError("Relay frozen Motion identity differs")
     _verified(packet["motion"]["manifest"])
     export = read_json(packet["motion"]["manifest"]["path"])
@@ -174,8 +195,6 @@ def prepare(
             *FLAT_RELAY_SOLVERS,
         ):
             raise ValueError("Unknown MuJoCo relay solver profile")
-        if arena and assets["solver_profile"] in FLAT_RELAY_SOLVERS:
-            raise ValueError("The relay flat contact profile requires the source plane")
         assets["backend_differences"] = [
             "MuJoCo Newton closure/contact constraints are not PhysX TGS128/8",
             "USD primitives, limits, inertia and nominal V4 retained; collision solver differs",
@@ -201,7 +220,7 @@ def prepare(
             PD_ms=5,
             Actor_ms=10,
             jump_ms=jump_ms,
-            blend_ms=30,
+            blend_ms=relay.BLEND_MS,
             previous="actual adopted target",
             observation_history="five real 10ms frames, oldest first",
         ),
@@ -343,7 +362,7 @@ class RelayPlayer:
         e.drive.command = e.command
         e.drive.jump_owned = False
         self.handover = Handover(e.drive.adopted, e.jump_ms)
-        self.pending_key = False
+        self.pending_jump = False
         self.rows.clear()
         self.pose_rows.clear()
         if diagnostic:
@@ -351,18 +370,32 @@ class RelayPlayer:
             self.diagnostic = RelayTrace(self)
         self.resets += 1
 
+    def jump_block(self):
+        return self.handover.trigger_block(self.execution.tick) or (
+            "pending" if self.pending_jump else None
+        )
+
+    def discard_jump_input(self, controls):
+        """While paused, consume input state without advancing history or clocks."""
+        self.pending_jump = controls.jump_requested = False
+        self.handover.key_edge(bool(getattr(controls, "jump_key", False)))
+
     @torch.inference_mode()
     def step(self, controls):
         e, v = self.env, self.execution
         t = v.tick
         diagnostic = getattr(self, "diagnostic", None)
-        # A legacy callback can request a single pulse; native/web adapters expose
-        # key levels and their release, so OS repeats never create new edges.
-        if controls.jump_requested:
-            self.pending_key = True
-            controls.jump_requested = False
-        self.pending_key |= bool(getattr(controls, "jump_key", False))
-        if t % 10 == 0:
+        key = bool(getattr(controls, "jump_key", False))
+        requested = controls.jump_requested
+        controls.jump_requested = False
+        # Observe native key edges between policy ticks so a busy press cannot
+        # survive until the next eligible policy tick. Scheduled edges on the
+        # policy boundary can use the frame captured on that boundary.
+        if t % relay.POLICY_MS:
+            requested |= self.handover.key_edge(key)
+        if requested and self.handover.trigger_block(t) is None:
+            self.pending_jump = True
+        if t % relay.POLICY_MS == 0:
             if controls.height not in (None, 0.34):
                 raise ValueError("Relay only supports the frozen .34m command")
             if not np.isfinite([controls.vx, controls.yaw]).all():
@@ -370,9 +403,10 @@ class RelayPlayer:
             e.command[:] = e.command.new_tensor([controls.vx, controls.yaw, 0.34])
             e.sensor = None
             observation, _ = e._motion_obs()
-            key = bool(getattr(controls, "jump_key", False)) or self.pending_key
-            switched = self.handover.observe(observation[:, :22], t, key, v.adopted)
-            self.pending_key = False
+            switched = self.handover.observe(
+                observation[:, :22], t, key, v.adopted, requested=self.pending_jump
+            )
+            self.pending_jump = False
             if switched:
                 self.handover.events[-1]["actual_forward_m_s"] = float(e.sample["COMv"][0, 1])
             if self.handover.owner == "jump":
@@ -406,6 +440,8 @@ class RelayPlayer:
         e.sample = e.scene.measured()
         if diagnostic is None:
             self._record()
+            if self.plan.assets["solver_profile"] in FLAT_RELAY_SOLVERS:
+                check_wheel_clearance(self.rows[-1]["clearance"])
         else:
             diagnostic.check(diagnostic.record())
 
@@ -441,6 +477,9 @@ class RelayPlayer:
     def telemetry(self):
         m = self.env.sample
         r = m["root"][0]
+        v, handover = self.execution, self.handover
+        block = self.jump_block()
+        elapsed = v.tick - handover.phase_tick
         return dict(
             simulation_time_s=self.execution.tick * 0.001,
             steps=self.execution.tick,
@@ -460,8 +499,15 @@ class RelayPlayer:
             contact_geometric_right=bool(m["normal"][0, 0] > 2),
             terrain="rmuc_2027_flat_base_v4" if self.terrain else "flat",
             spawn=self.spawn,
-            owner=self.handover.owner,
-            events=self.handover.events,
+            owner="jump" if v.jump_owned else "motion",
+            jump_ready=block is None,
+            jump_block=block,
+            jump_history_frames=handover.count,
+            jump_remaining_ms=max(0, handover.jump_ms - elapsed) if v.jump_owned else 0,
+            return_blend_remaining_ms=max(0, relay.BLEND_MS - elapsed)
+            if block == "return_blend"
+            else 0,
+            events=handover.events[-2:],
             actual_target=self.execution.adopted[0].cpu().tolist(),
             adopted=self.execution.adopted[0].cpu().tolist(),
             requested=self.execution.requested[0].cpu().tolist(),

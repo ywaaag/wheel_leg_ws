@@ -257,6 +257,8 @@ sim2sim不是训练课程或另一套worker：显式协议经CLI直接顺序拥�
 
 `play --relay-capture-protocol` 从单速度平地协议选择一个引擎，复用 `FlatControls` 与同一个播放器执行有界重放。录制显式打开 `RelayTrace` 的逐物理步位姿，连同故障帧一起供离线 `record --trace` 使用；普通播放的位姿采样方式不变。把重放的整车几何用于正式成绩时，先对照原采集的状态、接触、控制与实际步数。
 
+`RelayPlayer` 从执行器读出当前 owner，从同一接力状态读出历史齐备、接管倒计时和回切插值。网页线程只持有输入和读回快照，由播放线程发布触发门；按钮和键盘边沿经同一请求通道进入策略周期。暂停、接管和回切的请求不延后执行，物理积分、目标运输和接触诊断仍走原链。
+
 ## 公共性能观测接口
 
 复用`learning/ppo/performance.py::Measurement`。driver在adapter.build前注入同一`context.measurement`和`adapter.measurement`，GenericPPO再传给ControlledPPO与环境的`set_measurement`。需覆盖构造/reset的后端可声明`Backend.make_measured_env(job, measurement)`，原单参数factory仍有效。计时不参与预算、模型状态、RNG或课程决策。
