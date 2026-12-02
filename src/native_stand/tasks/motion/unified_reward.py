@@ -121,7 +121,12 @@ def apply(env, scale_config):
         c[:, 0],
         scale_config,
         full_zero_tracking=braking,
-        soft_standing=mode["standing"] & ~braking & (axis != u.DROP) & (axis != u.DYNAMIC)
+        soft_standing=(
+            mode["symmetry_required"]
+            & ((axis == 0) | (axis == u.MULTI_HEIGHT))
+            & (env.target_xy == 0).all(-1)
+            & (c[:, :2] == 0).all(-1)
+        )
         if getattr(runtime, "zero_speed", False)
         else False,
     )
