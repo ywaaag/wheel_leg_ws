@@ -27,8 +27,8 @@ PROGRESSIVE_REWARD = "motion050_progressive_downhill_matrix_reward_v6"
 OUTCOME_COURSE = "motion050_runout_downhill_matrix_branch_v7"
 OUTCOME_PROGRAM = "motion050_runout_downhill_matrix_schedule_v7"
 OUTCOME_REWARD = "motion050_runout_downhill_matrix_reward_v7"
-OUTCOME_COURSES = (OUTCOME_COURSE, matrix.COURSE)
-OUTCOME_PROGRAMS = (OUTCOME_PROGRAM, matrix.PROGRAM)
+OUTCOME_COURSES = (OUTCOME_COURSE, *matrix.COURSES)
+OUTCOME_PROGRAMS = (OUTCOME_PROGRAM, *matrix.PROGRAMS)
 DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
 DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
 MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
@@ -38,7 +38,15 @@ PROGRESSIVE_PROGRAMS = (PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
 COURSE_REWARDS = dict(
     zip(
         (COURSE, *DOWNHILL_COURSES),
-        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD, OUTCOME_REWARD, matrix.REWARD),
+        (
+            REWARD,
+            DOWNHILL_REWARD,
+            MIXED_REWARD,
+            PROGRESSIVE_REWARD,
+            OUTCOME_REWARD,
+            matrix.REWARD,
+            matrix.ZERO_REWARD,
+        ),
         strict=True,
     )
 )
@@ -84,6 +92,7 @@ ANGLE_PEAK = math.radians(5)
 ANGLE_RMS = math.radians(3)
 MIRROR_RMS = 0.06
 DEADBAND = 0.03
+ZERO_SPEED_MPS = 0.30
 RECEIVE_HEIGHTS = (0.20, 0.22, 0.24, 0.25, 0.26, 0.28)
 DROP_LENGTHS = (0.24, 0.275, 0.30, 0.325, 0.35)
 # roll, pitch, forward wheel offset, angular speed, vertical speed, speed interval
@@ -161,8 +170,8 @@ def short_focus(axis):
     )
 
 
-def outcome_scoring_configuration():
-    return {
+def outcome_scoring_configuration(*, zero_speed=False):
+    config = {
         "version": "motion050_segmented_outcomes_v2",
         "short_focus_steps": SHORT_FOCUS_STEPS,
         "dynamic_transition_grace_s": DYNAMIC_RESPONSE_GRACE_S,
@@ -183,6 +192,19 @@ def outcome_scoring_configuration():
         "brake_tail_vx_mae_mps": BRAKE_TAIL_MAE_MPS,
         "brake_final_100ms_vx_mae_mps": BRAKE_LAST_100MS_MAE_MPS,
     }
+    if zero_speed:
+        config.update(
+            version="motion050_segmented_outcomes_v3",
+            standing_vx_mae_mps=ZERO_SPEED_MPS,
+            standing_scored_planar_speed_peak_mps=ZERO_SPEED_MPS,
+            dynamic_stop_speed_mps=ZERO_SPEED_MPS,
+            dynamic_brake_scored_vx_peak_mps=ZERO_SPEED_MPS,
+            brake_tail_vx_mae_mps=ZERO_SPEED_MPS,
+            brake_final_100ms_vx_mae_mps=ZERO_SPEED_MPS,
+            brake_tail_vx_peak_mps=ZERO_SPEED_MPS,
+            drop_zero_vx_mps=ZERO_SPEED_MPS,
+        )
+    return config
 
 
 def validate_course(config):
@@ -196,11 +218,13 @@ def validate_course(config):
         v7 = config["version"] in OUTCOME_COURSES
         targets = OUTCOME_TARGETS if v7 else PROGRESSIVE_TARGETS
         weights, program = MIXED_WEIGHTS, OUTCOME_PROGRAM if v7 else PROGRESSIVE_PROGRAM
-        if config["version"] == matrix.COURSE:
+        if config["version"] in matrix.COURSES:
             include_curb = matrix.CURB in config.get("targets", {})
             targets = matrix.targets(targets, include_curb=include_curb)
             weights = matrix.WEIGHTS if include_curb else matrix.WEIGHTS_NO_CURB
-            program = matrix.PROGRAM
+            program = (
+                matrix.ZERO_PROGRAM if config["version"] == matrix.ZERO_COURSE else matrix.PROGRAM
+            )
         if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
             raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
     if (

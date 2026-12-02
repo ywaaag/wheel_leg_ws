@@ -4,6 +4,64 @@ from .io import file_sha256, json_digest
 from .runtime_paths import RuntimePaths
 
 VERSION = "motion_wide_BC_actor_new_grant_v1"
+PREPARED = "motion_wide_BC_actor_existing_credit_prepared_v1"
+VERSIONS = (VERSION, PREPARED)
+
+
+def _check_preparation(job, record, paths):
+    expected = {
+        "version",
+        "branch",
+        "source",
+        "output_contract",
+        "r2_state",
+        "r2_budget",
+        "remaining_formal_updates",
+        "target_course_sha256",
+        "source_model_progress_updates",
+        "branch_updates",
+        "independent_holdout",
+    }
+    if set(record) != expected or record["independent_holdout"] is not None:
+        raise ValueError(
+            "Prepared source is a fixture; final holdout and allocation need a new record"
+        )
+    if (
+        job.initialization.mode != "actor_only"
+        or job.assets.get("preparation_only") is not True
+        or job.assets.get("new_independent_authorization") is not False
+        or job.limits.smoke_updates != 0
+        or job.limits.formal_updates != 0
+        or job.limits.chain_wall_s is not None
+        or job.ppo.critic_warmup_updates != 50
+        or job.ppo.exploration_leg_rad <= 0
+        or job.ppo.exploration_wheel_rad_s <= 0
+        or job.assets.get("output_contract_sha256") != record["output_contract"]["sha256"]
+        or job.assets["branch_course"]["version"] != "motion050_full_matrix_branch_v9"
+        or json_digest(job.assets["branch_course"]) != record["target_course_sha256"]
+        or record["source"]["sha256"] != job.initialization.sha256
+        or paths.resolve(record["source"]["path"]) != str(job.initialization.checkpoint)
+        or record["source"]["sha256"] != job.assets["source_policy_retention"]["source_sha256"]
+        or record["branch_updates"] != 0
+    ):
+        raise ValueError("Existing-credit Motion Actor preparation is strictly zero-budget")
+    state = paths.read(record["r2_state"]["path"])
+    budget = paths.read(record["r2_budget"]["path"])
+    used = budget["used"]["formal"]
+    if (
+        state["status"] != "STOPPED_BOUNDED"
+        or state["failure"] is not None
+        or used != state["updates_used"]
+        or any(a["status"] in ("RUNNING", "SUBMITTED") for a in budget["attempts"].values())
+        or budget["limits"]["formal"] - used != record["remaining_formal_updates"]
+        or type(record["remaining_formal_updates"]) is not int
+        or record["remaining_formal_updates"] <= 0
+        or record["source_model_progress_updates"] != 0
+        or job.assets["original_online_limit"] - job.assets["historical_online_updates"]
+        != record["remaining_formal_updates"]
+    ):
+        raise ValueError("Original r2 formal settlement differs")
+    return record
 
 
 def read_admission(job):
@@ -14,12 +72,16 @@ def read_admission(job):
     if not reference or file_sha256(paths.resolve(reference["path"])) != reference["sha256"]:
         raise ValueError("Wide Actor admission SHA differs")
     record = paths.read(reference["path"])
-    if record.get("version") != VERSION or record.get("branch") != "motion":
+    if record.get("version") not in VERSIONS or record.get("branch") != "motion":
         raise ValueError("Unknown wide Actor admission")
-    for key in ("source", "output_contract", "authorization", "settlement", "allocation"):
+    preparing = record["version"] == PREPARED
+    keys = ("r2_state", "r2_budget") if preparing else ("authorization", "settlement", "allocation")
+    for key in ("source", "output_contract", *keys):
         ref = record[key]
         if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
             raise ValueError("Wide Actor dependency SHA differs: " + key)
+    if preparing:
+        return _check_preparation(job, record, paths)
     prior_updates = record.get("prior_smoke_updates", 0)
     if prior_updates:
         if type(prior_updates) is not int or prior_updates < 0:
@@ -66,6 +128,8 @@ def read_admission(job):
 def require_allocation(job):
     record = read_admission(job)
     paths = RuntimePaths.from_assets(job.assets)
+    if record["version"] == PREPARED:
+        raise ValueError("Prepared test Actor has no executable allocation")
     prior = record.get("prior_failed_zero")
     if prior:
         if file_sha256(paths.resolve(prior["path"])) != prior["sha256"]:

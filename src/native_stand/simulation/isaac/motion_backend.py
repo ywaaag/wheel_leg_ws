@@ -68,7 +68,8 @@ def validate_job(job):
 
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
     outcome = job.curriculum.version in unified.OUTCOME_COURSES
-    full_matrix = job.curriculum.version == complete_matrix.COURSE
+    full_matrix = job.curriculum.version in complete_matrix.COURSES
+    zero_speed = job.curriculum.version == complete_matrix.ZERO_COURSE
     matrix_scene = job.assets.get(complete_matrix.SCENE)
     valid_scenes = complete_matrix.scene_configurations() if full_matrix else (None,)
     if matrix_scene not in valid_scenes:
@@ -102,7 +103,7 @@ def validate_job(job):
     ):
         raise ValueError("Downhill is only supported by the explicit Motion v4 course")
     if job.reward.fields.get("outcome_scoring") != (
-        unified.outcome_scoring_configuration() if outcome else None
+        unified.outcome_scoring_configuration(zero_speed=zero_speed) if outcome else None
     ):
         raise ValueError("Motion outcome course requires its explicit scoring contract")
 
@@ -168,12 +169,14 @@ def validate_job(job):
             if (
                 job.reward.version != unified.COURSE_REWARDS[job.curriculum.version]
                 or "stair" in job.reward.fields
-                or job.reward.fields.get("unified_level") != unified_reward()
+                or job.reward.fields.get("unified_level") != unified_reward(zero_speed=zero_speed)
             ):
                 raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
-            if descending:
+            from native_stand.artifacts.motion_actor_admission import PREPARED
+
+            if descending and branch["version"] != PREPARED:
                 from native_stand.experiments.config import job_from_record
 
                 paths = RuntimePaths.from_assets(job.assets)
@@ -219,6 +222,8 @@ def validate_job(job):
                     require_downhill_evidence(descent_donor)
                 elif not outcome:
                     require_physical_evidence(parent)
+            if zero_speed and branch["version"] != PREPARED:
+                raise ValueError("Motion v9 does not have an authorized Actor allocation yet")
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:
                     # The grade patch leaves the separately isolated descent

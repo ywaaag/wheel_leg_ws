@@ -1,0 +1,25 @@
+{
+  "version": "motion_wide_BC_actor_existing_credit_prepared_v1",
+  "branch": "motion",
+  "source": {
+    "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion050_multiteacher_20261201/runs/motion050_mtpd_large_stress_dagger_20261201/iteration/block_001/supervision/phase_001_fit/student_actor.pt",
+    "sha256": "ac48c2a1e260f88b12f636fa50ab6bf7a5f0054ca4db0d42618bff744d298478"
+  },
+  "output_contract": {
+    "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion050_multiteacher_20261201/output_contract_large.json",
+    "sha256": "787199ffdaeb273bf8a98fb69370aac4b7902706964e7cd12eae5e75dc648536"
+  },
+  "r2_state": {
+    "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/motion050_full_matrix_v8_no_curb_remaining9549_20261130_r2/state.json",
+    "sha256": "23f8f58dde52c37f06713cb9565f70a748d9adfd0cbdae6e13d0c62a7939aa67"
+  },
+  "r2_budget": {
+    "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/motion050_full_matrix_v8_no_curb_remaining9549_20261130_r2/budget.json",
+    "sha256": "7449ceb33a732c0ec675ca7e0ff82ef01d9495ca9a6f2852a71258421d5b1068"
+  },
+  "remaining_formal_updates": 8749,
+  "target_course_sha256": "05ac38780a7fcd21cd5f3b0fa7b4e4ab20c60e484d04815b384f16a13975908e",
+  "source_model_progress_updates": 0,
+  "branch_updates": 0,
+  "independent_holdout": null
+}

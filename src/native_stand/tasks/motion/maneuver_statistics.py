@@ -21,6 +21,17 @@ from .sample_accounting import SampleAccounting
 
 VERSION = "motion48_complete_episode_physical_statistics_v1"
 RESPONSE_VERSION = "motion48_response_checked_physical_statistics_v2"
+LOW_STAND_NOMINAL = "anchor_low_stand025_-1"
+LOW_STAND_WINDOW_COLUMNS = (
+    "ended",
+    "failed_full",
+    "failed_leveled",
+    "failed_mirror",
+    "failed_support",
+    "failed_height_mae",
+    "failed_hf_rms",
+    "failed_final_score",
+)
 
 
 def episode_class(base_class, *, version=VERSION):
@@ -61,13 +72,22 @@ def episode_class(base_class, *, version=VERSION):
             self.downhill = program in unified.DOWNHILL_PROGRAMS
             self.progressive_descent = program in unified.PROGRESSIVE_PROGRAMS
             self.outcome = program in unified.OUTCOME_PROGRAMS
-            self.matrix = program == matrix.PROGRAM
+            self.matrix = program in matrix.PROGRAMS
+            self.zero_speed = program == matrix.ZERO_PROGRAM
+            if self.zero_speed:
+                keys = env.stage_spec["cohort_keys"]
+                self.low_stand_cohort = next(
+                    (i for i, key in enumerate(keys) if key[-1] == LOW_STAND_NOMINAL), -1
+                )
+                self.low_stand_window = torch.zeros(n, len(LOW_STAND_WINDOW_COLUMNS), device=device)
             if self.matrix:
                 self.matrix_groups = torch.zeros(k, 4, device=device)
             if self.outcome:
                 from .unified_progress import TURN_COLUMNS
 
-                self.dynamic_response = dynamic_response.DynamicResponse(n, device=device)
+                self.dynamic_response = dynamic_response.DynamicResponse(
+                    n, device=device, zero_speed=self.zero_speed
+                )
                 self.dynamic_groups = torch.zeros(
                     k, len(dynamic_response.PHASES), len(dynamic_response.FIELDS), device=device
                 )
@@ -123,6 +143,8 @@ def episode_class(base_class, *, version=VERSION):
                 names.extend(("dynamic_groups", "turn_groups"))
             if self.matrix:
                 names.append("matrix_groups")
+            if self.zero_speed:
+                names.append("low_stand_window")
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -435,10 +457,19 @@ def episode_class(base_class, *, version=VERSION):
                     mirror |= axis == unified.TURN
                 # The v3 P0 flat gates use precise physical thresholds, not
                 # the old 5%-violations proxy used by banked turn curricula.
-                stable = full & leveled & mirror & support_ok & (mean[:, 3] <= 0.02)
-                stable &= mean[:, 8].sqrt() <= 0.30
+                height_ok = mean[:, 3] <= 0.02
+                hf_ok = mean[:, 8].sqrt() <= 0.30
+                stable = full & leveled & mirror & support_ok & height_ok & hf_ok
                 velocity_tol = torch.maximum(c[ids, 0].abs() * 0.15, s.new_tensor(0.20))
-                velocity_tol = torch.where(mode["standing"][ids] & ~dynamic, 0.08, velocity_tol)
+                standing = mode["standing"][ids] & ~dynamic
+                velocity_tol = torch.where(
+                    standing, unified.ZERO_SPEED_MPS if self.zero_speed else 0.08, velocity_tol
+                )
+                zero_peak_ok = (
+                    ~standing | (u.progress.scored_drift_peak[ids] <= unified.ZERO_SPEED_MPS)
+                    if self.zero_speed
+                    else torch.ones_like(standing)
+                )
                 yaw_ok = (
                     response_ok & (mean[:, 5] <= yaw_tol)
                     if response_checked
@@ -447,6 +478,7 @@ def episode_class(base_class, *, version=VERSION):
                 stable_pass = (
                     stable
                     & (mean[:, 4] <= velocity_tol)
+                    & zero_peak_ok
                     & yaw_ok
                     & (mean[:, 9] <= 0.30)
                     & spin_ok
@@ -525,6 +557,15 @@ def episode_class(base_class, *, version=VERSION):
                             -1,
                         ).to(self.matrix_groups),
                     )
+            if self.zero_speed:
+                # Keep per-slot failure counts, even with simultaneous subgate failures.
+                nominal = index == self.low_stand_cohort
+                gates = torch.stack(
+                    (full, leveled, mirror, support_ok, height_ok, hf_ok, passed), -1
+                )
+                self.low_stand_window.index_add_(
+                    0, ids, torch.cat((nominal[:, None], nominal[:, None] & ~gates), -1).float()
+                )
             self.count.index_add_(0, index, torch.ones_like(count))
             self.complete.index_add_(0, index, full.float())
             self.quality.index_add_(0, index, quality.float())
@@ -734,7 +775,11 @@ def episode_class(base_class, *, version=VERSION):
                     if self.outcome and axis == "dynamic_speed":
                         kind = stage["cohort_purposes"][i].split("_")[-2]
                         rows[-1]["dynamic_tracking"] = dynamic_response.report(
-                            int(n), dynamic_values[i], kind, abs(stage["commands"][i][0])
+                            int(n),
+                            dynamic_values[i],
+                            kind,
+                            abs(stage["commands"][i][0]),
+                            zero_speed=self.zero_speed,
                         )
                     if self.outcome and axis == "level_turn":
                         rows[-1]["turn_transition"] = {
@@ -794,6 +839,17 @@ def episode_class(base_class, *, version=VERSION):
                 sample_accounting=samples,
                 denominator="all ended student episodes; absent samples UNKNOWN; early failures included",
             )
+            if self.zero_speed and self.low_stand_cohort >= 0:
+                values = self.low_stand_window.cpu().tolist()
+                result["low_stand_nominal_slots"] = [
+                    dict(
+                        slot=slot,
+                        **dict(zip(LOW_STAND_WINDOW_COLUMNS, map(int, values[slot]), strict=True)),
+                    )
+                    for slot, cohort in enumerate(stage["sampling_slots"])
+                    if cohort == self.low_stand_cohort
+                ]
+                self.low_stand_window.zero_()
             self._last_export_identity = identity
             self._last_export_report = copy.deepcopy(result)
             if window is not None:

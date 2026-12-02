@@ -18,12 +18,14 @@ class UnifiedRuntime:
         program = stage["command_program_version"]
         self.progressive = program in u.PROGRESSIVE_PROGRAMS
         self.outcome = program in u.OUTCOME_PROGRAMS
+        self.zero_speed = program == matrix.ZERO_PROGRAM
         self.progress = Progress(
             env.num_envs,
             device=env.device,
             progressive=self.progressive,
             outcome=self.outcome,
-            complete_matrix=program == matrix.PROGRAM,
+            complete_matrix=program in matrix.PROGRAMS,
+            zero_speed=self.zero_speed,
         )
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
@@ -71,7 +73,7 @@ class UnifiedRuntime:
             from .motion_downhill_runtime import DownhillRuntime
 
             self.downhill = DownhillRuntime(env)
-        if program == matrix.PROGRAM:
+        if program in matrix.PROGRAMS:
             from .motion_matrix_runtime import Runtime
 
             self.matrix = Runtime(self)

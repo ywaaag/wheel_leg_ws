@@ -33,9 +33,12 @@ BURST_RAMP = round(u.DYNAMIC_BURST_RAMP_S * 100)
 
 
 class DynamicResponse:
-    def __init__(self, count, *, device):
+    def __init__(self, count, *, device, zero_speed=False):
+        self.zero_speed = zero_speed
+        self.stop_speed = u.ZERO_SPEED_MPS if zero_speed else u.DYNAMIC_STOP_SPEED_MPS
         self.count = torch.zeros(count, len(PHASES), device=device)
         self.errors = self.count.clone()
+        self.brake_peak = self.count.clone() if zero_speed else None
         self.overshoot = self.count.clone()
         self.brake_travel = self.count.clone()
         self.transient_count = self.count.clone()
@@ -77,6 +80,8 @@ class DynamicResponse:
         ):
             field[ids] = 0
         self.response[ids] = -1
+        if self.zero_speed:
+            self.brake_peak[ids] = 0
 
     def observe(self, *, ticks, kind, target, command, actual, posture, valid):
         age = ticks[:, None]
@@ -104,13 +109,19 @@ class DynamicResponse:
         self.steady_squares.add_(torch.where(scored[..., None], squares, 0))
         error = (actual - command).abs()[:, None]
         self.errors.add_(torch.where(scored, error, 0))
+        if self.zero_speed:
+            self.brake_peak.copy_(
+                torch.maximum(
+                    self.brake_peak, torch.where(scored & self.braking, actual.abs()[:, None], 0)
+                )
+            )
         speed = command.abs()
         bands = torch.stack((speed < 1.0, (speed >= 1.0) & (speed < 2.0), speed >= 2.0), -1)
         measured_ramp = bands & ramp[:, :1]
         self.ramp_count[:, :3].add_(measured_ramp)
         relative = error / (0.15 * speed[:, None]).clamp_min(0.20)
         self.ramp_relative[:, :3].add_(torch.where(measured_ramp, relative, 0))
-        response_tolerance = torch.where(self.braking, u.DYNAMIC_STOP_SPEED_MPS, tolerance)
+        response_tolerance = torch.where(self.braking, self.stop_speed, tolerance)
         stable = live & (elapsed >= physical_ramp) & (error <= response_tolerance)
         # Body longitudinal speed is measured before reset. Integrate
         # travel toward the old target until the first sustained near-stop.
@@ -137,7 +148,12 @@ class DynamicResponse:
         grace_samples = (0.90 * (ends - edges - expected)).ceil()
         transition_count = self.transient_count[ids]
         step_covered &= (transition_count >= grace_samples).all(-1)
-        step_pass = step_covered & (error <= c * tolerance[:, None]).all(-1) & accepted.all(-1)
+        limit = tolerance[:, None]
+        if self.zero_speed:
+            limit = torch.where(self.braking, self.stop_speed, limit)
+        step_pass = step_covered & (error <= c * limit).all(-1) & accepted.all(-1)
+        if self.zero_speed:
+            step_pass &= (self.brake_peak[ids] <= self.stop_speed).all(-1)
         ramp_covered = c[:, 0] >= 1150
         ramp_samples = self.ramp_count[ids]
         ramp_relative = self.ramp_relative[ids]
@@ -180,7 +196,7 @@ class DynamicResponse:
         )
 
 
-def report(sample_count, rows, kind, target):
+def report(sample_count, rows, kind, target, *, zero_speed=False):
     result = []
     for name, values in zip(
         ("continuous_ramp",) if kind == "ramp" else PHASES,
@@ -230,7 +246,9 @@ def report(sample_count, rows, kind, target):
         target_amplitude_mps=target,
         steady_mae_tolerance_mps=max(0.20, 0.15 * target),
         transition_grace_s=None if kind == "ramp" else u.DYNAMIC_RESPONSE_GRACE_S,
-        brake_response_speed_mps=None if kind == "ramp" else u.DYNAMIC_STOP_SPEED_MPS,
+        brake_response_speed_mps=(
+            None if kind == "ramp" else u.ZERO_SPEED_MPS if zero_speed else u.DYNAMIC_STOP_SPEED_MPS
+        ),
         phases=result,
         ramp_speed_bands=bands,
     )

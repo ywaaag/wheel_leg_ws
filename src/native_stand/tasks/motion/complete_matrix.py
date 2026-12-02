@@ -3,6 +3,11 @@
 COURSE = "motion050_full_matrix_branch_v8"
 PROGRAM = "motion050_full_matrix_schedule_v8"
 REWARD = "motion050_full_matrix_reward_v8"
+ZERO_COURSE = "motion050_full_matrix_branch_v9"
+ZERO_PROGRAM = "motion050_full_matrix_schedule_v9"
+ZERO_REWARD = "motion050_full_matrix_reward_v9"
+COURSES = (COURSE, ZERO_COURSE)
+PROGRAMS = (PROGRAM, ZERO_PROGRAM)
 SCENE = "motion_full_matrix_scene"
 EVIDENCE = "motion_full_matrix_physical_evidence"
 SLOPE, CURB = "slope_ramp", "curb_step005"

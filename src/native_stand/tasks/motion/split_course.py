@@ -134,7 +134,9 @@ def validate_configuration(value):
             for target in levels
         ):
             raise ValueError("分支命令必须有限且处于现有高度合同: " + axis)
-        spin_exploration = value["version"] == unified.matrix.COURSE and axis in unified.matrix.SPIN
+        spin_exploration = (
+            value["version"] in unified.matrix.COURSES and axis in unified.matrix.SPIN
+        )
         if branch == "motion" and any(
             abs(vx) > 3.6 or (vx == 0 and abs(yaw) > (15 if spin_exploration else 2))
             for vx, yaw, _ in levels
@@ -371,7 +373,7 @@ class SplitCourse:
                 for p, n in zip((10, 11, 12), split(quota, 3), strict=True):
                     add(n, (0, 0, 0.34), p, f"dq_standing_{p}")
             elif name == "combined":
-                if self.VERSION == unified.matrix.COURSE:
+                if self.VERSION in unified.matrix.COURSES:
                     push, combined = split(quota, 2)
                     add(combined, (0, 0, 0.34), 0, "dq_plus_general_DR")
                     add(push, (0, 0, 0.34), 8, "recovery_initial_push")
@@ -417,7 +419,7 @@ class SplitCourse:
                         raise ValueError("实际自转端点必须有限")
                     if self.VERSION in unified.COURSE_REWARDS:
                         outcome = self.VERSION in unified.OUTCOME_COURSES
-                        complete = self.VERSION == unified.matrix.COURSE
+                        complete = self.VERSION in unified.matrix.COURSES
                         variants = unified.variants(
                             axis, target, outcome=outcome, complete=complete
                         )
@@ -464,7 +466,7 @@ class SplitCourse:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
             else:
                 raise ValueError("未知分支采样类别: " + name)
-        capacity = 192 if self.VERSION == unified.matrix.COURSE else 128
+        capacity = 192 if self.VERSION in unified.matrix.COURSES else 128
         if sum(r["count"] for r in rows) != envs or len(rows) > capacity:
             raise ValueError("分支cohort容量或配额错误")
         return rows
@@ -506,7 +508,7 @@ class SplitCourse:
     def promotion_allowed(self, axis, state, retention, rows):
         if retention is not None and retention["status"] != "PASSED":
             return False
-        if self.VERSION != unified.matrix.COURSE or axis not in unified.matrix.SPIN:
+        if self.VERSION not in unified.matrix.COURSES or axis not in unified.matrix.SPIN:
             return True
         cfg = state["configuration"]
         micro = [r for r in rows if r["axis"] == "straight_micro_yaw"]
