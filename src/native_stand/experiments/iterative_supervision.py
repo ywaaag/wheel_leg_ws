@@ -13,6 +13,7 @@ from native_stand.artifacts.io import file_sha256, json_digest, read_json, write
 from .diagnostic_batch import immutable_json, plan_attempt, reference, unfinished_process
 
 VERSION = "motion_iterative_distillation_v1"
+RETEACH_FRESH = "motion_closed_loop_reteaching_v1"
 TERMINAL = {
     "ACCEPTED_LIMITED_MUJOCO",
     "NOT_ACCEPTED",
@@ -226,14 +227,22 @@ def validate_recipe(recipe):
                 )
     continuation = cfg.get("continuation")
     if continuation is not None:
+        common = {"version", "actor", "profiles", "max_adaptations"}
+        version = continuation.get("version")
+        fresh = version == RETEACH_FRESH and set(continuation) == common
+        replay = (
+            version == "motion_adaptive_reteaching_v1"
+            and set(continuation) == common | {"evidence"}
+            and selection is not None
+        )
         if (
-            set(continuation) != {"version", "actor", "evidence", "profiles", "max_adaptations"}
-            or continuation["version"] != "motion_adaptive_reteaching_v1"
+            not (fresh or replay)
             or scope != "teacher_qualified_only_v1"
-            or selection is None
             or recipe.objective is not None
         ):
-            raise ValueError("Adaptive reteaching requires explicit qualified Teacher evidence")
+            raise ValueError(
+                "Adaptive reteaching requires fresh or explicitly bound Teacher evidence"
+            )
         maximum = continuation["max_adaptations"]
         if maximum is not None and (type(maximum) is not int or maximum < 1):
             raise ValueError("max_adaptations must be positive or null")
@@ -265,7 +274,7 @@ def continuation_evidence(recipe):
     """Read-only import: whole-episode development evidence, never final feedback."""
     cfg = recipe.iteration
     option = cfg.get("continuation")
-    if not option:
+    if not option or option["version"] == RETEACH_FRESH:
         return None
     from .config import job_from_record
     from .supervision import semantic_identity
@@ -574,6 +583,7 @@ class Iteration:
                 "learner", {**self.continuation["actor"], "inference": self.recipe.student}
             )
             self.state.setdefault("learner_comparison", None)
+        if self.reused_evidence:
             prior_budget = _bound(self.reused_evidence["manifest"]["budget"])
             self.state.setdefault(
                 "prior_consumption",
@@ -605,11 +615,8 @@ class Iteration:
                         if self.cfg["export"].get("kind") != "actor_initialization"
                         else []
                     ),
-                    *(
-                        [self.continuation["actor"], self.continuation["evidence"]]
-                        if self.continuation
-                        else []
-                    ),
+                    *([self.continuation["actor"]] if self.continuation else []),
+                    *([self.continuation["evidence"]] if self.reused_evidence else []),
                 )
             ]
         )
@@ -951,8 +958,9 @@ class Iteration:
         comparison = _bound(self.state["best_comparison"])
         qualified = {r["scenario"] for r in comparison["rows"] if r["checks"]["teacher_qualified"]}
         if self.continuation and self.state["completed_blocks"] > 0:
-            failed = self.failed_scenarios()
-            qualified &= failed
+            focused = qualified & self.failed_scenarios()
+            if focused or self.continuation["version"] != RETEACH_FRESH:
+                qualified = focused
         return [c for c in self.cases if c["scenario"] in qualified]
 
     def failed_scenarios(self):
@@ -981,6 +989,29 @@ class Iteration:
         comparison = _bound(self.state["best_comparison"])
         qualified = {r["scenario"] for r in comparison["rows"] if r.get("required", True)}
         scenarios = qualified if self.state["completed_blocks"] == 0 else qualified & failures
+        fresh = self.continuation["version"] == RETEACH_FRESH
+        learner = _bound(self.state["learner_comparison"]) if fresh else None
+        learner_fields = {}
+        if fresh:
+            if not scenarios:
+                # A passing learner still owes any predeclared DAgger blocks.
+                scenarios = qualified
+            retention = {r["scenario"]: r for r in comparison["rows"]}
+            learner_fields = dict(
+                learner_score=learner["score"],
+                regressed_core=sorted(
+                    r["scenario"]
+                    for r in learner["rows"]
+                    if r["group"] == "core"
+                    and r.get("required", True)
+                    and (
+                        retention[r["scenario"]]["pass_retention"]
+                        and not r["pass_retention"]
+                        or retention[r["scenario"]]["checks"]["task"]
+                        and not r["checks"]["task"]
+                    )
+                ),
+            )
         result = dict(
             version=self.continuation["version"],
             adaptation=adaptation,
@@ -991,6 +1022,7 @@ class Iteration:
             scenarios=sorted(scenarios),
             learner=self.state["learner"],
             selected=self.state["best"],
+            **learner_fields,
             development_only=True,
             final_feedback_used=False,
         )
@@ -1117,17 +1149,27 @@ class Iteration:
             failures = set(teaching["failures"])
             focused = set(teaching["focused_failures"])
             mass = teaching["profile"]["failed_episode_mass"]
-            sources = [
-                {
-                    **r,
-                    "training_weight": mass
-                    if r.get("scenario", r.get("collection_id", "").split(":")[-1]) in focused
+            regressed = set(teaching.get("regressed_core", ()))
+
+            def episode_mass(row):
+                scenario = row.get("scenario", row.get("collection_id", "").split(":")[-1])
+                weight = (
+                    mass * 2
+                    if scenario in regressed
+                    else mass
+                    if scenario in focused
                     else math.sqrt(mass)
-                    if r.get("scenario", r.get("collection_id", "").split(":")[-1]) in failures
-                    else 1.0,
-                }
-                for r in sources
-            ]
+                    if scenario in failures
+                    else 1.0
+                )
+                if self.continuation["version"] != RETEACH_FRESH:
+                    return dict(training_weight=weight)
+                # Preserve deliberate anchor weights without accumulating the
+                # temporary boost when a regression heals in a later block.
+                base = row.get("base_training_weight", row.get("training_weight", 1.0))
+                return dict(base_training_weight=base, training_weight=max(weight, base))
+
+            sources = [{**r, **episode_mass(r)} for r in sources]
         create_view(path, sources, previous=previous, seed=self.seed("fit_start", block))
         immutable_json(
             block_dir / "admission.json", dict(episodes=receipt, holdout_reused_for_training=False)
@@ -1260,12 +1302,19 @@ class Iteration:
                     )
             self.save(tag)
         better = _bound(self.state["best_comparison"])["score"] > old_comparison["score"]
+        fresh = teaching is not None and teaching["version"] == RETEACH_FRESH
+        learner_better = (
+            fresh and _bound(self.state["learner_comparison"])["score"] > teaching["learner_score"]
+        )
         self.state.update(
             completed_blocks=number,
-            no_improvement=0 if better else self.state["no_improvement"] + 1,
+            no_improvement=0 if better or learner_better else self.state["no_improvement"] + 1,
             aggregate=dataset,
         )
-        self.state["decisions"].append(dict(block=number, improved=better, best=self.state["best"]))
+        decision = dict(block=number, improved=better, best=self.state["best"])
+        if fresh:
+            decision.update(learner_improved=learner_better, learner=self.state["learner"])
+        self.state["decisions"].append(decision)
         self.save("block_complete")
 
     def finish(self, status, **fields):
@@ -1291,7 +1340,11 @@ class Iteration:
                     dict(
                         learner=self.state["learner"],
                         adaptations=self.state["adaptations"],
-                        prior_consumption=self.state["prior_consumption"],
+                        **(
+                            dict(prior_consumption=self.state["prior_consumption"])
+                            if self.reused_evidence
+                            else {}
+                        ),
                     )
                     if self.continuation
                     else {}
@@ -1492,7 +1545,7 @@ class Iteration:
                             for k in ("run", "budget", "qualification", "comparison")
                         ],
                     ]
-                    if self.continuation
+                    if self.reused_evidence
                     else []
                 )
                 + (

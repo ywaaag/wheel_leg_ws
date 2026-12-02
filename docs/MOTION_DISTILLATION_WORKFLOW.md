@@ -158,6 +158,8 @@ Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34
 
 `max_blocks=null`和`continuation.max_adaptations=null`允许持续补教，直到开发合格项全部保真通过、用户停止、资源边界或工程故障。连续未晋级不再直接结项，也不保证有限时间内达到能力目标。通过开发门槛后仍先冻结、再做独立最终检查；最终失败保留NOT_ACCEPTED，不把最终反馈送回这一候选训练。可用盘低于配方的8GiB下限时正常保存停止，不自动删数据或重新提交。
 
+`iteration.continuation.version=motion_closed_loop_reteaching_v1` 使用相同的双候选流程，直接重跑当前可见路由和两个 Actor 的开发基准。配置只需同合同的 `actor`、`profiles` 和 `max_adaptations`，不导入旧开发结果。每块固定 learner 权重和 train seed，用本轮 learner 的观测重算标签；相对受保护 incumbent 退化的核心格获得额外回合采样权重。learner 的开发进步可以推进下一块，但不能绕过 incumbent 核心保留、冻结及最终留出。人工准入锚的原权重继续保留。
+
 后继任务可以SHA绑定`motion_replication_development_reuse_v1`证据。原run、已结算budget、Teacher资格回执、完整开发比较和物理/评分消费者源码清单必须一致。只复用相同seed/角色/场景/动作/物理/门槛的开发参考；最终seed与0/30ms应力重新独立执行。旧回执保持原identity，新run保存显式来源链；原消耗记录为prior_consumption，复用的物理结果不重新计费。源合同、源码或trace SHA变化立即拒绝复用。这个导入不是完整BC恢复，也不是将旧最终结果改名为开发数据。
 
 

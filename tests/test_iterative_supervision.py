@@ -942,6 +942,91 @@ class AdaptiveDiagnostics(ScriptedDiagnostics):
         return super().run(paths, **{**kwargs, "on_result": result})
 
 
+def test_fresh_reteaching_replays_evolved_learner_while_protecting_incumbent(tmp_path):
+    class FreshDiagnostics(AdaptiveDiagnostics):
+        def run(self, paths, **kwargs):
+            def result(path, value):
+                cfg = read_json(path)
+                if Path(cfg["actor"]["path"]).name == "fresh_unfit.pt":
+                    for row in value["results"]:
+                        row.update(
+                            teacher_eligible=False,
+                            vx_MAE_mps=0.5,
+                            capability=dict(passed=False, checks=dict(quality=False)),
+                        )
+                    write_json(Path(cfg["output"]) / "result.json", value)
+                kwargs["on_result"](path, value)
+
+            return super().run(paths, **{**kwargs, "on_result": result})
+
+    job = fixture_job(tmp_path, max_blocks=2, rounds=1)
+    old = job.supervision.initial_student
+    learner = tmp_path / "fresh_unfit.pt"
+    learner.write_bytes(Path(old["path"]).read_bytes())
+    cfg = copy.deepcopy(job.supervision.iteration)
+    manifest = read_json(cfg["cases"]["path"])
+    for c, name in zip(manifest["cases"], ("M01", "M07"), strict=True):
+        c["capability"] = dict(
+            version="motion_capability_acceptance_v3",
+            ability=name,
+            mode="stand",
+            limits=dict(roll_peak_rad=0.1),
+        )
+    manifest.update(
+        stages=[dict(name="matrix", scenarios=["one", "two"])],
+        reference_policy="observable_teacher_router_v1",
+    )
+    case_file = tmp_path / "fresh_cases.json"
+    write_json(case_file, manifest)
+    cfg.update(
+        cases=ref(case_file),
+        min_blocks=2,
+        continuation=dict(
+            version="motion_closed_loop_reteaching_v1",
+            actor=ref(learner),
+            profiles=[
+                dict(rounds=1, failed_episode_mass=4, learning_rate=1e-4),
+                dict(rounds=1, failed_episode_mass=6, learning_rate=5e-5),
+            ],
+            max_adaptations=1,
+        ),
+    )
+    cfg["relative_gates"].update(
+        acceptance_scope="teacher_qualified_only_v1", minimum_teacher_coverage_fraction=0.75
+    )
+    job = dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, iteration=cfg))
+    ctx, completed, saved = context(job, tmp_path)
+    runner = FreshDiagnostics()
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    r = ctx.run_dir / "iteration"
+    state = read_json(r / "state.json")
+    assert (state["completed_blocks"], ctx.budget.used()["distill"]) == (2, 2)
+    assert state["best"]["sha256"] == old["sha256"]
+    first = read_json(r / "block_001/reteaching.json")
+    second = read_json(r / "block_002/reteaching.json")
+    assert first["learner"]["path"] == str(learner)
+    assert second["learner"]["sha256"] != first["learner"]["sha256"]
+    assert second["regressed_core"] == ["one"]
+    assert state["decisions"][0]["learner_improved"]
+    assert not state["decisions"][0]["improved"] and not (r / "candidate_freeze.json").exists()
+    for i, block in enumerate((first, second), 1):
+        paths = [p for p in runner.paths if f"/train_{i:03d}/" in p]
+        assert paths
+        for path in paths:
+            protocol = read_json(path)
+            assert protocol["actor"]["sha256"] == block["learner"]["sha256"]
+            assert all(c["role"] == "train" and c["seed"] == 100 + i for c in protocol["cases"])
+    sources = read_json(r / "block_002/dataset.json")["sources"]
+    assert any(row.get("scenario") == "one" and row["training_weight"] == 8 for row in sources)
+
+
 def continuation_job(tmp_path, *, max_blocks=3):
     from native_stand.experiments.iterative_supervision import REFERENCE_FILES, Iteration
 
