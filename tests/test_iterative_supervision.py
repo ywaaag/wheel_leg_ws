@@ -486,6 +486,66 @@ def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path, response_ve
             assert np.isfinite(data["teacher_response"][data["valid"]]).all()
 
 
+def test_dagger_replay_preserves_separate_mass_for_same_scenario_across_runs(tmp_path):
+    job = fixture_job(tmp_path, max_blocks=2, rounds=1)
+    previous = read_json(job.supervision.dataset["path"])
+    historic = tmp_path / "old_student_trace.npz"
+    with np.load(previous["sources"][0]["path"], allow_pickle=False) as anchors:
+        write_npz(historic, dict(states=anchors["states"][:5]))
+    weighted = tmp_path / "weighted_replay.json"
+    create_view(
+        weighted,
+        [
+            *previous["sources"],
+            ref(
+                historic,
+                collection_id="iteration1:one",
+                episode_id=0,
+                role="train",
+                training_weight=4,
+            ),
+        ],
+        previous=previous,
+    )
+    job = dataclasses.replace(
+        job,
+        supervision=dataclasses.replace(
+            job.supervision,
+            dataset=ref(weighted, kind="episode_dataset_view_v1"),
+            iteration={**job.supervision.iteration, "min_blocks": 2},
+        ),
+    )
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics()
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    root = ctx.run_dir / "iteration"
+    assert ctx.budget.used()["distill"] == 2
+    with np.load(root / "block_002/supervision/phase_000_label/labels.npz") as labels:
+        weights = labels["sampling_weight"]
+        keys = labels["physical_episode_keys"]
+        historical = "iteration1:one:0"
+        fresh = [
+            next(
+                r["physical_episode_key"]
+                for r in read_json(root / f"block_{b:03d}/admission.json")["episodes"]
+                if r["scenario"] == "one"
+            )
+            for b in (1, 2)
+        ]
+        assert len({historical, *fresh}) == 3
+        for key, mass in zip([historical, *fresh], (4.0, 1.0, 1.0), strict=True):
+            valid = (keys == key) & labels["valid"]
+            assert valid.any() and (labels["roles"][valid] == "train").all()
+            assert np.isclose(weights[valid].sum(), mass)
+
+
 def test_stop_resume_preserves_Adam_split_and_does_not_repeat_collected_physics(tmp_path):
     job = fixture_job(tmp_path)
     ctx, completed, saved = context(job, tmp_path)

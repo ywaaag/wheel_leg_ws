@@ -1005,17 +1005,20 @@ class Iteration:
             return {**reference(path), "kind": "episode_dataset_view_v1"}
         previous = _bound(self.state["aggregate"])
         sources = list(previous["sources"])
+        run_identity = read_json(self.context.run_dir / "run.json")["logical_run_id"]
         receipt = []
         for scenario, row in rows.items():
             trace = Path(row["trace"])
             if not trace.exists():
                 raise ValueError("Student episode has no observed states: " + scenario)
+            digest = file_sha256(trace)
             ref = dict(
                 path=str(trace),
-                sha256=file_sha256(trace),
-                collection_id=(self.context.run_dir.name + ":" if self.continuation else "")
-                + f"iteration{block}:{scenario}",
-                **(dict(scenario=scenario) if self.continuation else {}),
+                sha256=digest,
+                # A new rollout can share the same scenario/block as a replayed
+                # historical rollout, but it must keep its own sampling mass.
+                collection_id=f"{run_identity}:iteration{block}:{digest}:{scenario}",
+                scenario=scenario,
                 states_key="observation",
                 episode_id=0,
                 role="train",
@@ -1035,6 +1038,8 @@ class Iteration:
                     known=known,
                     UNKNOWN=len(data["states"]) - known,
                     termination=row.get("termination"),
+                    physical_episode_key=f"{ref['collection_id']}:0",
+                    trace_sha256=digest,
                     student_success_not_inherited=True,
                 )
             )
@@ -1087,13 +1092,13 @@ class Iteration:
                 if not row.get("teacher_eligible"):
                     continue
                 trace = Path(row["trace"])
+                digest = file_sha256(trace)
                 sources.append(
                     dict(
                         path=str(trace),
-                        sha256=file_sha256(trace),
-                        collection_id=(self.context.run_dir.name + ":" if self.continuation else "")
-                        + f"teacher_anchor{block}:{scenario}",
-                        **(dict(scenario=scenario) if self.continuation else {}),
+                        sha256=digest,
+                        collection_id=f"{run_identity}:teacher_anchor{block}:{digest}:{scenario}",
+                        scenario=scenario,
                         states_key="observation",
                         episode_id=0,
                         role="train",
