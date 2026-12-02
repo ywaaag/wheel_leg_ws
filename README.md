@@ -299,11 +299,11 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 MuJoCo接力默认`--robot-visuals collision`显示轻量机器人外形；`--robot-visuals cad`才加载SHA绑定USD原始视觉网格与基础色，不导入纹理。场地始终显示完整OBJ，并隐藏重复的三角flex绘制。GPU负责OpenGL绘制；碰撞与闭链求解在CPU。GUI仅等待下一物理tick剩余的墙钟。播放结束的`real_time_factor`为仿真时长除以循环墙钟，包含暂停，不含模型构建和窗口初始化。
 
-播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`；异地安装可显式指定 `--map-assets-dir`。本机资产实际在机械盘，逻辑入口保留在数据根。
+播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`。显式 `--map-assets-dir` 可指向原始几何 `verified_triangle_v2` 或搬迁后的任一版本目录；按已登记的资产指纹识别版本，三个文件须来自同一版本。
 
 MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，出生高度依据同源三角面射线计算。全RM的115D Jump接力默认从「平台下坡」（13.66, 9.20）m、台面Z约0.720m出生，车头沿场地+Y，向前即可下坡。网页可选择「平地」（1.0, 3.5）m并点击「重置到此区域」回到原起点。其余RM播放器仍从平地出生。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载；两引擎接触求解不宣称等价，摩擦0.5为地图原占位值。机器人全场通行与跳跃能力尚未验收。
 
-完整RM地图可加 `--rm-collision static-cache`。它保留原SHA、376,996个三角面和全部碰撞参数，仅缓存固定场地的顶点与碰撞树；GUI同步积分状态，无需每帧复制碰撞模型。此模式只支持MuJoCo的RM场景。Linux需使用3.8.0 Python绑定和专用原生库 `3.8.0+wheelleg.rm1`，缺库时启动会报错；dry-run只检查计划。
+两种RM地图都可加 `--rm-collision static-cache`。它保留所选资产的全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面），仅缓存固定场地的顶点与碰撞树；GUI同步积分状态，无需每帧复制碰撞模型。此模式只支持MuJoCo的RM场景。Linux需使用3.8.0 Python绑定和专用原生库 `3.8.0+wheelleg.rm1`，缺库时启动会报错；dry-run只检查计划。
 
 本机已构建专用库：`$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v1/lib`（`WHEEL_LEG_DATA_ROOT` 未设时为 `$HOME/wheel_leg_training_data`）。把对应目录作为**本次命令**的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击“继续”后计时和控制才推进。回退时去掉专用库环境参数并使用 `--rm-collision original`。
 

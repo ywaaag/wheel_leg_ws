@@ -551,7 +551,7 @@ class RelayPlayer:
             pitch=float(m["tilt"][0, 1]),
             contact_geometric_left=bool(m["normal"][0, 1] > 2),
             contact_geometric_right=bool(m["normal"][0, 0] > 2),
-            terrain="rmuc_2027_flat_base_v4" if self.terrain else "flat",
+            terrain=self.terrain.config["version"] if self.terrain is not None else "flat",
             spawn=self.spawn,
             owner="jump" if v.jump_owned else "motion",
             jump_ready=block is None,

@@ -1233,7 +1233,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument(
         "--map-assets-dir",
-        help="RM地图资产目录；默认数据根assets/terrains/RM/flat_base_v4，逐SHA校验USD/XML/OBJ",
+        help=(
+            "RM资产目录；默认数据根assets/terrains/RM/flat_base_v4，"
+            "可显式给 verified_triangle_v2 目录，逐SHA校验USD/XML/OBJ"
+        ),
     )
     play.add_argument(
         "--rm-collision",
