@@ -273,6 +273,8 @@ class WebControls(Controls):
         self.next_read = 0.0
         self.next_publish = 0.0
         self._keyboard_ramp = None
+        self._rate_anchor = None
+        self._rate = None
 
     def key(self, keycode):
         # GLFW keyboard never competes with the web command owner.
@@ -333,11 +335,24 @@ class WebControls(Controls):
                 self.model_selection = None
                 self.plan.error = None
             self.next_read = now + 0.02
+        if self.paused or self.reset_requested:
+            self._rate_anchor = self._rate = None
         if now >= self.next_publish:
             telemetry = plant.telemetry()
             if self._keyboard_ramp is not None:
                 telemetry = dict(telemetry, keyboard_command=[self.vx, self.yaw])
-            self.plan.publish(telemetry)
+            simulated = telemetry.get("simulation_time_s")
+            if simulated is None:
+                self._rate_anchor = self._rate = None
+            elif not (self.paused or self.reset_requested):
+                anchor = self._rate_anchor
+                if anchor is None or simulated < anchor[1]:
+                    self._rate_anchor = (now, simulated)
+                    self._rate = None
+                elif now - anchor[0] >= 0.5:
+                    self._rate = (simulated - anchor[1]) / (now - anchor[0])
+                    self._rate_anchor = (now, simulated)
+            self.plan.publish(dict(telemetry, real_time_factor=self._rate))
             self.next_publish = now + 0.1
 
 

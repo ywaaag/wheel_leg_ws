@@ -109,9 +109,12 @@ def test_arena_rejects_changed_assets_and_identifies_flex_contact(tmp_path):
         rmuc_scene.Arena(config)
 
 
-def test_cache_marks_same_geometry_and_retains_custom_numerics(tmp_path, monkeypatch):
+@pytest.mark.parametrize("runtime_version", ["3.8.0+wheelleg.rm1", "3.8.0+wheelleg.rm2"])
+def test_cache_marks_same_geometry_and_retains_custom_numerics(
+    tmp_path, monkeypatch, runtime_version
+):
     config = fixture_scene(tmp_path)
-    runtime = SimpleNamespace(mj_versionString=lambda: rmuc_scene.STATIC_CACHE_RUNTIME)
+    runtime = SimpleNamespace(mj_versionString=lambda: runtime_version)
     monkeypatch.setitem(sys.modules, "mujoco", runtime)
     trees = {}
     for mode in rmuc_scene.COLLISION_MODES:
@@ -151,3 +154,10 @@ def test_cache_rejected_outside_mujoco_rm(options, capsys):
         != 0
     )
     assert "static-cache仅可用于MuJoCo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("options", [("--headless",), ("--engine", "isaac"), ()])
+def test_viewer_fps_rejects_non_gui_or_out_of_range_before_loading(options, capsys):
+    fps = "30" if options else "121"
+    assert main(["play", "--checkpoint", "missing.pt", "--viewer-fps", fps, *options]) != 0
+    assert "--viewer-fps 仅用于 MuJoCo GUI，范围为 1–120" in capsys.readouterr().err

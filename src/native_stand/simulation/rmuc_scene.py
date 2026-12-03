@@ -10,7 +10,7 @@ import numpy as np
 from native_stand.artifacts.io import file_sha256, read_json
 
 COLLISION_MODES = ("original", "static-cache")
-STATIC_CACHE_RUNTIME = "3.8.0+wheelleg.rm1"
+STATIC_CACHE_RUNTIMES = ("3.8.0+wheelleg.rm1", "3.8.0+wheelleg.rm2")
 _CACHE_MARKER = "wheel_leg_rm_static_flex_v1"
 
 
@@ -55,9 +55,9 @@ class Arena:
             import mujoco
 
             version = mujoco.mj_versionString()
-            if version != STATIC_CACHE_RUNTIME:
+            if version not in STATIC_CACHE_RUNTIMES:
                 raise ValueError(
-                    f"RM static-cache需要{STATIC_CACHE_RUNTIME}，当前为{version}；"
+                    f"RM static-cache需要{' 或 '.join(STATIC_CACHE_RUNTIMES)}，当前为{version}；"
                     "请在启动命令上设置专用LD_LIBRARY_PATH，或使用--rm-collision original"
                 )
         self.folder = Path(config["directory"])
@@ -76,6 +76,7 @@ class Arena:
         self.default_spawn = config["default_spawn"]
         self.spawns = {self.default_spawn: config["spawns"][self.default_spawn], **config["spawns"]}
         self.model = None
+        self._ray_mesh = None
 
     def author(self, xml, world, scene, *, flat_approaches=False):
         # Import only geometry: retain robot timestep, gravity and controller.
@@ -114,6 +115,19 @@ class Arena:
             _require_static_cache(mujoco, model, self.flex_id)
         self.model = model
         model.geom_group[model.geom_bodyid != 0] = 1
+        ground = self.ground_ids[0]
+        material = model.geom_matid[ground]
+        alpha = model.geom_rgba[ground, 3] if material < 0 else model.mat_rgba[material, 3]
+        self._ray_mesh = None
+        if (
+            self.collision_mode == "static-cache"
+            and model.geom_bodyid[ground] == 0
+            and model.geom_type[ground] == mujoco.mjtGeom.mjGEOM_MESH
+            and alpha != 0
+            and np.flatnonzero(model.geom_group <= 0).tolist() == [ground]
+        ):
+            # Same triangle traversal as mj_ray, without scanning the other geoms.
+            self._ray_mesh = ground
         self.data = mujoco.MjData(model)
         mujoco.mj_forward(model, self.data)
         self.collision_record = dict(
@@ -131,24 +145,25 @@ class Arena:
         if self.model is None:
             raise ValueError("RM地图尚未安装碰撞模型")
         origin = np.array([0.0, 0.0, self.ray_top])
-        geom = np.empty(1, dtype=np.int32)
-        values = []
-        for point in xy.reshape(-1, 2):
+        geom = np.empty(1, dtype=np.int32) if self._ray_mesh is None else None
+        points = xy.reshape(-1, 2)
+        values = np.empty(len(points))
+        for i, point in enumerate(points):
             origin[:2] = point
-            distance = mujoco.mj_ray(
-                self.model,
-                self.data,
-                origin,
-                self.ray_down,
-                self.ray_groups,
-                True,
-                -1,
-                geom,
-            )
-            if distance < 0 or geom[0] not in self.ground_ids:
+            if self._ray_mesh is None:
+                distance = mujoco.mj_ray(
+                    self.model, self.data, origin, self.ray_down, self.ray_groups, True, -1, geom
+                )
+                found_ground = geom[0] in self.ground_ids
+            else:
+                distance = mujoco.mj_rayMesh(
+                    self.model, self.data, self._ray_mesh, origin, self.ray_down
+                )
+                found_ground = True
+            if not (distance >= 0 and found_ground):
                 raise ValueError("RM地图此处无碰撞表面；不外推平面")
-            values.append(self.ray_top - distance)
-        return np.asarray(values).reshape(xy.shape[:-1])
+            values[i] = self.ray_top - distance
+        return values.reshape(xy.shape[:-1])
 
     def check_bounds(self, xy):
         xy = np.asarray(xy)

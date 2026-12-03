@@ -291,6 +291,7 @@ function render(data) {
     '仿真加减速：前进 '+data.keyboard_ramp.vx_accel_m_s2+' m/s²，转向 '+data.keyboard_ramp.yaw_accel_rad_s2+' rad/s²';
   const rows=[['指令目标 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
     ['位置 X / Y m',t.position_xy],['当前地形',t.terrain],['最近重置区域',t.spawn],['仿真时间 s / 步数 / reset',[t.simulation_time_s,t.steps,t.resets]],
+    ['实时倍率（1× = 实时）',data.paused?'已暂停':Number.isFinite(t.real_time_factor)?t.real_time_factor.toFixed(2)+'×':null],
     ['控制归属',data.stair_manual?(t.active_model??'等待首包'):(jumpOwner??t.owner)],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
   if(t.keyboard_command)rows.splice(1,0,['斜坡后 vx / yaw',t.keyboard_command]);
   if(data.jump_supported)rows.push(['最近接棒',t.events?.map(e=>

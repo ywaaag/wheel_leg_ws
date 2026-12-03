@@ -1,6 +1,7 @@
 """Live relay timing consumers: zero simulator, optimizer or contact routing."""
 
 from contextlib import nullcontext
+from itertools import pairwise
 from types import SimpleNamespace as NS
 
 import pytest
@@ -340,6 +341,78 @@ def test_gui_pacing_does_not_add_dt_after_slow_physics(monkeypatch):
     viewer = NS(is_running=lambda: True, sync=lambda: None)
     playback.run_loop(p, playback.Controls(), steps=2, viewer=viewer)
     assert slept == []
+
+
+@pytest.mark.parametrize(("first_frame_s", "loop_s"), [(0.012, 0.080), (0.100, 0.1491)])
+def test_gui_recovers_short_render_stalls_with_bounded_backlog(monkeypatch, first_frame_s, loop_s):
+    import time
+
+    from native_stand.simulation.playback import Controls, run_loop
+
+    clock = 0.0
+    rendered = []
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def render():
+        rendered.append(clock)
+        if len(rendered) == 1:
+            advance(first_frame_s)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    monkeypatch.setattr(time, "sleep", advance)
+    plant = NS(physics_dt=0.001, execution=NS(tick=0), step=lambda _: advance(0.0001))
+    viewer = NS(is_running=lambda: True, sync=render)
+    result = run_loop(plant, Controls(), steps=80, viewer=viewer, viewer_fps=25)
+    assert result["physics_steps"] == 80
+    assert result["loop_wall_s"] == pytest.approx(loop_s)
+    assert len(rendered) >= 2
+    assert all(b - a >= 0.040 - 1e-9 for a, b in pairwise(rendered))
+
+
+def test_gui_resume_and_reset_rebase_the_pacing_clock(monkeypatch):
+    import time
+
+    from native_stand.simulation.playback import Controls, run_loop
+
+    clock = 0.0
+    started = []
+    idle = 0
+    controls = Controls(paused=True)
+    execution = NS(tick=0)
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def sync(plant):
+        nonlocal idle
+        if idle < 5:
+            assert plant.execution.tick == 0
+            idle += 1
+            return
+        controls.paused = False
+        controls.reset_requested = plant.execution.tick == 1
+
+    def step(_):
+        started.append(clock)
+        execution.tick += 1
+
+    def reset():
+        advance(0.020)
+        execution.tick = 0
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    monkeypatch.setattr(time, "sleep", advance)
+    controls.sync = sync
+    plant = NS(physics_dt=0.001, execution=execution, step=step, reset=reset)
+    viewer = NS(is_running=lambda: True, sync=lambda: None)
+    result = run_loop(plant, controls, steps=2, viewer=viewer)
+    assert started == pytest.approx([5 / 60, 5 / 60 + 0.021])
+    assert result["loop_wall_s"] == pytest.approx(5 / 60 + 0.022)
+    assert execution.tick == 1
 
 
 def test_static_arena_can_sync_viewer_using_integration_state():
