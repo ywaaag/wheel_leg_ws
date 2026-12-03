@@ -251,3 +251,103 @@ def test_holdout_must_match_the_actor_and_pass_before_zero_update_binding(tmp_pa
     record["independent_holdout"] = reference("not_accepted_handoff.json", handoff)
     with pytest.raises(ValueError, match="matching accepted independent holdout"):
         _check_frozen_holdout(record, paths)
+
+
+def test_explicit_not_accepted_warm_start_verifies_all_five_files(tmp_path):
+    from native_stand.artifacts.io import file_sha256, write_json
+    from native_stand.artifacts.motion_actor_admission import WARM_START_AUTH, _check_frozen_holdout
+    from native_stand.artifacts.runtime_paths import RuntimePaths
+
+    def ref(path):
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    original, actor, contract = [tmp_path / k for k in ("student.pt", "actor.pt", "contract.json")]
+    for path in (original, actor, contract):
+        path.write_text(path.name)
+    freeze = ref(
+        write_json(
+            tmp_path / "freeze.json",
+            dict(
+                actor=ref(original),
+                authorization={"PPO_updates": 0, "BC_rounds": 0},
+                final_feedback_for_training=False,
+                final_feedback_for_selection=False,
+            ),
+        )
+    )
+    final_path = tmp_path / "final.json"
+    final = dict(
+        version="motion050_wide_external_independent_final_v1",
+        freeze=freeze,
+        accepted=False,
+        full_declared_matrix_passed=False,
+        ppo_updates=0,
+        bc_rounds=0,
+        successful_pairing=True,
+        feedback_used_for_training_or_selection=False,
+        fixed_checkpoint_closed_loop=True,
+        parent_unchanged=True,
+    )
+    write_json(final_path, final)
+    handoff_path = tmp_path / "handoff.json"
+    handoff = dict(
+        version="motion050_wide_actor_only_handoff_v1",
+        stage="VERIFIED_ACTOR_SEED_ONLY",
+        architecture=[31, 2048, 1024, 512, 6],
+        actor=ref(actor),
+        output_contract=ref(contract),
+        candidate_freeze=freeze,
+        original_student=ref(original),
+        independent_final=ref(final_path),
+        ppo_updates=0,
+        bc_rounds=0,
+        ppo_authorization=0,
+        full_declared_matrix_passed=False,
+        accepted_for_deployment=False,
+    )
+    write_json(handoff_path, handoff)
+    record = dict(
+        source=ref(actor),
+        output_contract=ref(contract),
+        independent_holdout=ref(handoff_path),
+        remaining_formal_updates=8749,
+    )
+    paths = RuntimePaths.from_assets({})
+    with pytest.raises(ValueError, match="matching accepted independent holdout"):
+        _check_frozen_holdout(record, paths)
+    auth_path = tmp_path / "user_authorization.json"
+
+    def authorize():
+        record["independent_holdout"] = ref(handoff_path)
+        write_json(
+            auth_path,
+            dict(
+                version=WARM_START_AUTH,
+                decision="USER_EXPLICITLY_AUTHORIZED",
+                course=m.MANEUVER_COURSE,
+                status="NOT_ACCEPTED",
+                actor=record["source"],
+                original_student=ref(original),
+                output_contract=record["output_contract"],
+                handoff=record["independent_holdout"],
+                independent_final=ref(final_path),
+                conditional_remaining_formal_updates=8749,
+            ),
+        )
+        record["warm_start"] = dict(status="NOT_ACCEPTED", authorization=ref(auth_path))
+
+    authorize()
+    assert _check_frozen_holdout(record, paths)["accepted_for_deployment"] is False
+    for path in (actor, original, contract, handoff_path, final_path):
+        original_bytes = path.read_bytes()
+        path.write_bytes(original_bytes + b"\n")
+        with pytest.raises(ValueError, match="dependency SHA differs"):
+            _check_frozen_holdout(record, paths)
+        path.write_bytes(original_bytes)
+    final["feedback_used_for_training_or_selection"] = True
+    write_json(final_path, final)
+    handoff["independent_final"] = ref(final_path)
+    write_json(handoff_path, handoff)
+    authorize()
+    with pytest.raises(ValueError, match="matching accepted independent holdout"):
+        _check_frozen_holdout(record, paths)

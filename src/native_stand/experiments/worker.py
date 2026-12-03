@@ -156,6 +156,11 @@ class RunContext:
                 "attempt_id": self.attempt_id,
                 "first_update_verified": True,
                 "actual_updates": self.updates_used,
+                **(
+                    {"first_saved_update_verified": True, "checkpoint": self.latest_reference()}
+                    if self.job.diagnostics.get("startup_wait_for_saved_update")
+                    else {}
+                ),
             },
         )
         self.first_update_sent = True
@@ -184,7 +189,8 @@ class RunContext:
             updates_used=self.updates_used,
             samples_used=self.samples_used,
         )
-        self.verify_first_update()
+        if not self.job.diagnostics.get("startup_wait_for_saved_update"):
+            self.verify_first_update()
         return total
 
     def stage_remaining(self, stage: str) -> int:
@@ -332,6 +338,8 @@ class RunContext:
         )
         write_inventory(self.run_dir, self.checkpoints)
         _register_checkpoint(self.refs, self.run_dir, reference)
+        if self.job.diagnostics.get("startup_wait_for_saved_update") and self.updates_used > 0:
+            self.verify_first_update()
         return reference
 
     def checkpoint_io(self, state, *, update, stage, actor_changed, publication, published_paths):

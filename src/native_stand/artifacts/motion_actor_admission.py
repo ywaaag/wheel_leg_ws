@@ -1,19 +1,31 @@
 """Content-bound BC Actor admission into a new Motion PPO grant; no state conversion."""
 
+from pathlib import Path
+
 from .io import file_sha256, json_digest
 from .runtime_paths import RuntimePaths
 
 VERSION = "motion_wide_BC_actor_new_grant_v1"
 PREPARED = "motion_wide_BC_actor_existing_credit_prepared_v1"
-VERSIONS = (VERSION, PREPARED)
+WARM_START = "motion_v10_warm_start_existing_credit_v1"
+WARM_START_AUTH = "motion_explicit_user_warm_start_v1"
+VERSIONS = (VERSION, PREPARED, WARM_START)
 _V9 = "motion050_full_matrix_branch_v9"
 _V10 = "motion050_core_maneuver_branch_v10"
 
 
-def _bound_json(paths, ref):
+def _verify_ref(paths, ref):
     if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
         raise ValueError("Wide Actor handoff dependency SHA differs")
+
+
+def _bound_json(paths, ref):
+    _verify_ref(paths, ref)
     return paths.read(ref["path"])
+
+
+def _identity(ref):
+    return {key: ref[key] for key in ("path", "sha256")}
 
 
 def _check_frozen_holdout(record, paths):
@@ -36,13 +48,55 @@ def _check_frozen_holdout(record, paths):
         or handoff["candidate_freeze"] != final["freeze"]
         or handoff["original_student"] != freeze["actor"]
         or final["version"] != "motion050_wide_external_independent_final_v1"
-        or final["accepted"] is not True
-        or final["full_declared_matrix_passed"] is not True
         or final["successful_pairing"] is not True
         or final["feedback_used_for_training_or_selection"] is not False
         or final["ppo_updates"] != 0
     ):
         raise ValueError("Wide Actor preparation requires a matching accepted independent holdout")
+    warm = record.get("warm_start")
+    if warm is None:
+        if final["accepted"] is not True or final["full_declared_matrix_passed"] is not True:
+            raise ValueError(
+                "Wide Actor preparation requires a matching accepted independent holdout"
+            )
+        return handoff
+    if set(warm) != {"status", "authorization"} or warm["status"] != "NOT_ACCEPTED":
+        raise ValueError("Warm start must explicitly preserve NOT_ACCEPTED status")
+
+    # A handoff is evidence, not authorization. Independently bind the user's
+    # scope to these exact files, including the unstripped original Student.
+    grant = _bound_json(paths, warm["authorization"])
+    expected = dict(
+        version=WARM_START_AUTH,
+        decision="USER_EXPLICITLY_AUTHORIZED",
+        course=_V10,
+        status="NOT_ACCEPTED",
+        actor=record["source"],
+        original_student=_identity(freeze["actor"]),
+        output_contract=record["output_contract"],
+        handoff=record["independent_holdout"],
+        independent_final=handoff["independent_final"],
+        conditional_remaining_formal_updates=record["remaining_formal_updates"],
+    )
+    if (
+        grant != expected
+        or final["accepted"] is not False
+        or final["full_declared_matrix_passed"] is not False
+        or final.get("fixed_checkpoint_closed_loop") is not True
+        or final.get("parent_unchanged") is not True
+        or final.get("bc_rounds") != 0
+        or freeze.get("authorization") != {"PPO_updates": 0, "BC_rounds": 0}
+        or freeze.get("final_feedback_for_training") is not False
+        or freeze.get("final_feedback_for_selection") is not False
+        or handoff.get("ppo_updates") != 0
+        or handoff.get("bc_rounds") != 0
+        or handoff.get("ppo_authorization") != 0
+        or handoff.get("accepted_for_deployment") is not False
+        or handoff.get("full_declared_matrix_passed") is not False
+    ):
+        raise ValueError("Warm start authorization, independent evidence or budget differs")
+    for key in ("actor", "original_student", "output_contract"):
+        _verify_ref(paths, grant[key])
     return handoff
 
 
@@ -61,16 +115,30 @@ def _check_preparation(job, record, paths):
         "independent_holdout",
     }
     course = job.assets["branch_course"]["version"]
-    if set(record) != expected or (course == _V9 and record["independent_holdout"] is not None):
+    formal = record["version"] == WARM_START
+    warm = "warm_start" in record
+    if warm:
+        expected.add("warm_start")
+    if formal:
+        expected.update(("baseline", "run_path"))
+    if (
+        set(record) != expected
+        or (course == _V9 and record["independent_holdout"] is not None)
+        or (
+            warm
+            and (course != _V10 or not record["warm_start"] or not record["independent_holdout"])
+        )
+        or (formal and not warm)
+    ):
         raise ValueError("Prepared source needs the matching version-specific receipt")
     if record["independent_holdout"] is not None:
         _check_frozen_holdout(record, paths)
     if (
         job.initialization.mode != "actor_only"
-        or job.assets.get("preparation_only") is not True
+        or job.assets.get("preparation_only") is not (not formal)
         or job.assets.get("new_independent_authorization") is not False
         or job.limits.smoke_updates != 0
-        or job.limits.formal_updates != 0
+        or job.limits.formal_updates != (record["remaining_formal_updates"] if formal else 0)
         or job.limits.chain_wall_s is not None
         or job.ppo.critic_warmup_updates != 50
         or job.ppo.exploration_leg_rad <= 0
@@ -86,7 +154,7 @@ def _check_preparation(job, record, paths):
         or record["source"]["sha256"] != job.assets["source_policy_retention"]["source_sha256"]
         or record["branch_updates"] != 0
     ):
-        raise ValueError("Existing-credit Motion Actor preparation is strictly zero-budget")
+        raise ValueError("Existing-credit Motion Actor contract or allocation differs")
     state = paths.read(record["r2_state"]["path"])
     budget = paths.read(record["r2_budget"]["path"])
     used = budget["used"]["formal"]
@@ -103,7 +171,47 @@ def _check_preparation(job, record, paths):
         != record["remaining_formal_updates"]
     ):
         raise ValueError("Original r2 formal settlement differs")
+    if formal:
+        _check_warm_start_baseline(job, record, paths)
     return record
+
+
+def _check_warm_start_baseline(job, record, paths):
+    receipt = _bound_json(paths, record["baseline"])
+    if (
+        receipt.get("version") != "motion_v10_warm_start_isaac_baseline_v1"
+        or receipt.get("actor_sha256") != record["source"]["sha256"]
+        or receipt.get("target_course_sha256") != record["target_course_sha256"]
+        or receipt.get("independent_holdout_sha256") != record["independent_holdout"]["sha256"]
+        or receipt.get("ppo_updates") != 0
+        or receipt.get("budget_unchanged") is not True
+        or receipt.get("envs") != 344
+        or receipt.get("policy_steps") != 3020
+        or receipt.get("wall_cap_hit") is not False
+        or receipt.get("observation_dims") != [31, 881]
+        or receipt.get("finite") is not True
+        or receipt.get("penetration_safe") is not True
+        or receipt.get("engine_completed") is not True
+        or receipt.get("physical_gpu_uuid") != job.assets["physical_gpu_uuid"]
+        or receipt.get("gpu_sharing") != job.assets.get("motion_relay_gpu_sharing")
+        or job.runtime.envs != 4096
+        or job.runtime.steps_per_env != 64
+        or job.limits.sample_limit is not None
+        or job.diagnostics.get("startup_wait_for_saved_update") is not True
+        or not Path(record["run_path"]).is_absolute()
+        or Path(record["run_path"]).name != job.name
+    ):
+        raise ValueError("Motion v10 formal warm start requires its passed 344-env native baseline")
+    gates = receipt["retention"]
+    # All 18 retained cohorts participate in the real promotion gate.
+    if len(gates) != 18 or any(
+        row["status"] != "PASSED"
+        or row["ended"] != 16
+        or row["full"] / row["ended"] < (0.95 if row["profile"] < 0 else 0.85)
+        or row["passed"] / row["ended"] < (0.95 if row["profile"] < 0 else 0.50)
+        for row in gates.values()
+    ):
+        raise ValueError("Motion v10 baseline did not clear the training retention gate")
 
 
 def read_admission(job):
@@ -116,13 +224,17 @@ def read_admission(job):
     record = paths.read(reference["path"])
     if record.get("version") not in VERSIONS or record.get("branch") != "motion":
         raise ValueError("Unknown wide Actor admission")
-    preparing = record["version"] == PREPARED
-    keys = ("r2_state", "r2_budget") if preparing else ("authorization", "settlement", "allocation")
+    existing_credit = record["version"] in (PREPARED, WARM_START)
+    keys = (
+        ("r2_state", "r2_budget")
+        if existing_credit
+        else ("authorization", "settlement", "allocation")
+    )
     for key in ("source", "output_contract", *keys):
         ref = record[key]
         if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
             raise ValueError("Wide Actor dependency SHA differs: " + key)
-    if preparing:
+    if existing_credit:
         return _check_preparation(job, record, paths)
     prior_updates = record.get("prior_smoke_updates", 0)
     if prior_updates:
@@ -172,6 +284,10 @@ def require_allocation(job):
     paths = RuntimePaths.from_assets(job.assets)
     if record["version"] == PREPARED:
         raise ValueError("Prepared test Actor has no executable allocation")
+    if record["version"] == WARM_START:
+        return dict(
+            run_id=job.name, run_path=record["run_path"], smoke=0, formal=job.limits.formal_updates
+        )
     prior = record.get("prior_failed_zero")
     if prior:
         if file_sha256(paths.resolve(prior["path"])) != prior["sha256"]:
@@ -214,7 +330,7 @@ def validate_payload(payload, job, contract):
         or payload.get("execution_timing") != job.assets["delayed_execution"]
     ):
         raise ValueError("BC Actor inference, physical output or timing differs")
-    if record["version"] == PREPARED and record["independent_holdout"] is not None:
+    if record["version"] in (PREPARED, WARM_START) and record["independent_holdout"] is not None:
         paths = RuntimePaths.from_assets(job.assets)
         handoff = _bound_json(paths, record["independent_holdout"])
         if (
@@ -227,7 +343,7 @@ def validate_payload(payload, job, contract):
     retention = job.assets["source_policy_retention"]
     retention_version = (
         "supported_C0_qualified_nominal_source_KL_v2"
-        if record["version"] == PREPARED
+        if record["version"] in (PREPARED, WARM_START)
         else "motion48_per_command_nominal_source_KL_v4"
     )
     if (

@@ -482,18 +482,33 @@ def submit(
     deadline = time.monotonic() + wait_s
     messages: list[dict[str, Any]] = []
     try:
-        ready, _, _ = select.select([reader], [], [], wait_s)
-        if ready:
-            chunk = os.read(reader, 65536)
-            for line in chunk.split(b"\n"):
+        wait_for_save = job.diagnostics.get("startup_wait_for_saved_update") is True
+        pending = b""
+        chunk = b""
+        while True:
+            ready, _, _ = select.select([reader], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready or not (chunk := os.read(reader, 65536)):
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
                 if not line.strip():
                     continue
                 try:
                     messages.append(json.loads(line))
                 except (ValueError, UnicodeError):
                     messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
-            if messages:
-                handshake_message = messages[-1]
+            if (
+                not wait_for_save
+                or any(row.get("first_saved_update_verified") for row in messages)
+                or any(
+                    row.get("status") in ("FAILED", "COMPLETED", "STOPPED_BOUNDED")
+                    for row in messages
+                )
+                or time.monotonic() >= deadline
+            ):
+                break
+        if messages:
+            handshake_message = messages[-1]
     finally:
         os.close(reader)
     exit_code = child.poll()

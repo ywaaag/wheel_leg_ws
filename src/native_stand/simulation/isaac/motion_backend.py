@@ -185,7 +185,7 @@ def validate_job(job):
                 raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
-            from native_stand.artifacts.motion_actor_admission import PREPARED
+            from native_stand.artifacts.motion_actor_admission import PREPARED, WARM_START
 
             if descending and branch["version"] != PREPARED:
                 from native_stand.experiments.config import job_from_record
@@ -233,7 +233,9 @@ def validate_job(job):
                     require_downhill_evidence(descent_donor)
                 elif not outcome:
                     require_physical_evidence(parent)
-            if zero_speed and branch["version"] != PREPARED:
+            if zero_speed and branch["version"] not in (
+                (PREPARED, WARM_START) if maneuver else (PREPARED,)
+            ):
                 raise ValueError(
                     "Motion zero-speed preparation does not have an authorized Actor allocation yet"
                 )
@@ -247,7 +249,7 @@ def validate_job(job):
                         from .motion_unified_assets import require_matrix_evidence
 
                         require_matrix_evidence(job, donor=parent if grade_contact_repair else None)
-                else:
+                elif branch["version"] != WARM_START:
                     require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
@@ -478,7 +480,14 @@ def check_receive_compute_admission(job):
                 name in argv
                 for name in (b"calibrate_stair_firmware.py", b"replay_stair_calibration.py")
             )
-            if reserved and _approved_stair_training(argv, session, pid, sharing):
+            if sharing["mode"] == "identified_shared":
+                args = argv.decode(errors="replace").split("\0")
+                viewer = len(args) >= 2 and any(
+                    args[0] == v["executable"] and Path(args[1]).name == v["entrypoint"]
+                    for v in sharing.get("approved_viewers", [])
+                )
+                reserved = not (viewer or _approved_stair_training(argv, session, pid, sharing))
+            elif reserved and _approved_stair_training(argv, session, pid, sharing):
                 reserved = False
             if not reserved:
                 allowed.append({"pid": int(pid), "process": process})
@@ -888,8 +897,22 @@ class MotionProductionAdapter:
                 TRAINING_COURSE_RECORDS,
             )
             from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
+            from native_stand.artifacts.motion_actor_admission import WARM_START
 
-            if branch["version"] == ACTOR_GRANT:
+            if branch["version"] == WARM_START:
+                for key in (
+                    "source",
+                    "output_contract",
+                    "r2_state",
+                    "r2_budget",
+                    "independent_holdout",
+                    "baseline",
+                ):
+                    references["branch_" + key] = paths.view(branch[key])
+                references["branch_warm_start_authorization"] = paths.view(
+                    branch["warm_start"]["authorization"]
+                )
+            elif branch["version"] == ACTOR_GRANT:
                 for key in (
                     "source",
                     "output_contract",

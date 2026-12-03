@@ -820,3 +820,20 @@ def _run_fictional_skill(tmp_path, registry):
         if not torch.equal(parameter.detach(), params_before[name])
     ]
     assert any("log_std" not in name for name in changed), "权重参数必须实际变化"
+
+
+def test_submit_can_wait_for_the_first_saved_update(tmp_path):
+    job = load_job_config(
+        _config(
+            tmp_path,
+            diagnostics={"startup_wait_for_saved_update": True},
+            limits={"smoke_updates": 0, "formal_updates": 2},
+        )
+    )
+    handshake = submit(job, runs_root=tmp_path / "runs", run_id="saved_handshake", wait_s=60)
+    first = handshake["worker_reported"]
+    assert [m["status"] for m in handshake["worker_messages"]] == ["RUNNING", "FIRST_UPDATE"]
+    assert handshake["formal_started"] and first["first_saved_update_verified"]
+    assert first["checkpoint"]["update"] == first["actual_updates"] == 1
+    assert io.file_sha256(first["checkpoint"]["checkpoint"]) == first["checkpoint"]["sha256"]
+    assert _wait_terminal(Path(handshake["run"]))["status"] == "COMPLETED"
