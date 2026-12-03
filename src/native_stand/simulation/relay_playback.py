@@ -32,6 +32,36 @@ def _verified(ref):
     return Path(ref["path"])
 
 
+def _jump_inference_job(job, packet, spec):
+    if (spec.kind, spec.input_dim, spec.output_dim) != ("tanh", 115, 6):
+        raise ValueError("Unsupported declared relay network")
+    teacher_spec = spec_for_job(job, relay.contract(job))
+    if "student_run" not in packet:
+        if spec != teacher_spec:
+            raise ValueError("Jump inference contract differs from the frozen run")
+        return job
+
+    from native_stand.artifacts.io import identified_digest
+    from native_stand.tasks.jump.relay_supervision import HISTORY_LABELS
+
+    record = read_json(_verified(packet["student_run"]))
+    student_job = job_from_record(record["config"])
+    recipe = student_job.supervision
+    if (
+        (student_job.task, student_job.algorithm, student_job.backend)
+        != ("jump", "distillation", "cpu")
+        or recipe is None
+        or recipe.dataset.get("kind") != HISTORY_LABELS
+        or spec.hidden_dims not in relay_history.MCU_HIDDEN_DIMS
+        or spec != InferenceSpec.from_record(recipe.student)
+        or spec != replace(teacher_spec, hidden_dims=spec.hidden_dims)
+        or identified_digest(relay.contract(student_job))
+        != identified_digest(teacher_spec.output_contract)
+    ):
+        raise ValueError("Relay student may change only the declared MCU Actor widths")
+    return replace(job, model=replace(job.model, actor_hidden_dims=spec.hidden_dims))
+
+
 def prepare(
     checkpoint,
     inputs,
@@ -103,15 +133,7 @@ def prepare(
         relay_history.ACTION,
     ):
         raise ValueError("Relay explicit input/action contract differs")
-    if (spec.kind, spec.input_dim, spec.hidden_dims, spec.output_dim) != (
-        "tanh",
-        115,
-        (1024, 768, 512),
-        6,
-    ):
-        raise ValueError("Unsupported declared relay network")
-    if spec != spec_for_job(job, relay.contract(job)):
-        raise ValueError("Jump inference contract differs from the frozen run")
+    job = _jump_inference_job(job, packet, spec)
     if (motion.kind, motion.input_dim, motion.output_dim) != ("tanh", MOTION_ACTOR_DIM, 6) or (
         motion.input_contract.get("version"),
         motion.output_contract.get("input_version"),

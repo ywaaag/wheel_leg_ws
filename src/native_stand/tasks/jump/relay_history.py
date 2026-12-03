@@ -9,6 +9,7 @@ ACTOR_DIM = FRAMES * FRAME_DIM + 3 + 2
 INTERFACE = "jump_motion22_history5_time115_v1"
 ACTION = "jump_relay_history5_centered_150_80_v1"
 TICK_MS = 10
+MCU_HIDDEN_DIMS = ((160, 128, 64), (192, 96, 64), (256, 128, 64))
 
 
 class History:
