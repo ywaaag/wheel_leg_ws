@@ -9,6 +9,8 @@ VERSION = "motion_wide_BC_actor_new_grant_v1"
 PREPARED = "motion_wide_BC_actor_existing_credit_prepared_v1"
 WARM_START = "motion_v10_warm_start_existing_credit_v1"
 WARM_START_AUTH = "motion_explicit_user_warm_start_v1"
+BASELINE_START_AUTH = "motion_v10_explicit_dr_spin_start_v1"
+_DR_SPIN_KEYS = ("anchor_yaw_positive_0", "anchor_yaw_negative_0")
 VERSIONS = (VERSION, PREPARED, WARM_START)
 _V9 = "motion050_full_matrix_branch_v9"
 _V10 = "motion050_core_maneuver_branch_v10"
@@ -121,6 +123,8 @@ def _check_preparation(job, record, paths):
         expected.add("warm_start")
     if formal:
         expected.update(("baseline", "run_path"))
+        if "baseline_start_authorization" in record:
+            expected.add("baseline_start_authorization")
     if (
         set(record) != expected
         or (course == _V9 and record["independent_holdout"] is not None)
@@ -203,15 +207,37 @@ def _check_warm_start_baseline(job, record, paths):
     ):
         raise ValueError("Motion v10 formal warm start requires its passed 344-env native baseline")
     gates = receipt["retention"]
-    # All 18 retained cohorts participate in the real promotion gate.
+    allowed = ()
+    if "baseline_start_authorization" in record:
+        authorization = _bound_json(paths, record["baseline_start_authorization"])
+        if authorization != dict(
+            version=BASELINE_START_AUTH,
+            decision="USER_EXPLICITLY_AUTHORIZED",
+            baseline=record["baseline"],
+            source=record["source"],
+            run_path=record["run_path"],
+            waived_prelaunch_retention=list(_DR_SPIN_KEYS),
+        ):
+            raise ValueError("Motion v10 baseline start authorization differs")
+        allowed = _DR_SPIN_KEYS
     if len(gates) != 18 or any(
-        row["status"] != "PASSED"
-        or row["ended"] != 16
-        or row["full"] / row["ended"] < (0.95 if row["profile"] < 0 else 0.85)
-        or row["passed"] / row["ended"] < (0.95 if row["profile"] < 0 else 0.50)
-        for row in gates.values()
+        not _baseline_cohort_passes(key, row, allowed) for key, row in gates.items()
     ):
         raise ValueError("Motion v10 baseline did not clear the training retention gate")
+
+
+def _baseline_cohort_passes(key, row, allowed):
+    if row["ended"] != 16 or not 0 <= row["passed"] <= row["full"] <= 16:
+        return False
+    if key in allowed and row["status"] == "FAILED":
+        # Explicit launch decision only: no waiver for incomplete or fallen episodes.
+        return row["profile"] == 0 and row["full"] == row["ended"]
+    nominal = row["profile"] < 0
+    return (
+        row["status"] == "PASSED"
+        and row["full"] / row["ended"] >= (0.95 if nominal else 0.85)
+        and row["passed"] / row["ended"] >= (0.95 if nominal else 0.50)
+    )
 
 
 def read_admission(job):

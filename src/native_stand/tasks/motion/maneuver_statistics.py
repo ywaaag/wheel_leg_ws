@@ -445,7 +445,8 @@ def episode_class(base_class, *, version=VERSION):
                         & (count >= (0.90 * planned).ceil())
                         & ~result[0][ids]
                     )
-                    full = torch.where(unified.short_focus(axis), short_full, full)
+                    # Dynamic rows, including v10 slopes, have their own bounded coverage window.
+                    full = torch.where(unified.short_focus(axis) & ~dynamic, short_full, full)
                     if self.maneuver:
                         turn_planned = ((end[ids] - start[ids]) * 100).round()
                         turn_full = (self.n[ids] >= 3000) & (count >= (0.90 * turn_planned).ceil())

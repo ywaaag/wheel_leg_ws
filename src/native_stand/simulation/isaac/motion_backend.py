@@ -912,6 +912,10 @@ class MotionProductionAdapter:
                 references["branch_warm_start_authorization"] = paths.view(
                     branch["warm_start"]["authorization"]
                 )
+                if "baseline_start_authorization" in branch:
+                    references["branch_baseline_start_authorization"] = paths.view(
+                        branch["baseline_start_authorization"]
+                    )
             elif branch["version"] == ACTOR_GRANT:
                 for key in (
                     "source",

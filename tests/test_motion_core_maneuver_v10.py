@@ -418,3 +418,70 @@ def test_slope_contact_pairs_reduce_raw_loads_without_downhill_geometry(
     torch.testing.assert_close(body, torch.tensor([4.0]))
     assert pairs._risers.tolist() == [0]
     assert env.motion_matrix_readback["contact_pairs"]["includes_only_own_lane"]
+
+
+def test_slope_full_uses_dynamic_coverage_at_1500_steps():
+    e = environment()
+    names = ["focus_slope_ramp_0_grade_1_ramp_-1", "focus_slope_ramp_0_grade_1_ramp_0"]
+    e.stage_spec.update(
+        command_program_version=m.MANEUVER_PROGRAM,
+        commands=[[1.0, 0.0]] * 2,
+        cohort_keys=[[name] for name in names],
+        cohort_purposes=names,
+        maneuver_tasks=["slope_ramp"] * 2,
+        terrain_families=["grade"] * 2,
+        sampling_slots=[0, 1],
+    )
+    e.student_actor_valid[:] = True
+    e.standing_snapshot = torch.zeros(2, 10)
+    e.motion_flat_terrain = torch.zeros(2, dtype=torch.bool)
+    e.target_xy = torch.tensor([[1.0, 0.0]] * 2)
+    e.motion_timing = SimpleNamespace(tick=0, dr=SimpleNamespace(profiles=torch.tensor([-1, 0])))
+    not_done = torch.zeros(2, dtype=torch.bool)
+    rt = UnifiedRuntime.__new__(UnifiedRuntime)
+    rt.env = e
+    rt.maneuver = rt.outcome = True
+    rt.progressive = False
+    rt.height_turn = None
+    rt.relaxed_retention = not_done
+    rt.axis = torch.full((2,), u.SLOPE)
+    rt.wave = torch.zeros(2, 4)
+    rt.dynamic_kind = torch.ones(2, dtype=torch.long)
+    rt.progress = Progress(2, device="cpu", outcome=True, zero_speed=True, maneuver=True)
+    rt.matrix = SimpleNamespace(
+        push_ids=torch.zeros(0, dtype=torch.long),
+        push_end=660,
+        push_time=torch.zeros(2),
+        push_mask=not_done,
+        native_hit=not_done,
+        curb_pass=not_done,
+    )
+    e.motion_unified = rt
+    s = episode_class(object, version=RESPONSE_VERSION)(e)
+    start, end = rt.scoring_bounds()
+    assert start.tolist() == [1.0, 1.0] and end.tolist() == [13.0, 13.0]
+    steps = e.rise_hold.episode.steps
+    for step in range(1, 1501):
+        steps[:] = step
+        age = (steps - 1) * 0.01
+        e.motion_action_command, _ = rt.command(age, e.target_xy, e.maneuver_goal_height)
+        e.recovery_snapshot[:, 7] = e.motion_action_command[:, 0]
+        # A second otherwise identical row drops enough in-window samples to be incomplete.
+        e.student_actor_valid[1] = not 200 <= step < 300
+        s.observe_final((not_done, ~not_done if step == 1500 else not_done))
+    assert s.hold[0] == 1201
+    assert s.dynamic_response.count[0, 0] == 1200
+    assert s.complete.tolist() == [1, 0]
+    assert s.passed.tolist() == [1, 0]
+
+
+def test_explicit_spin_launch_waiver_never_accepts_an_incomplete_or_standing_row():
+    from native_stand.artifacts.motion_actor_admission import _baseline_cohort_passes
+
+    row = dict(profile=0, ended=16, full=16, passed=5, status="FAILED")
+    key = "anchor_yaw_positive_0"
+    assert not _baseline_cohort_passes(key, row, ())
+    assert _baseline_cohort_passes(key, row, (key,))
+    assert not _baseline_cohort_passes(key, {**row, "full": 15}, (key,))
+    assert not _baseline_cohort_passes(key, {**row, "profile": -1}, (key,))
+    assert not _baseline_cohort_passes("anchor_low_stand025_0", row, (key,))
