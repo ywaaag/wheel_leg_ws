@@ -351,3 +351,70 @@ def test_explicit_not_accepted_warm_start_verifies_all_five_files(tmp_path):
     authorize()
     with pytest.raises(ValueError, match="matching accepted independent holdout"):
         _check_frozen_holdout(record, paths)
+
+
+@pytest.mark.parametrize("descent_fields_present", [False, True])
+def test_slope_contact_pairs_reduce_raw_loads_without_downhill_geometry(
+    monkeypatch, descent_fields_present
+):
+    import sys
+
+    wp = pytest.importorskip("warp")
+
+    from native_stand.simulation.isaac.motion_downhill_contacts import ContactPairs
+
+    wp.init()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: None)
+    monkeypatch.setattr(wp, "stream_from_torch", lambda _stream: None)
+    names = ["wheel_a", "wheel_b", "chassis"]
+    prims = [f"/World/envs/env_1/Robot/{name}" for name in names]
+    view = SimpleNamespace(
+        sensor_paths=prims,
+        filter_paths=[["/World/envs/env_1/grade"]] * len(prims),
+        sensor_count=len(prims),
+        filter_count=1,
+        max_contact_data_count=48,
+    )
+
+    def contact_data(*, dt):
+        assert dt == 0.001
+
+        def array(x, dtype):
+            return wp.array(x, dtype=dtype, device="cpu")
+
+        return (
+            array([[25.0], [30.0], [4.0]], wp.float32),
+            array([[0.0, 0.0, 0.0]] * 3, wp.float32),
+            array([[0.0, 0.0, 1.0]] * 3, wp.float32),
+            array([[-0.001], [-0.002], [0.0]], wp.float32),
+            array([[1], [1], [1]], wp.uint32),
+            array([[0], [1], [2]], wp.uint32),
+        )
+
+    view.get_contact_data = contact_data
+    factory = SimpleNamespace(create_rigid_contact_view=lambda *_a, **_kw: view)
+    monkeypatch.setitem(
+        sys.modules,
+        "isaaclab_physx.physics",
+        SimpleNamespace(PhysxManager=SimpleNamespace(get_physics_sim_view=lambda: factory)),
+    )
+    env = SimpleNamespace(
+        sensor=SimpleNamespace(body_names=names, body_physx_view=SimpleNamespace(prim_paths=prims)),
+        wheel_sensor_ids=[0, 1],
+        scene=SimpleNamespace(env_origins=torch.zeros(2, 3)),
+        device="cpu",
+        physics_dt=0.001,
+        motion_matrix_readback={},
+    )
+    if descent_fields_present:
+        env.motion_downhill_risers = torch.tensor([1, 3])
+    pairs = ContactPairs(
+        env, torch.tensor([1]), custom_collider=lambda slot: f"/World/envs/env_{slot}/grade"
+    )
+    tread_loads, body, guide, invalid = pairs.read()
+    assert not tread_loads.any() and not invalid.any() and not guide.any()
+    torch.testing.assert_close(pairs.main_raw, torch.tensor([[25.0, 30.0]]))
+    torch.testing.assert_close(pairs.min_gap, torch.tensor([-0.002]))
+    torch.testing.assert_close(body, torch.tensor([4.0]))
+    assert pairs._risers.tolist() == [0]
+    assert env.motion_matrix_readback["contact_pairs"]["includes_only_own_lane"]
