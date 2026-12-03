@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from . import unified_level as u
@@ -85,8 +87,7 @@ class DynamicResponse:
 
     def observe(self, *, ticks, kind, target, command, actual, posture, valid):
         age = ticks[:, None]
-        amp = target.abs()[:, None]
-        tolerance = (0.15 * amp).clamp_min(0.20)
+        tolerance = (0.15 * target.abs()[:, None]).clamp_min(0.20)
         edges, ends = self._edges_and_ends(kind)
         elapsed = age - edges
         physical_ramp = torch.where(kind[:, None] == 2, BURST_RAMP, 0)
@@ -125,7 +126,8 @@ class DynamicResponse:
         stable = live & (elapsed >= physical_ramp) & (error <= response_tolerance)
         # Body longitudinal speed is measured before reset. Integrate
         # travel toward the old target until the first sustained near-stop.
-        approach_speed = (-actual[:, None] * self.directions).clamp_min(0)
+        direction = self.directions * torch.where(target[:, None] < 0, -1, 1)
+        approach_speed = (-actual[:, None] * direction).clamp_min(0)
         self.brake_travel.add_(
             torch.where(live & self.braking & (self.response < 0), 0.01 * approach_speed, 0)
         )
@@ -134,10 +136,10 @@ class DynamicResponse:
         self.response.copy_(torch.where(hit, elapsed, self.response))
         # During braking, overshoot means crossing zero in the opposite
         # direction; still travelling in the original direction is lag.
-        overshoot = ((actual[:, None] - amp * self.endpoints) * self.directions).clamp_min(0)
+        overshoot = ((actual[:, None] - target[:, None] * self.endpoints) * direction).clamp_min(0)
         self.overshoot.copy_(torch.maximum(self.overshoot, torch.where(live, overshoot, 0)))
 
-    def summary(self, ids, *, kind, target):
+    def summary(self, ids, *, kind, target, slope=None):
         c = self.count[ids]
         error = self.errors[ids]
         accepted = self.response[ids] >= 0
@@ -165,6 +167,11 @@ class DynamicResponse:
         steady_ok = (steady_peak <= u.ANGLE_PEAK).all(-1) & (
             steady_sq <= c[..., None] * self.steady_rms_limits_sq
         ).all(-1)
+        if slope is not None:
+            terrain_steady_ok = (steady_peak <= math.radians(u.ROUGH_PEAK_DEG)).all(-1) & (
+                steady_sq[..., :2] <= c[..., None] * math.radians(u.ROUGH_RMS_DEG) ** 2
+            ).all(-1)
+            steady_ok = torch.where(slope[:, None], terrain_steady_ok, steady_ok)
         transition_ok = (transient_peak <= self.transient_limit).all(dim=(-1, -2))
         packed = torch.cat(
             (

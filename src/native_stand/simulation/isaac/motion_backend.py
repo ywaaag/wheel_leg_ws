@@ -69,9 +69,18 @@ def validate_job(job):
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
     outcome = job.curriculum.version in unified.OUTCOME_COURSES
     full_matrix = job.curriculum.version in complete_matrix.COURSES
-    zero_speed = job.curriculum.version == complete_matrix.ZERO_COURSE
+    zero_speed = job.curriculum.version in complete_matrix.ZERO_SPEED_COURSES
+    maneuver = job.curriculum.version == complete_matrix.MANEUVER_COURSE
     matrix_scene = job.assets.get(complete_matrix.SCENE)
-    valid_scenes = complete_matrix.scene_configurations() if full_matrix else (None,)
+    valid_scenes = (
+        (complete_matrix.maneuver_scene(),)
+        if maneuver
+        else complete_matrix.scene_configurations()
+        if full_matrix
+        else (None,)
+    )
+    if maneuver and (not job.assets.get("terrain_scene") or complete_matrix.EVIDENCE in job.assets):
+        raise ValueError("Motion v10 requires H1 and cannot inherit v8 matrix evidence")
     if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
     grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))
@@ -103,7 +112,9 @@ def validate_job(job):
     ):
         raise ValueError("Downhill is only supported by the explicit Motion v4 course")
     if job.reward.fields.get("outcome_scoring") != (
-        unified.outcome_scoring_configuration(zero_speed=zero_speed) if outcome else None
+        unified.outcome_scoring_configuration(zero_speed=zero_speed, maneuver=maneuver)
+        if outcome
+        else None
     ):
         raise ValueError("Motion outcome course requires its explicit scoring contract")
 
@@ -223,7 +234,9 @@ def validate_job(job):
                 elif not outcome:
                     require_physical_evidence(parent)
             if zero_speed and branch["version"] != PREPARED:
-                raise ValueError("Motion v9 does not have an authorized Actor allocation yet")
+                raise ValueError(
+                    "Motion zero-speed preparation does not have an authorized Actor allocation yet"
+                )
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:
                     # The grade patch leaves the separately isolated descent

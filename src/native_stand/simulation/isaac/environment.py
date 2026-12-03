@@ -200,9 +200,9 @@ def environment(
             raise RuntimeError("stand-policy execution forbidden")
 
     quality = {}
-    if job.assets.get(SCENE_KEY):
-        # The legacy bundle still supplies the established base reward, but its
-        # quality implementation predates the downhill support clock.
+    if job.assets.get(SCENE_KEY) or job.assets.get(MATRIX_SCENE):
+        # The current quality implementation is shared by the unified matrix,
+        # regardless of whether the descent plant is enabled.
         from native_stand.tasks.motion.quality_termination import QualityTermination
 
         quality["quality_termination_factory"] = QualityTermination

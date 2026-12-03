@@ -148,14 +148,14 @@ def mesh(family, grade=0, rise=m.CURB_RISE):
 
 
 class Surface:
-    def __init__(self, base, origins, family, grades):
+    def __init__(self, base, origins, family, grades, *, available_grades=m.GRADES):
         self.base, self.origins = base, origins
         self.rows = family > 0
         self.family_ids = torch.where(self.rows, 6 + family, base.family_ids)
         self.groups = []
         for index, name in enumerate(m.FAMILIES, 1):
             if index < 3:
-                for grade in m.GRADES:
+                for grade in available_grades:
                     ids = ((family == index) & (grades == grade)).nonzero().flatten()
                     if len(ids):
                         samples = tuple(
@@ -273,7 +273,7 @@ def articulation_solver(env, row, *, override=None):
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if config not in m.scene_configurations():
+    if config not in (*m.scene_configurations(), m.maneuver_scene()):
         raise ValueError("Motion matrix collision declaration differs")
     grade_contact = config.get("grade_contact")
     stage = env.sim.stage
@@ -282,9 +282,13 @@ def setup(env, config):
     family = slots.new_tensor(
         [m.FAMILIES.index(f) + 1 if f in m.FAMILIES else 0 for f in values["terrain_families"]]
     )[slots]
+    families = config.get("families", m.FAMILIES)
+    if any(f in m.FAMILIES and f not in families for f in values["terrain_families"]):
+        raise ValueError("Terrain cohort is outside the declared Motion scene")
+    table = config["grades_deg"]
     grades = slots.new_tensor(
         [
-            m.GRADES[i]
+            table[i]
             if f in m.FAMILIES[:2]
             else round(m.curb_rise_for_level(i) * 1000)
             if f in m.FAMILIES[2:]
@@ -353,7 +357,9 @@ def setup(env, config):
             or any(group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes)
         ):
             raise RuntimeError("Motion matrix collision readback differs")
-    env.motion_surface = Surface(env.motion_surface, origins, family, grades)
+    env.motion_surface = Surface(
+        env.motion_surface, origins, family, grades, available_grades=table
+    )
     env.motion_flat_terrain = env.motion_surface.family_ids == 0
     env.motion_terrain_ids = env.motion_surface.family_ids
     env.motion_matrix_families = family
@@ -362,7 +368,9 @@ def setup(env, config):
     env.motion_matrix_wheel_material_write = config.get("wheel_material_write")
     env.motion_matrix_single_side_witness = config.get("single_side_witness")
     env.motion_matrix_curb_witness = config.get("curb_witness")
-    env.motion_downhill_rigid_rows |= live
+    env.motion_downhill_rigid_rows = (
+        getattr(env, "motion_downhill_rigid_rows", torch.zeros_like(live)) | live
+    )
     env.motion_matrix_readback = dict(
         geometry_sha256={
             f"{m.FAMILIES[f - 1]}/{g}": json_digest(v) for (f, g), v in geometry.items()

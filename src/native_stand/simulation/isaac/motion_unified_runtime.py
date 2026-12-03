@@ -18,7 +18,8 @@ class UnifiedRuntime:
         program = stage["command_program_version"]
         self.progressive = program in u.PROGRESSIVE_PROGRAMS
         self.outcome = program in u.OUTCOME_PROGRAMS
-        self.zero_speed = program == matrix.ZERO_PROGRAM
+        self.zero_speed = program in matrix.ZERO_SPEED_PROGRAMS
+        self.maneuver = program == matrix.MANEUVER_PROGRAM
         self.progress = Progress(
             env.num_envs,
             device=env.device,
@@ -26,12 +27,29 @@ class UnifiedRuntime:
             outcome=self.outcome,
             complete_matrix=program in matrix.PROGRAMS,
             zero_speed=self.zero_speed,
+            maneuver=self.maneuver,
         )
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
         self.level_table = make(stage["unified_levels"])
         slots = make(stage["sampling_slots"])
         self.axis = self.axis_table[slots].clone()
+        if self.maneuver:
+            self.relaxed_retention = make(
+                [
+                    int(
+                        p >= 0 and a == 0.50 and not purpose.startswith("focus_") and vx == yaw == 0
+                    )
+                    for p, a, purpose, (vx, yaw) in zip(
+                        stage["identified_profiles"],
+                        stage["identified_amplitudes"],
+                        stage["cohort_purposes"],
+                        stage["commands"],
+                        strict=True,
+                    )
+                ]
+            ).bool()
+
         self.drop_ids = (self.axis == u.DROP).nonzero(as_tuple=True)[0]
         self.weight = torch.ones(env.num_envs, device=env.device)
         self.wave = self.weight.new_zeros(env.num_envs, 4)
@@ -375,6 +393,23 @@ class UnifiedRuntime:
             loads[self.downhill.ids] = self.downhill.progress.load
         return loads
 
+    def dynamic_clock(self, step, goals):
+        return step - u.maneuver_height_delay(goals) if self.maneuver else step
+
+    def dynamic_rows(self):
+        return (self.axis == u.DYNAMIC) | (self.maneuver & (self.axis == u.SLOPE))
+
+    def scoring_bounds(self):
+        e = self.env
+        start = u.scoring_start(e.target_xy, e.maneuver_goal_height, self.axis)
+        end = u.scoring_end(self.axis, outcome=self.outcome)
+        delay = u.maneuver_height_delay(e.maneuver_goal_height) * 0.01
+        dynamic = self.dynamic_rows()
+        start = torch.where(dynamic, 1.0 + delay, start)
+        end = torch.where(dynamic, 13.0 + delay, end)
+        start[self.matrix.push_ids] = (self.matrix.push_end + 500) * 0.01
+        return start, end
+
     def command(self, age, target, goals):
         r = self.progress
         cmd, rate = u.schedule(
@@ -389,8 +424,11 @@ class UnifiedRuntime:
         )
         if self.dynamic_kind is not None:
             kind = self.dynamic_kind[self.env.command_index]
+            relative = age
+            if self.maneuver:
+                relative = self.dynamic_clock((age * 100).round().long(), goals) * 0.01
             cmd[:, 0] = torch.where(
-                self.axis == u.DYNAMIC, u.dynamic_speed(age, target, kind), cmd[:, 0]
+                self.dynamic_rows(), u.dynamic_speed(relative, target, kind), cmd[:, 0]
             )
         return cmd, rate
 
@@ -400,7 +438,7 @@ class UnifiedRuntime:
         if self.downhill is not None:
             settled[self.downhill.ids] = self.downhill.progress.final_tick >= 0
         quiet, ramp = u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
-        dynamic = self.axis == u.DYNAMIC
+        dynamic = self.dynamic_rows()
         return quiet & ~dynamic, ramp & ~dynamic
 
     def finish(self, result):
@@ -408,8 +446,9 @@ class UnifiedRuntime:
         short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
         terminal, truncated = result
         step = e.rise_hold.episode.steps
+        relative = self.dynamic_clock(step, e.maneuver_goal_height)
         due = (short & (step >= u.SHORT_STEPS)) | (
-            (self.axis == u.DYNAMIC) & (step >= u.DYNAMIC_STEPS)
+            (self.axis == u.DYNAMIC) & (relative >= u.DYNAMIC_STEPS)
         )
         if self.outcome:
             due |= u.short_focus(self.axis) & (step >= u.SHORT_FOCUS_STEPS)

@@ -129,12 +129,16 @@ class Runtime:
         slots = self.fresh_tick.new_tensor(e.stage_spec["sampling_slots"])
         self.push_ids = (
             torch.as_tensor(
-                [p == "recovery_initial_push" for p in e.stage_spec["cohort_purposes"]],
+                [m.is_push_purpose(p) for p in e.stage_spec["cohort_purposes"]],
                 device=e.device,
             )[slots]
             .nonzero()
             .flatten()
         )
+        self.push_start = m.MANEUVER_PUSH_STEP if unified.maneuver else 300
+        self.push_end = self.push_start + 10
+        self.push_mask = torch.zeros_like(self.native_hit)
+        self.push_mask[self.push_ids] = True
         self.wrench = unified.weight.new_zeros(len(self.push_ids), 1, 3)
         self.push_direction = self.wrench.clone()
         contact_settings = getattr(e, "motion_matrix_grade_contact", None)
@@ -265,7 +269,7 @@ class Runtime:
         self.wrench.copy_(
             self.push_direction
             * (self.parent.weight[ids] * 0.35 / (0.10 * 9.81))[:, None, None]
-            * ((t >= 300) & (t < 310))[:, None, None]
+            * ((t >= self.push_start) & (t < self.push_end))[:, None, None]
         )
         self._write_wrench()
 
@@ -332,8 +336,9 @@ class Runtime:
             self.curb_dwell[ids] = torch.where(ok, self.curb_dwell[ids] + 1, 0)
             self.curb_pass[ids] |= self.curb_dwell[ids] >= 25
         ids = self.push_ids
-        step = e.rise_hold.episode.steps[ids] - 310
+        step = e.rise_hold.episode.steps[ids] - self.push_end
         loads = s[ids, 10:12]
+        goal = e.maneuver_goal_height[ids] if self.parent.maneuver else 0.34
         stable = (
             valid[ids]
             & ~terminated[ids]
@@ -345,7 +350,7 @@ class Runtime:
             & (p[ids, :2].abs() <= u.ANGLE_PEAK).all(-1)
             & (p[ids, 4:6].abs() <= u.MIRROR_RMS).all(-1)
             & (p[ids, 9] < 0.35)
-            & ((s[ids, 6] - 0.34).abs() <= 0.02)
+            & ((s[ids, 6] - goal).abs() <= 0.02)
         )
         self.push_dwell[ids] = torch.where(stable, self.push_dwell[ids] + 1, 0)
         self.push_time[ids] = torch.where(

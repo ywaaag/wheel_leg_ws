@@ -1,0 +1,253 @@
+"""The v10 SplitCourse, command/response clock and actual standing score."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from test_motion_window_accounting import environment
+
+from native_stand.simulation.isaac.motion_unified_runtime import UnifiedRuntime
+from native_stand.tasks.motion import complete_matrix as m
+from native_stand.tasks.motion import unified_level as u
+from native_stand.tasks.motion.dynamic_response import DynamicResponse
+from native_stand.tasks.motion.maneuver_statistics import RESPONSE_VERSION, episode_class
+from native_stand.tasks.motion.split_course import SplitCourse
+from native_stand.tasks.motion.unified_progress import Progress
+
+FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_v10_review_can_advance_all_axes_with_feasible_sample_counts():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "configs/jobs/motion050_core_maneuver_v10_actor_prepared.json"
+    )
+    job = json.loads(path.read_text())
+    config = job["curriculum"]["stages"][0]
+    assert config == job["assets"]["branch_course"]
+    assert config["DR_amplitudes"] == [0.25, 0.50]
+    assert job["assets"][m.SCENE]["grades_deg"] == [5, 8, 10]
+    assert job["limits"]["smoke_updates"] == job["limits"]["formal_updates"] == 0
+    assert job["initialization"]["mode"] == "actor_only"
+    assert job["ppo"]["critic_warmup_updates"] == 50
+    assert "motion_downhill_scene" not in job["assets"]
+    course = SplitCourse(config["version"])
+    state = course.initial_state(config)
+    for update in range(100, 1100, 100):
+        stage = course.stage_config(state["stage"], 4096, state=state)
+        assert len(stage["sampling_slots"]) == 4096
+        assert not ({"downhill020", m.CURB} & set(stage["maneuver_tasks"]))
+        assert not ({"single_side", "threshold005", "step005"} & set(stage["terrain_families"]))
+        rows = []
+        dynamic_heights, turn_heights, push_heights = set(), set(), set()
+        for row, key in zip(course.task_rows(state, 4096), stage["cohort_keys"], strict=True):
+            axis = u.axis_id(row["axis"])
+            height = row["goal_height"]
+            duration = 3020
+            if axis in (u.BRAKE, u.LAUNCH, u.DROP):
+                duration = u.SHORT_STEPS
+            elif axis == u.DYNAMIC:
+                duration = u.DYNAMIC_STEPS + (
+                    round(200 + abs(height - 0.34) / 0.02 * 100) if height != 0.34 else 0
+                )
+                dynamic_heights.add(height)
+            elif u.short_focus(axis):
+                duration = u.SHORT_FOCUS_STEPS
+            if axis == u.TURN:
+                turn_heights.add(height)
+            if m.is_push_purpose(row["purpose"]):
+                push_heights.add(height)
+            ended = row["count"] * (6400 // duration)
+            assert ended >= 16, row
+            rows.append(
+                dict(
+                    key=key,
+                    axis=row["axis"],
+                    profile=row["profile"],
+                    purpose=row["purpose"],
+                    slot_count=row["count"],
+                    ended_episodes=ended,
+                    completed_episodes=ended,
+                    pass_fraction=1.0,
+                )
+            )
+        assert dynamic_heights == set(m.HEIGHTS)
+        assert turn_heights == push_heights == {0.25, 0.34, 0.40}
+        assert sum(r["slot_count"] for r in rows if m.is_push_purpose(r["purpose"])) > 144
+        assert sum(r["slot_count"] for r in rows if "_modal" in r["purpose"]) >= 48
+        state, decision = course.advance(
+            state,
+            dict(version=RESPONSE_VERSION, stage_revision=stage["id"], rows=rows),
+            update,
+            envs=4096,
+        )
+        assert decision["retention_gate"]["status"] == "PASSED"
+    assert state["levels"] == {key: len(values) - 1 for key, values in config["targets"].items()}
+
+
+def test_v10_height_delays_both_native_command_and_response_clock():
+    rt = UnifiedRuntime.__new__(UnifiedRuntime)
+    rt.maneuver = rt.outcome = True
+    rt.axis = torch.tensor([u.DYNAMIC, u.DYNAMIC, u.SLOPE])
+    rt.progress = Progress(3, device="cpu", outcome=True, zero_speed=True, maneuver=True)
+    rt.wave = torch.zeros(3, 4)
+    rt.dynamic_kind = torch.tensor([0, 0, 1])
+    target = torch.tensor([[1.5, 0], [-1.5, 0], [-1.5, 0]])
+    goal = torch.tensor([0.25, 0.40, 0.34])
+    rt.env = SimpleNamespace(
+        command_index=torch.arange(3), target_xy=target, maneuver_goal_height=goal
+    )
+    rt.matrix = SimpleNamespace(push_ids=torch.zeros(0, dtype=torch.long), push_end=660)
+    start, end = rt.scoring_bounds()
+    torch.testing.assert_close(start, torch.tensor([7.5, 6.0, 1.0]))
+    torch.testing.assert_close(end, start + 12.0)
+    a, _ = rt.command(torch.full((3,), 6.49), target, goal)
+    b, _ = rt.command(torch.tensor([8.0, 6.5, 3.5]), target, goal)
+    torch.testing.assert_close(a[:2, 0], torch.zeros(2))
+    torch.testing.assert_close(b[:, 0], target[:, 0])
+    torch.testing.assert_close(b[:, 2], goal)
+    response = DynamicResponse(2, device="cpu", zero_speed=True)
+    # A positive and a negative initial command with identical braking coast.
+    for relative_tick in range(450, 460):
+        absolute = torch.tensor([650, 500]) + relative_tick
+        response.observe(
+            ticks=rt.dynamic_clock(absolute, goal[:2]),
+            kind=torch.zeros(2, dtype=torch.long),
+            target=target[:2, 0],
+            command=torch.zeros(2),
+            actual=torch.tensor([0.5, -0.5]),
+            posture=torch.zeros(2, 10),
+            valid=torch.ones(2, dtype=torch.bool),
+        )
+    assert response.brake_travel[0, 1] == pytest.approx(0.05)
+    torch.testing.assert_close(response.brake_travel[0], response.brake_travel[1])
+    assert not response.overshoot.any()
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_v10_drift_duration_scores_only_dr050_training_retention(training):
+    e = environment()
+    e.stage_spec.update(
+        command_program_version=m.MANEUVER_PROGRAM,
+        cohort_keys=[[0, 0, 0.34, 0.25, 0, "anchor_low_stand025_0"]],
+        commands=[[0, 0]],
+        goal_heights_m=[0.25],
+        cohort_purposes=["anchor_low_stand025_0"],
+        identified_profiles=[0],
+        maneuver_tasks=["low_stand025"],
+        slot_counts=[2],
+        sampling_slots=[0, 0],
+    )
+    e.curriculum_training = training
+    e.command_index.zero_()
+    e.student_actor_valid[:] = True
+    e.standing_snapshot = torch.zeros(2, 10)
+    e.motion_action_command[:, 2] = e.maneuver_goal_height[:] = e.recovery_snapshot[:, 6] = 0.25
+    e.target_xy = e.motion_action_command[:, :2]
+    e.motion_timing = SimpleNamespace(dr=SimpleNamespace(profiles=torch.zeros(2, dtype=torch.long)))
+    no = torch.zeros(2, dtype=torch.bool)
+    axis = torch.zeros(2, dtype=torch.long)
+    p = Progress(2, device="cpu", progressive=True, outcome=True, zero_speed=True, maneuver=True)
+    for step in range(10):
+        speed = torch.tensor([0.46, 0.46 if step != 5 else 0.45])
+        p.observe(
+            tick=step * 10,
+            step=torch.full((2,), step + 1),
+            axis=axis,
+            command=e.motion_action_command,
+            target=e.target_xy,
+            goals=e.maneuver_goal_height,
+            valid=~no,
+            ended_bad=no,
+            score_window=~no,
+            posture=e.standing_snapshot,
+            height=e.maneuver_goal_height,
+            clearance=torch.ones(2),
+            linear=torch.stack((speed, torch.zeros(2)), -1),
+            yaw_rate=torch.zeros(2),
+            position=torch.zeros(2),
+            weight=torch.ones(2),
+            load=torch.full((2, 2), 5.0),
+        )
+    e.motion_unified = SimpleNamespace(
+        axis=axis,
+        dynamic_rows=lambda: no,
+        scoring_bounds=lambda: (torch.full((2,), 9.5), torch.full((2,), 31.0)),
+        dynamic_clock=lambda t, _: t,
+        dynamic_kind=torch.zeros(1, dtype=torch.long),
+        relaxed_retention=torch.ones(1, dtype=torch.bool),
+        progress=p,
+        matrix=SimpleNamespace(
+            push_ids=torch.zeros(0, dtype=torch.long),
+            push_end=660,
+            push_time=torch.zeros(2),
+            push_mask=no,
+            curb_pass=no,
+            native_hit=no,
+        ),
+        modes=lambda c: u.modes(c, axis, asymmetric=no, is_flat=~no, progressive=True),
+    )
+    s = episode_class(object, version=RESPONSE_VERSION)(e)
+    s.n[:] = 2999
+    s.hold[:] = s.sums[:, 0] = 1999
+    s.observe_final((no, ~no))
+    row = s.export(100)["rows"][0]
+    assert row["pass_fraction"] == (0.5 if training else 0.0)
+    drift = row["standing_drift"]
+    assert drift["peak_failed_episodes"] == (1 if training else 2)
+    assert drift["mean_scored_peak_mps"] == pytest.approx(0.46)
+    assert drift["mean_time_above_045_s"] == pytest.approx(0.095)
+    assert drift["mean_longest_above_045_s"] == pytest.approx(0.075)
+    p.reset(torch.tensor([0]), 100, torch.zeros(1))
+    assert not p.drift_longest[0].any()
+    assert p.scored_drift_peak[0] == 0
+
+
+def test_holdout_must_match_the_actor_and_pass_before_zero_update_binding(tmp_path):
+    from native_stand.artifacts.io import file_sha256, write_json
+    from native_stand.artifacts.motion_actor_admission import _check_frozen_holdout
+    from native_stand.artifacts.runtime_paths import RuntimePaths
+
+    def reference(name, value):
+        path = write_json(tmp_path / name, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    original = dict(path="original.pt", sha256="1" * 64)
+    actor = dict(path=str(tmp_path / "actor.pt"), sha256="2" * 64)
+    contract = dict(path=str(tmp_path / "contract.json"), sha256="3" * 64)
+    freeze = reference("freeze.json", {"actor": original})
+    final = dict(
+        freeze=freeze,
+        version="motion050_wide_external_independent_final_v1",
+        accepted=True,
+        full_declared_matrix_passed=True,
+        successful_pairing=True,
+        feedback_used_for_training_or_selection=False,
+        ppo_updates=0,
+    )
+    handoff = dict(
+        version="motion050_wide_actor_only_handoff_v1",
+        stage="VERIFIED_ACTOR_SEED_ONLY",
+        architecture=[31, 2048, 1024, 512, 6],
+        actor=actor,
+        output_contract=contract,
+        candidate_freeze=freeze,
+        original_student=original,
+        independent_final=reference("final.json", final),
+    )
+    record = dict(
+        source=actor,
+        output_contract=contract,
+        independent_holdout=reference("handoff.json", handoff),
+    )
+    paths = RuntimePaths.from_assets({})
+    _check_frozen_holdout(record, paths)
+    with pytest.raises(ValueError, match="matching accepted independent holdout"):
+        _check_frozen_holdout({**record, "source": {**actor, "sha256": "4" * 64}}, paths)
+    final["accepted"] = False
+    handoff["independent_final"] = reference("not_accepted.json", final)
+    record["independent_holdout"] = reference("not_accepted_handoff.json", handoff)
+    with pytest.raises(ValueError, match="matching accepted independent holdout"):
+        _check_frozen_holdout(record, paths)

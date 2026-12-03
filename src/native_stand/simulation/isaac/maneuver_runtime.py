@@ -248,11 +248,14 @@ def environment_class(base, config, *, reward_config=None):
 
                     result = v3.finish(result)
                     age = self.rise_hold.episode.steps.float() * 0.01
-                    end = unified.scoring_end(v3.axis, outcome=v3.outcome)
-                    scoring = (
-                        age
-                        >= unified.scoring_start(self.target_xy, self.maneuver_goal_height, v3.axis)
-                    ) & (age <= end)
+                    if v3.maneuver:
+                        start, end = v3.scoring_bounds()
+                    else:
+                        start = unified.scoring_start(
+                            self.target_xy, self.maneuver_goal_height, v3.axis
+                        )
+                        end = unified.scoring_end(v3.axis, outcome=v3.outcome)
+                    scoring = (age >= start) & (age <= end)
                     if v3.outcome:
                         scoring &= (v3.axis != unified.TURN) | (age < end)
                     v3.observe(result, scoring)

@@ -72,6 +72,7 @@ class Progress:
         outcome=False,
         complete_matrix=False,
         zero_speed=False,
+        maneuver=False,
     ):
         def f(*cols):
             return torch.zeros((count, *cols), device=device)
@@ -80,6 +81,7 @@ class Progress:
         self.outcome = outcome
         self.complete_matrix = complete_matrix
         self.zero_speed = zero_speed
+        self.maneuver = maneuver
         self.brake_tick = torch.full((count,), -1, device=device, dtype=torch.long)
         self.rise_tick = self.brake_tick.clone()
         self.launch_tick = self.brake_tick.clone()
@@ -113,6 +115,11 @@ class Progress:
         if zero_speed:
             self.scored_drift_peak = f()
             self.brake_tail_peak = f()
+        if maneuver:
+            self.drift_limit = f(2).new_tensor([u.ZERO_SPEED_MPS, u.matrix.DR_STAND_PEAK_MPS])
+            self.drift_over = f(2)
+            self.drift_run = f(2)
+            self.drift_longest = f(2)
         if outcome:
             self.turn_counts = f(2)
             self.turn_peaks = f(2, 2)
@@ -159,6 +166,10 @@ class Progress:
         if self.zero_speed:
             self.scored_drift_peak[ids] = 0
             self.brake_tail_peak[ids] = 0
+        if self.maneuver:
+            self.drift_over[ids] = 0
+            self.drift_run[ids] = 0
+            self.drift_longest[ids] = 0
         if self.outcome:
             self.tail_last_vx_sum[ids] = 0
             self.turn_counts[ids] = 0
@@ -337,14 +348,37 @@ class Progress:
             self.scored_drift_peak.copy_(
                 torch.maximum(self.scored_drift_peak, torch.where(scoring, linear.norm(dim=-1), 0))
             )
+        if self.maneuver:
+            zero_stand = (
+                scoring & (target == 0).all(-1) & (axis != u.DYNAMIC) & (axis != u.SLOPE) & ~short
+            )
+            over = zero_stand[:, None] & (linear.norm(dim=-1)[:, None] > self.drift_limit)
+            self.drift_over.add_(over)
+            self.drift_run.copy_(torch.where(over, self.drift_run + 1, 0))
+            self.drift_longest.copy_(torch.maximum(self.drift_longest, self.drift_run))
         if self.outcome:
             age = step - 1  # The command in this physical sample was sent before increment.
-            enter = (age >= round(100 * u.TURN_ENTER_S)) & (age < round(100 * u.TURN_STEADY_S))
+            entry_age = age
+            if self.maneuver:
+                # For turns only, shift relative to the .34 m linear ramp starting at .5 s.
+                delay = u.maneuver_height_delay(goals)
+                entry_age = age - torch.where(delay > 0, delay - 50, 0)
+            enter = (entry_age >= round(100 * u.TURN_ENTER_S)) & (
+                entry_age < round(100 * u.TURN_STEADY_S)
+            )
             leave = (age >= round(100 * u.TURN_EXIT_S)) & (age < round(100 * u.TURN_RECOVERED_S))
             observed = torch.stack((enter, leave), -1) & (valid & (axis == u.TURN))[:, None]
             self.turn_counts.add_(observed)
             angles = torch.where(observed[..., None], posture[:, None, :2].abs(), 0.0)
             self.turn_peaks.copy_(torch.maximum(self.turn_peaks, angles))
+
+    def standing_peak_ok(self, ids, standing, relaxed):
+        peak_ok = self.scored_drift_peak[ids] <= u.ZERO_SPEED_MPS
+        if self.maneuver:
+            peak_ok = torch.where(
+                relaxed, self.drift_longest[ids, 1] < u.matrix.DR_STAND_PEAK_STEPS, peak_ok
+            )
+        return ~standing | peak_ok
 
     def turn_outcomes(self, ids):
         counts = self.turn_counts[ids]

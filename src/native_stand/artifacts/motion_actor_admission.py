@@ -6,6 +6,44 @@ from .runtime_paths import RuntimePaths
 VERSION = "motion_wide_BC_actor_new_grant_v1"
 PREPARED = "motion_wide_BC_actor_existing_credit_prepared_v1"
 VERSIONS = (VERSION, PREPARED)
+_V9 = "motion050_full_matrix_branch_v9"
+_V10 = "motion050_core_maneuver_branch_v10"
+
+
+def _bound_json(paths, ref):
+    if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
+        raise ValueError("Wide Actor handoff dependency SHA differs")
+    return paths.read(ref["path"])
+
+
+def _check_frozen_holdout(record, paths):
+    handoff = _bound_json(paths, record["independent_holdout"])
+    final = _bound_json(paths, handoff["independent_final"])
+    freeze = _bound_json(paths, final["freeze"])
+
+    def same(key, other):
+        ref = handoff[key]
+        return ref["sha256"] == other["sha256"] and paths.resolve(ref["path"]) == paths.resolve(
+            other["path"]
+        )
+
+    if (
+        handoff["version"] != "motion050_wide_actor_only_handoff_v1"
+        or handoff["stage"] != "VERIFIED_ACTOR_SEED_ONLY"
+        or handoff["architecture"] != [31, 2048, 1024, 512, 6]
+        or not same("actor", record["source"])
+        or not same("output_contract", record["output_contract"])
+        or handoff["candidate_freeze"] != final["freeze"]
+        or handoff["original_student"] != freeze["actor"]
+        or final["version"] != "motion050_wide_external_independent_final_v1"
+        or final["accepted"] is not True
+        or final["full_declared_matrix_passed"] is not True
+        or final["successful_pairing"] is not True
+        or final["feedback_used_for_training_or_selection"] is not False
+        or final["ppo_updates"] != 0
+    ):
+        raise ValueError("Wide Actor preparation requires a matching accepted independent holdout")
+    return handoff
 
 
 def _check_preparation(job, record, paths):
@@ -22,10 +60,11 @@ def _check_preparation(job, record, paths):
         "branch_updates",
         "independent_holdout",
     }
-    if set(record) != expected or record["independent_holdout"] is not None:
-        raise ValueError(
-            "Prepared source is a fixture; final holdout and allocation need a new record"
-        )
+    course = job.assets["branch_course"]["version"]
+    if set(record) != expected or (course == _V9 and record["independent_holdout"] is not None):
+        raise ValueError("Prepared source needs the matching version-specific receipt")
+    if record["independent_holdout"] is not None:
+        _check_frozen_holdout(record, paths)
     if (
         job.initialization.mode != "actor_only"
         or job.assets.get("preparation_only") is not True
@@ -37,7 +76,7 @@ def _check_preparation(job, record, paths):
         or job.ppo.exploration_leg_rad <= 0
         or job.ppo.exploration_wheel_rad_s <= 0
         or job.assets.get("output_contract_sha256") != record["output_contract"]["sha256"]
-        or job.assets["branch_course"]["version"] != "motion050_full_matrix_branch_v9"
+        or course not in (_V9, _V10)
         or job.assets["source_policy_retention"]["version"]
         != "supported_C0_qualified_nominal_source_KL_v2"
         or {"bank", "bank_metadata"} & job.assets["source_policy_retention"].keys()
@@ -175,6 +214,16 @@ def validate_payload(payload, job, contract):
         or payload.get("execution_timing") != job.assets["delayed_execution"]
     ):
         raise ValueError("BC Actor inference, physical output or timing differs")
+    if record["version"] == PREPARED and record["independent_holdout"] is not None:
+        paths = RuntimePaths.from_assets(job.assets)
+        handoff = _bound_json(paths, record["independent_holdout"])
+        if (
+            payload.get("actor_only") is not True
+            or payload.get("source_actor_sha256") != handoff["original_student"]["sha256"]
+        ):
+            raise ValueError(
+                "Delivered Actor must reference the independently tested frozen source"
+            )
     retention = job.assets["source_policy_retention"]
     retention_version = (
         "supported_C0_qualified_nominal_source_KL_v2"

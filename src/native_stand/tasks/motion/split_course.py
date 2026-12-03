@@ -329,6 +329,7 @@ class SplitCourse:
             raise ValueError("分支课程身份或环境数无效")
         amplitude = cfg["DR_amplitudes"][state["general_DR_frontier"]]
         rows = []
+        maneuver = self.VERSION == unified.matrix.MANEUVER_COURSE
 
         def add(
             count,
@@ -373,7 +374,10 @@ class SplitCourse:
                 for p, n in zip((10, 11, 12), split(quota, 3), strict=True):
                     add(n, (0, 0, 0.34), p, f"dq_standing_{p}")
             elif name == "combined":
-                if self.VERSION in unified.matrix.COURSES:
+                if maneuver:
+                    for h, n in zip((0.25, 0.34, 0.40), split(quota, 3), strict=True):
+                        add(n, (0, 0, h), 0, f"DR_stand_{round(100 * h):03d}")
+                elif self.VERSION in unified.matrix.COURSES:
                     push, combined = split(quota, 2)
                     add(combined, (0, 0, 0.34), 0, "dq_plus_general_DR")
                     add(push, (0, 0, 0.34), 8, "recovery_initial_push")
@@ -405,7 +409,11 @@ class SplitCourse:
                     cases = [
                         (n, axis, p)
                         for axis, count in zip(axes, axis_counts, strict=True)
-                        for p, n in zip((-1, 0), split(count, 2), strict=True)
+                        for p, n in (
+                            [(0, count)]
+                            if axis == unified.matrix.DISTURBANCE
+                            else zip((-1, 0), split(count, 2), strict=True)
+                        )
                     ]
                 else:
                     pairs = [(a, p) for a in axes for p in (-1, 0)]
@@ -417,11 +425,35 @@ class SplitCourse:
                     target = self._target(state, axis)
                     if not all(math.isfinite(v) for v in target):
                         raise ValueError("实际自转端点必须有限")
-                    if self.VERSION in unified.COURSE_REWARDS:
+                    if maneuver and axis == unified.matrix.DISTURBANCE:
+                        # Strong DR exercise only. Keep these rows separate from the nominal retention gate.
+                        heights = tuple(h for h, _ in unified.matrix.FOCUS_HEIGHTS)
+                        push = round(
+                            0.70 * n
+                        )  # Keep at least the v9 real-wrench dose at 4096 envs.
+                        for h, size in zip(heights, split(push, len(heights)), strict=True):
+                            add(
+                                size,
+                                (0, 0, h),
+                                8,
+                                f"focus_{axis}_{round(100*h):03d}_push_8",
+                                axis=axis,
+                            )
+                        modal = [(h, mode) for h in heights for mode in range(4)]
+                        for (h, mode), size in zip(modal, split(n - push, len(modal)), strict=True):
+                            add(
+                                size,
+                                (0, 0, h),
+                                0,
+                                f"focus_{axis}_{round(100*h):03d}_modal{mode}_0",
+                                axis=axis,
+                                mode=mode,  # sign=0 selects both signs across deterministic resets
+                            )
+                    elif self.VERSION in unified.COURSE_REWARDS:
                         outcome = self.VERSION in unified.OUTCOME_COURSES
                         complete = self.VERSION in unified.matrix.COURSES
                         variants = unified.variants(
-                            axis, target, outcome=outcome, complete=complete
+                            axis, target, outcome=outcome, complete=complete, maneuver=maneuver
                         )
                         transition = (
                             self.VERSION in unified.PROGRESSIVE_COURSES
