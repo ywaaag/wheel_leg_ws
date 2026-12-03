@@ -83,6 +83,88 @@ RECENTER_TRANSITION = "stair_tuck_recenter_transition_v1"
 NEW_BUDGET_KEY = "new_stair_budget_transfer"
 ATOMIC_BUDGET_KEY = "stair_atomic_budget_transfer"
 NEW_GRANT = "stair_training_grant_v1"
+SETTLE_ZERO_UPDATE_REPAIR = "stair_settle_v12_zero_update_repair_v1"
+
+
+def _settle_repair(job, table, target, grant):
+    """Bind a single repaired release to the unchanged, never charged v12 allocation."""
+
+    def checked(ref):
+        path = Path(ref["path"]).resolve()
+        if set(ref) != {"path", "sha256"} or file_sha256(path) != ref["sha256"]:
+            raise ValueError("Stair v12 repair reference differs")
+        return path, read_json(path)
+
+    original_ref = target["original_allocation"]
+    _, original = checked(original_ref)
+    failed_dir = Path(original["new_run"]).resolve()
+    replacement = failed_dir.with_name(failed_dir.name + "_r1")
+    failed_refs = target["failed_run"]
+    expected = {
+        "version": SETTLE_ZERO_UPDATE_REPAIR,
+        "new_run": str(replacement),
+        "original_allocation": original_ref,
+        "failed_run": failed_refs,
+        "formal_updates": grant["formal_updates"],
+        "budget_refreshed": False,
+    }
+    if (
+        target != expected
+        or job.name != replacement.name
+        or original != {**grant, "new_run": str(failed_dir)}
+        or set(failed_refs) != {"run", "state", "budget"}
+    ):
+        raise ValueError("Stair v12 repair must rebind the exact original allocation once")
+    records = {}
+    for key, ref in failed_refs.items():
+        path, data = checked(ref)
+        if path != failed_dir / f"{key}.json":
+            raise ValueError("Stair v12 repair records must belong to the original run")
+        records[key] = data
+    state, book, run = (records[k] for k in ("state", "budget", "run"))
+    before, after = run["config"], job.as_run_record()
+    old_assets = dict(before["assets"])
+    new_assets = dict(after["assets"])
+    old_assets.pop("source_release", None)
+    new_assets.pop("source_release", None)
+    new_assets[ATOMIC_BUDGET_KEY] = {**table, "allocation": original_ref}
+    limits = {"smoke": 0, "formal": grant["formal_updates"]}
+    failure = state.get("failure")
+    attempts = book["attempts"]
+    if (
+        not failure
+        or run["run_id"] != state["run_id"]
+        or run["run_id"] != failed_dir.name
+        or state["status"] != "FAILED"
+        or state["stage"] != "formal"
+        or state["updates_used"] != 0
+        or state["samples_used"] != 0
+        or any(
+            state.get(k)
+            for k in ("latest_model", "continuation_model", "selected_model", "best_model")
+        )
+        or book["authorized"] is not True
+        or book["limits"] != limits
+        or book["used"] != {"smoke": 0, "formal": 0}
+        or state.get("attempt_id") not in attempts
+        or any(
+            (row["stage"], row["status"], row["updates"], row["reason"])
+            != ("formal", "FAILED", 0, failure)
+            for row in attempts.values()
+        )
+        or any((failed_dir / "checkpoints").glob("*.pt"))
+        or json_digest(old_assets) != json_digest(new_assets)
+        or any(
+            json_digest(value) != json_digest(after[key])
+            for key, value in before.items()
+            if key not in ("config_path", "config_sha256", "source_root", "name", "assets")
+        )
+    ):
+        raise ValueError("Stair v12 repair needs a settled zero-update failure and unchanged job")
+    return {
+        "atomic_stair_original_allocation": original_ref,
+        **{f"atomic_stair_failed_{key}": ref for key, ref in failed_refs.items()},
+    }
 
 
 def available(job):
@@ -458,6 +540,7 @@ def atomic_dependencies(job):
     )
     reseed_receive = job.reward.version in (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD)
     settle_grant = job.reward.version == MOTION_RECEIVE_SETTLE_REWARD
+    settle_repair = settle_grant and target.get("version") == SETTLE_ZERO_UPDATE_REPAIR
     new_receive_grant = job.reward.version in (
         MOTION_RECEIVE_SYM_REWARD,
         MOTION_RECEIVE_SETTLE_REWARD,
@@ -546,7 +629,7 @@ def atomic_dependencies(job):
         or job.limits.formal_updates <= 0
         or (not new_receive_grant and job.limits.formal_updates != limit - used)
         or job.limits.chain_wall_s is not None
-        or target != receipt
+        or (not settle_repair and target != receipt)
         or (
             receive
             and (
@@ -640,6 +723,7 @@ def atomic_dependencies(job):
             raise ValueError("Atomic Stair physical or frozen controller source differs: " + name)
     return {
         **{f"atomic_stair_old_{k}": v for k, v in table.items()},
+        **(_settle_repair(job, table, target, receipt) if settle_repair else {}),
         "atomic_stair_old_save": {"path": str(path), "sha256": latest["sha256"]},
         "atomic_stair_seed": {
             "path": str(job.initialization.checkpoint),

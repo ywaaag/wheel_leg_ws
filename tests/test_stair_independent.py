@@ -961,7 +961,11 @@ class Core:
         self.motion_timing = NS(base=NS(adopted=torch.zeros(n, 6), tick=0))
         self.wheel_sensor_ids = [0, 1]
         self.sensor = NS(body_names=["left_wheel", "right_wheel", "robot"])
-        if skill.reward_version in (EDGE_CATCH_REWARD, SHORT_TREAD_STOP_REWARD):
+        if skill.reward_version in (
+            EDGE_CATCH_REWARD,
+            SHORT_TREAD_STOP_REWARD,
+            *MOTION_RECEIVE_REWARDS,
+        ):
             self.wheel_sensor_ids = [3, 1]
             self.sensor.body_names = [
                 "guide_wheel_lower_right_01",
@@ -3376,6 +3380,29 @@ def test_quick_tuck_peak_front_anti_cheat_and_five_new_histograms_restore():
     assert math.isclose(scores[2].item(), receive.position_score(torch.tensor([0.44])).item())
 
 
+@pytest.mark.parametrize("recipe", [QUICK_TUCK_RECIPE, SETTLE_RECIPE])
+def test_motion_receive_isaac_attach_uses_the_validated_reward_and_stages(recipe):
+    job = load_job_config(recipe)
+    d = decoder()
+    skill = StairSkill(
+        FrozenActor(),
+        d,
+        d,
+        reward_version=job.reward.version,
+        action_version=job.action.version,
+        compact_execution=True,
+        fused_geometry=True,
+    )
+    core = skill.environment_class(Core)(skill)
+    observed = core.motion_stair_readback["motion_receive"]
+    assert observed["stages"] == job.curriculum.stages
+    assert all(observed[key] == value for key, value in job.reward.fields.items())
+    assert observed["firmware_c_in_training_loop"] is False
+    assert (skill.progress.continuous.motion_receive.landing is not None) == (
+        recipe == SETTLE_RECIPE
+    )
+
+
 def test_settle_keeps_raw_load_clock_separate_from_rear_margin_and_protection():
     p, x, on, off = _receive_landing(MOTION_RECEIVE_SETTLE_REWARD, 5)
     receive = p.continuous.motion_receive
@@ -3495,6 +3522,7 @@ def test_settle_resume_keeps_engineering_smoke_outside_forty_critic_updates():
 def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_grant):
     from native_stand.simulation.isaac.stair_backend import (
         ATOMIC_BUDGET_KEY,
+        SETTLE_ZERO_UPDATE_REPAIR,
         atomic_dependencies,
         validate_submission_target,
     )
@@ -3612,3 +3640,68 @@ def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_
         atomic_dependencies(
             replace(job, initialization=replace(job.initialization, sha256="0" * 64))
         )
+
+    if not new_grant:
+        return
+    # A repaired release may use the original grant only before any charge
+    # and with the same effective learner and execution contracts.
+    failed = tmp_path / run_id
+    failed.mkdir()
+    failure = "v12 plant attach failed"
+    state = dict(
+        run_id=run_id,
+        status="FAILED",
+        stage="formal",
+        attempt_id="a",
+        updates_used=0,
+        samples_used=0,
+        failure=failure,
+        latest_model=None,
+    )
+    book = dict(
+        authorized=True,
+        limits={"smoke": 0, "formal": allowed},
+        used={"smoke": 0, "formal": 0},
+        attempts={"a": dict(stage="formal", status="FAILED", updates=0, reason=failure)},
+    )
+    replacement = tmp_path / f"{run_id}_r1"
+    repair = dict(
+        version=SETTLE_ZERO_UPDATE_REPAIR,
+        new_run=str(replacement),
+        original_allocation=table["allocation"],
+        formal_updates=allowed,
+        budget_refreshed=False,
+        failed_run={
+            k: ref(write_json(failed / f"{k}.json", record))
+            for k, record in {
+                "run": dict(run_id=run_id, config=job.as_run_record()),
+                "state": state,
+                "budget": book,
+            }.items()
+        },
+    )
+
+    def repaired_job():
+        return replace(
+            job,
+            name=replacement.name,
+            assets={
+                **job.assets,
+                ATOMIC_BUDGET_KEY: {
+                    **table,
+                    "allocation": ref(write_json(tmp_path / "repair.json", repair)),
+                },
+            },
+        )
+
+    retry = repaired_job()
+    validate_submission_target(retry, tmp_path, replacement.name)
+    refs = atomic_dependencies(retry)
+    assert refs["atomic_stair_original_allocation"] == table["allocation"]
+    assert refs["atomic_stair_seed"] == ref(save)
+    with pytest.raises(ValueError, match="unchanged job"):
+        atomic_dependencies(replace(retry, ppo=replace(retry.ppo, learning_rate=1e-6)))
+    book["used"]["formal"] = 1
+    repair["failed_run"]["budget"] = ref(write_json(failed / "budget.json", book))
+    with pytest.raises(ValueError, match="zero-update failure"):
+        atomic_dependencies(repaired_job())

@@ -222,7 +222,7 @@ class StairSkill(StairGeometry):
                 "symmetric": self.progress.receive_symmetric,
                 "early": self.progress.receive_early,
                 "quick_tuck": self.progress.receive_quick_tuck,
-                **({"pure_support_v2": True} if self.progress.receive_settle else {}),
+                "settle": self.progress.receive_settle,
             }
             env.motion_stair_readback["motion_receive"] = {
                 **reward_fields(**mode),
