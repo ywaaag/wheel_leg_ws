@@ -319,6 +319,12 @@ Stair pin 复用固定 v10 u4200，并核对配对中的 Motion 导出源和 pin
 
 Jump 从 Motion 发起，需五帧历史；点击「Jump · J」或启用网页键盘按 J。保留合同接管时间和双向 30 ms 插值，接管和回切期间禁用直切。RM 版 Stair 与 Recovery 共用 Jump 的机器人、膝止挡和场地，不开启两级 Stair 自动门或 Recovery 自动起身后的交回判定。这个入口用于手动测试；原两级场景仍然单独使用 `--stair-pin`。
 
+要改用显式的小模型组合，可将旧 `--stair-pin` 换为 `--relay-models LOCAL_MODELS.json`；Jump 权重和原配对仍由 `--checkpoint`、`--relay-inputs` 指定。清单版本为 `rm_mujoco_relay_models_v1`，`motion` 和 `stair` 各含 `path`、完整 `sha256`、`run: {path, sha256}`，Stair 另填整数 `update`。Motion 必须是相同 31D / 050 解码和 V4 时序的 Actor；dry-run 同时列出实际 Motion 和 Jump 冻结时的 Motion。两者行为不同，原配对成绩不能转给新组合。
+
+清单若含 `stair_c: {path, sha256, variant}`，其中 `path` 是归档的 B2 候选清单，网页增加「Stair C 自动」。可选 `bstar`、`b2-low`、`b2-combined`。启动仍为 Motion 和暂停模式。点击继续，选「Stair C 自动」，让 Motion 抬到 0.40 m，再主动给超过 1.20 m/s 的前进指令。C 使用 IMU、编码器和 V4 电机反馈代理，场景接触只显示。自动交回沿用 C 的 160/150 ms 支撑窗与原保护，清杆并以 `[0, 0, 0.25]` 接回；保护退出时暂停并提示重置。自动 Stair 与 Jump 互斥；切回 Motion 后重新积累五帧再按 J。这个入口沿用 RM 的机器人和碰撞模型；0.80 m 两级 vM1 的 B*／B2 评分属于独立的 sim2sim 验证。
+
+仅验证组合的定时 Jump 时，可去掉网页参数，使用 `--headless --steps 1500 --jump-at-ms 300 --no-save`；此命令不启动 Stair C 自动。
+
 需要在其他机器重建时，在源码根执行 `PYTHONPATH=src python -B scripts/build_rm_mujoco.py --output NEW_RUNTIME_DIR`（Python 3.12、C 编译器、CMake、Ninja）。工具验证对应上游源码SHA，输出独立库、依赖许可证及清单；已有压缩包可用 `--archives` 离线构建。不要将该库安装到训练环境。
 
 显式 `--scene source` 使用原run场景；`--terrain-map` 改用原H1地图。诊断、sim2sim和训练不继承此交互CLI默认，不改冻结spec或历史执行条件。以下u1500命令显式选择H1：

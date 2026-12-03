@@ -521,7 +521,12 @@ class MujocoPlayer(RelayPlayer):
     def __init__(self, prepared, jump, motion, folder, *, manual_models=None):
         world = MujocoWorld(prepared, motion, folder)
         self.model, self.data = world.model, world.data
-        self._initialize(prepared, jump, world, manual_models=manual_models)
+        firmware = None
+        if binding := prepared.assets.get("relay_stair_c"):
+            from .stair_live_firmware import Firmware
+
+            firmware = Firmware(binding, world.decoder)
+        self._initialize(prepared, jump, world, manual_models=manual_models, stair_c=firmware)
 
     def bind_controls(self, controls):
         pass  # Existing MuJoCo viewer callback / NativeControls own input.

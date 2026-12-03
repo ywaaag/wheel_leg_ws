@@ -105,6 +105,40 @@ def test_panel_rate_uses_active_simulation_time_and_resets_after_pause(monkeypat
     assert read(11.5, 530) == pytest.approx(1.0)
 
 
+def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
+    p = plant_stub()
+    p.plan.assets = {
+        "relay_inputs": "jump",
+        "relay_manual_models": {"stair": {}},
+        "relay_stair_c": {"variant": "b2-combined"},
+        "relay_live_motion": {
+            "inference_spec": {"output_contract": {"height_command_range_m": [0.20, 0.40]}}
+        },
+    }
+    panel = PlaybackCommands(p)
+    assert panel.snapshot()["model_selections"] == ("Motion", "Stair", "Auto")
+    with pytest.raises(ValueError, match="自动模式允许"):
+        panel.apply({"height": 0.40})
+    panel.set_relay_gates(False, True, ("Motion", "Stair"))
+    with pytest.raises(ValueError, match="先切回 Motion"):
+        panel.apply({"model_selection": "Auto"})
+    panel.set_relay_gates(False, True, ("Motion", "Stair", "Auto"))
+    panel.apply({"model_selection": "Auto", "paused": False})
+    epoch = panel.snapshot()["drive_epoch"]
+    panel.apply({"height": 0.40, "vx": 1.7, "drive_epoch": epoch})
+    assert panel.snapshot()["height"] == 0.40 and not panel.apply({"jump": True})["jump_accepted"]
+    panel.set_relay_gates(False, False)
+    with pytest.raises(ValueError, match="Stair C 接管"):
+        panel.apply({"vx": 1.7, "drive_epoch": epoch})
+    panel.clear_motion(height=0.25)
+    panel.set_relay_gates(False, True)
+    with pytest.raises(ValueError, match="已清杆"):
+        panel.apply({"vx": 1.7, "drive_epoch": epoch})
+    assert panel.snapshot()["height"] == 0.25 and panel.snapshot()["target"]["vx"] == 0
+    panel.apply({"reset": True})
+    assert panel.snapshot()["requested_model_selection"] == "Motion"
+
+
 @pytest.mark.parametrize(
     "command",
     ["switch", {"stop": True}, {"paused": True}, {"reset": True}, {"scene": "steep_waves_H1"}],

@@ -6,7 +6,7 @@
 const $ = id => document.getElementById(id);
 const state = {enabled:false, connected:false, paused:true, held:new Set(), pending:null,
   sending:false, resets:null, lastTime:null, scenes:'', stopping:false, driveEpoch:null,
-  pointer:null, motionEnabled:true};
+  pointer:null, motionEnabled:true, commandHeight:null};
 const history = [];
 const aliases = {KeyW:'forward',ArrowUp:'forward',KeyS:'backward',ArrowDown:'backward',
   KeyA:'left',ArrowLeft:'left',KeyD:'right',ArrowRight:'right'};
@@ -225,10 +225,12 @@ function render(data) {
   const relayModels={motion:'Motion',jump:'Jump',stair:'Stair',recovery:'Recovery'};
   const jumpOwner=relayModels[t.owner];
   const mixed=Array.isArray(data.model_selections);
+  const desired=data.requested_model_selection;
+  const stairAuto=!!data.stair_c_variant&&desired==='Auto';
   $('jump').hidden=mixed;
   $('model-jump').hidden=!mixed;
   $('model-control').hidden=!mixed&&!data.stair_manual;
-  $('model-auto').hidden=mixed;
+  $('model-auto').hidden=mixed&&!data.stair_c_variant;
   $('model-recovery').hidden=!mixed;
   $('jump').disabled=!data.jump_supported||state.paused||t.jump_ready!==true;
   if($('jump').disabled&&state.pending?.jump){
@@ -242,19 +244,34 @@ function render(data) {
     $('title-actor').textContent='Jump 接力';
     document.title='Jump 接力 · '+data.backend;
     $('panel-subtitle').textContent='Motion → Jump → Motion · '+data.backend;
-    $('height').value=String(data.height);
+    if(!stairAuto||state.commandHeight!==data.height)$('height').value=String(data.height);
+    state.commandHeight=data.height;
     $('height').disabled=true;
     const hint=t.jump_block==='jump'?'Jump 接管剩余 '+t.jump_remaining_ms+' ms':
       t.jump_block==='return_blend'?'Motion 已接回 · 插值剩余 '+t.return_blend_remaining_ms+' ms':
       t.jump_block==='history'?'等待真实历史 '+t.jump_history_frames+'/5':
       t.jump_block==='select_motion'?'先切回 Motion，再等待五帧历史':
+      t.jump_block==='stair_auto'?'退出 Stair C 自动并切回 Motion 后可跳跃':
       t.jump_block==='pending'?'等待下一个策略周期':
       t.jump_ready===true?'可触发：点击跳跃，或启用键盘后按 J':'等待播放器读回';
     $('jump-hint').textContent=state.paused
       ?(t.jump_ready===true?'已暂停 · 继续后可触发':'已暂停 · '+hint):hint;
   } else $('jump-hint').textContent='当前模型未启用接力跳跃';
-  const desired=data.requested_model_selection;
-  state.motionEnabled=!mixed||(desired==='Motion'&&(t.policy_owner==='motion'||t.policy_owner==='jump'));
+  if(data.stair_c_variant){
+    if(state.driveEpoch!==null&&state.driveEpoch!==data.drive_epoch){
+      state.held.clear();resetStick();paintKeys();
+      if(state.pending!==null){
+        for(const k of ['vx','yaw','height','keyboard_drive'])delete state.pending[k];
+        if(Object.keys(state.pending).every(k=>k==='drive_epoch'))state.pending=null;
+      }
+      $('vx').value='0';$('yaw').value='0';
+    }
+    state.driveEpoch=data.drive_epoch;
+    $('model-auto').textContent='Stair C 自动';
+  }
+  state.motionEnabled=!mixed||(desired==='Motion'&&(t.policy_owner==='motion'||t.policy_owner==='jump'))
+    ||(stairAuto&&!t.model_switch_block&&t.owner==='motion'&&!!t.stair_c);
+  if(stairAuto)$('height').disabled=!state.motionEnabled;
   for(const id of ['vx','yaw','send'])$(id).disabled=!state.motionEnabled;
   document.querySelectorAll('[data-drive]').forEach(b=>{b.disabled=!state.motionEnabled;});
   if(mixed){
@@ -263,10 +280,13 @@ function render(data) {
     for(const [model,id] of Object.entries(modelButtons)){
       const b=$(id);
       b.hidden=!data.model_selections.includes(model);
-      b.disabled=switchingBlocked;
-      b.setAttribute('aria-pressed',String(jumpOwner===model));
+      b.disabled=switchingBlocked||(data.available_models&&!data.available_models.includes(model));
+      b.setAttribute('aria-pressed',String(model==='Auto'?stairAuto:!stairAuto&&jumpOwner===model));
     }
-    $('model-switch-note').textContent=switchingBlocked?'等待 Jump 自动交回与插值完成':
+    $('model-switch-note').textContent=t.model_switch_block==='stair_c_fault'?'Stair C 已退出，请重置':
+      t.model_switch_block==='stair_c_busy'?'Stair C 正在接管或交回，请等待':
+      switchingBlocked?'等待 Jump 自动交回与插值完成':
+      stairAuto?'Stair C '+data.stair_c_variant+' · 高度设 0.40 m 后前推超过 1.20 m/s；接回会清杆':
       desired!==jumpOwner?(data.paused?'已选 '+desired+'；继续后采用':'等待 V4 采用 '+desired+' 首包'):
       '在同一场地切换，速度指令归零；Stair / Recovery 使用固定指令';
   }
@@ -298,6 +318,11 @@ function render(data) {
     ({motion:'Motion',jump:'Jump'}[e.owner]??e.owner)+' @ '+fmt(e.tick/1000)+' s').join(' → ')||'尚未触发']);
   if(mixed)rows.push(['最近采用模型',t.model_events?.slice(-4).map(e=>
     relayModels[e.owner]+' @ '+fmt(e.tick/1000)+' s').join(' → ')||'等待首包']);
+  if(t.active_actor_sha256)rows.push(['实际 Actor SHA',t.active_actor_sha256.slice(0,12)]);
+  if(t.stair_c)rows.push(
+    ['Stair C · 版本 / 阶段',t.stair_c.variant+' / '+(['待进入','Stair','交回'][t.stair_c.phase]??'退出')],
+    ['Stair C · 准入 / 估算承重 ms',[t.stair_c.can_enter?'可进入':'未满足',t.stair_c.loaded_ms]],
+    ['Stair C · 撞击 / Stair 采用 / Motion 采用 ms',[t.stair_c.impact_ms,t.stair_c.stair_adopted_ms,t.stair_c.motion_adopted_ms]]);
   if(data.stair_manual)rows.push(
     ['已交回的台阶数',t.passed_steps],['相对台阶法线航向 °',t.heading_deg],
     ['距首棱后轮最小余量 cm',Number.isFinite(t.rear_margin_m)?100*t.rear_margin_m:null],

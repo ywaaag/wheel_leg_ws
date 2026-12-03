@@ -803,6 +803,7 @@ def cmd_play(args):
                     args.panel_port,
                     args.run,
                     args.relay_inputs,
+                    args.relay_models,
                     args.path_mapping,
                     args.checkpoint_sha256,
                     args.stair_pin,
@@ -871,6 +872,7 @@ def cmd_play(args):
         arena=scene == "rmuc2027" and not args.terrain_map,
         downhill=scene == "downhill10",
         relay_inputs=args.relay_inputs,
+        relay_models=args.relay_models,
         stair_pin=args.stair_pin,
         recovery_checkpoint=args.recovery_checkpoint,
         recovery_sha256=args.recovery_sha256,
@@ -1207,6 +1209,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--relay-inputs",
         type=Path,
         help="只读115D Jump／31D Motion配对清单；网页跳跃按钮或启用键盘后按J",
+    )
+    play.add_argument(
+        "--relay-models",
+        type=Path,
+        help="MuJoCo RM 接力的 SHA 清单：替换在线 Motion、选择 Stair Actor 和可选 Stair C；保留 Jump 原配对",
     )
     play.add_argument(
         "--engine", choices=("isaac", "mujoco"), help="默认mujoco；isaac为显式接力参考"

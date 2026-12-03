@@ -477,6 +477,8 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 
 `--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算；接触仍由原 BVH 和三角窄相决定。高度查询使用场地同源 OBJ 的精确网格射线。只有确认场地网格是唯一可查询的几何时才直接调用 `mj_rayMesh`，其余仍走 `mj_ray`。rm2 在整条射线中复用局部坐标与方向倒数，保留原包围盒判断与三角求交。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
 
+RM 的 `--relay-models` 经 `relay_manual_models` 核验分别绑定在线 Motion 与 Stair，保留 Jump 配对中的冻结来源、资源和执行合同。`stair_live_firmware` 在同一 RelayPlayer 中用现有 Stair host ABI 适配 MuJoCo 的反馈；C 负责自动检测、首包采用、插值、回切和保护。C 模式使用一次 5 ms 发布运输；V4 继续执行同一实际物理目标、传感历史与电机运输。回切时首个 Motion 包使用零杆低姿，网页以实际采用读回标注归属。手动模型和定时 Jump 不共用 C 状态机，训练与独立两级验证不读 RM 模型清单。
+
 115D实时接力消费者由`playback.plan`按显式handoff与`jump_motion22_history5_time115_v1`接入`simulation.relay_playback`，经公共InferenceSpec/load_model、原IsaacRelay/IsaacScene/RelayDrive创建单一世界，再回到公共run_loop；不创建owner、PPO或第二播放循环。`tasks.jump.relay_playback.Handover`只持有真实历史、按键边沿和绑定合同的接管／过渡时钟，复用relay/relay_history数学，不读取接触。GUI及网页各用原控制归属，ScheduledControls在同一物理时钟注入有界回归的单次J。RuntimePaths/source_release构造只读本机依赖视图，不改原远端run。record只渲染本次显式capture的真实位姿，不作为实时策略的替代。MuJoCo115D接力经`mujoco_relay.MujocoWorld`复用USD模型工厂、几何止挡和求解器profile；`MujocoPlayer`与IsaacPlayer共用RelayPlayer.step，只替换测量／effort I/O。RelayDrive以显式control_factory接HostControl（同一C op5），Isaac默认仍为CudaControl；电机与等效弹簧分别运输和施加，不额外叠补偿。普通Motion/Recovery/ABI4播放保留现有适配。
 
 接力700／800／850ms来自绑定输出schedule并与原run的jump_relay核对，不按维度猜版本。MuJoCo的`relay_contact_stop_guard_v1`为显式原型物理增量：主轮／导轮margin=4mm、膝止挡solref=(.002,1)，不影响其他场景默认profile。GUI有界结束等待原MuJoCo render线程完成，避免进程退出的GLFW清理竞态；不新增GUI或物理线程管理器。
