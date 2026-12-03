@@ -156,6 +156,10 @@ v9 首档无 DR；连续两窗、三档实速都达到安全越棱和末态质�
 
 `stair_atomic025_quick_tuck_stick_prepared.json` 的 v11（奖励 `stair020_quick_tuck_stick025_v11`、课程 `stair020_quick_tuck_stick025_v10`）沿用 v10 的 31D/562D 合同、50 ms 早接收框架、三级 DR 阶梯与 u40/u50 护栏，针对直腿大后摆、首触顶飞弹空与大偏航进行四项改造：① `TreadTransfer` 去除后摆诱导改为直接奖励收短上提，越棱前惩罚反向伸长与超过 18 cm 的过度后摆，首次双轮越棱按耗时给奖励；② 越棱后首拍起给予弱侧主轮实载密度与 50 ms 单调高水位承重进度，并强压超过 0.265 m 高度超调、脱载/双轮同时零载弹空（断载 0.45、失载 2.5/s、双轮零载额外 3.0/s）与底盘 ≥25% 车重托踏面（3.0/s）；③ 仅越棱后对相对撞阶与赛道 `+Y` 法线的航向偏离施加平滑代价并纳入质量、终态对齐与严格门控（Stage 0 ≤20°，Stage 1/2 ≤15°）；④ 前缘塑造收紧至 0.40 m 且终态对齐按越棱后最大前缘计分，窗口新增 `impact_to_clear_s`、`pre_clear_max_stretch_m`、`pre_clear_max_rear_m`、`post_clear_peak_height_m` 与 `ready_yaw_drift_deg` 五项体检直方图。由 `stair_quick_tuck_stick_balance_v1` 绑定已结算 v10 完整保存点与精确剩余预算做 Actor-only 初始化（`learning_rate=1.2e-5`、`exploration_leg_rad=0.018`），重建 Critic/Adam。
 
+`stair_atomic025_settle_early_support_prepared.json` 的 v12 使用 v2 承重口径：双主轮越棱后，每轮 ≥2 N、合计 ≥60% 车重且占总向上支撑 ≥70% 的原始读回连续满足 50 ms，确认拍还须留 ≥5 cm 主轮后缘余量。保留物理与姿态保护；速度、高度、航向和腿对称度通过奖励塑造。前翻代价从轮底接近踏面时开始，首次实载后奖励较轻一侧轮载和 10/25/50 ms 持续承重纪录。越棱后二次前冲、前缘超过 0.50 m 的新高值以及形成实载后的双轮真实离面有代价。训练记录首次实载、50 ms 确认、≤0.70 s 通过率及底盘保护；这些都不是 C 的实际回切证据。
+
+v12 的零额度配方复用 20 cm 单级、原 31D/562D、V4 与冻结 Motion 接近链。`stair_settle_v12_actor_new_grant_v1` 将新授 200 次独立额度绑定到已用完的 v11 账本、最新完整保存和唯一目标 run；只载入 Actor。先消耗 3 次仅 Critic 的工程试跑，再在同 run 做 40 次仅 Critic 预热和 157 次 Actor/Critic 更新。实际回切、刹稳与 0.80 m 两级仍按 [Stair 能力矩阵](STAIR_CAPABILITY_MATRIX.md) 用冻结 C 和 Motion 另验。
+
 #### 固件交接与短踏面课程
 
 `wheel-leg train --config configs/jobs/stair020_firmware_relay_prepared.json --dry-run` 查看零额度预备配方。目标是两级各高 20 cm、第一层踏面长 0.50 m，在原 C 检测和交接下完成 `Motion → Stair → Motion 抬高并起步 → Stair → Motion`。五档依次为 5 m 单阶交回并抬升，随后两阶首踏面 5.00、1.50、0.90、0.50 m，末踏面保留 5 m，后两档才扩展到 0.25 DR 强度。距离在下层 reset 时随机；平地对照与首阶使用同一升高及接近命令。目标速度指令为 1.60～2.20 m/s；撞击实速单列。固件的 `>1.50 m/s` 是进入检测的指令门槛。

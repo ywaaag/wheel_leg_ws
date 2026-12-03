@@ -19,6 +19,7 @@ from .spec import (
     MOTION_RECEIVE_DENSE_COURSE,
     MOTION_RECEIVE_EARLY_COURSE,
     MOTION_RECEIVE_QUICK_TUCK_COURSE,
+    MOTION_RECEIVE_SETTLE_COURSE,
     MOTION_RECEIVE_SYM_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
@@ -75,7 +76,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-RECEIVE_EARLY_COURSES = (MOTION_RECEIVE_EARLY_COURSE, MOTION_RECEIVE_QUICK_TUCK_COURSE)
+QUICK_TUCK_COURSES = (MOTION_RECEIVE_QUICK_TUCK_COURSE, MOTION_RECEIVE_SETTLE_COURSE)
+RECEIVE_EARLY_COURSES = (MOTION_RECEIVE_EARLY_COURSE, *QUICK_TUCK_COURSES)
 RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, *RECEIVE_EARLY_COURSES)
 RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, *RECEIVE_SYMMETRIC_COURSES)
 MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, *RECEIVE_TRAINING_COURSES)
@@ -117,6 +119,14 @@ COURSES = {
         motion_receive.LEVELS,
         (*DENSE_RECEIVE_FIELDS, *motion_receive.EARLY_FIELDS),
     ),
+    MOTION_RECEIVE_SETTLE_COURSE: (
+        motion_receive.LEVELS,
+        (
+            *DENSE_RECEIVE_FIELDS,
+            *motion_receive.EARLY_FIELDS,
+            *motion_receive.landing_settle.FIELDS,
+        ),
+    ),
     firmware_relay.COURSE: (
         tuple(
             (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
@@ -142,7 +152,8 @@ class Course:
         self.receive_options = {
             "symmetric": version in RECEIVE_SYMMETRIC_COURSES,
             "early": version in RECEIVE_EARLY_COURSES,
-            "quick_tuck": version == MOTION_RECEIVE_QUICK_TUCK_COURSE,
+            "quick_tuck": version in QUICK_TUCK_COURSES,
+            "settle": version == MOTION_RECEIVE_SETTLE_COURSE,
         }
         self.receive_histograms = self._new_receive_histograms()
         self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None
@@ -152,13 +163,23 @@ class Course:
             return [motion_receive.empty_histograms(**self.receive_options) for _ in self.levels]
         return None
 
+    def startup_review(self):
+        return motion_receive.startup_review(
+            self.startup_rows,
+            warmup_updates=(
+                motion_receive.landing_settle.CRITIC_ONLY_UPDATES
+                if self.receive_options["settle"]
+                else motion_receive.WARMUP_UPDATES
+            ),
+        )
+
     def review_startup(self, update, metrics, row):
         if self.startup_rows is None or update > motion_receive.ACTOR_GATE_UPDATE:
             return None
         if update != len(self.startup_rows) + 1:
             raise ValueError("Dense Stair startup update is not consecutive")
         self.startup_rows.append(motion_receive.startup_row(metrics, row))
-        return motion_receive.startup_review(self.startup_rows)
+        return self.startup_review()
 
     def record(self, rows, *, histograms=None):
         if self.version == firmware_relay.COURSE:
@@ -203,7 +224,8 @@ class Course:
             safe = all(
                 b["impacts"]
                 and b["crossed_rate"] >= motion_receive.MIN_CLEARED
-                and b["attitude_guard_rate"] <= motion_receive.MAX_PROTECTED
+                and b.get("physical_guard_rate", b.get("attitude_guard_rate"))
+                <= motion_receive.MAX_PROTECTED
                 and b[rate_key] >= threshold
                 for b in buckets
             )
@@ -534,6 +556,19 @@ class Course:
                         and parsed["post_clear_support_cost_sum"] >= 0
                     ):
                         raise ValueError("Stair early support counts differ")
+                if self.receive_options["settle"] and not (
+                    0
+                    <= parsed["stood"]
+                    <= parsed[support_key]
+                    <= parsed["v2_load25_count"]
+                    <= parsed["v2_load10_count"]
+                    <= parsed["v2_first_support_count"]
+                    <= parsed["crossed"]
+                    and 0 <= parsed["v2_chassis_guard_count"] <= parsed["safety_ended"]
+                    and 0 <= parsed["v2_ready_within_700ms"] <= parsed["stood"]
+                    and all(parsed[key] >= 0 for key in motion_receive.landing_settle.FIELDS)
+                ):
+                    raise ValueError("Stair v2 landing support counts differ")
                 for _, _, key in motion_receive.SPEED_BUCKETS:
                     hit, clear, guard, ready = (
                         parsed[f"speed_{key}_{name}"] for name in motion_receive.BUCKET_FIELDS
@@ -541,7 +576,13 @@ class Course:
                     if not (
                         all(n == int(n) for n in (hit, clear, guard, ready))
                         and 0 <= ready <= clear <= hit <= parsed["impact"]
-                        and 0 <= guard <= min(hit, parsed["attitude_guard_triggered"])
+                        and 0
+                        <= guard
+                        <= min(
+                            hit,
+                            parsed["attitude_guard_triggered"]
+                            + parsed.get("v2_chassis_guard_count", 0),
+                        )
                         and ready + guard <= hit
                     ):
                         raise ValueError("Stair receive speed-bucket counts differ")

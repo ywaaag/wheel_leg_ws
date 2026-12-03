@@ -235,14 +235,14 @@ def _init(cfg):
     _CONTEXT = _load_inputs(cfg)
 
 
-def new_player(inputs, case, owner):
+def new_player(inputs, case, owner, *, relay_factory=MatrixRelay):
     from .control_core import ControlCore
     from .mujoco_playback import MotionPlayer
 
     p = inputs["plan"]
     is_flat = bool(inputs["flat_negative"])
     window = inputs["firmware_window"] if owner == "c" else None
-    relay = MatrixRelay(
+    relay = relay_factory(
         inputs["stair"],
         case,
         host_library=inputs["host"] if owner == "c" else None,
@@ -295,10 +295,10 @@ def _diagnostic(player, relay, profile):
     return dict(profile=profile, before=before, after=_contact_params(player, relay))
 
 
-def _trial(root, owner, case, deadline, diag):
+def _trial(root, owner, case, deadline, diag, *, relay_factory=MatrixRelay):
     from .playback import Controls
 
-    player, relay = new_player(_CONTEXT, case, owner)
+    player, relay = new_player(_CONTEXT, case, owner, relay_factory=relay_factory)
     meta = _contact_params(player, relay)
     effective = dict(baseline={}, diagnostic={})
     reset_count = player.reset_count
@@ -338,9 +338,7 @@ def _trial(root, owner, case, deadline, diag):
                 adopted_target=np.asarray(relay.adopted_targets),
                 requested_target=np.asarray(relay.decodes),
                 c_fields=np.asarray(C_FIELDS),
-                c_values=np.asarray(relay.fw.samples if relay.fw else []).reshape(
-                    -1, len(C_FIELDS)
-                ),
+                c_values=np.asarray(relay.firmware_samples).reshape(-1, len(C_FIELDS)),
                 contact_fields=np.asarray(CONTACT_FIELDS),
                 contacts=np.asarray(relay.contacts).reshape(-1, len(CONTACT_FIELDS)),
                 terminal_post_contacts=np.asarray(relay.chassis_post).reshape(

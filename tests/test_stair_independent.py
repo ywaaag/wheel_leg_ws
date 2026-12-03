@@ -24,7 +24,7 @@ from native_stand.simulation.isaac.stair_training import StairAdapter, TrainingE
 from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
 from native_stand.tasks.registry import build_task_from_registry
-from native_stand.tasks.stair import motion_receive
+from native_stand.tasks.stair import landing_settle, motion_receive
 from native_stand.tasks.stair.course import MINIMUM_IMPACTS, REVIEW_EVERY, Course
 from native_stand.tasks.stair.observations import (
     PRIVILEGED_FIELDS,
@@ -62,6 +62,9 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
+    MOTION_RECEIVE_SETTLE_COURSE,
+    MOTION_RECEIVE_SETTLE_GRANT,
+    MOTION_RECEIVE_SETTLE_REWARD,
     MOTION_RECEIVE_SYM_COURSE,
     MOTION_RECEIVE_SYM_REWARD,
     MOTION_RECEIVE_SYM_TRANSFER,
@@ -100,6 +103,7 @@ DENSE_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_dense_pr
 SYM_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_sym_prepared.json")
 EARLY_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_early_handoff_prepared.json")
 QUICK_TUCK_RECIPE = RECIPE.with_name("stair_atomic025_quick_tuck_stick_prepared.json")
+SETTLE_RECIPE = RECIPE.with_name("stair_atomic025_settle_early_support_prepared.json")
 
 
 def physical(n=2):
@@ -128,6 +132,8 @@ def physical(n=2):
         other_up_N=empty + 120,
         guide_top_N=empty.clone(),
         chassis_top_N=empty.clone(),
+        chassis_up_N=empty.clone(),
+        vertical_speed_mps=empty.clone(),
         other_tread_top_N=empty.clone(),
     )
 
@@ -148,6 +154,7 @@ def physical(n=2):
         SYM_RECEIVE_RECIPE,
         EARLY_RECEIVE_RECIPE,
         QUICK_TUCK_RECIPE,
+        SETTLE_RECIPE,
     ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
@@ -164,6 +171,7 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
         SYM_RECEIVE_RECIPE: 31,
         EARLY_RECEIVE_RECIPE: 31,
         QUICK_TUCK_RECIPE: 31,
+        SETTLE_RECIPE: 31,
     }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
@@ -1211,6 +1219,9 @@ def test_compact_stair_checks_before_actuation_and_before_final_observation_retu
     [ATOMIC_ROLLING_REWARD, POST_CLEAR_REWARD, EDGE_CATCH_REWARD, *MOTION_RECEIVE_REWARDS],
 )
 def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(reward_version):
+    # A worker binds one reward version for its lifetime. Keep each version's
+    # full-graph test independent of the preceding versions' cache entries.
+    torch.compiler.reset()
     original = Progress(2, "cpu", reward_version=reward_version)
     candidate = Progress(2, "cpu", reward_version=reward_version)
     graph = torch.compile(candidate.observe, backend="eager", fullgraph=True, dynamic=False)
@@ -1239,6 +1250,8 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         "wheel_fore_offset_m",
     ):
         sample[name].fill_(0.025)
+    if reward_version == MOTION_RECEIVE_SETTLE_REWARD:
+        sample["wheel_rear_rel_edge_m"].fill_(0.06)
     if reward_version == EDGE_CATCH_REWARD:
         # A real chassis-supported landing is recoverable, but it can never
         # confirm the main-wheel catch while the chassis carries this much.
@@ -3363,7 +3376,123 @@ def test_quick_tuck_peak_front_anti_cheat_and_five_new_histograms_restore():
     assert math.isclose(scores[2].item(), receive.position_score(torch.tensor([0.44])).item())
 
 
-def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
+def test_settle_keeps_raw_load_clock_separate_from_rear_margin_and_protection():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_SETTLE_REWARD, 5)
+    receive = p.continuous.motion_receive
+    # The large speed, yaw and wheel offset would reject the old v11 gate.
+    x["speed_forward_mps"].fill_(1.10)
+    x["planar_speed_mps"].fill_(1.10)
+    x["heading_rad"].fill_(0.40)
+    x["wheel_fore_offset_m"].fill_(0.13)
+    for _ in range(49):
+        p.observe(x, approach=off, stair=on)
+    assert not p.terminal_decision(off, controlled=on)[0].any()
+
+    x["wheel_rear_rel_edge_m"][[0, 1, 2, 3]] = 0.055
+    x["wheel_top_N"][1, 0] = 0.0  # No flash repair in the raw training clock.
+    x["chassis_up_N"][2] = 22.0  # Exceeds 30% body weight.
+    x["angles_rad"][3, 0] = -0.87
+    p.observe(x, approach=off, stair=on)
+    done, stood = p.finish(off, controlled=on)
+    assert done.tolist() == [True, False, True, True, False]
+    assert stood.tolist() == [True, False, False, False, False]
+    assert receive.dwell.tolist() == [50, 0, 50, 50, 50]
+    assert receive.landing.confirmed_at[0] == 50
+
+    course = Course(MOTION_RECEIVE_SETTLE_COURSE)
+    course.record(p.drain_counts(), histograms=receive.drain_histograms())
+    saved = course.state_dict()
+    restored = Course(MOTION_RECEIVE_SETTLE_COURSE)
+    restored.restore(saved)
+    assert saved == restored.state_dict()
+    review = restored.review(REVIEW_EVERY)
+    summary = review["motion_receive_summary"]
+    assert summary["raw_load_milestones"] == [3, 3, 3]
+    assert review["rows"][0]["v2_chassis_guard_count"] == 1
+    assert summary["impact_buckets_mps"]["1.2-1.6"]["protected"] == 2
+    assert summary["observations"]["v2_ready_rear_m"]["median"] == pytest.approx(0.055, abs=0.0015)
+    for name, *_ in landing_settle.HISTOGRAMS:
+        assert summary["observations"][name]["count"] > 0
+        assert summary["observations"][name]["median"] is not None
+    saved["receive_histograms"][0][-1][1] += 1
+    with pytest.raises(ValueError, match="histogram counts"):
+        restored.restore(saved)
+
+
+def test_settle_rewards_only_new_load_milestones_and_costs_real_separation_and_new_front():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_SETTLE_REWARD, 3)
+    landing = p.continuous.motion_receive.landing
+    for _ in range(25):
+        p.observe(x, approach=off, stair=on)
+    assert landing.peak_dwell.tolist() == [25] * 3
+    paid = landing.milestone_bonus.clone()
+
+    x["wheel_top_N"].zero_()
+    x["wheel_bottom_rel_tread_m"][1:] = 0.012
+    x["whole_front_rel_edge_m"][:] = torch.tensor([0.48, 0.79, 1.20])
+    x["angles_rad"][1, 0] = -0.025
+    x["angles_rad"][2, 0] = +0.025
+    p.observe(x, approach=off, stair=on)
+    assert landing.air_cost[0] == 0 and (landing.air_cost[1:] > 0).all()
+    assert landing.air_peak.tolist() == [0, 1, 1]
+    assert landing.tip_cost[1] > 0 and landing.tip_cost[2] == 0
+    assert landing.front_cost[0] == 0 < landing.front_cost[1] < landing.front_cost[2]
+    beyond = landing.front_cost[2].item()
+    x["whole_front_rel_edge_m"][2] = 1.25
+    p.observe(x, approach=off, stair=on)
+    assert landing.front_cost[2] > beyond  # No flat tail past the old 1.18 m cap.
+    front_cost = landing.front_cost.clone()
+
+    x["whole_front_rel_edge_m"].fill_(0.48)
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["wheel_top_N"].fill_(30.0)
+    for _ in range(25):
+        p.observe(x, approach=off, stair=on)
+    torch.testing.assert_close(landing.milestone_bonus, paid, rtol=0, atol=0)
+    torch.testing.assert_close(landing.front_cost, front_cost, rtol=0, atol=0)
+    for _ in range(25):
+        p.observe(x, approach=off, stair=on)
+    assert (landing.milestone_bonus > paid).all()
+    assert landing.peak_dwell.tolist() == [50] * 3
+    assert not p.terminal_decision(off, controlled=on)[0].any()  # Needs 5 cm at confirmation.
+
+
+def test_settle_resume_keeps_engineering_smoke_outside_forty_critic_updates():
+    course = Course(MOTION_RECEIVE_SETTLE_COURSE)
+    count = {
+        f"speed_{key}_{field}": 10
+        for _, _, key in motion_receive.SPEED_BUCKETS
+        for field in ("impact", "crossed", "landing_trained")
+    }
+    count |= {f"speed_{key}_protected": 0 for _, _, key in motion_receive.SPEED_BUCKETS}
+
+    def observe(c, number):
+        return c.review_startup(
+            number,
+            {
+                "value_loss": 1.0 / number,
+                "critic_optimizer_steps": 16,
+                "actor_optimizer_steps": 16 if number > 43 else 0,
+            },
+            count,
+        )
+
+    for i in range(1, 4):
+        assert observe(course, i) is None
+    resumed = Course(MOTION_RECEIVE_SETTLE_COURSE)
+    resumed.restore(course.state_dict())
+    for i in range(4, 51):
+        review = observe(resumed, i)
+        if i in (40, 43, 50):
+            assert review["passed"]
+        else:
+            assert review is None
+    assert review["gate"] == "actor_landing"
+    assert review["buckets_mps"]["1.2-1.6"]["impacts"] == 70
+
+
+@pytest.mark.parametrize("new_grant", [False, True])
+def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_grant):
     from native_stand.simulation.isaac.stair_backend import (
         ATOMIC_BUDGET_KEY,
         atomic_dependencies,
@@ -3373,22 +3502,23 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
     def ref(p):
         return {"path": str(p), "sha256": file_sha256(p)}
 
-    v10_job = load_job_config(EARLY_RECEIVE_RECIPE)
-    v11_job = load_job_config(QUICK_TUCK_RECIPE)
-    assert v11_job.reward.version == MOTION_RECEIVE_QUICK_TUCK_REWARD
-    assert v11_job.curriculum.version == MOTION_RECEIVE_QUICK_TUCK_COURSE
-    assert v11_job.ppo.learning_rate == pytest.approx(1.2e-5)
-    assert v11_job.ppo.exploration_leg_rad == pytest.approx(0.018)
-    assert v11_job.ppo.exploration_wheel_rad_s == pytest.approx(2.0)
+    old_job = load_job_config(QUICK_TUCK_RECIPE if new_grant else EARLY_RECEIVE_RECIPE)
+    next_job = load_job_config(SETTLE_RECIPE if new_grant else QUICK_TUCK_RECIPE)
+    assert next_job.ppo.learning_rate == pytest.approx(1.2e-5)
+    assert next_job.ppo.exploration_leg_rad == pytest.approx(0.018)
+    assert next_job.ppo.exploration_wheel_rad_s == pytest.approx(2.0)
+    assert next_job.ppo.critic_warmup_updates == (43 if new_grant else 40)
 
-    old_dir = tmp_path / "stair_atomic025_early_handoff_v10_20261127"
-    save = old_dir / "checkpoints/model_update_4601.pt"
+    used, limit, allowed = (2659, 2659, 200) if new_grant else (4601, 7263, 2662)
+    status = "COMPLETED" if new_grant else "STOPPED_BOUNDED"
+    old_dir = tmp_path / old_job.name
+    save = old_dir / f"checkpoints/model_update_{used}.pt"
     save.parent.mkdir(parents=True)
     save_full(
         save,
         {
             **dict.fromkeys(("actor", "critic", "optimizer", "std", "rng"), {}),
-            "counters": {"updates": 4601},
+            "counters": {"updates": used},
             "run_identity": str(old_dir),
             "logical_run_id": "v10-logical",
             "source_identity": {"contract": "v10-src"},
@@ -3396,12 +3526,17 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
     )
     saved_meta = {
         "checkpoint": str(save),
-        "update": 4601,
+        "update": used,
         "bytes": save.stat().st_size,
         "sha256": file_sha256(save),
         "stage": "formal",
     }
-    run_id = "stair_atomic025_quick_tuck_stick_v11_20261129"
+    run_id = next_job.name
+    authorization = (
+        dict(status="APPROVED", retired_remaining_updates=0, formal_updates=200, wall_clock_s=None)
+        if new_grant
+        else {"remaining_updates": allowed}
+    )
     table = {
         "run": ref(
             write_json(
@@ -3409,8 +3544,8 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
                 {
                     "run_id": old_dir.name,
                     "logical_run_id": "v10-logical",
-                    "limits": {"formal_updates": 7263},
-                    "config": v10_job.as_run_record(),
+                    "limits": {"formal_updates": limit},
+                    "config": old_job.as_run_record(),
                     "source": {"contract": "v10-src"},
                 },
             )
@@ -3421,9 +3556,9 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
                 {
                     "run_id": old_dir.name,
                     "stage": "formal",
-                    "status": "STOPPED_BOUNDED",
+                    "status": status,
                     "failure": None,
-                    "updates_used": 4601,
+                    "updates_used": used,
                     "attempt_id": "a2",
                     "latest_model": saved_meta,
                 },
@@ -3434,11 +3569,11 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
                 old_dir / "budget.json",
                 {
                     "authorized": True,
-                    "used": {"formal": 4601, "smoke": 0},
-                    "limits": {"formal": 7263, "smoke": 0},
+                    "used": {"formal": used, "smoke": 0},
+                    "limits": {"formal": limit, "smoke": 0},
                     "attempts": {
                         "a1": {"status": "STOPPED_BOUNDED", "updates": 3, "exit_code": 0},
-                        "a2": {"status": "STOPPED_BOUNDED", "updates": 4598, "exit_code": 0},
+                        "a2": {"status": status, "updates": used - 3, "exit_code": 0},
                     },
                 },
             )
@@ -3447,10 +3582,12 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
             write_json(
                 tmp_path / "allocation.json",
                 {
-                    "version": MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
+                    "version": MOTION_RECEIVE_SETTLE_GRANT
+                    if new_grant
+                    else MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
                     "predecessor_run": str(old_dir),
-                    "predecessor_charged_updates": 4601,
-                    "remaining_updates": 2662,
+                    "predecessor_charged_updates": used,
+                    **authorization,
                     "new_run": str(tmp_path / run_id),
                     "source_checkpoint_sha256": saved_meta["sha256"],
                 },
@@ -3458,14 +3595,20 @@ def test_quick_tuck_v10_to_v11_exact_2662_balance_transfer(tmp_path):
         ),
     }
     job = replace(
-        v11_job,
+        next_job,
         name=run_id,
         initialization=InitializationConfig("actor_only", save, saved_meta["sha256"]),
-        limits=replace(v11_job.limits, formal_updates=2662),
-        assets={**v11_job.assets, "preparation_only": False, ATOMIC_BUDGET_KEY: table},
+        limits=replace(next_job.limits, formal_updates=allowed),
+        assets={**next_job.assets, "preparation_only": False, ATOMIC_BUDGET_KEY: table},
     )
     validate_submission_target(job, tmp_path, run_id)
     assert atomic_dependencies(job)["atomic_stair_seed"] == ref(save)
-    for bad_limit in (2661, 2663):
+    for bad_limit in (allowed - 1, allowed + 1):
         with pytest.raises(ValueError, match="remaining budget"):
             atomic_dependencies(replace(job, limits=replace(job.limits, formal_updates=bad_limit)))
+    with pytest.raises(ValueError, match="exact --run-id"):
+        validate_submission_target(job, tmp_path, "different_run")
+    with pytest.raises(ValueError, match="complete save"):
+        atomic_dependencies(
+            replace(job, initialization=replace(job.initialization, sha256="0" * 64))
+        )

@@ -29,6 +29,8 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
     MOTION_RECEIVE_REWARD,
     MOTION_RECEIVE_REWARDS,
+    MOTION_RECEIVE_SETTLE_GRANT,
+    MOTION_RECEIVE_SETTLE_REWARD,
     MOTION_RECEIVE_SYM_REWARD,
     MOTION_RECEIVE_SYM_TRANSFER,
     MOTION_RECEIVE_TRAINING_REWARDS,
@@ -225,6 +227,8 @@ def validate_job(job):
     from native_stand.simulation.stair_scene import load_scene
 
     load_scene(job.assets["stair_scene"])
+    if job.reward.version == MOTION_RECEIVE_SETTLE_REWARD and runnable:
+        atomic_dependencies(job)
     if relay and not prepared:
         from .stair_relay_admission import validate_runtime
 
@@ -453,7 +457,11 @@ def atomic_dependencies(job):
         and old["reward"]["version"] == job.reward.version == ATOMIC_ROLLING_REWARD
     )
     reseed_receive = job.reward.version in (MOTION_RECEIVE_DENSE_REWARD, MOTION_RECEIVE_SYM_REWARD)
-    new_receive_grant = job.reward.version == MOTION_RECEIVE_SYM_REWARD
+    settle_grant = job.reward.version == MOTION_RECEIVE_SETTLE_REWARD
+    new_receive_grant = job.reward.version in (
+        MOTION_RECEIVE_SYM_REWARD,
+        MOTION_RECEIVE_SETTLE_REWARD,
+    )
     early_receive = job.reward.version in MOTION_RECEIVE_EARLY_REWARDS
     quick_tuck_receive = job.reward.version == MOTION_RECEIVE_QUICK_TUCK_REWARD
     receive = old["action"]["version"] == ATOMIC_ACTION and (
@@ -466,6 +474,7 @@ def atomic_dependencies(job):
         (MOTION_RECEIVE_SYM_REWARD, MOTION_RECEIVE_EARLY_REWARD),
         (MOTION_RECEIVE_EARLY_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD),
         (MOTION_RECEIVE_QUICK_TUCK_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD),
+        (MOTION_RECEIVE_QUICK_TUCK_REWARD, MOTION_RECEIVE_SETTLE_REWARD),
     )
     used, limit = budget["used"]["formal"], budget["limits"]["formal"]
     latest = state.get("latest_model") or {}
@@ -488,7 +497,9 @@ def atomic_dependencies(job):
     if receive:
         receipt.update(
             version=(
-                MOTION_RECEIVE_SYM_TRANSFER
+                MOTION_RECEIVE_SETTLE_GRANT
+                if settle_grant
+                else MOTION_RECEIVE_SYM_TRANSFER
                 if new_receive_grant
                 else MOTION_RECEIVE_QUICK_TUCK_TRANSFER
                 if quick_tuck_receive
@@ -519,6 +530,12 @@ def atomic_dependencies(job):
         or sum(a["updates"] for a in budget["attempts"].values()) != used
         or not 0 < used <= limit
         or (used == limit and not new_receive_grant)
+        or (
+            settle_grant
+            and (
+                job.limits.formal_updates != 200 or state["status"] != "COMPLETED" or used != limit
+            )
+        )
         or limit != run["limits"]["formal_updates"]
         or used != state["updates_used"]
         or used != latest.get("update")
@@ -565,7 +582,8 @@ def atomic_dependencies(job):
             raise ValueError("Motion receive requires its predecessor's full saved state")
     if early_receive:
         attempt = budget["attempts"].get(state.get("attempt_id"), {})
-        if (attempt.get("status"), attempt.get("exit_code")) != ("STOPPED_BOUNDED", 0):
+        expected = "COMPLETED" if settle_grant else "STOPPED_BOUNDED"
+        if (attempt.get("status"), attempt.get("exit_code")) != (expected, 0):
             raise ValueError("Early handoff requires a normally exited predecessor attempt")
     if receive:
         current = job.as_run_record()

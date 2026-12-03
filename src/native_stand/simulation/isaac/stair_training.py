@@ -379,7 +379,7 @@ class StairAdapter(GenericPPOAdapter):
         if startup_rows is not None:
             if len(startup_rows) != min(context.updates_used, motion_receive.ACTOR_GATE_UPDATE):
                 raise ValueError("Dense Stair startup records differ from the saved update")
-            startup = motion_receive.startup_review(startup_rows)
+            startup = self.env.course.startup_review()
             if startup is not None and not startup["passed"]:
                 raise ValueError("Dense Stair startup check failed; repair before restarting")
         refs = self.env.references
@@ -602,6 +602,7 @@ class StairAdapter(GenericPPOAdapter):
                 symmetric=True,
                 early=receive.early,
                 quick_tuck=receive.quick_tuck,
+                settle=receive.landing is not None,
             )
             metrics["stair_settled_telemetry"] = {
                 "course_level": level,
@@ -631,6 +632,17 @@ class StairAdapter(GenericPPOAdapter):
                     "ready_count": summary["ready_count"],
                     "impact_count": summary["impact_count"],
                     **{k: summary["observations"][k] for k in keys},
+                    **(
+                        {
+                            "pure_support_v2": True,
+                            "raw_load_milestones": summary["raw_load_milestones"],
+                            "ready_within_700ms_rate": summary["ready_within_700ms_rate"],
+                            "chassis_guard_rate": summary["chassis_guard_rate"],
+                            **{k: v for k, v in summary["observations"].items() if "v2_" in k},
+                        }
+                        if receive.landing is not None
+                        else {}
+                    ),
                 }
         startup = env.course.review_startup(
             context.updates_used, metrics, metrics["stair_ended_episodes"][0]

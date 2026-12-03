@@ -125,6 +125,10 @@ class MatrixRelay:
     def events(self):
         return self.stages[self.stage_index]["events"]
 
+    @property
+    def firmware_samples(self):
+        return self.fw.samples if self.fw else ()
+
     def reset(self, player):
         # Called by MotionPlayer. The runner sets the explicit initial pose once
         # before begin(); there are no resets between the levels.

@@ -222,6 +222,7 @@ class StairSkill(StairGeometry):
                 "symmetric": self.progress.receive_symmetric,
                 "early": self.progress.receive_early,
                 "quick_tuck": self.progress.receive_quick_tuck,
+                **({"pure_support_v2": True} if self.progress.receive_settle else {}),
             }
             env.motion_stair_readback["motion_receive"] = {
                 **reward_fields(**mode),
@@ -485,6 +486,9 @@ class StairSkill(StairGeometry):
         if self.progress.receive_quick_tuck:
             fwd = quat_apply(orient, self.local_forward.expand(len(orient), 3))
             result["heading_rad"] = torch.atan2(-fwd[:, 0], fwd[:, 1])
+        if self.progress.receive_settle:
+            result["chassis_up_N"] = forces[:, self.chassis_sensor_id, 2].clamp_min(0)
+            result["vertical_speed_mps"] = speed[:, 2]
         self.geometry_cache = (tick, epoch, result)
         return result
 
