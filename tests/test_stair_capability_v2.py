@@ -79,3 +79,33 @@ def test_low_terminal_is_real_settled_state_not_height_command():
         assert not window.observe(s, top=0.40, supported=True)
     assert window.observe(s, top=0.40, supported=True)
     assert not window.observe(s, top=0.40, supported=False)
+
+
+@pytest.mark.parametrize(("cmd", "threshold", "blocked"), [(1.35, 1.50, True), (1.35, 1.20, False)])
+def test_probe_uses_bound_c_receipt_for_low_speed_admission(cmd, threshold, blocked):
+    from native_stand.simulation.stair_matrix_probe import firmware_window
+    from native_stand.simulation.stair_matrix_relay import MatrixRelay
+
+    window = firmware_window(
+        {
+            "approach_operator": "vx_cmd > min_vx",
+            "experiment_profile": {
+                "support_window_ms": 320,
+                "support_min_ms": 300,
+                "approach_command_min_vx_mps": threshold,
+            },
+        }
+    )
+    spec = SimpleNamespace(output_contract={"wheel_scale_rad_s": 80})
+    relay = MatrixRelay(SimpleNamespace(spec=spec, actor=None), {}, firmware_window=window)
+    events = {}
+    relay.stages = [{"events": events}]
+    relay.fw = SimpleNamespace(frame=SimpleNamespace(can_enter=not blocked))
+    relay.command_now = (cmd, 0.0, 0.40)
+    relay.last = SimpleNamespace(pitch=0.0, roll=0.0, heading=0.0, z=0.40)
+    relay.frames = [[0.0] * 8]
+    relay.mark = lambda key, sample, **detail: events.setdefault(key, detail)
+    relay.impact(SimpleNamespace(tick=1, riser_N=np.array([[6.0, 0.0]])), 0)
+    assert events["impact"]["c_can_enter"] == (not blocked)
+    assert (relay.first_failure == "c_not_admitted_command") == blocked
+    assert "stair_adopt" not in events

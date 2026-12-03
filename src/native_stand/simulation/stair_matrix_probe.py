@@ -13,6 +13,7 @@ from native_stand.artifacts.io import file_sha256, read_json, write_json_new, wr
 from native_stand.tasks.stair import capability_v2 as v2
 
 from .motion_vm1_plant import SOLVER_PROFILE, load_contract
+from .stair_flat_probe import FLAT_CASES, FLAT_VERSION, FlatNegative, flat_summary
 from .stair_matrix_relay import FIELDS, PILOT, MatrixRelay
 from .stair_probe_firmware import C_FIELDS
 from .stair_probe_readback import CONTACT_FIELDS
@@ -37,6 +38,27 @@ def verify(reference):
     if file_sha256(path) != reference["sha256"]:
         raise ValueError(f"Stair input SHA mismatch: {path}")
     return path
+
+
+def firmware_window(receipt):
+    """Read the measured release's thresholds; legacy archives predate profile receipts."""
+    profile = receipt.get("experiment_profile")
+    if profile is None:
+        return dict(support_window_ms=500, support_min_ms=475, approach_command_min_vx_mps=1.50)
+    window = profile["support_window_ms"]
+    minimum = profile["support_min_ms"]
+    command = profile["approach_command_min_vx_mps"]
+    if (
+        type(window) is not int
+        or type(minimum) is not int
+        or not 0 < minimum <= window <= 500
+        or command not in (1.20, 1.50)
+        or receipt.get("approach_operator") != "vx_cmd > min_vx"
+    ):
+        raise ValueError("Invalid Stair probe firmware profile")
+    return dict(
+        support_window_ms=window, support_min_ms=minimum, approach_command_min_vx_mps=command
+    )
 
 
 def _load_inputs(cfg):
@@ -64,8 +86,10 @@ def _load_inputs(cfg):
         ):
             raise ValueError("Stair firmware host receipt differs")
         Controller(host, 1)
+        fw_window = firmware_window(receipt)
     else:
         host = None
+        fw_window = None
     records = {}
     sources = {}
     for name in ("motion", "stair"):
@@ -118,13 +142,15 @@ def _load_inputs(cfg):
         assets={
             **p.assets,
             "motion_vm1_contract": vm1,
-            "stair_scene": sr["assets"]["stair_scene"],
+            "stair_scene": None if cfg.get("flat_negative") else sr["assets"]["stair_scene"],
             "stair_overlay": overlay,
         },
     )
     return dict(
         plan=p,
         host=host,
+        firmware_window=fw_window,
+        flat_negative=cfg.get("flat_negative"),
         core=core,
         payload=sources["motion"].payload,
         motion=from_source(sources["motion"], spec_for_job(p.job, p.output_contract)).actor,
@@ -135,6 +161,14 @@ def _load_inputs(cfg):
 def _validate(cfg):
     owners = cfg["owners"]
     cases = cfg["cases"]
+    flat = cfg.get("flat_negative")
+    if flat is not None and (
+        flat != FLAT_VERSION
+        or cfg["overlay"] is not None
+        or owners != ["c"]
+        or cfg.get("contact_diagnostic")
+    ):
+        raise ValueError("Bound flat negatives run only on the frozen plane with actual C")
     if (
         not owners
         or not set(owners) <= set(GROUPS)
@@ -155,6 +189,8 @@ def _validate(cfg):
             or abs(c["spawn"][0]) > 1
             or not math.isfinite(c["initial_heading_deg"])
             or abs(c["initial_heading_deg"]) > 25
+            or (flat and c.get("flat_case") not in FLAT_CASES)
+            or (not flat and "flat_case" in c)
         ):
             raise ValueError(f"Invalid Stair probe case: {c['id']}")
     diag = cfg.get("contact_diagnostic")
@@ -177,6 +213,8 @@ def plan(cfg):
         owners=cfg["owners"],
         overlay=cfg["overlay"],
         cases=len(cfg["cases"]),
+        flat_negative=inputs["flat_negative"],
+        firmware_window=inputs["firmware_window"],
         contact_diagnostic=cfg.get("contact_diagnostic"),
         pilot=PILOT,
         writes=False,
@@ -202,8 +240,14 @@ def new_player(inputs, case, owner):
     from .mujoco_playback import MotionPlayer
 
     p = inputs["plan"]
+    is_flat = bool(inputs["flat_negative"])
+    window = inputs["firmware_window"] if owner == "c" else None
     relay = MatrixRelay(
-        inputs["stair"], case, host_library=inputs["host"] if owner == "c" else None
+        inputs["stair"],
+        case,
+        host_library=inputs["host"] if owner == "c" else None,
+        firmware_window=window,
+        flat=FlatNegative(case) if is_flat else None,
     )
     player = MotionPlayer(
         p,
@@ -212,9 +256,12 @@ def new_player(inputs, case, owner):
         actor=inputs["motion"],
         playback_controller=relay,
     )
-    player.terrain.spawns["flat"] = case["spawn"]
+    if not is_flat:
+        player.terrain.spawns["flat"] = case["spawn"]
     player.recording = False
     player.reset()
+    if is_flat:
+        player.data.qpos[:2] = case["spawn"]
     rot = np.zeros(4)
     yaw = -math.radians(case["initial_heading_deg"])
     heading = np.array([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
@@ -230,7 +277,7 @@ def new_player(inputs, case, owner):
 def _contact_params(player, relay):
     model = player.model
     wheel = relay.readback.wheel_geoms
-    surface = player.terrain.ground_ids
+    surface = relay.readback.ground_ids
     data = {
         key: getattr(model, f"geom_{key}")[np.r_[wheel, surface]].tolist()
         for key in ("solref", "solimp", "margin", "gap", "priority", "solmix")
@@ -357,7 +404,10 @@ def run(cfg, output):
 
 def write_results(root, record, groups):
     summary = {
-        k: v2.summary(rows, two_step=record["overlay"] is not None) for k, rows in groups.items()
+        k: flat_summary(rows)
+        if record.get("flat_negative")
+        else v2.summary(rows, two_step=record["overlay"] is not None)
+        for k, rows in groups.items()
     }
     file = write_json_new(root / "results.json", dict(plan=record, groups=groups, summary=summary))
     return {

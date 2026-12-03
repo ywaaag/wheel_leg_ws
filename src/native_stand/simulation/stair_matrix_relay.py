@@ -70,11 +70,17 @@ PILOT = {
 
 
 class MatrixRelay:
-    def __init__(self, stair, case, *, host_library=None, diagnostic=None):
+    def __init__(self, stair, case, *, host_library=None, firmware_window=None, flat=None):
         self.stair = stair.actor
         self.case = case
         self.host_library = host_library
-        self.diagnostic = diagnostic or {}
+        self.flat = flat
+        self.firmware_window = firmware_window
+        self.entry_min = firmware_window["approach_command_min_vx_mps"] if firmware_window else 1.50
+        self.entry_cut_name = "command_le_1_50" if self.entry_min == 1.50 else "command_le_1_20"
+        self.entry_other_name = (
+            "command_gt_1_50_other_gate" if self.entry_min == 1.50 else "command_gt_1_20_other_gate"
+        )
         self.wheel_scale_rad_s = stair.spec.output_contract["wheel_scale_rad_s"]
         self.stair_task = task_vector(torch.empty(0)).numpy()
         self.frames, self.poses, self.adopted_targets, self.decodes = [], [], [], []
@@ -153,6 +159,8 @@ class MatrixRelay:
         self.fw = None
 
     def joystick(self, t):
+        if self.flat:
+            return self.flat.command(t)
         s = self.last
         st = self.events
         if "motion_adopt" in st:
@@ -184,6 +192,8 @@ class MatrixRelay:
             return
         self.command_tick = t
         self.command_now = self.joystick(t)
+        if self.flat:
+            self.flat.disturb(player, t)
         if self.fw:
             self.fw.before(player, self.command_now)
             a = self.fw.frame
@@ -349,7 +359,7 @@ class MatrixRelay:
             before_height_m=self.last.z - (0.20 * idx),
             c_can_enter=bool(self.fw.frame.can_enter) if self.fw else None,
         )
-        if self.fw and self.command_now[0] <= 1.50:
+        if self.fw and self.command_now[0] <= self.entry_min:
             self.denied_speed = True
             self.fail("c_not_admitted_command")
         if not self.fw:
@@ -362,6 +372,14 @@ class MatrixRelay:
 
     def observe(self, player):
         s = self.readback.sample(player)
+        if self.flat:
+            outcome = self.flat.observe(s, self.readback.weight, self.events)
+            if outcome is not None:
+                self.mark("flat_exposure_end", s)
+                self.finish(outcome)
+            self.save_frame(player, s)
+            self.last = s
+            return
         idx = self.stage_index
         edge, top = self.readback.edges[idx], self.readback.tops[idx]
         w = self.loads[idx]
@@ -559,11 +577,11 @@ class MatrixRelay:
                     if impact is None
                     else "truth"
                     if not self.fw
-                    else "command_le_1_50"
-                    if impact["command_mps"] <= 1.50
+                    else self.entry_cut_name
+                    if impact["command_mps"] <= self.entry_min
                     else "admitted"
                     if impact["c_can_enter"]
-                    else "command_gt_1_50_other_gate"
+                    else self.entry_other_name
                 ),
                 longest_support_ms=w.peak_ms,
                 timing_ms={
@@ -588,6 +606,10 @@ class MatrixRelay:
             and self.first_failure is None
             and all("qualified_adopt" in s["events"] for s in self.stages),
             unsafe_return=self.unsafe_return,
+            firmware_window=self.firmware_window,
+            flat_negative=self.flat.result(self.last, self.fw.samples, self.events)
+            if self.flat
+            else None,
             truth_return_cancellations=self.cancelled,
             stages=self.stages,
             geometry_names=self.readback.geometry_names(),

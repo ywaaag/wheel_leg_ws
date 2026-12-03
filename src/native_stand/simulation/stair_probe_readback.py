@@ -24,12 +24,22 @@ class StairProbeReadback:
         self.wheels = {int(g): j for j, g in enumerate(self.wheel_geoms)}
         self.hips = [player.refs[f"{side}_hip_pitch"] for side in ("right", "left")]
         self.static = m.geom_bodyid == 0
-        self.edges, self.tops = [
-            m.geom_pos[player.terrain.ground_ids[1:], axis]
-            + sign * m.geom_size[player.terrain.ground_ids[1:], axis]
-            for axis, sign in ((1, -1), (2, 1))
-        ]
-        self.faces = {g: i for i, g in enumerate(player.terrain.ground_ids[1:])}
+        self.flat = player.terrain is None
+        if self.flat:
+            ground = m.geom("ground").id
+            if m.geom_type[ground] != self.mj.mjtGeom.mjGEOM_PLANE or self.static.sum() != 1:
+                raise ValueError("Stair negative control requires a plane as its only static geom")
+            self.ground_ids = [ground]
+            self.edges = self.tops = np.zeros(1)
+            self.faces = {ground: 0}
+        else:
+            self.ground_ids = player.terrain.ground_ids
+            self.edges, self.tops = [
+                m.geom_pos[self.ground_ids[1:], axis]
+                + sign * m.geom_size[self.ground_ids[1:], axis]
+                for axis, sign in ((1, -1), (2, 1))
+            ]
+            self.faces = {g: i for i, g in enumerate(self.ground_ids[1:])}
         self.size, self.kind = m.geom_size[self.ids], m.geom_type[self.ids]
         self.force = np.empty(6)
         self.wheel_self_body_contacts = 0
@@ -88,7 +98,8 @@ class StairProbeReadback:
             step = self.faces.get(surface)
             wheel = self.wheels.get(robot)
             face = (
-                step is not None
+                not self.flat
+                and step is not None
                 and ny < -0.7
                 and abs(c.pos[1] - self.edges[step]) <= 0.016
                 and c.pos[2] < self.tops[step] + 0.005
