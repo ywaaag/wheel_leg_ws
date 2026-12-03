@@ -123,8 +123,9 @@ def _check_preparation(job, record, paths):
         expected.add("warm_start")
     if formal:
         expected.update(("baseline", "run_path"))
-        if "baseline_start_authorization" in record:
-            expected.add("baseline_start_authorization")
+        expected.update(
+            key for key in ("baseline_start_authorization", "prior_failed_zero") if key in record
+        )
     if (
         set(record) != expected
         or (course == _V9 and record["independent_holdout"] is not None)
@@ -310,10 +311,6 @@ def require_allocation(job):
     paths = RuntimePaths.from_assets(job.assets)
     if record["version"] == PREPARED:
         raise ValueError("Prepared test Actor has no executable allocation")
-    if record["version"] == WARM_START:
-        return dict(
-            run_id=job.name, run_path=record["run_path"], smoke=0, formal=job.limits.formal_updates
-        )
     prior = record.get("prior_failed_zero")
     if prior:
         if file_sha256(paths.resolve(prior["path"])) != prior["sha256"]:
@@ -327,6 +324,10 @@ def require_allocation(job):
             budget = paths.read(attempt["budget"]["path"])
             if state["status"] != "FAILED" or state["updates_used"] or any(budget["used"].values()):
                 raise ValueError("Only zero-consumption failed allocation may be retried")
+    if record["version"] == WARM_START:
+        return dict(
+            run_id=job.name, run_path=record["run_path"], smoke=0, formal=job.limits.formal_updates
+        )
     plan = paths.read(record["allocation"]["path"])
     entries = plan["entries"]
     if (

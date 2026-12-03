@@ -912,6 +912,8 @@ class MotionProductionAdapter:
                 references["branch_warm_start_authorization"] = paths.view(
                     branch["warm_start"]["authorization"]
                 )
+                if "prior_failed_zero" in branch:
+                    references["branch_prior_failed_zero"] = paths.view(branch["prior_failed_zero"])
                 if "baseline_start_authorization" in branch:
                     references["branch_baseline_start_authorization"] = paths.view(
                         branch["baseline_start_authorization"]
@@ -943,7 +945,7 @@ class MotionProductionAdapter:
                 settlement = paths.read(branch["settlement"]["path"])
                 for key in ("selected_checkpoint", "final_checkpoint"):
                     references[key] = {k: settlement[key][k] for k in ("path", "sha256")}
-            if branch["version"] != ACTOR_GRANT:
+            if branch["version"] not in (ACTOR_GRANT, WARM_START):
                 references["source_center_binding"] = paths.view(
                     branch["selection_record"]["source_center_binding"]
                 )
