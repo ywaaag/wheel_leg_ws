@@ -48,7 +48,9 @@ def setup_exploration(ppo, job, level):
     from .networks import exploration_std
 
     schedule = (
-        relay.WHOLE_EXPLORATION
+        relay.ROBUST_EXPLORATION
+        if relay.robust(job)
+        else relay.WHOLE_EXPLORATION
         if relay.whole_height(job)
         else relay.HEIGHT_EXPLORATION
         if relay.height_course(job)
@@ -93,39 +95,57 @@ def bootstrap_actor(job, source):
         raise ValueError("Jump relay needs its declared Actor source")
     payload = source.payload
     whole = relay.whole_height(job)
+    robust = relay.robust(job)
     high = relay.height_course(job) or whole
     contract = relay.contract(job)
     observation = dict(job.as_run_record()["observation"])
-    old_clock = 800 if whole else 700
+    old_clock = 850 if robust else 800 if whole else 700
     if high:
         from native_stand.artifacts.checkpoint import FULL_STATE_KEYS, SCHEMA_VERSION
 
         update = payload.get("update")
         runtime = payload.get("runtime_state", {})
+        before_updates = (1100,) if robust else (400,) if whole else (400, 500)
+        before_critic = (
+            relay.WHOLE_CRITIC if robust else relay.HEIGHT_CRITIC if whole else relay.TEACHER_CRITIC
+        )
+        before_course = (
+            relay.WHOLE_COURSE if robust else relay.HEIGHT_COURSE if whole else relay.TEACHER_COURSE
+        )
         if (
             payload.get("schema_version") != SCHEMA_VERSION
             or not set(FULL_STATE_KEYS) <= payload.keys()
-            or update not in ((400,) if whole else (400, 500))
+            or update not in before_updates
             or payload["counters"].get("updates") != update
-            or payload.get("critic_privileged_version")
-            != (relay.HEIGHT_CRITIC if whole else relay.TEACHER_CRITIC)
+            or payload.get("critic_privileged_version") != before_critic
             or payload.get("action_version") != relay_history.ACTION
             or payload.get("interface_version") != relay_history.INTERFACE
             or runtime.get("version") != relay.EXECUTION
-            or runtime.get("course", {}).get("version")
-            != (relay.HEIGHT_COURSE if whole else relay.TEACHER_COURSE)
+            or runtime.get("course", {}).get("version") != before_course
             or payload.get("output_contract") is None
         ):
-            need = "v7 full u400" if whole else "v6 full u400/u500"
+            need = "v8 full u1100" if robust else "v7 full u400" if whole else "v6 full u400/u500"
             raise ValueError(f"Jump needs an identified {need} checkpoint")
-        observation["critic_dim"] = relay.HEIGHT_CRITIC_DIM if whole else relay.TEACHER_CRITIC_DIM
+        observation["critic_dim"] = (
+            relay.WHOLE_CRITIC_DIM
+            if robust
+            else relay.HEIGHT_CRITIC_DIM
+            if whole
+            else relay.TEACHER_CRITIC_DIM
+        )
         schedule = contract["schedule"]
         schedule["jump_ms"] = old_clock
         if whole:
             original = payload["output_contract"]
             for k in ("motion_actor_sha256", "motion_export_sha256"):
                 contract[k] = original[k]
-            contract["training_form"]["quality_window"] = relay.LEGACY_FORM_WINDOW
+            if robust:
+                # Training-only fields changed; t and t/T, physical outputs
+                # and the full Actor history contract are byte-for-byte v8.
+                schedule["training_approach_ms"] = original["schedule"]["training_approach_ms"]
+                schedule["training_reused_catch_ms"] = 750
+            else:
+                contract["training_form"]["quality_window"] = relay.LEGACY_FORM_WINDOW
             schedule["training_reused_catch_stable_ms"] = original["schedule"][
                 "training_reused_catch_stable_ms"
             ]
@@ -154,7 +174,7 @@ def bootstrap_actor(job, source):
         contract,
     )
     loaded = from_source(source, expected)
-    if high:
+    if high and not robust:
         import torch
 
         # Re-express the old t/T column in the new units. With the same

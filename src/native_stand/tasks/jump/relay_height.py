@@ -115,6 +115,11 @@ class DualCatch:
             if not reused or force_full
             else None
         )
+        if self.full is not None and (self.short.end_ms, self.short.stable_ms) == (
+            self.full.end_ms,
+            self.full.stable_ms,
+        ):
+            self.short = self.full
         self.selected = self.full if self.full is not None else self.short
         self.dwell = torch.zeros_like(self.short.good)
         self.ready_since = torch.zeros_like(self.short.good)
@@ -123,7 +128,7 @@ class DualCatch:
         good = relay.catch_pose_ok(sample, forward, command, lateral)
         dual = (sample["normal"] > 2.0).all(-1)
         self.short.tick(ms, good, dual, valid)
-        if self.full is not None:
+        if self.full is not None and self.full is not self.short:
             self.full.tick(ms, good, dual, valid)
         self.dwell.copy_(torch.where(valid & good & dual, self.dwell + 1, 0))
         self.ready_since.copy_(

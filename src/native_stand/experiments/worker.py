@@ -24,7 +24,14 @@ from typing import Any
 from native_stand.artifacts import evaluation as evaluation_index
 from native_stand.artifacts import source_identity
 from native_stand.artifacts.checkpoint import cpu_snapshot, save_full
-from native_stand.artifacts.io import append_jsonl, file_sha256, new_dir, read_json, write_json
+from native_stand.artifacts.io import (
+    append_jsonl,
+    file_sha256,
+    new_dir,
+    read_json,
+    write_json,
+    write_json_new,
+)
 from native_stand.artifacts.metrics import MetricsWriter
 from native_stand.artifacts.model_refs import ModelIndex, ModelReference, register_model
 from native_stand.artifacts.report import write_report
@@ -101,6 +108,7 @@ class RunContext:
     save_failures: list[str] = field(default_factory=list)
     curriculum: dict[str, Any] = field(default_factory=dict)
     limit_reason: str | None = None
+    _checkpoint_progress: dict[int, dict] = field(default_factory=dict)
 
     # ---- 生命周期 --------------------------------------------------
     def startup_stage(self, stage: str) -> None:
@@ -234,7 +242,41 @@ class RunContext:
 
     # ---- 记录与保存 ------------------------------------------------
     def record(self, row: dict[str, Any]) -> bool:
-        return self.metrics.write(row)
+        result = self.metrics.write(row)
+        if row.get("update") in getattr(self.job.notifications, "checkpoint_updates", ()):
+            relay = row.get("jump_relay", {})
+            robust = relay.get("field_robustness", {}).get("overall", {})
+            self._checkpoint_progress[row["update"]] = {
+                "seconds_per_update": row.get("seconds_per_update"),
+                "current_course": relay.get("stage_used"),
+                "frozen_Motion_catch_rate": relay.get("rates", {}).get("catch_rate"),
+                "takeoff_rate": relay.get("rates", {}).get("takeoff_rate"),
+                "caught_COM_rise_m": relay.get("means", {}).get("caught_COM_rise_m"),
+                "caught_whole_clearance_m": relay.get("means", {}).get("caught_whole_clearance_m"),
+                "charge_missing_ms": robust.get("charge_missing_ms"),
+                "impact_peak_p90_BW": robust.get("impact_peak_p90_BW"),
+                "plant_fault_rate": relay.get("rates", {}).get("plant_fault_rate"),
+            }
+        return result
+
+    def checkpoint_progress_delivery(self, reference):
+        """Return a one-shot I/O callback only for an explicitly requested save."""
+        notify = self.job.notifications
+        update = reference["update"]
+        if not notify.enabled or update not in getattr(notify, "checkpoint_updates", ()):
+            return None
+        summary = self._checkpoint_progress.pop(update, {})
+        event = self.run_dir / f"checkpoint_notification_u{update}.json"
+
+        def publish():
+            try:
+                write_json_new(event, {"status": "started", "update": update})
+            except FileExistsError:
+                return
+            receipt = hapi.notify_checkpoint(self.run_dir, reference, summary, target=notify.target)
+            write_json(event, {**receipt, "update": update, "metrics": summary})
+
+        return publish
 
     def save_due(self, update: int, *, stage: str) -> bool:
         return self.policy.due(update)

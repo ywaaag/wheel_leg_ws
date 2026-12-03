@@ -429,6 +429,8 @@ v7 继续使用五帧 Actor、通用 PPO 与帧池。`tasks.jump.relay_height` �
 
 v8 沿用同一 adapter、场景与完整恢复。设备上的 `simulation.jump_body_clearance` 用碰撞体支撑函数和预处理的 CAD 凸包顶点计算全车最低点，接稳段只在首飞未结束时追加读回。任务层维护双高度、30 ms 带入偏差、冲击软罚和短窗回退，694D Critic 使用新布局。前序 v7 u400 均值、v7 最终计费和冻结 Motion v3 u2900 对照证据分别绑定。部署、回放从 Actor 输出合同读取 850 ms 时钟与 Motion 引用。
 
+v9 复用 v8 Actor 接口、同世界接力和全车净空。 `tasks.jump.relay_robust` 持有连续承重、航向、首次着地的训练信号与按档课程；`IsaacRelay` 追加 36D 特权记忆并在正式 10 ms 奖励边界结清失败折扣。公共 adapter 在 PPO 计费后消费新鲜批。整车 DR 经显式质量／惯量倍率走原 PhysX reset 与真实读回；`jump_relay_robust_binding` 校验配对闸门、冻结 v8 u1100 均值与前序预算切分。详见 [v9 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#v9-蓄力承重航向和柔顺落地)。
+
 同一五帧合同的主机预验通过 `wheel-leg export` 和 `artifacts.deployment` 发布。`simulation.jump_relay_deployment` 绑定 Motion050、验证以 SHA 指定的时序 golden，复用 `control_core` 编码、Motion 解码与 C 构建，以及共享 ELU／Tanh 网络生成器。专用 `rl_jump_relay` 维护历史、按键上升沿和两次定时插值，只返回采用前的请求，不进入旧 37D C/FSM 或板端发送链。接口和时序证据限度见 [Jump 配方](docs/JUMP_FIRST_TAKEOFF_RECIPE.md#五帧-teacher-与小模型部署路线)。
 
 离线工具`scripts/audit_jump_execution_boundary.py`仅对真实C做同输入motor单元调用，比较原PD与C补偿后的瞬时边界，不step、不训练、不替代queued V4或能力验收。其作用不同于完整物理诊断。带日期的既有Jump审查文档保持历史身份，当前支持及正式合同以本节和配方文档为入口；运行日志和逐次验收进入数据根。

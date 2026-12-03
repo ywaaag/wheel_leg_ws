@@ -390,6 +390,8 @@ Space 或「停止命令」立即清杆，Esc 清杆并暂停，R 清杆并重�
 
 作业可声明 `notifications.enabled=true`、明确的 HAPI Session ID（`target`）和 `when="failed"`。worker 写入 `FAILED` 后发送一次，正常停止及完成不发送。HAPI CLI 由运行机器配置；如使用 `HAPI_CLI_EXECUTABLE`，该程序应支持同一 `ping-peer TARGET --message-file -` 调用。结果记录在对应 attempt 的 `terminal_notification.json`，投递失败不改变训练结果。没有进入 worker 结算的主机关机或强杀不会生成此类通知。
 
+如需在完整保存后通知，可另设 `notifications.checkpoint_updates`（例如 `[200]`），每个更新点也须在 `storage.milestones` 中。公共 driver 在 checkpoint 发布后异步投递一次，结果记入 run 的 `checkpoint_notification_u200.json`；无额外监控进程。
+
 ### 只读训练与能力看板
 
 ```bash

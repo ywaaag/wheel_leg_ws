@@ -1,7 +1,7 @@
 """HAPI是可选集成：只消费标准运行状态，不参与训练判定。
 
 没有HAPI_SESSION_ID时核心功能全部可用；通知失败不改变训练与能力结果。
-只在enabled、显式target和终态筛选满足时，经现有HAPI CLI投递一次。
+终态或显式配置的持久检查点里程碑，经现有 HAPI CLI 投递。
 """
 
 from __future__ import annotations
@@ -54,9 +54,13 @@ def cli_sender(payload: dict[str, Any], target: str) -> None:
     executable = os.environ.get("HAPI_CLI_EXECUTABLE") or shutil.which("hapi")
     if not executable:
         raise NotificationError("HAPI CLI unavailable")
-    message = "训练终态通知（运行结果，不等于能力通过）：\n" + json.dumps(
-        payload, ensure_ascii=False, sort_keys=True
+    progress = payload.get("event") == "checkpoint_milestone"
+    title = (
+        "训练阶段进度（已保存完整检查点）："
+        if progress
+        else "训练终态通知（运行结果，不等于能力通过）："
     )
+    message = title + "\n" + json.dumps(payload, ensure_ascii=False, sort_keys=True)
     # The existing CLI owns authentication and routing. Never print tokens or
     # reproduce JWT handling; stdin keeps arbitrary status text out of argv.
     result = subprocess.run(
@@ -64,7 +68,7 @@ def cli_sender(payload: dict[str, Any], target: str) -> None:
         input=message,
         text=True,
         capture_output=True,
-        timeout=90,
+        timeout=20 if progress else 90,
         check=False,
     )
     if result.returncode:
@@ -91,10 +95,24 @@ def notify(
     payload = notification_payload(run_dir)
     if when == "failed" and payload["status"] != "FAILED":
         return {"status": "filtered", "sent": False}
-    if sender is None:
-        sender = cli_sender
+    return _deliver(payload, target, sender)
+
+
+def notify_checkpoint(run_dir, reference, summary, *, target, sender=None):
+    """Report the captured milestone even if subsequent rollout work has begun."""
+    payload = notification_payload(run_dir)
+    payload.update(
+        event="checkpoint_milestone",
+        checkpoint_update=reference["update"],
+        checkpoint_at_milestone=reference,
+        metrics_at_milestone=summary,
+    )
+    return _deliver(payload, target, sender)
+
+
+def _deliver(payload, target, sender):
     try:
-        sender(payload, target)
+        (sender or cli_sender)(payload, target)
     except Exception as exc:  # 通知失败不改变训练结果
         print(f"通知发送失败，不影响训练终态: {exc!r}", file=sys.stderr)
         return {"status": "failed", "sent": False, "error": repr(exc)}

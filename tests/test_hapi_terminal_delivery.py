@@ -72,3 +72,34 @@ def test_failure_subscription_wakes_only_for_settled_failure(tmp_path, status):
         assert result["sent"] and received[0][0]["attempt_id"] == "known"
     else:
         assert result == {"status": "filtered", "sent": False} and not received
+
+
+def test_checkpoint_notice_reports_the_completed_boundary_once(tmp_path, monkeypatch):
+    from native_stand.experiments.worker import RunContext
+
+    state = write_json(tmp_path / "state.json", dict(updates_used=201, status="RUNNING"))
+    original = state.read_bytes()
+    context = RunContext.__new__(RunContext)
+    context.job = SimpleNamespace(
+        notifications=SimpleNamespace(enabled=True, target="bound", checkpoint_updates=(200,))
+    )
+    context.run_dir = tmp_path
+    context._checkpoint_progress = {}
+    context.metrics = SimpleNamespace(write=lambda row: True)
+    context.record(dict(update=200, seconds_per_update=117.0))
+    checkpoint = dict(update=200, checkpoint="/verified/model_update_200.pt", sha256="c" * 64)
+    monkeypatch.setenv("HAPI_CLI_EXECUTABLE", "/fake/hapi")
+    sent = []
+    monkeypatch.setattr(
+        hapi.subprocess,
+        "run",
+        lambda argv, **kw: sent.append((argv, kw)) or SimpleNamespace(returncode=0),
+    )
+    assert context.checkpoint_progress_delivery({**checkpoint, "update": 199}) is None
+    context.checkpoint_progress_delivery(checkpoint)()
+    context.checkpoint_progress_delivery(checkpoint)()
+    assert state.read_bytes() == original and len(sent) == 1
+    argv, kwargs = sent[0]
+    assert "bound" in argv and kwargs["timeout"] == 20
+    assert '"checkpoint_update": 200' in kwargs["input"]
+    assert '"seconds_per_update": 117.0' in kwargs["input"]

@@ -133,8 +133,23 @@ class PhysicalParameters:
         inertia = self.inertia0[ids].clone()
         com = self.com0[ids].clone()
         root = self.root_index
-        mass[:, root] *= mass.new_tensor([d["root_mass_scale"] for d in draws])
-        inertia[:, root] *= inertia.new_tensor([d["root_inertia_scale"] for d in draws])[:, None]
+        whole_mass = ["body_mass_inertia_scale" in d for d in draws]
+        if any(whole_mass):
+            if not all(whole_mass) or any(
+                d["root_mass_scale"] != 1 or d["root_inertia_scale"] != 1 for d in draws
+            ):
+                raise ValueError("Whole articulation mass DR cannot also scale individual bodies")
+            scale = mass.new_tensor([d["body_mass_inertia_scale"] for d in draws])
+            if not bool((scale.isfinite() & (scale > 0)).all()):
+                raise ValueError("Invalid whole articulation mass/inertia multiplier")
+            # Both tensors already include the named V4 nominal scaling.
+            mass *= scale[:, None]
+            inertia *= scale[:, None, None]
+        else:
+            mass[:, root] *= mass.new_tensor([d["root_mass_scale"] for d in draws])
+            inertia[:, root] *= inertia.new_tensor([d["root_inertia_scale"] for d in draws])[
+                :, None
+            ]
         com[:, root, :3] += com.new_tensor([d["root_COM_m"].tolist() for d in draws])
         r.set_masses_index(masses=mass.contiguous(), body_ids=self.body_ids, env_ids=index)
         # PhysX set_coms rotates the existing inertia when updating the mass frame.
@@ -188,12 +203,23 @@ class PhysicalParameters:
             COM_orientation="PhysX principal-axis gauge; translation/full inertia verified",
             rows=rows,
             named_V4_mass_scaled_once=True,
-            root_only_DR=True,
+            root_only_DR=not any(whole_mass),
             mass_inertia_COM_verified=True,
             passive_model="active-joint viscous+Coulomb body wrench; passive-joint viscous in PhysX; static stiction not certified",
             joint_friction_set_zero=True,
             friction_backend_readback="PENDING_LIVE_ENGINE_CHECK",
         )
+        if any(whole_mass):
+            self.mass[ids], self.inertia[ids] = actual[:2]
+            total = actual[0].sum(-1)
+            self.last_readback.update(
+                total_mass_kg=[float(total.amin()), float(total.amax())],
+                whole_mass_scale=[float(scale.amin()), float(scale.amax())],
+                effective_friction=[
+                    0.5 * (float(reduce(actual_material[..., 1])) + e.cfg.ground_dynamic_friction)
+                    for reduce in (torch.amin, torch.amax)
+                ],
+            )
 
     def state_dict(self):
         return {

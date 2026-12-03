@@ -173,6 +173,31 @@ def _relay_scalars(record):
             "whole_clearance_target_m",
         ):
             yield f"jump_relay/{key}", relay.get(key)
+        robust = relay.get("field_robustness")
+        if isinstance(robust, Mapping):
+            scope = robust["overall"]
+            for key in (
+                "charge_missing_ms",
+                "charge_recontact_speed_m_s",
+                "heading_peak_deg",
+                "landing_down_m_s",
+                "landing_bounce_m_s",
+                "failure_discounted_return",
+                "process_debit",
+            ):
+                item = scope.get(key) or {}
+                for statistic in ("mean", "max"):
+                    yield f"jump_relay/field/{statistic}/{key}", item.get(statistic)
+            for key in ("impact_peak_p50_BW", "impact_peak_p90_BW"):
+                yield f"jump_relay/field/{key}", scope.get(key)
+            for key in ("by_speed", "by_age"):
+                axis = "command_m_s" if key == "by_speed" else "actor_age_ms"
+                for row in robust[key]:
+                    if row["attempted"]:
+                        yield (
+                            f"jump_relay/field/{key}/{row[axis]}/catch_rate",
+                            (row["caught"] / row["attempted"]),
+                        )
     course = record.get("jump_relay_course")
     if isinstance(course, Mapping):
         yield "jump_relay/course_level", course.get("level")

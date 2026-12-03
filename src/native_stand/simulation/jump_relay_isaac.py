@@ -14,7 +14,7 @@ from native_stand.artifacts.io import read_json
 from native_stand.learning.ppo.assembly import ACTOR_KEY, CONTROL_KEY, CRITIC_KEY
 from native_stand.simulation.jump_isaac import _on_tensor_stream, open_process_app
 from native_stand.simulation.jump_isaac_scene import PHYSICAL_CONTRACT, tensor
-from native_stand.tasks.jump import relay, relay_height, relay_history
+from native_stand.tasks.jump import relay, relay_height, relay_history, relay_robust
 from native_stand.tasks.jump.geometry import ClosedChain
 from native_stand.tasks.motion.encoding import LEGS, encode_frame, encode_task
 from native_stand.tasks.recovery.cubic_randomization import draw
@@ -86,8 +86,11 @@ class IsaacRelay:
         self.extended_tuck = relay.extended_tuck(job)
         self.history_teacher = relay.history_teacher(job)
         self.whole_enabled = relay.whole_height(job)
+        self.robust_enabled = relay.robust(job)
         self.height_enabled = relay.height_course(job) or self.whole_enabled
-        if self.whole_enabled:
+        if self.robust_enabled:
+            self.course = relay_robust.RobustCourse()
+        elif self.whole_enabled:
             self.course = relay_height.WholeHeightCourseWindow()
         elif self.height_enabled:
             self.course = relay_height.HeightCourseWindow()
@@ -258,6 +261,8 @@ class IsaacRelay:
         r = self.rng
         stage = self.course.level
         self.sample_level = stage
+        if getattr(self, "robust_enabled", False):
+            return self._sample_robust_dr(nominal)
         hard = stage == self.course.hard_level
         whole = getattr(self, "whole_enabled", False)
         s0, s1 = relay.WHOLE_SPRING_RANGES[stage] if whole else (0.7, 1.3) if hard else (0.85, 1.15)
@@ -339,6 +344,47 @@ class IsaacRelay:
         self.speed_band = (self.command_v * 1.5).long().clamp_max(2)
         return self.command_v.new_tensor(scale)[:, None]
 
+    def _sample_robust_dr(self, nominal):
+        n = self.num_envs
+        v = self.drive
+        if nominal:
+            m = np.broadcast_to([1, 0.5, 0, 0, 0, 5, 7, 11, 20, 0, 0, 0, 0], (n, 13)).copy()
+            speed = yaw = np.zeros(n)
+            spring = np.ones(n)
+        else:
+            speed, _, ages, spring, mass, friction, yaw = relay_robust.sample_cohort(
+                self.rng, n, self.sample_level
+            )
+            zero_com = np.zeros(3)
+            rows = tuple(
+                dict(
+                    body_mass_inertia_scale=scale,
+                    root_mass_scale=1,
+                    root_inertia_scale=1,
+                    root_COM_m=zero_com,
+                    friction=mu,
+                )
+                for scale, mu in zip(mass, friction, strict=True)
+            )
+            self.scene.physics.reset(v.ids, rows, host_ids=range(n))
+            self._cohort_dr = rows
+            m = np.zeros((n, 13))
+            m[:, 0], m[:, 1], m[:, 8] = mass, friction, ages
+            m[:, 5:8] = (5, 7, 11)
+        self.dr = v.last_q.new_tensor(m)
+        # Actor packet age is the only randomized timing here; V4 and both
+        # transport stages retain their existing clocks across both handoffs.
+        v.target_delay.fill_(5)
+        v.wheel_delay.copy_(self.dr[:, 6:8].long())
+        v.packet_age.copy_(self.dr[:, 8].long())
+        v.bias.zero_()
+        v.drive_variation.fill_(1)
+        self.command[:, 1].copy_(self.command_v.new_tensor(yaw))
+        self.command_v.copy_(self.command_v.new_tensor(speed))
+        self.speed_band = (self.command_v * 1.5).long().clamp_max(2)
+        self.turning = not nominal and self.sample_level > 0
+        return self.command_v.new_tensor(spring)[:, None]
+
     def _begin(self, *, nominal=False):
         v = self.drive
         scale = self._sample_dr(nominal)
@@ -354,7 +400,14 @@ class IsaacRelay:
         self.phase_ms = 0
         self.mode = "approach"
         high = getattr(self, "height_enabled", False)
-        if getattr(self, "whole_enabled", False):
+        if getattr(self, "robust_enabled", False):
+            self.air = relay_robust.RobustProgress(
+                self.command_v, self.sample_level, self.job.ppo.gamma
+            )
+            self.measure_return_flight = False
+            self._fresh_course_counts = None
+            self.guard_extrema = self.command_v.new_tensor([0.0, 0.0, -torch.inf, 0.0])
+        elif getattr(self, "whole_enabled", False):
             self.air = relay_height.WholeHeightProgress(self.command_v)
             self.measure_return_flight = False
         else:
@@ -527,8 +580,10 @@ class IsaacRelay:
         )
         return torch.nn.functional.normalize(xy, dim=-1, eps=1e-6)
 
-    def _speed(self, sample):
+    def _speed(self, sample, *, trajectory_ms=None):
         velocity = sample["COMv"]
+        if trajectory_ms is not None and getattr(self, "robust_enabled", False):
+            return relay_robust.project_velocity(velocity, self.air.target_heading(trajectory_ms))
         if not getattr(self, "turning", False):
             return velocity[:, 1], None
         axis = self._heading(sample)
@@ -594,10 +649,29 @@ class IsaacRelay:
             self._remember_fault_inputs(physx_root_state=m["root"])
         self.substeps += 1
         self.measurement.count("jump_actual_engine_ticks", self.num_envs)
-        numeric = (m["closure"].amax(-1) > PHYSICAL_CONTRACT["maximum_closure_residual_m"]) | (
-            m["clearance"].amin(-1) < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]
+        closure = m["closure"].amax(-1)
+        wheel_bottom = m["clearance"].amin(-1)
+        numeric = (closure > PHYSICAL_CONTRACT["maximum_closure_residual_m"]) | (
+            wheel_bottom < -PHYSICAL_CONTRACT["maximum_wheel_penetration_m"]
         )
         numeric |= ((m["spring"] < 0.15499) | (m["spring"] > 0.21501)).any(-1)
+        if getattr(self, "robust_enabled", False):
+            self._remember_fault_inputs(
+                physx_closure_m=m["closure"],
+                physx_main_wheel_clearance_m=m["clearance"],
+                physx_spring_length_m=m["spring"],
+                physx_main_wheel_normal_N=m["normal"],
+            )
+            self.control_fault |= (
+                ~m["closure"].isfinite().all(-1)
+                | ~m["clearance"].isfinite().all(-1)
+                | ~m["spring"].isfinite().all(-1)
+                | ~m["normal"].isfinite().all(-1)
+            )
+            extrema = torch.stack(
+                (closure.amax(), -wheel_bottom.amin(), -m["spring"].amin(), m["spring"].amax())
+            )
+            torch.maximum(self.guard_extrema, extrema, out=self.guard_extrema)
         numeric |= ~v.pd_ok | v.fault
         self.control_fault |= ~torch.isfinite(m["root"]).all(-1) | ~torch.isfinite(q).all(-1)
         if first_flight_readback:
@@ -618,7 +692,7 @@ class IsaacRelay:
         self.failed |= contact_failure | numeric
         reward = None
         if jumping:
-            forward, _ = self._speed(m)
+            forward, _ = self._speed(m, trajectory_ms=elapsed_ms)
             extras = (
                 {"launch": self.launch}
                 if whole
@@ -646,7 +720,7 @@ class IsaacRelay:
                     dq.index_select(1, self.launch_channels),
                 )
         elif catching:
-            forward, lateral = self._speed(m)
+            forward, lateral = self._speed(m, trajectory_ms=self.jump_ms + elapsed_ms)
             if first_flight_readback:
                 self.air.return_flight(
                     m,
@@ -763,7 +837,11 @@ class IsaacRelay:
         self.drive.jump_owned = True
         self.anchor.copy_(self.drive.adopted)  # no read/write/reset of any queue
         self.jump_reference = relay.jump_reference(self.leg_center, self.command_v)
-        self.trigger_speed = self._speed(self.sample)[0].clone()
+        if getattr(self, "robust_enabled", False):
+            self.air.start(self.sample, self.command[:, 1], self.scene.physics.mass.sum(-1))
+            self.trigger_speed = self._speed(self.sample, trajectory_ms=0)[0]
+        else:
+            self.trigger_speed = self._speed(self.sample)[0].clone()
         if getattr(self, "history_teacher", False):
             self.entry_heading.copy_(self._heading(self.sample))
         self.obs = None
@@ -803,6 +881,7 @@ class IsaacRelay:
     def _record_outcomes(self, handoff, success):
         air = self.air
         whole = getattr(self, "whole_enabled", False)
+        robust = getattr(self, "robust_enabled", False)
         entered = self.eligible
         took_off, landed = air.taken & entered, air.landed & entered
         failed_outcome = entered & ~success
@@ -907,7 +986,9 @@ class IsaacRelay:
             anchor = self.command_v == self.speed_band.to(self.command_v)
             caught_tall = quality_caught & tuck_reached & (air.rise >= self.course.target_m)
             full_window = self.catch.full is not None
-            paired = full_window and self.catch_executed_ms >= self.catch.short.end_ms
+            paired = (
+                not robust and full_window and self.catch_executed_ms >= self.catch.short.end_ms
+            )
             high_caught = full_window & success & (air.rise >= relay_height.HIGH_JUMP_M)
             shadow = paired & self.catch.short.passed
             marks.update(
@@ -918,7 +999,7 @@ class IsaacRelay:
                 height_anchor_plant_fault=anchor & self.plant_fault,
                 height_anchor_expected_entry=anchor & entered & (entry_error <= 0.30),
                 high_jump_full_caught=high_caught,
-                high_jump_short_missed=high_caught & ~shadow,
+                high_jump_short_missed=high_caught & ~shadow & paired,
                 short_shadow_caught=shadow,
                 short_shadow_false_positive=shadow & ~success,
             )
@@ -977,7 +1058,7 @@ class IsaacRelay:
             counts = summary["counts"]
             denom = counts["high_jump_full_caught"]
             summary["rates"]["high_jump_short_missed_rate"] = (
-                counts["high_jump_short_missed"] / denom if denom else None
+                counts["high_jump_short_missed"] / denom if denom and not robust else None
             )
             summary.update(
                 height_target_m=self.course.target_m,
@@ -1010,7 +1091,7 @@ class IsaacRelay:
         if tuck:
             self.last["stage_name"] = self.course.levels[self.sample_level]
         self.last["approach_source"] = "fresh"
-        self.last["course_consumed"] = not self.approach_replayed
+        self.last["course_consumed"] = not self.approach_replayed and not robust
         if self.approach_replayed:
             self.last["approach_source"] = self.start_rule["version"]
             self.last["source_approach_ms"] = self._start_frame.approach_ms
@@ -1018,10 +1099,40 @@ class IsaacRelay:
             if self.rolling_start:
                 self.last["rolling_reset_rows"] = self._rolling_reset_rows
                 self.last["rolling_retained_rows"] = len(success) - self._rolling_reset_rows
-        else:
+        elif not robust:
             self.course.record(scope)
+        if robust:
+            self._fresh_course_counts, measurements = relay_robust.summarise(
+                air,
+                self.course,
+                self.command_v,
+                self.drive.effective_packet_age,
+                entered,
+                success,
+                quality_caught,
+                failed_outcome,
+                self.plant_fault,
+                self.trigger_speed,
+            )
+            self.last["field_robustness"] = measurements
+            self.last["field_robustness"]["reset_readback"] = self.scene.physics.last_readback
+            closure, penetration, negative_spring_min, spring_max = self.guard_extrema.tolist()
+            self.last["field_robustness"]["physical_extrema"] = dict(
+                max_closure_m=closure,
+                max_wheel_penetration_m=penetration,
+                min_spring_length_m=-negative_spring_min,
+                max_spring_length_m=spring_max,
+            )
         if whole:
             self.last["short_window_guard_next"] = self.course.force_full_catch
+
+    def record_optimized_rollout(self):
+        if self.robust_enabled:
+            if self._fresh_course_counts is None:
+                raise RuntimeError("Missing normal v9 relay outcomes")
+            self.course.record(self._fresh_course_counts, reused=self.approach_replayed)
+            self.last["course_consumed"] = not self.approach_replayed
+            self._fresh_course_counts = None
 
     @_on_tensor_stream
     def step(self, raw):
@@ -1040,9 +1151,11 @@ class IsaacRelay:
         self.phase_ms += 10
         ended = active & self.failed
         self.live &= ~ended
-        reward += relay.FAILURE * ended - self.air.settle_interrupted_process_cost(
-            ended, self.jump_ms
-        )
+        robust = getattr(self, "robust_enabled", False)
+        if not robust:
+            reward += relay.FAILURE * ended - self.air.settle_interrupted_process_cost(
+                ended, self.jump_ms
+            )
         if self.phase_ms == self.jump_ms:
             handoff, success = self._motion_return()
             if getattr(self, "rolling_start", False):
@@ -1056,6 +1169,8 @@ class IsaacRelay:
             # Frozen rollout is part of this terminal outcome, not additional
             # Jump decision steps. Apply gamma only on the actual PPO sequence.
             reward += torch.where(self.live, credit, 0.0)
+            if robust:
+                reward = self.air.settle(reward, active, active & ~success)
             self.episode_return.add_(reward)
             self._record_outcomes(handoff, success)
             self.live.zero_()
@@ -1063,6 +1178,8 @@ class IsaacRelay:
             # Also close masked-off rows for the public GAE recursion.
             ended.fill_(True)
         else:
+            if robust:
+                reward = self.air.settle(reward, active, ended)
             self.episode_return.add_(reward)
         self.obs = None
         return dict(
@@ -1167,6 +1284,8 @@ class IsaacRelay:
                 *vals,
                 self.air.whole_memory(m.get("whole_clearance", torch.zeros_like(self.command_v))),
             )
+        if getattr(self, "robust_enabled", False):
+            vals = (*vals, self.air.robust_memory())
         if not getattr(self, "_critic_verified", False):
             for (name, width), v in zip(self.critic_fields, vals, strict=True):
                 if v.shape != (n, width):

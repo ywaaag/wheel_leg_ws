@@ -273,12 +273,21 @@ class NotificationsConfig:
     transport: str | None = None
     target: str | None = None
     when: str = "terminal"
+    checkpoint_updates: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.enabled and not self.target:
             raise ConfigError("notifications.enabled=true 需要明确 target")
         if self.when not in ("terminal", "failed"):
             raise ConfigError("notifications.when 只支持 terminal 或 failed")
+        updates = tuple(self.checkpoint_updates)
+        if updates and (
+            not self.enabled
+            or any(type(v) is not int or v < 1 for v in updates)
+            or len(set(updates)) != len(updates)
+        ):
+            raise ConfigError("通知更新点必须显式启用并指定互异的正整数")
+        object.__setattr__(self, "checkpoint_updates", updates)
 
 
 @dataclass(frozen=True)
@@ -312,6 +321,8 @@ class JobConfig:
     supervision: Any = None
 
     def __post_init__(self) -> None:
+        if not set(self.notifications.checkpoint_updates) <= set(self.storage.milestones):
+            raise ConfigError("检查点进度通知须对应显式的 storage.milestones")
         if self.storage.background_checkpoints:
             if (
                 (self.backend, self.algorithm) != ("isaac", "ppo")
@@ -340,6 +351,9 @@ class JobConfig:
         if not self.storage.background_checkpoints:
             # Keep the default record readable by already published runtimes.
             del storage["background_checkpoints"]
+        notifications = encode(self.notifications)
+        if not self.notifications.checkpoint_updates:
+            del notifications["checkpoint_updates"]
         return {
             "schema_version": CONFIG_SCHEMA_VERSION,
             "name": self.name,
@@ -362,7 +376,7 @@ class JobConfig:
             "storage": storage,
             "runtime": encode(self.runtime),
             "ppo": encode(self.ppo),
-            "notifications": encode(self.notifications),
+            "notifications": notifications,
             "assets": encode(self.assets),
             "diagnostics": encode(self.diagnostics),
             "experiment_variables": encode(self.experiment_variables),
@@ -1009,6 +1023,7 @@ def _validate_cross_section(job: JobConfig) -> None:
                 ("jump_relay_history5_centered_150_80_v1", "jump_relay_independent_cohorts_v6"),
                 ("jump_relay_history5_centered_150_80_v1", "jump_relay_height_ladder_v7"),
                 ("jump_relay_history5_centered_150_80_v1", "jump_relay_whole_height_dr_v8"),
+                ("jump_relay_history5_centered_150_80_v1", "jump_relay_field_dr_v9"),
             )
         )
     ):

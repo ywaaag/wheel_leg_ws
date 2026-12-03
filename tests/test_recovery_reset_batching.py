@@ -536,6 +536,36 @@ def test_physical_restore_reuses_full_material_buffer_and_invalidates_profile(mo
     assert e.robot.body_write_order[-3:] == ["mass", "COM", "inertia"]
 
 
+def test_jump_whole_mass_dr_reads_back_all_bodies_without_rescaling_other_rows(monkeypatch):
+    e = make_env(reset_class(monkeypatch))
+    e._reset_idx(None)
+    rest = e.physics.state_dict()
+    ids = torch.tensor([4, 1])
+    rows = [
+        dict(
+            root_mass_scale=1,
+            root_inertia_scale=1,
+            root_COM_m=np.zeros(3),
+            body_mass_inertia_scale=s,
+            friction=mu,
+        )
+        for s, mu in ((.88, .38), (1.12, 1.05))
+    ]
+    e.physics.reset(ids, rows, host_ids=[4, 1])
+    scale = torch.tensor([.88, 1.12])
+    torch.testing.assert_close(e.robot.root_view.mass[ids], e.physics.mass0[ids] * scale[:, None])
+    torch.testing.assert_close(
+        e.robot.root_view.inertia[ids], e.physics.inertia0[ids] * scale[:, None, None]
+    )
+    for name in ("mass", "com", "inertia"):
+        untouched = [0, 2, 3, 5, 6, 7]
+        assert_equal(getattr(e.physics, name)[untouched], rest[name][untouched])
+    receipt = e.physics.last_readback
+    assert not receipt["root_only_DR"] and receipt["mass_inertia_COM_verified"]
+    assert receipt["effective_friction"] == pytest.approx([.38, 1.05])
+    assert e.robot.body_write_order[-3:] == ["mass", "COM", "inertia"]
+
+
 @pytest.mark.parametrize("rows", [[3, 1], [], [0, 1, 2, 3, 4, 5, 6, 7]])
 def test_compact_execution_reset_and_future_queue_exact(tmp_path, monkeypatch, rows):
     a = make_env(reset_class(monkeypatch))

@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "name": "jump_relay_robust_v9_isaac_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "jump",
+  "model": {
+    "interface": "jump_motion22_history5_time115_v1",
+    "action_version": "jump_relay_history5_centered_150_80_v1",
+    "actor_input": 115,
+    "critic_input": 730,
+    "actor_hidden_dims": [
+      1024,
+      768,
+      512
+    ],
+    "critic_hidden_dims": [
+      1024,
+      768,
+      512
+    ],
+    "critic_privileged_version": "jump_relay_v4_causal_robust730_v9"
+  },
+  "observation": {
+    "actor_dim": 115,
+    "critic_dim": 730
+  },
+  "action": {
+    "version": "jump_relay_history5_centered_150_80_v1",
+    "leg_scale_rad": 1.5,
+    "wheel_scale_rad_s": 80.0
+  },
+  "reward": {
+    "version": "jump_relay_supported_crouch_heading_landing_v9",
+    "weights": [
+      0.8,
+      -4,
+      -4,
+      -1.5,
+      -2,
+      -0.4,
+      -4,
+      -2,
+      -2,
+      12,
+      -20,
+      100,
+      110,
+      80,
+      40
+    ],
+    "fields": {}
+  },
+  "curriculum": {
+    "version": "jump_relay_field_dr_v9",
+    "stage": 0,
+    "stages": []
+  },
+  "evaluation": {
+    "protocol_version": "jump_relay_training_only_v3",
+    "seconds": 3.85,
+    "conditions": []
+  },
+  "runtime": {
+    "envs": 2048,
+    "steps_per_env": 85,
+    "seed": 2026120391
+  },
+  "ppo": {
+    "learning_rate": 4e-05,
+    "critic_learning_rate": 0.00012,
+    "gamma": 0.997,
+    "lam": 0.97,
+    "epochs": 4,
+    "minibatches": 16,
+    "clip": 0.15,
+    "kl_limit": 0.015,
+    "critic_warmup_updates": 8,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.09,
+    "exploration_wheel_rad_s": 3.0
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null,
+    "evaluation_wall_s": null
+  },
+  "storage": {
+    "tensorboard": true,
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 3,
+    "metrics_every_updates": 1,
+    "background_checkpoints": true,
+    "max_output_bytes": 1073741824,
+    "terminal_reserve_bytes": 134217728,
+    "milestones": [
+      200
+    ]
+  },
+  "assets": {
+    "preparation_only": true,
+    "jump_relay": {
+      "version": "jump_relay_timed_candidate_c_equivalent_v2",
+      "approach_min_ms": 1700,
+      "approach_max_ms": 1800,
+      "jump_ms": 850,
+      "catch_ms": 1200,
+      "reused_catch_ms": 1200,
+      "reused_catch_stable_ms": 800
+    },
+    "jump_relay_start": {
+      "version": "measured_motion_frame_bank_v2",
+      "bank_size": 3,
+      "max_reuses": 3,
+      "high_speed_approach_ms": [
+        1700,
+        1800
+      ]
+    },
+    "jump_relay_fast_tick": {
+      "version": "batched_relay_tick_v2"
+    }
+  }
+}

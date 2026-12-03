@@ -116,6 +116,15 @@ def run_stage(
     writer = None
     pending = None
 
+    def queue_progress(reference):
+        nonlocal writer
+        delivery = getattr(context, "checkpoint_progress_delivery", None)
+        callback = delivery(reference) if delivery is not None else None
+        if callback is not None:
+            if writer is None:
+                writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-io")
+            writer.submit(callback)
+
     def finish_checkpoint(*, wait: bool) -> None:
         nonlocal pending, last_saved_update, save_failed
         if pending is None or (not wait and not pending[1].done()):
@@ -130,6 +139,7 @@ def run_stage(
                     adapter.accept_checkpoint_publication(context, reference, candidates)
                 if error is not None:
                     raise error
+                queue_progress(reference)
         except Exception as exc:
             save_failed = True
             context.checkpoint_error(update, exc)
@@ -182,6 +192,7 @@ def run_stage(
         if callable(prune):
             with timer.section("retention"):
                 prune()
+        return reference
 
     try:
         with timer.section("adapter_build", synchronize=False):
@@ -289,8 +300,7 @@ def run_stage(
 
             # 首个更新落一份可恢复状态；其余按周期与阶段末尾保存。
             enqueued = due and background and index > 1 and not at_stage_end
-            if due:
-                save_now(update, actor_steps, defer=enqueued)
+            saved = save_now(update, actor_steps, defer=enqueued) if due else None
             if timer.enabled:
                 record["performance_seconds"] = {
                     **record.get("performance_seconds", {}),
@@ -340,6 +350,8 @@ def run_stage(
                     ],
                 )
 
+            if saved is not None:
+                queue_progress(saved)
             limit = _limit_reached(context, wall_limit, space_limit, started)
             if limit and pending is not None:
                 finish_checkpoint(wait=True)

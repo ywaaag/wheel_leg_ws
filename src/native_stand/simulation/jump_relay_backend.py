@@ -38,7 +38,7 @@ def validate_job(job):
         raise ValueError(f"Missing relay bindings: {sorted(REQUIRED - refs.keys())}")
     whole = relay.whole_height(job)
     if whole and "motion_gate_evidence" not in refs:
-        raise ValueError("Jump v8 requires the u2900 paired gate evidence")
+        raise ValueError("Whole-height Jump requires the paired Motion gate evidence")
     for name, ref in refs.items():
         if file_sha256(ref["path"]) != ref["sha256"]:
             raise ValueError("Jump relay dependency SHA differs: " + name)
@@ -61,6 +61,10 @@ def validate_job(job):
         bootstrap_actor(job, source)
         if relay.height_course(job):
             validate_height_source(job, grant, source)
+        elif relay.robust(job):
+            from .jump_relay_robust_binding import validate_seed
+
+            validate_seed(job, grant, source, learner_binding)
         elif whole:
             validate_whole_height_source(job, grant, source)
     if (
@@ -112,7 +116,11 @@ def validate_job(job):
         )
     ):
         raise ValueError("Frozen Motion controller differs from the verified export/V4 contract")
-    if whole:
+    if relay.robust(job):
+        from .jump_relay_robust_binding import validate_motion
+
+        validate_motion(job, refs, gate, export, geometry)
+    elif whole:
         evidence = read_json(refs["motion_gate_evidence"]["path"])
         if (
             gate.get("version") != "jump_relay_motion_paired_gate_v2"
@@ -160,6 +168,14 @@ def allocation(job):
     if "prior_allocation" in record:
         prior = record["prior_allocation"]
         state, budget = (_read_binding(prior[key]) for key in ("state", "budget"))
+        remainder = prior["total_PPO_updates"] - prior["used_PPO_updates"]
+        debit = record["total_PPO_updates"]
+        split = (
+            record.get("remaining_before_allocation") == remainder
+            and record.get("retained_PPO_updates") == remainder - debit >= 0
+            if relay.robust(job)
+            else debit == remainder
+        )
         if (
             state["run_id"] != prior["run_id"]
             or state["status"] not in ("STOPPED_BOUNDED", "FAILED", "COMPLETED")
@@ -168,7 +184,7 @@ def allocation(job):
             or budget["limits"]["formal"] != prior["total_PPO_updates"]
             or budget["limits"]["smoke"] != 0
             or budget["used"]["smoke"] != 0
-            or record["total_PPO_updates"] != prior["total_PPO_updates"] - prior["used_PPO_updates"]
+            or not split
         ):
             raise ValueError("Jump relay predecessor and remaining allocation differ")
         if (relay.height_course(job) or relay.whole_height(job)) and any(
@@ -566,6 +582,17 @@ class RelayAdapter(GenericPPOAdapter):
         return metrics
 
     def after_update(self, context, index, metrics):
+        if relay.robust(self.job):
+            warmed = context.updates_used > self.job.ppo.critic_warmup_updates
+            actor_changed = metrics["actor_optimizer_steps"] > 0
+            if metrics["critic_optimizer_steps"] <= 0 or actor_changed != warmed:
+                raise RuntimeError("Jump v9 optimizer receipt differs from its declared warmup")
+            self.env.record_optimized_rollout()
+            metrics["jump_relay_course"] = self.env.course.state_dict()
+            if warmed and not self.verified:
+                context.verify_first_update()
+                self.verified = True
+            return
         if not self.verified:
             if metrics["actor_optimizer_steps"] <= 0 or metrics["critic_optimizer_steps"] <= 0:
                 raise RuntimeError("Jump relay did not perform an Actor and a Critic update")

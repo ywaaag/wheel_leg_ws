@@ -30,6 +30,9 @@ HEIGHT_COURSE = "jump_relay_height_ladder_v7"
 WHOLE_CRITIC = "jump_relay_v4_causal_whole_height694_v8"
 WHOLE_REWARD = "jump_relay_whole_height_v8"
 WHOLE_COURSE = "jump_relay_whole_height_dr_v8"
+ROBUST_CRITIC = "jump_relay_v4_causal_robust730_v9"
+ROBUST_REWARD = "jump_relay_supported_crouch_heading_landing_v9"
+ROBUST_COURSE = "jump_relay_field_dr_v9"
 PROTOCOL = "jump_relay_training_only_v3"
 EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
@@ -101,6 +104,8 @@ WHOLE_FIELDS = (
     ("whole_height_memory", 8),
 )
 WHOLE_CRITIC_DIM = sum(n for _, n in WHOLE_FIELDS)
+ROBUST_FIELDS = (*WHOLE_FIELDS, ("field_robustness_memory", 36))
+ROBUST_CRITIC_DIM = sum(n for _, n in ROBUST_FIELDS)
 TUCK_DWELL_MS = 20
 TUCK_WHEEL_M = 0.04
 TUCK_GUIDE_GAP_M = 0.12
@@ -134,6 +139,25 @@ WHOLE_LEAD = 0.8
 WHOLE_RISE_EXCESS = 250.0
 WHOLE_CLEARANCE = 125.0
 WHOLE_IMPACT_BW = 17.0
+ROBUST_EXPLORATION = ((0.09, 3.0), (0.11, 4.0), (0.08, 3.0))
+# Nonnegative caps and height slopes are part of the frozen training contract.
+ROBUST_WEIGHTS = (
+    0.8,
+    -4.0,
+    -4.0,
+    -1.5,
+    -2.0,
+    -0.4,
+    -4.0,
+    -2.0,
+    -2.0,
+    12.0,
+    -20.0,
+    100.0,
+    110.0,
+    80.0,
+    40.0,
+)
 LEGACY_FORM_WINDOW = "Jump trigger through last 1ms sample before return or termination"
 WHOLE_FORM_WINDOW = "After 30ms blend through Jump return, including any earlier flight and flight extending past return"
 
@@ -248,7 +272,11 @@ WHOLE_OUTCOME_FIELDS = (
 
 
 def whole_height(job):
-    return job.curriculum.version == WHOLE_COURSE
+    return job.curriculum.version in (WHOLE_COURSE, ROBUST_COURSE)
+
+
+def robust(job):
+    return job.curriculum.version == ROBUST_COURSE
 
 
 def height_course(job):
@@ -256,7 +284,13 @@ def height_course(job):
 
 
 def tuck_course(job):
-    return job.curriculum.version in (TUCK_COURSE, TEACHER_COURSE, HEIGHT_COURSE, WHOLE_COURSE)
+    return job.curriculum.version in (
+        TUCK_COURSE,
+        TEACHER_COURSE,
+        HEIGHT_COURSE,
+        WHOLE_COURSE,
+        ROBUST_COURSE,
+    )
 
 
 def history_teacher(job):
@@ -269,6 +303,7 @@ def extended_tuck(job):
         TEACHER_REWARD,
         HEIGHT_REWARD,
         WHOLE_REWARD,
+        ROBUST_REWARD,
     )
 
 
@@ -336,6 +371,8 @@ def fast_tick_options(job):
 
 
 def critic_fields(job):
+    if robust(job):
+        return ROBUST_FIELDS
     if whole_height(job):
         return WHOLE_FIELDS
     if height_course(job):
@@ -434,6 +471,7 @@ def build_task(job):
     tuck = tuck_course(job)
     teacher = history_teacher(job)
     whole = whole_height(job)
+    field_robust = robust(job)
     high = height_course(job) or whole
     interface, actor_dim, action = (
         (history.INTERFACE, history.ACTOR_DIM, history.ACTION)
@@ -457,6 +495,9 @@ def build_task(job):
         if whole:
             course, critic, critic_dim = WHOLE_COURSE, WHOLE_CRITIC, WHOLE_CRITIC_DIM
             reward, weights = WHOLE_REWARD, WHOLE_WEIGHTS
+        if field_robust:
+            course, critic, critic_dim = ROBUST_COURSE, ROBUST_CRITIC, ROBUST_CRITIC_DIM
+            reward, weights = ROBUST_REWARD, ROBUST_WEIGHTS
         rule_keys |= {"reused_catch_ms", "reused_catch_stable_ms"}
         initializations = (
             ("scratch",) if job.assets.get("preparation_only") is True else ("actor_only",)
@@ -468,12 +509,18 @@ def build_task(job):
             or (whole and jump != 850)
             or catch != 1200
             or type(rule.get("reused_catch_ms")) is not int
-            or rule.get("reused_catch_ms") != 750
+            or rule.get("reused_catch_ms") != (1200 if field_robust else 750)
             or type(rule.get("reused_catch_stable_ms")) is not int
-            or rule.get("reused_catch_stable_ms") not in (250, 300)
-            or (whole and rule["reused_catch_stable_ms"] != 300)
+            or rule.get("reused_catch_stable_ms") not in ((800,) if field_robust else (250, 300))
+            or (whole and not field_robust and rule["reused_catch_stable_ms"] != 300)
             or (job.ppo.exploration_leg_rad, job.ppo.exploration_wheel_rad_s)
-            != (WHOLE_EXPLORATION if whole else HEIGHT_EXPLORATION)[0]
+            != (
+                ROBUST_EXPLORATION
+                if field_robust
+                else WHOLE_EXPLORATION
+                if whole
+                else HEIGHT_EXPLORATION
+            )[0]
         ):
             raise ValueError(
                 "Jump height relay needs its versioned ladder and explicit full/reused catch windows"
@@ -521,7 +568,7 @@ def build_task(job):
         or job.evaluation.protocol_version != PROTOCOL
         or job.evaluation.conditions
         or job.initialization.mode not in initializations
-        or job.ppo.critic_warmup_updates
+        or job.ppo.critic_warmup_updates != (8 if field_robust else 0)
         or job.ppo.dq_gain_coefficient
         or job.ppo.boundary_coefficient
         or job.runtime.device != "cuda:0"
@@ -536,14 +583,24 @@ def build_task(job):
         or catch % POLICY_MS
         or type(approach_min) is not int
         or type(approach_max) is not int
-        or not 800 <= approach_min <= approach_max <= 1200
+        or not (
+            1700 <= approach_min <= approach_max <= 1800
+            if field_robust
+            else 800 <= approach_min <= approach_max <= 1200
+        )
         or approach_min % POLICY_MS
         or approach_max % POLICY_MS
         or job.runtime.steps_per_env * POLICY_MS != jump
-        or jump * 0.001 * PROCESS_COST_RATE_BOUND * process_time_scale(jump, teacher) > 10.0
-        or -FAILURE * job.ppo.gamma ** (job.runtime.steps_per_env - 1)
-        <= (WHOLE_LEAD if whole else POSITIVE_SHAPING_BOUND)
-        + jump * 0.001 * PROCESS_COST_RATE_BOUND * process_time_scale(jump, teacher)
+        or (field_robust and job.ppo.gamma != 0.997)
+        or (
+            not field_robust
+            and (
+                jump * 0.001 * PROCESS_COST_RATE_BOUND * process_time_scale(jump, teacher) > 10.0
+                or -FAILURE * job.ppo.gamma ** (job.runtime.steps_per_env - 1)
+                <= (WHOLE_LEAD if whole else POSITIVE_SHAPING_BOUND)
+                + jump * 0.001 * PROCESS_COST_RATE_BOUND * process_time_scale(jump, teacher)
+            )
+        )
         or any(
             x in job.assets
             for x in (
