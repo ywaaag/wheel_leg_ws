@@ -1,6 +1,6 @@
 /* Web-only input adapter. Reuses the existing /command owner; no physics loop.
  * Adapted from the historical Motion panel's physical-key mapping, focus guards,
- * bounded history and dark charts. Its ramp/gamepad/skill arbitration is omitted.
+ * bounded history and dark charts. The player applies the keyboard ramp.
  */
 'use strict';
 const $ = id => document.getElementById(id);
@@ -42,7 +42,15 @@ async function drain() {
 function withEpoch(payload) {
   return state.driveEpoch===null?payload:{...payload,drive_epoch:state.driveEpoch};
 }
-function enqueue(payload) {state.pending={...(state.pending||{}),...withEpoch(payload)};void drain();}
+function enqueue(payload) {
+  const pending=state.pending??{};
+  if('keyboard_drive' in payload){
+    delete pending.vx;delete pending.yaw;
+  } else if('vx' in payload||'yaw' in payload||payload.stop){
+    delete pending.keyboard_drive;
+  }
+  state.pending={...pending,...withEpoch(payload)};void drain();
+}
 function editable(element) {
   return !!element && (element.isContentEditable || ['INPUT','SELECT','TEXTAREA'].includes(element.tagName));
 }
@@ -57,21 +65,25 @@ function paintKeys() {
   $('keyboard').textContent=state.enabled?'关闭键盘控制':'启用键盘控制';
   $('keyboard').setAttribute('aria-pressed',String(state.enabled));
   $('key-state').textContent=state.enabled?
-    (state.held.size?'按键：'+[...state.held].join(' + ')+(state.paused?'（已暂停）':''):'键盘已启用；按住行驶，松开归零'):
+    (state.held.size?'按键：'+[...state.held].join(' + ')+(state.paused?'（已暂停）':''):'键盘已启用；松键渐进归零'):
     '键盘未启用；先点击启用，再将焦点移出输入框。';
 }
 function movement() {
   const held=direction=>[...state.held].some(code=>aliases[code]===direction);
-  return {vx:(Number(held('forward'))-Number(held('backward')))*positive('key-speed'),
-          yaw:(Number(held('left'))-Number(held('right')))*positive('key-yaw')};
+  const vx=Number(held('forward'))-Number(held('backward'));
+  const yaw=Number(held('left'))-Number(held('right'));
+  return {vx:vx?vx*positive('key-speed'):0, yaw:yaw?yaw*positive('key-yaw'):0};
 }
 function sendHeld() {
-  try {enqueue(movement());}catch(error){state.held.clear();enqueue({vx:0,yaw:0});report(error.message);}
+  try {enqueue({keyboard_drive:movement()});}
+  catch(error){state.held.clear();enqueue({keyboard_drive:{vx:0,yaw:0}});report(error.message);}
   paintKeys();
 }
-function releaseKeys(force=false) {
-  const active=state.held.size>0||state.pointer!==null;state.held.clear();resetStick();
-  if(active||force)enqueue({vx:0,yaw:0});
+function releaseKeys() {
+  const stick=state.pointer!==null, held=state.held.size>0;
+  state.held.clear();resetStick();
+  if(stick)enqueue({vx:0,yaw:0});
+  else if(held)enqueue({keyboard_drive:{vx:0,yaw:0}});
   paintKeys();
 }
 function command(payload) {state.held.clear();resetStick();paintKeys();enqueue(payload);}
@@ -98,26 +110,26 @@ for(const type of ['pointerup','pointercancel','lostpointercapture']){
     if(state.pointer===event.pointerId){resetStick();enqueue({vx:0,yaw:0});}
   });
 }
-$('raise').addEventListener('click',()=>command({raise_height:true}));
+$('raise').addEventListener('click',()=>enqueue({raise_height:true}));
 const modelButtons={Motion:'model-motion',Stair:'model-stair',Recovery:'model-recovery',Auto:'model-auto'};
 for(const [model,id] of Object.entries(modelButtons)){
   $(id).addEventListener('click',()=>command({model_selection:model,stop:true}));
 }
 $('keyboard').addEventListener('click',()=>{
-  state.enabled=!state.enabled;releaseKeys(true);$('keyboard').blur();
+  state.enabled=!state.enabled;releaseKeys();$('keyboard').blur();
 });
 document.addEventListener('keydown',event=>{
   if(!state.enabled||!state.connected||event.isComposing||event.ctrlKey||event.metaKey||event.altKey||editable(event.target))return;
   if(event.code==='KeyJ') {event.preventDefault();if(!event.repeat)requestJump();return;}
   if(event.code==='KeyH' && state.driveEpoch!==null){
-    event.preventDefault();if(!event.repeat&&!$('raise').disabled)command({raise_height:true});return;
+    event.preventDefault();if(!event.repeat&&!$('raise').disabled)enqueue({raise_height:true});return;
   }
   if(aliases[event.code]) {
-    event.preventDefault();if(!state.motionEnabled||event.repeat||state.held.has(event.code)||state.pointer!==null)return;
+    event.preventDefault();if(state.paused||!state.motionEnabled||event.repeat||state.held.has(event.code)||state.pointer!==null)return;
     state.held.add(event.code);sendHeld();
   } else if(event.code==='Space'||event.code==='Escape'||event.code==='KeyR') {
     event.preventDefault();if(event.repeat)return;
-    command(event.code==='Space'?{vx:0,yaw:0}:event.code==='Escape'?{vx:0,yaw:0,paused:true}:{vx:0,yaw:0,reset:true});
+    command(event.code==='Space'?{stop:true}:event.code==='Escape'?{stop:true,paused:true}:{stop:true,reset:true});
   }
 });
 document.addEventListener('keyup',event=>{
@@ -128,7 +140,8 @@ window.addEventListener('blur',()=>releaseKeys());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseKeys();});
 document.addEventListener('focusin',event=>{if(editable(event.target))releaseKeys();});
 window.addEventListener('pagehide',()=>{
-  if(state.held.size||state.pointer!==null){state.held.clear();resetStick();void post(withEpoch({vx:0,yaw:0}),true).catch(()=>{});}
+  const neutral=state.pointer!==null?{vx:0,yaw:0}:state.held.size?{keyboard_drive:{vx:0,yaw:0}}:null;
+  if(neutral){state.held.clear();resetStick();void post(withEpoch(neutral),true).catch(()=>{});}
 });
 $('send').addEventListener('click',()=>{
   const values={vx:Number($('vx').value),yaw:Number($('yaw').value)};
@@ -136,14 +149,16 @@ $('send').addEventListener('click',()=>{
   if(Object.values(values).some(v=>!Number.isFinite(v))){report('命令必须是有限数值');return;}
   command(values);
 });
-for(const [id,payload] of Object.entries({pause:{paused:true,vx:0,yaw:0},resume:{paused:false},
-  stop:{vx:0,yaw:0},'pad-stop':{vx:0,yaw:0},reset:{reset:true,vx:0,yaw:0},quit:{quit:true,vx:0,yaw:0}})) {
+for(const [id,payload] of Object.entries({pause:{paused:true,stop:true},resume:{paused:false},
+  stop:{stop:true},'pad-stop':{stop:true},reset:{reset:true,stop:true},quit:{quit:true,stop:true}})) {
   $(id).addEventListener('click',()=>command(payload));
 }
 $('spawn').addEventListener('click',()=>command({scene:$('scene').value,vx:0,yaw:0}));
 document.querySelectorAll('[data-drive]').forEach(button=>button.addEventListener('click',()=>{
-  try {const dir=button.dataset.drive;command({vx:dir==='forward'?positive('key-speed'):dir==='backward'?-positive('key-speed'):0,
-    yaw:dir==='left'?positive('key-yaw'):dir==='right'?-positive('key-yaw'):0});}
+  if(state.paused||!state.connected)return;
+  try {const dir=button.dataset.drive;command({keyboard_drive:{
+    vx:dir==='forward'?positive('key-speed'):dir==='backward'?-positive('key-speed'):0,
+    yaw:dir==='left'?positive('key-yaw'):dir==='right'?-positive('key-yaw'):0}});}
   catch(error){report(error.message);}
 }));
 function draw(id, rows) {
@@ -175,7 +190,7 @@ function render(data) {
       resetStick();state.held.clear();
       // A clear at a real handoff invalidates input already queued in the browser.
       if(state.pending!==null){
-        for(const key of ['vx','yaw','height','drive_epoch'])delete state.pending[key];
+        for(const key of ['vx','yaw','height','keyboard_drive','drive_epoch'])delete state.pending[key];
         if(!Object.keys(state.pending).length)state.pending=null;
       }
       $('vx').value='0';$('yaw').value='0';paintKeys();
@@ -272,9 +287,13 @@ function render(data) {
     state.scenes=sceneKey;
   }
   if(Array.isArray(data.height_bounds)){ $('height').min=data.height_bounds[0];$('height').max=data.height_bounds[1]; }
-  const rows=[['待采用 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
+  if(data.keyboard_ramp)$('keyboard-ramp').textContent=
+    '仿真加减速：前进 '+data.keyboard_ramp.vx_accel_m_s2+' m/s²，转向 '+data.keyboard_ramp.yaw_accel_rad_s2+' rad/s²';
+  const rows=[['指令目标 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
     ['位置 X / Y m',t.position_xy],['当前地形',t.terrain],['最近重置区域',t.spawn],['仿真时间 s / 步数 / reset',[t.simulation_time_s,t.steps,t.resets]],
+    ['实时倍率（1× = 实时）',data.paused?'已暂停':Number.isFinite(t.real_time_factor)?t.real_time_factor.toFixed(2)+'×':null],
     ['控制归属',data.stair_manual?(t.active_model??'等待首包'):(jumpOwner??t.owner)],['求解器profile',t.solver_profile],['保存数据',data.recording?'是':'否']];
+  if(t.keyboard_command)rows.splice(1,0,['斜坡后 vx / yaw',t.keyboard_command]);
   if(data.jump_supported)rows.push(['最近接棒',t.events?.map(e=>
     ({motion:'Motion',jump:'Jump'}[e.owner]??e.owner)+' @ '+fmt(e.tick/1000)+' s').join(' → ')||'尚未触发']);
   if(mixed)rows.push(['最近采用模型',t.model_events?.slice(-4).map(e=>

@@ -291,8 +291,8 @@ RM 手动选模通过 `relay_manual_models` 绑定 Stair pin、Motion 导出来�
 本机路径映射留数据根，不提交机器运行配置；源码示例只指向已核验的数据材料。
 
 网页展示与键盘适配位于`simulation/playback_panel.html/.js`，由现有`start()`内联加载为同一页面；
-JS作为package data打包。借鉴历史Motion面板的焦点保护、物理按键和有界曲线，不搬入其斜坡、手柄或技能仲裁。
-键盘/数值/按钮通过同一个串行命令队列接既有HTTP owner，不直接调用物理、不引入第二个控制循环。
+JS作为package data打包。键盘、数值和按钮经同一个串行队列接既有HTTP owner。
+仅键盘和页面方向按钮发送 `keyboard_drive` 目标，`WebControls` 按仿真 tick 在策略输入前做双轴线性斜坡。指令清杆时废弃斜坡；数值和控杆保持直接写入。物理、策略、V4 及 sim2sim 的时序不受影响。
 
 
 Motion少量高度配方`configs/jobs/motion_height_small_dose_prepared.json`复用SplitCourse v3的targets/focus_weights与既有height-first时序，不新增课程版本、执行器或训练入口。10%高度、28%转弯、7%rough、55%基础；职责和语义见能力矩阵末节。`artifacts.branch_initialization.CONTINUED_COURSE`在现有完整来源/分配校验中支持真实终态后的剩余额度接续，复用生产adapter依赖登记和公共预算；不更改同run恢复合同，不热改活动冻结源码。
@@ -475,7 +475,7 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 
 播放器的默认RM场景由 `cli play` 传入 `playback.plan`，`rmuc_scene` 负责SHA绑定资产、三角flex场景拼接、出生点和同源几何高度查询。网页选择出生点走原reset，Jump接力在MuJoCo初态中应用坐标并重建执行历史，场景几何保持不变。Motion／Recovery复用原terrain接口；Jump通过原make_plant与模型factory的可选terrain参数接入，同一run_loop、推理与C/V4时钟不变。flex接触按contact.flex定位，不能把-1 geom索引当作机器人几何。公共plan默认仍沿来源，诊断与sim2sim不暗换参考地图；交互CLI明确显示有效scene。USD为Isaac原生资产，不在MuJoCo中用视觉凸包代替碰撞。
 
-`--rm-collision static-cache`仅给经核对的world固定三角flex打标。专用MuJoCo库在每个`mjData`中复用静态顶点、逐面AABB及BVH，reset后从原几何重算；粗筛投影缓存包络，接触仍由原BVH和三角窄相决定。原OBJ同时用于显示和高度射线。GUI用原passive viewer的`sync(state_only=True)`，只在渲染副本更新派生量。RM接力的无传感器／插件／睡眠模型在`mj_step`后只刷新已积分状态的运动学用于读回；接触力取该步解算值，下个`mj_step`照常完整求解。训练、sim2sim参考、控制时钟和求解器profile均不随该选项切换。
+`--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算；接触仍由原 BVH 和三角窄相决定。高度查询使用场地同源 OBJ 的精确网格射线。只有确认场地网格是唯一可查询的几何时才直接调用 `mj_rayMesh`，其余仍走 `mj_ray`。rm2 在整条射线中复用局部坐标与方向倒数，保留原包围盒判断与三角求交。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
 
 115D实时接力消费者由`playback.plan`按显式handoff与`jump_motion22_history5_time115_v1`接入`simulation.relay_playback`，经公共InferenceSpec/load_model、原IsaacRelay/IsaacScene/RelayDrive创建单一世界，再回到公共run_loop；不创建owner、PPO或第二播放循环。`tasks.jump.relay_playback.Handover`只持有真实历史、按键边沿和绑定合同的接管／过渡时钟，复用relay/relay_history数学，不读取接触。GUI及网页各用原控制归属，ScheduledControls在同一物理时钟注入有界回归的单次J。RuntimePaths/source_release构造只读本机依赖视图，不改原远端run。record只渲染本次显式capture的真实位姿，不作为实时策略的替代。MuJoCo115D接力经`mujoco_relay.MujocoWorld`复用USD模型工厂、几何止挡和求解器profile；`MujocoPlayer`与IsaacPlayer共用RelayPlayer.step，只替换测量／effort I/O。RelayDrive以显式control_factory接HostControl（同一C op5），Isaac默认仍为CudaControl；电机与等效弹簧分别运输和施加，不额外叠补偿。普通Motion/Recovery/ABI4播放保留现有适配。
 

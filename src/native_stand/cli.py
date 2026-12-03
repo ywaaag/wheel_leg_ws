@@ -776,6 +776,10 @@ def cmd_play(args):
 
     if args.checkpoint is None and (args.stair_pin is None or args.relay_inputs is not None):
         raise CommandError("请指定 --checkpoint 或两级台阶的 --stair-pin", EXIT_INVALID)
+    if args.viewer_fps is not None and (
+        args.headless or args.engine == "isaac" or not 1 <= args.viewer_fps <= 120
+    ):
+        raise CommandError("--viewer-fps 仅用于 MuJoCo GUI，范围为 1–120", EXIT_INVALID)
     if args.relay_capture_protocol is not None:
         from native_stand.artifacts.io import read_json
         from native_stand.simulation.jump_relay_sim2sim import capture_plan
@@ -881,6 +885,7 @@ def cmd_play(args):
     payload = (
         dict(
             prepared.record(),
+            **({"viewer_fps": args.viewer_fps} if args.viewer_fps is not None else {}),
             **({"telemetry_dir": str(args.telemetry_dir.resolve())} if args.telemetry_dir else {}),
         )
         if args.dry_run
@@ -896,6 +901,7 @@ def cmd_play(args):
             jump_at_ms=args.jump_at_ms,
             capture_dir=args.capture_dir,
             telemetry_dir=args.telemetry_dir,
+            viewer_fps=args.viewer_fps,
         )
     )
     _emit(args, payload)
@@ -1219,6 +1225,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="用单速度平地 sim2sim 协议录制指定引擎；需 --scene source --headless 与新 --capture-dir",
     )
     play.add_argument("--headless", action="store_true")
+    play.add_argument(
+        "--viewer-fps",
+        type=int,
+        help="MuJoCo GUI画面同步上限1–120 Hz；RM static-cache默认30，其余60；物理时钟不变",
+    )
     play.add_argument("--steps", type=int, default=None)
     play.add_argument("--dry-run", action="store_true")
     play.add_argument("--path-mapping", help="本机RuntimePaths映射JSON；只读派生视图")
@@ -1246,7 +1257,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument("--terrain-map", action="store_true", help="Motion平地＋四种H1真实碰撞地图")
     play.add_argument(
-        "--panel-port", type=int, help="本机网页独占控制端口；断线保持最后命令；默认不保存"
+        "--panel-port",
+        type=int,
+        help="本机网页独占控制端口；键盘加减速斜坡，断线保持最后目标；默认不保存",
     )
     play.add_argument(
         "--panel-host",

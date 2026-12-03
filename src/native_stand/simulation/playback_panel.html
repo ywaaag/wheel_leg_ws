@@ -40,7 +40,8 @@
   <p id="stair-hint" class="note"></p>
 </div>
 <p id="key-state" class="note">键盘未启用；先点击启用，再将焦点移出输入框。</p>
-<p class="note">按住WASD或方向键行驶；松开归零。空格停止，Esc停止并暂停，R重置；J按下触发一次接力跳跃，按住不连跳。失焦／切走标签页释放按键，不自动继续。点击方向按钮发送一次对应命令，保持到下一命令。</p>
+<p id="keyboard-ramp" class="note"></p>
+<p class="note">按住 WASD 或方向键逐渐加速，松键逐渐归零，反向会经过零。空格立即清杆，Esc 清杆并暂停，R 重置；J 按下触发一次跳跃。失焦会释放按键。页面方向按钮逐渐达到目标，保持到下一条指令。</p>
 <hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2>碰撞地图与区域</h2>
 <select id="scene" aria-label="重置区域"></select><div class="buttons"><button id="spawn">重置到此区域</button><button id="quit" class="danger">关闭播放器</button></div>
 <p class="note">重置到此区域会移动出生点并清空速度和控制历史，保留当前碰撞地图。手动驶过不同区域不会重置。</p>

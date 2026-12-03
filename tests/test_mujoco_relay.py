@@ -3,18 +3,44 @@
 import ctypes as C
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_relay_execution import RelayDrive
 from native_stand.simulation.jump_shared_c import Frame
-from native_stand.simulation.mujoco_relay import HostControl, NativeControls
+from native_stand.simulation.mujoco_relay import HostControl, MujocoWorld, NativeControls
 from native_stand.simulation.playback_panel import WebControls
 from native_stand.simulation.relay_playback import RelayPlayer
 from native_stand.tasks.motion.encoding import encode_task
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_cached_rm_loads_only_solved_main_wheel_contacts_in_order():
+    world = MujocoWorld.__new__(MujocoWorld)
+    contacts = SimpleNamespace(
+        geom=np.array([[-1, 2], [1, -1], [0, -1], [-1, 1], [1, 2], [-1, 2], [2, -1]]),
+        flex=np.array([[7, -1], [-1, 7], [-1, 7], [7, -1], [-1, -1], [8, -1], [-1, 7]]),
+        efc_address=np.array([4, 8, 12, -1, 16, 20, 24]),
+    )
+    world.data = SimpleNamespace(ncon=7, contact=contacts)
+    world.model = object()
+    world.terrain = SimpleNamespace(flex_id=7)
+    world._wheel_slot_by_geom = np.array([-1, 0, 1])
+    world._contact_force, world.normal = np.empty(6), np.zeros(2)
+    solved = []
+
+    def read_force(model, data, index, force):
+        assert model is world.model and data is world.data
+        solved.append(index)
+        force[:] = [3.0, 4.0, 0, 0, 0, 0] if index == 0 else [5.0, 1.0, 0, 0, 0, 0]
+
+    world.mj = SimpleNamespace(mj_contactForce=read_force)
+    world._read_rm_wheel_contacts()
+    assert solved == [0, 1, 6]
+    np.testing.assert_array_equal(world.normal, [5.0, 8.0])
 
 
 def fit():

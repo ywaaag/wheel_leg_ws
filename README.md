@@ -280,7 +280,7 @@ wheel-leg play --checkpoint CHECKPOINT --relay-inputs PLAYBACK_INPUTS.json \
   --panel-port 8765 --no-save
 ```
 
-平地接触配置须显式指定，交互和录制都保留 1 mm 主轮穿透门。默认接触配置和 RM 地图选择保持原样。手动网页的速度指令直接采用；需要复现 2 m/s 对照的 250 ms 斜坡时使用 `--relay-capture-protocol`。
+平地接触配置须显式指定，交互和录制都保留 1 mm 主轮穿透门。默认接触配置和 RM 地图选择保持原样。网页数值速度指令直接采用；需要复现 2 m/s 对照的 250 ms 斜坡时使用 `--relay-capture-protocol`。
 
 ```bash
 cd /home/kellen/wheel_leg_worktrees/playback
@@ -297,15 +297,15 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 要录制平地 sim2sim 的同条件回放，使用 `wheel-leg play --checkpoint CHECKPOINT --relay-capture-protocol PROTOCOL.json --engine isaac|mujoco --scene source --headless --capture-dir NEW_DIR`。协议须为单速度；它绑定斜坡、触发、时序和步数，不能另给 `--vx` 或 `--jump-at-ms`。这是一次独立重放，保存 1 ms 实际刚体位姿与故障前的部分轨迹；`record --trace` 随后只渲染这些位姿。
 
-MuJoCo接力默认`--robot-visuals collision`显示轻量机器人外形；`--robot-visuals cad`才加载SHA绑定USD原始视觉网格与基础色，不导入纹理。场地始终显示完整OBJ，并隐藏重复的三角flex绘制。GPU负责OpenGL绘制；碰撞与闭链求解在CPU。GUI仅等待下一物理tick剩余的墙钟。播放结束的`real_time_factor`为仿真时长除以循环墙钟，包含暂停，不含模型构建和窗口初始化。
+MuJoCo接力默认 `--robot-visuals collision`，使用轻量机器人外形；`--robot-visuals cad` 才加载绑定 SHA 的 USD 网格和基础色。场地始终显示完整 OBJ，隐藏重复的三角 flex。GPU 用于 OpenGL 渲染，物理碰撞和闭链求解仍在 CPU。MuJoCo GUI 可用 `--viewer-fps 20` 减少画面同步；静态缓存 RM 默认 30 Hz，其余默认 60 Hz。同步短暂卡顿后最多追赶 30 ms，暂停或重置后重新计时；物理、PD 和策略时钟不变。网页「执行与反馈」显示最近活动时间窗的实时倍率（1× = 实时，暂停及重置后暂不显示数字）。结束时 JSON 的 `real_time_factor` 包含所有暂停时间，不含模型构建和窗口初始化。
 
 播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`。显式 `--map-assets-dir` 可指向原始几何 `verified_triangle_v2` 或搬迁后的任一版本目录；按已登记的资产指纹识别版本，三个文件须来自同一版本。
 
 MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，出生高度依据同源三角面射线计算。全RM的115D Jump接力默认从「平台下坡」（13.66, 9.20）m、台面Z约0.720m出生，车头沿场地+Y，向前即可下坡。网页可选择「平地」（1.0, 3.5）m并点击「重置到此区域」回到原起点。其余RM播放器仍从平地出生。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载；两引擎接触求解不宣称等价，摩擦0.5为地图原占位值。机器人全场通行与跳跃能力尚未验收。
 
-两种RM地图都可加 `--rm-collision static-cache`。它保留所选资产的全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面），仅缓存固定场地的顶点与碰撞树；GUI同步积分状态，无需每帧复制碰撞模型。此模式只支持MuJoCo的RM场景。Linux需使用3.8.0 Python绑定和专用原生库 `3.8.0+wheelleg.rm1`，缺库时启动会报错；dry-run只检查计划。
+两种 RM 地图都可加 `--rm-collision static-cache`。它保留全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面）；GUI 只同步积分状态。此模式只支持 MuJoCo 的 RM 场景。Linux 使用 3.8.0 Python 绑定和专用原生库 `3.8.0+wheelleg.rm2`。旧库 `3.8.0+wheelleg.rm1` 仍可用于相同命令，只有 rm2 加速高度射线的碰撞树遍历。缺库时启动会报错；dry-run 只检查计划。
 
-本机已构建专用库：`$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v1/lib`（`WHEEL_LEG_DATA_ROOT` 未设时为 `$HOME/wheel_leg_training_data`）。把对应目录作为**本次命令**的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击“继续”后计时和控制才推进。回退时去掉专用库环境参数并使用 `--rm-collision original`。
+本机 rm2 路径为 `$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v2/lib`（数据根未设时用 `$HOME/wheel_leg_training_data`）。把对应目录作为本次命令的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击「继续」后计时和控制才推进。可将路径切回 `mujoco-3.8.0-rm-static-v1/lib` 使用原缓存库；完全关闭缓存时去掉专用库环境参数并使用 `--rm-collision original`。
 
 在同一张 RM 全场地图手动选模，可在 Jump／Motion 配对后加 `--stair-pin` 和 `--recovery-checkpoint`：
 
@@ -344,7 +344,7 @@ PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=
 打开 `http://127.0.0.1:8765`，初始暂停，点击“继续”开始积分。可发送正负vx/yaw和0.20～0.40m高度，查看待采用与策略实际采用命令、
 FLU前进/yaw速度、root距实际碰撞面高度、FLU roll/pitch、几何左右双轮接触、关节、raw、执行目标、motor与NET。
 接触表示MuJoCo轮—地接触距离≤0，不冒充实机接触传感器或承重认证。缺少的信号显示“不可用”，不补零。
-命令直接写入，没有额外滤波/速率限制/偏置；高度越合同拒绝。网页独占运动控制，GUI方向键/切模键无效。
+网页数值输入和控杆直接写入；键盘使用下述加减速斜坡。高度越合同拒绝。网页独占运动控制，GUI方向键/切模键无效。
 关闭网页不会停止仿真，最后命令保持；先按“停止命令”或“暂停”。“关闭播放器”、关闭MuJoCo窗口或启动终端Ctrl+C均可退出。
 网页“停止命令”是vx/yaw归零，并非关闭电机或固定机体位置。
 
@@ -374,15 +374,13 @@ Newton迭代300；它改变约束柔度，不是硬件标定，接触材质/PD/�
 
 ### 网页键盘与实时曲线
 
-网页采用旧Motion面板的暗色卡片、命令/反馈曲线、物理按键映射与焦点保护思路；
-没有移植旧页面的命令斜坡、手柄仲裁、技能切换或第二个控制循环。
 点击“启用键盘控制”，将焦点移出输入框后：W/S或↑/↓前后，A/D或←/→转向，支持组合。
-键盘速度在页面单独设置；按住发送设定值，松开对应方向归零，正反同时按下互相抵消，无额外斜坡。
-Space停止，Esc停止并暂停，R归零并重置；键盘不自动解除暂停。
+页面设置的是键盘目标速度。按键和网页方向按钮的前进指令按 4 m/s²、转向指令按 4 rad/s² 随仿真时间线性变化。松键逐渐归零，反向经过零；同轴正反同时按下的目标为零。反馈表分别显示目标、斜坡后指令和策略实际采用值。
+Space 或「停止命令」立即清杆，Esc 清杆并暂停，R 清杆并重置。暂停、重置、手动切模或自动交接清杆会取消旧斜坡；键盘不会解除暂停。
 输入框、下拉框及Ctrl/Alt/Meta组合不被运动按键抢占；点击“继续”等按钮后可直接使用运动按键。
-失焦、切换标签页或关闭键盘控制会释放本页正在按住的方向并尝试发送零命令；
+失焦、切换标签页或关闭键盘控制会释放本页正在按住的方向并尝试发出渐进归零请求；
 彻底断网时浏览器无法保证送达，服务器仍保持最后收到的命令，不伪称断网自动停车。
-数值/按钮与键盘复用同一串行`/command`请求队列，避免松键请求超越按下请求；不重复后台发送静态命令。
+数值/按钮与键盘复用同一串行`/command`请求队列。浏览器只发送目标变化，播放器在现有控制循环中计算斜坡。
 曲线最多300点、最近30秒，reset清空；缺失信号留空，不补零，不写浏览器存储或文件。
 
 

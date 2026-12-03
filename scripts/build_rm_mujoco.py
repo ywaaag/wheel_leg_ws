@@ -1,4 +1,4 @@
-"""Build the optional native library for cached, world-fixed RM collision."""
+"""Build the optional MuJoCo library for cached RM collision and exact mesh ray queries."""
 
 import argparse
 import os
@@ -58,6 +58,7 @@ LICENSE_FILES = {
     "qhull": "COPYING.txt",
 }
 LIBRARY = "libmujoco.so.3.8.0"
+VERSION = "3.8.0+wheelleg.rm2"
 
 
 def unpack(name, staging, archives):
@@ -94,13 +95,17 @@ def main():
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    patch = Path(__file__).with_name("patches") / "mujoco-3.8.0-rm-static-flex.patch"
+    patches = [
+        Path(__file__).with_name("patches") / f"mujoco-3.8.0-rm-{name}.patch"
+        for name in ("static-flex", "ray-traversal")
+    ]
     with tempfile.TemporaryDirectory(prefix="wheel-leg-mujoco-build-") as temporary:
         staging = Path(temporary)
         sources = {name: unpack(name, staging, args.archives) for name in ARCHIVES}
-        subprocess.run(
-            ["git", "apply", "--no-index", str(patch)], cwd=sources["mujoco"], check=True
-        )
+        for patch in patches:
+            subprocess.run(
+                ["git", "apply", "--no-index", str(patch)], cwd=sources["mujoco"], check=True
+            )
         build = staging / "build"
         subprocess.run(
             [
@@ -133,7 +138,8 @@ def main():
             lib = ready / "lib" / LIBRARY
             lib.parent.mkdir(parents=True)
             shutil.copyfile(build / "lib" / LIBRARY, lib)
-            shutil.copyfile(patch, ready / patch.name)
+            for patch in patches:
+                shutil.copyfile(patch, ready / patch.name)
             licenses = ready / "licenses"
             licenses.mkdir()
             for name, filename in LICENSE_FILES.items():
@@ -141,8 +147,8 @@ def main():
             write_json(
                 ready / "manifest.json",
                 {
-                    "version": "3.8.0+wheelleg.rm1",
-                    "patch_sha256": file_sha256(patch),
+                    "version": VERSION,
+                    "patches": {patch.name: file_sha256(patch) for patch in patches},
                     "lib": {"path": f"lib/{LIBRARY}", "sha256": file_sha256(lib)},
                     "sources": {
                         name: {"repository": repo, "ref": ref, "sha256": sha}

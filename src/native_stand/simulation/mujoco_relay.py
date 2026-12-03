@@ -276,6 +276,11 @@ class MujocoWorld:
             and not (self.model.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
             and mujoco.get_mjcb_control() is None
         )
+        if self.kinematic_readback:
+            self._wheel_slot_by_geom = np.full(self.model.ngeom, -1, dtype=np.intp)
+            for slot, body in enumerate(self.wheels):
+                self._wheel_slot_by_geom[self.model.geom_bodyid == body] = slot
+            self._contact_force = np.empty(6)
         if self.diagnostic:
             if self.terrain is not None or not len(self.guide_geoms):
                 raise ValueError("Relay diagnostics require the authored guide wheels on a plane")
@@ -375,10 +380,49 @@ class MujocoWorld:
         d.qfrc_applied[self.vids] = NET[0].numpy()
         mj.mj_step(m, d)
         self.actual_ticks += 1
+        # Read solved forces before refreshing the pose.
+        self.normal.fill(0)
+        if self.kinematic_readback:
+            self._read_rm_wheel_contacts()
+        else:
+            self._read_contacts()
+        if self.kinematic_readback and not (m.opt.enableflags & mj.mjtEnableBit.mjENBL_SLEEP):
+            # Keep the actual mj_step/solver and its warmstart. Refresh only the
+            # integrated pose and velocity for observation; normal forces above
+            # are from the solved interval. The next mj_step does a full forward.
+            mj.mj_kinematics(m, d)
+            mj.mj_comPos(m, d)
+            mj.mj_comVel(m, d)
+        else:
+            mj.mj_forward(m, d)
+        if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
+            raise FloatingPointError("MuJoCo relay nonfinite physical state")
+        sites = d.site_xpos[self.loop_sites]
+        if (np.linalg.norm(sites[:, 0] - sites[:, 1], axis=1) > 0.005).any():
+            raise ValueError("MuJoCo relay closure residual >5mm; no state projection")
+        if self.terrain:
+            self.terrain.check_bounds(d.qpos[None, :2])
+
+    def _read_rm_wheel_contacts(self):
+        m, d, mj = self.model, self.data, self.mj
+        if not d.ncon:
+            return
+        contacts = d.contact
+        flex = self.terrain.flex_id
+        rows = zip(contacts.geom, contacts.flex, contacts.efc_address, strict=True)
+        # Read the columns as views without constructing a Python MjContact per row.
+        for index, ((a, b), (fa, fb), address) in enumerate(rows):
+            if address < 0:
+                continue
+            geom = b if fa == flex and b >= 0 else a if fb == flex else -1
+            if geom >= 0 and (slot := self._wheel_slot_by_geom[geom]) >= 0:
+                mj.mj_contactForce(m, d, index, self._contact_force)
+                self.normal[slot] += max(0.0, float(self._contact_force[0]))
+
+    def _read_contacts(self):
+        m, d, mj = self.model, self.data, self.mj
         if self.diagnostic:
             self.ground_force.fill(0)
-        # Preserve solved contact forces before forward refreshes pose/constraints.
-        self.normal.fill(0)
         for index, c in enumerate(d.contact):
             if self.terrain:
                 robot = self.terrain.robot_geom(c)
@@ -398,22 +442,6 @@ class MujocoWorld:
                 if self.diagnostic:
                     direction = 1 if c.geom1 in self.ground_ids else -1
                     self.ground_force[body] += direction * (c.frame.reshape(3, 3).T @ force[:3])
-        if self.kinematic_readback and not (m.opt.enableflags & mj.mjtEnableBit.mjENBL_SLEEP):
-            # Keep the actual mj_step/solver and its warmstart. Refresh only the
-            # integrated pose and velocity for observation; normal forces above
-            # are from the solved interval. The next mj_step does a full forward.
-            mj.mj_kinematics(m, d)
-            mj.mj_comPos(m, d)
-            mj.mj_comVel(m, d)
-        else:
-            mj.mj_forward(m, d)
-        if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
-            raise FloatingPointError("MuJoCo relay nonfinite physical state")
-        sites = d.site_xpos[self.loop_sites]
-        if (np.linalg.norm(sites[:, 0] - sites[:, 1], axis=1) > 0.005).any():
-            raise ValueError("MuJoCo relay closure residual >5mm; no state projection")
-        if self.terrain:
-            self.terrain.check_bounds(d.qpos[None, :2])
 
     def measured(self):
         m, d, mj = self.model, self.data, self.mj
