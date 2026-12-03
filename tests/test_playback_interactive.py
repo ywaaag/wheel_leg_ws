@@ -20,6 +20,8 @@ def plant_stub():
         ),
         terrain=NS(spawns={"flat": [0, 0], "steep_waves_H1": [0, 3.1]}),
         recording=False,
+        execution=NS(tick=0),
+        physics_dt=0.001,
         telemetry=lambda: {"vx": 0.12, "height": None},
     )
 
@@ -42,6 +44,72 @@ def test_web_owns_commands_without_clamping_and_explicit_scene_reset():
     assert controls.paused and controls.plan.snapshot()["error"] == "closure"
 
 
+def test_keyboard_command_ramps_on_physics_clock_through_press_reverse_and_release():
+    plant = plant_stub()
+    controls = WebControls(plant)
+
+    def read(tick):
+        plant.execution.tick = tick
+        controls.next_read = controls.next_publish = 0
+        controls.sync(plant)
+        return controls.vx, controls.yaw
+
+    controls.plan.apply({"paused": False, "keyboard_drive": {"vx": 2.0, "yaw": -1.0}})
+    assert read(0) == read(0) == (0.0, 0.0)
+    assert read(10) == pytest.approx((0.04, -0.04))
+    assert read(125) == pytest.approx((0.5, -0.5))
+    status = controls.plan.snapshot()
+    assert status["target"] == {"vx": 2.0, "yaw": -1.0}
+    assert status["telemetry"]["keyboard_command"] == [0.5, -0.5]
+    assert read(500) == (2.0, -1.0)
+
+    controls.plan.apply({"keyboard_drive": {"vx": -2.0, "yaw": 1.0}})
+    assert read(500) == (2.0, -1.0)
+    assert read(750) == pytest.approx((1.0, 0.0))
+    assert read(1000) == pytest.approx((0.0, 1.0))
+    assert read(1500) == (-2.0, 1.0)
+
+    controls.plan.apply({"keyboard_drive": {"vx": 0.0, "yaw": 0.0}})
+    assert read(1500) == (-2.0, 1.0)
+    assert read(1625) == pytest.approx((-1.5, 0.5))
+    assert read(2000) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["switch", {"stop": True}, {"paused": True}, {"reset": True}, {"scene": "steep_waves_H1"}],
+)
+def test_keyboard_clear_cancels_ramp_without_replaying_old_target(command):
+    plant = plant_stub()
+    controls = WebControls(plant)
+    controls.plan.apply({"paused": False, "vx": 1.0, "yaw": 0.0})
+    controls.sync(plant)
+    controls.plan.apply({"keyboard_drive": {"vx": 2.0, "yaw": 1.0}})
+    controls.next_read = 0
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (1.0, 0.0)
+    plant.execution.tick = 100
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == pytest.approx((1.4, 0.4))
+    if command == "switch":
+        controls.clear_motion()
+    else:
+        controls.plan.apply(command)
+    controls.next_read = 0
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (0.0, 0.0)
+    if controls.paused:
+        controls.plan.apply({"keyboard_drive": {"vx": 2.0, "yaw": 1.0}})
+    controls.plan.apply({"paused": False, "vx": -1.5, "yaw": 0.3})
+    plant.execution.tick = 0
+    controls.next_read = 0
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (-1.5, 0.3)
+    plant.execution.tick = 1000
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (-1.5, 0.3)
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -51,6 +119,9 @@ def test_web_owns_commands_without_clamping_and_explicit_scene_reset():
         {"scene": "fake"},
         {"paused": 1},
         {"vx": True},
+        {"keyboard_drive": {"vx": 1.0}},
+        {"keyboard_drive": {"vx": 1.0, "yaw": float("inf")}},
+        {"keyboard_drive": {"vx": 1.0, "yaw": 0.0}, "vx": 2.0},
     ],
 )
 def test_invalid_commands_are_atomic(payload):

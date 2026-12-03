@@ -219,6 +219,8 @@ def test_stair_web_starts_paused_and_rejects_queued_stick_after_handoff():
     assert (newer["drive_epoch"], newer["height"]) == (epoch + 1, 0.25)
     with pytest.raises(ValueError, match="重新输入"):
         controls.plan.apply({"vx": 1.2, "yaw": 0.2, "drive_epoch": epoch})
+    with pytest.raises(ValueError, match="重新输入"):
+        controls.plan.apply({"keyboard_drive": {"vx": 1.2, "yaw": 0.2}, "drive_epoch": epoch})
     assert newer["target"] == {"vx": 0.0, "yaw": 0.0}
     controls.plan.apply({"vx": -0.13, "yaw": 0.1, "drive_epoch": epoch + 1})
     controls.next_read = 0
