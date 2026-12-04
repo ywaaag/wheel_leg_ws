@@ -20,6 +20,8 @@ def plant_stub():
         ),
         terrain=NS(spawns={"flat": [0, 0], "steep_waves_H1": [0, 3.1]}),
         recording=False,
+        execution=NS(tick=0),
+        physics_dt=0.001,
         telemetry=lambda: {"vx": 0.12, "height": None},
     )
 
@@ -42,6 +44,187 @@ def test_web_owns_commands_without_clamping_and_explicit_scene_reset():
     assert controls.paused and controls.plan.snapshot()["error"] == "closure"
 
 
+def test_keyboard_command_ramps_on_physics_clock_through_press_reverse_and_release():
+    plant = plant_stub()
+    controls = WebControls(plant)
+
+    def read(tick):
+        plant.execution.tick = tick
+        controls.next_read = controls.next_publish = 0
+        controls.sync(plant)
+        return controls.vx, controls.yaw
+
+    controls.plan.apply({"paused": False, "keyboard_drive": {"vx": 2.0, "yaw": -1.0}})
+    assert read(0) == read(0) == (0.0, 0.0)
+    assert read(10) == pytest.approx((0.04, -0.04))
+    assert read(125) == pytest.approx((0.5, -0.5))
+    status = controls.plan.snapshot()
+    assert status["target"] == {"vx": 2.0, "yaw": -1.0}
+    assert status["telemetry"]["keyboard_command"] == [0.5, -0.5]
+    assert read(500) == (2.0, -1.0)
+
+    controls.plan.apply({"keyboard_drive": {"vx": -2.0, "yaw": 1.0}})
+    assert read(500) == (2.0, -1.0)
+    assert read(750) == pytest.approx((1.0, 0.0))
+    assert read(1000) == pytest.approx((0.0, 1.0))
+    assert read(1500) == (-2.0, 1.0)
+
+    controls.plan.apply({"keyboard_drive": {"vx": 0.0, "yaw": 0.0}})
+    assert read(1500) == (-2.0, 1.0)
+    assert read(1625) == pytest.approx((-1.5, 0.5))
+    assert read(2000) == (0.0, 0.0)
+
+
+def test_panel_rate_uses_active_simulation_time_and_resets_after_pause(monkeypatch):
+    from native_stand.simulation import playback_panel
+
+    plant = plant_stub()
+    controls = WebControls(plant)
+    plant.telemetry = lambda: {"simulation_time_s": plant.execution.tick * plant.physics_dt}
+    clock = 0.0
+    monkeypatch.setattr(playback_panel.time, "monotonic", lambda: clock)
+
+    def read(wall, tick):
+        nonlocal clock
+        clock, plant.execution.tick = wall, tick
+        controls.sync(plant)
+        return controls.plan.snapshot()["telemetry"]["real_time_factor"]
+
+    controls.plan.apply({"paused": False})
+    assert read(0.0, 20) is None
+    assert read(0.5, 420) == pytest.approx(0.8)
+    controls.plan.apply({"paused": True})
+    assert read(0.7, 420) is None
+    controls.plan.apply({"paused": False})
+    assert read(10.0, 420) is None
+    assert read(10.5, 820) == pytest.approx(0.8)
+    controls.plan.apply({"reset": True})
+    assert read(10.7, 820) is None
+    controls.reset_requested = False
+    assert read(11.0, 30) is None
+    assert read(11.5, 530) == pytest.approx(1.0)
+
+
+def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
+    p = plant_stub()
+    p.motion_height_bounds = (0.20, 0.40)
+    p.plan.assets = {
+        "relay_inputs": "jump",
+        "relay_manual_models": {"stair": {}},
+        "relay_stair_c": {"variant": "b2-combined"},
+        "relay_live_motion": {
+            "inference_spec": {"output_contract": {"height_command_range_m": [0.20, 0.40]}}
+        },
+    }
+    panel = PlaybackCommands(p)
+    assert panel.snapshot()["model_selections"] == ("Motion", "Stair", "Auto")
+    assert panel.snapshot()["requested_model_selection"] == "Auto"
+    assert panel.consume()["model_selection"] == "Auto"
+    panel.apply({"model_selection": "Motion"})
+    assert panel.consume()["model_selection"] == "Motion"
+    epoch = panel.snapshot()["drive_epoch"]
+    panel.apply({"height": 0.20, "drive_epoch": epoch})
+    for step, expected in [(1, 0.21), (1, 0.22), (-1, 0.21), (-1, 0.20), (-1, 0.20)]:
+        assert panel.apply({"height_step_cm": step, "drive_epoch": epoch})["height"] == expected
+    panel.apply({"model_selection": "Stair"})
+    panel.consume()
+    with pytest.raises(ValueError, match="固定高度"):
+        panel.apply({"height_step_cm": 1})
+    panel.apply({"model_selection": "Motion"})
+    panel.set_relay_gates(False, True, ("Motion", "Stair"))
+    with pytest.raises(ValueError, match="先切回 Motion"):
+        panel.apply({"model_selection": "Auto"})
+    panel.set_relay_gates(False, True, ("Motion", "Stair", "Auto"))
+    panel.apply({"model_selection": "Auto", "paused": False})
+    epoch = panel.snapshot()["drive_epoch"]
+    assert panel.consume()["model_selection"] == "Auto"
+    panel.apply({"height": 0.40, "vx": 1.7, "drive_epoch": epoch})
+    assert panel.snapshot()["height"] == 0.40 and not panel.apply({"jump": True})["jump_accepted"]
+    panel.set_relay_gates(False, False, ("Motion",))
+    with pytest.raises(ValueError, match="回切期间"):
+        panel.apply({"height_step_cm": -1, "drive_epoch": epoch})
+    with pytest.raises(ValueError, match="Stair C 接管"):
+        panel.apply({"vx": 1.7, "drive_epoch": epoch})
+    with pytest.raises(ValueError, match="可直接切回 Motion"):
+        panel.apply({"model_selection": "Stair"})
+    panel.apply({"model_selection": "Motion", "stop": True})
+    assert panel.consume()["model_selection"] == "Motion"
+    panel.clear_motion(height=0.25, selected_model="Motion")
+    panel.set_relay_gates(False, True)
+    with pytest.raises(ValueError, match="已清杆"):
+        panel.apply({"vx": 1.7, "drive_epoch": epoch})
+    assert panel.snapshot()["height"] == 0.25 and panel.snapshot()["target"]["vx"] == 0
+    panel.apply({"reset": True})
+    assert panel.snapshot()["requested_model_selection"] == "Auto"
+    assert panel.consume()["model_selection"] == "Auto"
+
+
+def test_space_toggles_server_pause_and_respawn_clears_fault_and_commands():
+    plant = plant_stub()
+    controls = WebControls(plant)
+    assert controls.plan.apply({"toggle_pause": True})["paused"] is False
+    epoch = controls.plan.snapshot()["drive_epoch"]
+    controls.plan.apply({"keyboard_drive": {"vx": 1.0, "yaw": 0.5}, "drive_epoch": epoch})
+    assert controls.plan.apply({"toggle_pause": True})["paused"] is True
+    with pytest.raises(ValueError, match="已清杆"):
+        controls.plan.apply({"keyboard_drive": {"vx": 1.0, "yaw": 0.5}, "drive_epoch": epoch})
+    controls.fault("离开有限RM地图")
+    controls.plan.apply({"height_step_cm": 1})
+    controls.plan.apply({"reset": True})
+
+    def step(_):
+        assert not controls.reset_requested and (controls.vx, controls.yaw) == (0, 0)
+        plant.execution.tick += 1
+
+    def reset():
+        assert controls.paused and controls.height == 0.34
+        assert controls.plan.snapshot()["error"] is None
+        plant.execution.tick = 0
+        controls.plan.apply({"toggle_pause": True})
+        controls.next_read = 0
+
+    plant.physics_dt = 0
+    plant.execution.tick = 40
+    plant.step, plant.reset = step, reset
+    playback.run_loop(plant, controls, steps=1)
+    assert plant.execution.tick == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["switch", {"stop": True}, {"paused": True}, {"reset": True}, {"scene": "steep_waves_H1"}],
+)
+def test_keyboard_clear_cancels_ramp_without_replaying_old_target(command):
+    plant = plant_stub()
+    controls = WebControls(plant)
+    controls.plan.apply({"paused": False, "vx": 1.0, "yaw": 0.0})
+    controls.sync(plant)
+    controls.plan.apply({"keyboard_drive": {"vx": 2.0, "yaw": 1.0}})
+    controls.next_read = 0
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (1.0, 0.0)
+    plant.execution.tick = 100
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == pytest.approx((1.4, 0.4))
+    if command == "switch":
+        controls.clear_motion()
+    else:
+        controls.plan.apply(command)
+    controls.next_read = 0
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (0.0, 0.0)
+    if controls.paused:
+        controls.plan.apply({"keyboard_drive": {"vx": 2.0, "yaw": 1.0}})
+    controls.plan.apply({"paused": False, "vx": -1.5, "yaw": 0.3})
+    plant.execution.tick = 0
+    controls.next_read = 0
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (-1.5, 0.3)
+    plant.execution.tick = 1000
+    controls.sync(plant)
+    assert (controls.vx, controls.yaw) == (-1.5, 0.3)
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -51,6 +234,13 @@ def test_web_owns_commands_without_clamping_and_explicit_scene_reset():
         {"scene": "fake"},
         {"paused": 1},
         {"vx": True},
+        {"keyboard_drive": {"vx": 1.0}},
+        {"keyboard_drive": {"vx": 1.0, "yaw": float("inf")}},
+        {"keyboard_drive": {"vx": 1.0, "yaw": 0.0}, "vx": 2.0},
+        {"height_step_cm": True},
+        {"height_step_cm": 2},
+        {"height_step_cm": 1, "height": 0.34},
+        {"toggle_pause": True, "paused": False},
     ],
 )
 def test_invalid_commands_are_atomic(payload):
@@ -239,9 +429,11 @@ def test_cli_default_arena_and_explicit_source_share_existing_plan(monkeypatch):
     from native_stand.cli import main
 
     seen = []
+
     def fake_plan(*args, **kwargs):
         seen.append(kwargs)
         return NS(record=lambda: {"physics_steps": 0})
+
     monkeypatch.setattr(playback, "plan", fake_plan)
     assert main(["play", "--checkpoint", "fixture.pt", "--dry-run", "--json"]) == 0
     assert seen[-1]["arena"] is True

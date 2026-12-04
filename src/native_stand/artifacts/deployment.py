@@ -99,6 +99,38 @@ def check_output_golden(actual, expected, kind):
     )
 
 
+def _mcu_fp32_graph(onnx_format, path):
+    graph = onnx_format.load(path).graph
+    if (
+        [
+            (
+                item.name,
+                item.type.tensor_type.elem_type,
+                [d.dim_value for d in item.type.tensor_type.shape.dim],
+            )
+            for item in (*graph.input, *graph.output)
+        ]
+        != [
+            ("observation", onnx_format.TensorProto.FLOAT, [1, 115]),
+            ("mean_action", onnx_format.TensorProto.FLOAT, [1, 6]),
+        ]
+        or [node.op_type for node in graph.node]
+        != ["Gemm", "Elu", "Gemm", "Elu", "Gemm", "Elu", "Gemm", "Tanh"]
+        or any(
+            node.domain
+            or (
+                node.op_type == "Elu"
+                and any(
+                    attribute.name != "alpha" or attribute.f != 1.0 for attribute in node.attribute
+                )
+            )
+            for node in graph.node
+        )
+        or any(item.data_type != onnx_format.TensorProto.FLOAT for item in graph.initializer)
+    ):
+        raise ValueError("Jump MCU ONNX requires static Float32 Gemm / ELU(1) / Tanh")
+
+
 def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False, golden=None):
     import shutil
 
@@ -110,6 +142,9 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
     if output.exists():
         raise FileExistsError("Deployment output must be new: " + str(output))
     model = from_source(source, spec)
+    mcu = execution.get("jump_relay", {}).get("onnx_profile") == "mcu_fp32_batch1_v1"
+    if mcu and (not onnx or golden is None or len(set(golden.get("indices", ()))) < 120):
+        raise ValueError("Jump MCU export needs ONNX and at least 120 distinct real golden rows")
     output.mkdir(parents=True)
     if golden is not None:
         indices = golden.get("indices")
@@ -129,7 +164,7 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
             raise ValueError("Invalid real golden observations")
     else:
         x = torch.linspace(-0.5, 0.5, 4 * spec.input_dim).reshape(4, spec.input_dim)
-    y = model.mean(x)
+    y = torch.cat([model.mean(row) for row in x.split(1)]) if mcu else model.mean(x)
     actor = output / "actor.pt"
     torch.save(
         dict(
@@ -165,6 +200,8 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
         copied.append(dict(**ref, package_path=str(dest.relative_to(output))))
     if onnx:
         output_name = "physical_target" if spec.kind == "stair_atomic_physical" else "mean"
+        if mcu:
+            output_name = "mean_action"
 
         class Mean(torch.nn.Module):
             def __init__(self):
@@ -176,11 +213,11 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
 
         torch.onnx.export(
             Mean(),
-            (x,),
+            (x[:1] if mcu else x,),
             str(output / "actor.onnx"),
             input_names=["observation"],
             output_names=[output_name],
-            dynamic_axes={"observation": {0: "batch"}, output_name: {0: "batch"}},
+            dynamic_axes=None if mcu else {"observation": {0: "batch"}, output_name: {0: "batch"}},
             opset_version=17,
             dynamo=False,
         )
@@ -192,10 +229,30 @@ def _export_new(source, spec, output, *, execution, dependencies=(), onnx=False,
 
         onnx_format.checker.check_model(onnx_format.load(output / "actor.onnx"), full_check=True)
 
-        actual = ReferenceEvaluator(str(output / "actor.onnx")).run(
-            None, {"observation": x.numpy()}
-        )[0]
+        evaluator = ReferenceEvaluator(str(output / "actor.onnx"))
+        if mcu:
+            _mcu_fp32_graph(onnx_format, output / "actor.onnx")
+            actual = np.concatenate(
+                [evaluator.run(None, {"observation": row[None]})[0] for row in x.numpy()]
+            )
+            if not np.isfinite(actual).all() or not float(np.abs(actual - y.numpy()).max()) < 1e-6:
+                raise ValueError("Jump MCU ONNX golden max absolute error must be below 1e-6")
+            write_npz(
+                output / "golden.npz",
+                dict(inputs=x.numpy(), outputs=y.numpy(), onnx_outputs=actual),
+            )
+        else:
+            actual = evaluator.run(None, {"observation": x.numpy()})[0]
         ONNX_error = check_output_golden(actual, y.numpy(), spec.kind)
+        if mcu:
+            ONNX_error["tolerance"] = "max_abs_error < 1e-6"
+            weight_bytes = 4 * sum(p.numel() for p in model.actor.mlp.parameters())
+            onnx_bytes = (output / "actor.onnx").stat().st_size
+            if max(weight_bytes, onnx_bytes) >= 300_000:
+                raise ValueError("Jump MCU FP32 payload exceeds the 300 KB ceiling")
+            ONNX_error.update(
+                parameters=weight_bytes // 4, weight_bytes=weight_bytes, onnx_bytes=onnx_bytes
+            )
     c_build, relay_check = None, None
     if execution.get("C_core") == "jump_relay_history5_host_v1":
         from native_stand.simulation.jump_relay_deployment import build_host, sequence_reference

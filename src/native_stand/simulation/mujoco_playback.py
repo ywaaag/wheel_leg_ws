@@ -119,7 +119,7 @@ class MotionPlayer:
 
         solver_refs = dict(
             ground=self.terrain.ground_ids
-            if plan.assets.get("terrain_map")
+            if plan.assets.get("terrain_map") or plan.assets.get("arena_scene")
             else mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ground"),
             wheels=[
                 mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, n)

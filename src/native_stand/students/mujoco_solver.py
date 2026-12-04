@@ -96,7 +96,7 @@ def apply(model, refs, version=DEFAULT_PROFILE):
             model.geom_margin[ids] = .002
             model.geom_condim[ids] = 3
             model.geom_friction[ids] = [.5, .005, .0001]
-            model.geom_friction[int(refs['ground'])] = [.5, .05, .01]
+            model.geom_friction[refs['ground']] = [.5, .05, .01]
             return dict(version=version, before=before, effective=readback(model, refs),
                 changes_compliance=True, certification=False,
                 source_xml_sha256='663e121ef9aed4bfab09ff0d3d98321b7ce77d80b63584235e4da691bd3aebf3',

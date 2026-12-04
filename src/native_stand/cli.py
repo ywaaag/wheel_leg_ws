@@ -776,6 +776,10 @@ def cmd_play(args):
 
     if args.checkpoint is None and (args.stair_pin is None or args.relay_inputs is not None):
         raise CommandError("请指定 --checkpoint 或两级台阶的 --stair-pin", EXIT_INVALID)
+    if args.viewer_fps is not None and (
+        args.headless or args.engine == "isaac" or not 1 <= args.viewer_fps <= 120
+    ):
+        raise CommandError("--viewer-fps 仅用于 MuJoCo GUI，范围为 1–120", EXIT_INVALID)
     if args.relay_capture_protocol is not None:
         from native_stand.artifacts.io import read_json
         from native_stand.simulation.jump_relay_sim2sim import capture_plan
@@ -799,6 +803,7 @@ def cmd_play(args):
                     args.panel_port,
                     args.run,
                     args.relay_inputs,
+                    args.relay_models,
                     args.path_mapping,
                     args.checkpoint_sha256,
                     args.stair_pin,
@@ -867,6 +872,7 @@ def cmd_play(args):
         arena=scene == "rmuc2027" and not args.terrain_map,
         downhill=scene == "downhill10",
         relay_inputs=args.relay_inputs,
+        relay_models=args.relay_models,
         stair_pin=args.stair_pin,
         recovery_checkpoint=args.recovery_checkpoint,
         recovery_sha256=args.recovery_sha256,
@@ -881,6 +887,7 @@ def cmd_play(args):
     payload = (
         dict(
             prepared.record(),
+            **({"viewer_fps": args.viewer_fps} if args.viewer_fps is not None else {}),
             **({"telemetry_dir": str(args.telemetry_dir.resolve())} if args.telemetry_dir else {}),
         )
         if args.dry_run
@@ -896,6 +903,7 @@ def cmd_play(args):
             jump_at_ms=args.jump_at_ms,
             capture_dir=args.capture_dir,
             telemetry_dir=args.telemetry_dir,
+            viewer_fps=args.viewer_fps,
         )
     )
     _emit(args, payload)
@@ -1203,6 +1211,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="只读115D Jump／31D Motion配对清单；网页跳跃按钮或启用键盘后按J",
     )
     play.add_argument(
+        "--relay-models",
+        type=Path,
+        help="MuJoCo RM 接力的 SHA 清单：替换在线 Motion、选择 Stair Actor；绑定 Stair C 时网页默认自动，M 切回纯 Motion",
+    )
+    play.add_argument(
         "--engine", choices=("isaac", "mujoco"), help="默认mujoco；isaac为显式接力参考"
     )
     play.add_argument("--vx", type=float, default=0.0, help="初始前进命令m/s；不暗加ramp")
@@ -1219,6 +1232,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="用单速度平地 sim2sim 协议录制指定引擎；需 --scene source --headless 与新 --capture-dir",
     )
     play.add_argument("--headless", action="store_true")
+    play.add_argument(
+        "--viewer-fps",
+        type=int,
+        help="MuJoCo GUI画面同步上限1–120 Hz；RM static-cache默认30，其余60；物理时钟不变",
+    )
     play.add_argument("--steps", type=int, default=None)
     play.add_argument("--dry-run", action="store_true")
     play.add_argument("--path-mapping", help="本机RuntimePaths映射JSON；只读派生视图")
@@ -1227,7 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scene",
         choices=("rmuc2027", "source", "stair-two-step", "downhill10"),
         help=(
-            "默认RMUC 2027；source沿来源；stair-two-step用于单独的--stair-pin；"
+            "默认RMUC 2027（四边各扩3m实体地面）；source沿来源；stair-two-step用于单独的--stair-pin；"
             "downhill10为兼容Motion合同的十级下阶；--terrain-map改用H1"
         ),
     )
@@ -1246,7 +1264,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play.add_argument("--terrain-map", action="store_true", help="Motion平地＋四种H1真实碰撞地图")
     play.add_argument(
-        "--panel-port", type=int, help="本机网页独占控制端口；断线保持最后命令；默认不保存"
+        "--panel-port",
+        type=int,
+        help="网页独占控制；启用键盘后：空格暂停/继续、R重生、Q降/E升各1cm、M/J/T选模或跳跃；断线保持最后目标",
     )
     play.add_argument(
         "--panel-host",

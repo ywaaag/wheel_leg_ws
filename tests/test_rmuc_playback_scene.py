@@ -1,4 +1,4 @@
-"""Scene consumer contracts without MuJoCo integration or workstation assets."""
+"""Static scene consumer contracts without physics steps or workstation assets."""
 
 import sys
 import xml.etree.ElementTree as ET
@@ -19,7 +19,7 @@ def fixture_scene(tmp_path):
     (tmp_path / "rmuc_2027.usdc").write_bytes(b"USD identity fixture")
     (tmp_path / "rmuc_2027.mjcf.xml").write_text(
         '<mujoco><option timestep=".002"/><asset><mesh name="arena_visual" '
-        'file="rmuc_2027.obj"/></asset><worldbody><geom name="arena_visual" '
+        'file="rmuc_2027.obj"/></asset><worldbody><geom name="arena_visual" type="mesh" '
         'mesh="arena_visual" contype="0" conaffinity="0"/></worldbody>'
         '<deformable><flex name="arena_collision" body="world" dim="2" radius="0" '
         'vertex="0 0 .11 4 0 .11 0 4 .11" element="0 1 2"/></deformable></mujoco>'
@@ -96,6 +96,52 @@ def test_arena_geometry_import_preserves_clock_and_has_no_plane(tmp_path):
         terrain.check_bounds(np.array([[-1.0, 0.0]]))
 
 
+def test_playback_border_uses_same_surface_for_contact_and_rays(tmp_path, monkeypatch):
+    import mujoco
+
+    config = fixture_scene(tmp_path)
+    mesh = tmp_path / "rmuc_2027.obj"
+    mesh.write_text(
+        "v 0 0 .11\nv 4 0 .11\nv 0 4 .11\nv 0 0 -.10\n" "f 1 2 3\nf 1 4 2\nf 2 4 3\nf 3 4 1\n"
+    )
+    config["files"][mesh.name] = file_sha256(mesh)
+    monkeypatch.setattr(rmuc_scene, "read_json", lambda _: config)
+    terrain = rmuc_scene.Arena(rmuc_scene.scene_config(tmp_path, playback_border=True))
+    tree = ET.fromstring(
+        '<mujoco><compiler fusestatic="false"/><worldbody><body name="wheel">'
+        '<freejoint/><geom name="tire" type="cylinder" size=".06 .02" '
+        'quat=".70710678 .70710678 0 0" contype="1" conaffinity="2"/>'
+        "</body></worldbody></mujoco>"
+    )
+    terrain.author(tree, tree.find("worldbody"), None)
+    assert tree.find("deformable/flex").get("element") == "0 1 2"
+    model = mujoco.MjModel.from_xml_string(ET.tostring(tree, encoding="unicode"))
+    terrain.install(model)
+    data = mujoco.MjData(model)
+    strips = [(-2.99, 2), (6.99, 2), (2, -2.99), (2, 6.99), (6.99, -2.99)]
+    assert terrain.height([[1, 1], *strips]).tolist() == pytest.approx([0.11] * 6)
+    assert terrain.collision_record["xy_bounds_m"] == [[-3, -3], [7, 7]]
+    assert len(terrain.border_ids) == 4 and model.nflex == 1
+    for x, y in strips:
+        data.qpos[:3] = (x, y, 0.169)
+        mujoco.mj_forward(model, data)
+        found = [
+            (i, c)
+            for i, c in enumerate(data.contact)
+            if terrain.robot_geom(c) == model.geom("tire").id and c.efc_address >= 0
+        ]
+        assert found
+        i, c = found[0]
+        assert any(g in terrain.border_ids for g in c.geom)
+        force = np.zeros(6)
+        mujoco.mj_contactForce(model, data, i, force)
+        assert force[0] > 0
+    with pytest.raises(ValueError, match="无碰撞表面"):
+        terrain.height([[3.5, 3.5]])  # The border does not cover an interior hole.
+    with pytest.raises(ValueError, match="R 重生"):
+        terrain.height([[7.001, 2]])
+
+
 def test_arena_rejects_changed_assets_and_identifies_flex_contact(tmp_path):
     config = fixture_scene(tmp_path)
     terrain = rmuc_scene.Arena(config)
@@ -109,9 +155,12 @@ def test_arena_rejects_changed_assets_and_identifies_flex_contact(tmp_path):
         rmuc_scene.Arena(config)
 
 
-def test_cache_marks_same_geometry_and_retains_custom_numerics(tmp_path, monkeypatch):
+@pytest.mark.parametrize("runtime_version", rmuc_scene.STATIC_CACHE_RUNTIMES)
+def test_cache_marks_same_geometry_and_retains_custom_numerics(
+    tmp_path, monkeypatch, runtime_version
+):
     config = fixture_scene(tmp_path)
-    runtime = SimpleNamespace(mj_versionString=lambda: rmuc_scene.STATIC_CACHE_RUNTIME)
+    runtime = SimpleNamespace(mj_versionString=lambda: runtime_version)
     monkeypatch.setitem(sys.modules, "mujoco", runtime)
     trees = {}
     for mode in rmuc_scene.COLLISION_MODES:
@@ -151,3 +200,10 @@ def test_cache_rejected_outside_mujoco_rm(options, capsys):
         != 0
     )
     assert "static-cache仅可用于MuJoCo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("options", [("--headless",), ("--engine", "isaac"), ()])
+def test_viewer_fps_rejects_non_gui_or_out_of_range_before_loading(options, capsys):
+    fps = "30" if options else "121"
+    assert main(["play", "--checkpoint", "missing.pt", "--viewer-fps", fps, *options]) != 0
+    assert "--viewer-fps 仅用于 MuJoCo GUI，范围为 1–120" in capsys.readouterr().err
