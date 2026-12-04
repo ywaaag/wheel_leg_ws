@@ -603,6 +603,7 @@ class StairAdapter(GenericPPOAdapter):
                 early=receive.early,
                 quick_tuck=receive.quick_tuck,
                 settle=receive.landing is not None,
+                hold=receive.handoff_hold is not None,
             )
             metrics["stair_settled_telemetry"] = {
                 "course_level": level,
@@ -643,6 +644,16 @@ class StairAdapter(GenericPPOAdapter):
                         if receive.landing is not None
                         else {}
                     ),
+                }
+            if receive.handoff_hold is not None:
+                metrics["stair_handoff_hold"] = {
+                    **summary["handoff_hold"],
+                    "impact_buckets_mps": summary["impact_buckets_mps"],
+                    "observations": {
+                        k: v
+                        for k, v in summary["observations"].items()
+                        if k.startswith("hold_") or k == "impact_to_first_eligible50_s"
+                    },
                 }
         startup = env.course.review_startup(
             context.updates_used, metrics, metrics["stair_ended_episodes"][0]

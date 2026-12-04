@@ -24,7 +24,7 @@ from native_stand.simulation.isaac.stair_training import StairAdapter, TrainingE
 from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.spec import WIDE_OUTPUT_VERSION
 from native_stand.tasks.registry import build_task_from_registry
-from native_stand.tasks.stair import landing_settle, motion_receive
+from native_stand.tasks.stair import handoff_hold, landing_settle, motion_receive
 from native_stand.tasks.stair.course import MINIMUM_IMPACTS, REVIEW_EVERY, Course
 from native_stand.tasks.stair.observations import (
     PRIVILEGED_FIELDS,
@@ -57,6 +57,9 @@ from native_stand.tasks.stair.spec import (
     MOTION_RECEIVE_EARLY_COURSE,
     MOTION_RECEIVE_EARLY_REWARD,
     MOTION_RECEIVE_EARLY_TRANSFER,
+    MOTION_RECEIVE_HOLD_COURSE,
+    MOTION_RECEIVE_HOLD_GRANT,
+    MOTION_RECEIVE_HOLD_REWARD,
     MOTION_RECEIVE_QUICK_TUCK_COURSE,
     MOTION_RECEIVE_QUICK_TUCK_REWARD,
     MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
@@ -104,6 +107,7 @@ SYM_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_motion_receive_sym_prepar
 EARLY_RECEIVE_RECIPE = RECIPE.with_name("stair_atomic025_early_handoff_prepared.json")
 QUICK_TUCK_RECIPE = RECIPE.with_name("stair_atomic025_quick_tuck_stick_prepared.json")
 SETTLE_RECIPE = RECIPE.with_name("stair_atomic025_settle_early_support_prepared.json")
+HOLD_RECIPE = RECIPE.with_name("stair_atomic025_handoff_hold_prepared.json")
 
 
 def physical(n=2):
@@ -135,6 +139,8 @@ def physical(n=2):
         chassis_up_N=empty.clone(),
         vertical_speed_mps=empty.clone(),
         other_tread_top_N=empty.clone(),
+        receive_wheel_to_root_m=torch.full((n, 2), 0.25),
+        receive_swing_rad=torch.zeros((n, 2)),
     )
 
 
@@ -155,6 +161,7 @@ def physical(n=2):
         EARLY_RECEIVE_RECIPE,
         QUICK_TUCK_RECIPE,
         SETTLE_RECIPE,
+        HOLD_RECIPE,
     ],
 )
 def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(recipe):
@@ -172,6 +179,7 @@ def test_registry_plan_rejects_wrong_contract_or_backend_and_disallows_eval(reci
         EARLY_RECEIVE_RECIPE: 31,
         QUICK_TUCK_RECIPE: 31,
         SETTLE_RECIPE: 31,
+        HOLD_RECIPE: 31,
     }.get(recipe, ACTOR_DIM)
     assert build_task_from_registry(job).actor_dim == expected
     # A real worker reads the serialized run record, not the CLI config object.
@@ -1027,7 +1035,12 @@ class Core:
 
     def observe(self):
         actor = self.student_obs[ACTOR_KEY]
-        actor[:, 16:22] = self.motion_timing.base.adopted / self.skill.bridge_scale
+        if self.skill.progress.receive_hold:
+            from native_stand.tasks.motion.encoding import previous_from_adopted
+
+            actor[:, 16:22] = previous_from_adopted(self.motion_timing.base.adopted)
+        else:
+            actor[:, 16:22] = self.motion_timing.base.adopted / self.skill.bridge_scale
         fields = {name: torch.zeros(self.num_envs, n) for name, n, _ in PRIVILEGED_FIELDS}
         fields["contact_latched"] = self.skill.progress.impact
         stair = self.skill.actor_input(actor)
@@ -1070,13 +1083,14 @@ def make_fixture(**skill_options):
     return TrainingEnvironment(core, NS(close=lambda: None), skill, {}, {}, {"output_contract": {}})
 
 
-def test_atomic_actor_consumer_discards_clock_and_restores_one_weight(tmp_path):
+@pytest.mark.parametrize("recipe", [ATOMIC_RECIPE, HOLD_RECIPE])
+def test_atomic_actor_consumer_discards_clock_and_restores_one_weight(tmp_path, recipe):
     from native_stand.learning.inference import InferenceSpec, build_actor, from_source
     from native_stand.learning.policies.factory import build_policy
     from native_stand.learning.ppo.assembly import capture_full, restore_full
     from native_stand.tasks.stair import atomic
 
-    prepared = load_job_config(ATOMIC_RECIPE)
+    prepared = load_job_config(recipe)
     d = decoder()
     center = d.center.centers(torch.tensor([ATOMIC_STAND_HEIGHT]))[0].tolist()
     spec = InferenceSpec(
@@ -1092,21 +1106,40 @@ def test_atomic_actor_consumer_discards_clock_and_restores_one_weight(tmp_path):
         assets={**prepared.assets, "stair_atomic_policy": spec.record()},
         ppo=replace(prepared.ppo, epochs=1, minibatches=1, critic_warmup_updates=0),
         runtime=replace(prepared.runtime, device="cpu", envs=2, steps_per_env=2),
+        storage=replace(prepared.storage, background_checkpoints=False),
     )
     skill = StairSkill(
-        FrozenActor(), d, d, reward_version=ATOMIC_REWARD, action_version=ATOMIC_ACTION
+        FrozenActor(), d, d, reward_version=job.reward.version, action_version=ATOMIC_ACTION
     )
     core = skill.environment_class(Core)(skill)
     env = TrainingEnvironment(core, NS(close=lambda: None), skill, {}, {}, {}, job=job)
     obs = env.observations()
+    hold = recipe == HOLD_RECIPE
     assert (obs[ACTOR_KEY].shape, obs[CRITIC_KEY].shape) == ((2, 31), (2, 562))
     assert obs[ACTOR_KEY][0, 22:].tolist() == [0, 0, 0.5, 0, 1, 0, 1, 0, 0]
     assert obs[CRITIC_KEY][:, 513].eq(0.50).all() and env.history is None
     assert torch.equal(obs[ACTOR_KEY][:, :22], core.student_obs[ACTOR_KEY][:, :22])
     skill.progress.stair_ticks += 1600
+    if hold:
+        window = skill.progress.continuous.motion_receive.handoff_hold
+        window.first[:] = 50
+        window.support[:] = 119
     newer = env._pack(core.observe())
     assert torch.equal(obs[ACTOR_KEY], newer[ACTOR_KEY])
     assert not torch.equal(obs[CRITIC_KEY], newer[CRITIC_KEY])
+    if hold:
+        adopted = core.motion_timing.base.adopted
+        adopted[:] = torch.tensor([0.15, -0.45, 17.0, -0.33, 0.46, -23.0])
+        core.last_request.fill_(0.70)
+        packed = env._pack(core.observe())[ACTOR_KEY]
+        expected = torch.tensor([0.1, -0.3, -0.22, 0.46 / 1.5, 0.17, -0.23]).expand(2, -1)
+        torch.testing.assert_close(packed[:, 16:22], expected)
+        state = env.runtime_state()
+        env.load_runtime_state(state)
+        assert window.first.tolist() == [-1, -1] and not window.support.any()
+        assert env.course.state_dict() == state["course"]
+        assert torch.equal(core.identified_dr.episodes, state["reset_counters"] + 1)
+        return
     skill.progress.stair_ticks.zero_()
     target = skill.command(torch.tensor([[2.0, 0.0]] * 2), None, False)
     assert target[:, 2].eq(0.34).all()
@@ -1254,7 +1287,7 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         "wheel_fore_offset_m",
     ):
         sample[name].fill_(0.025)
-    if reward_version == MOTION_RECEIVE_SETTLE_REWARD:
+    if reward_version in (MOTION_RECEIVE_SETTLE_REWARD, MOTION_RECEIVE_HOLD_REWARD):
         sample["wheel_rear_rel_edge_m"].fill_(0.06)
     if reward_version == EDGE_CATCH_REWARD:
         # A real chassis-supported landing is recoverable, but it can never
@@ -1268,6 +1301,8 @@ def test_rolling_stair_scoring_is_a_single_graph_and_keeps_terminal_statistics(r
         sample["chassis_top_N"].zero_()
         sample["angles_rad"].zero_()
     steps = motion_receive.DWELL_MS if reward_version in MOTION_RECEIVE_REWARDS else STAND_TICKS
+    if reward_version == MOTION_RECEIVE_HOLD_REWARD:
+        steps = 450  # 50 ms plus the default 400 ms wait.
     for _ in range(steps):
         original.observe(sample, approach=empty, stair=motion)
         graph(sample, approach=empty, stair=motion)
@@ -3380,7 +3415,7 @@ def test_quick_tuck_peak_front_anti_cheat_and_five_new_histograms_restore():
     assert math.isclose(scores[2].item(), receive.position_score(torch.tensor([0.44])).item())
 
 
-@pytest.mark.parametrize("recipe", [QUICK_TUCK_RECIPE, SETTLE_RECIPE])
+@pytest.mark.parametrize("recipe", [QUICK_TUCK_RECIPE, SETTLE_RECIPE, HOLD_RECIPE])
 def test_motion_receive_isaac_attach_uses_the_validated_reward_and_stages(recipe):
     job = load_job_config(recipe)
     d = decoder()
@@ -3399,7 +3434,7 @@ def test_motion_receive_isaac_attach_uses_the_validated_reward_and_stages(recipe
     assert all(observed[key] == value for key, value in job.reward.fields.items())
     assert observed["firmware_c_in_training_loop"] is False
     assert (skill.progress.continuous.motion_receive.landing is not None) == (
-        recipe == SETTLE_RECIPE
+        recipe in (SETTLE_RECIPE, HOLD_RECIPE)
     )
 
 
@@ -3484,8 +3519,131 @@ def test_settle_rewards_only_new_load_milestones_and_costs_real_separation_and_n
     assert not p.terminal_decision(off, controlled=on)[0].any()  # Needs 5 cm at confirmation.
 
 
-def test_settle_resume_keeps_engineering_smoke_outside_forty_critic_updates():
-    course = Course(MOTION_RECEIVE_SETTLE_COURSE)
+@pytest.mark.parametrize("length", handoff_hold.WAIT_MS)
+def test_hold_uses_latched_50ms_and_expires_even_if_unloaded(length):
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_HOLD_REWARD, 3)
+    receive = p.continuous.motion_receive
+    window = receive.handoff_hold
+    window.select_duration(torch.arange(3), torch.full((3,), 0.0 if length == 350 else 0.999))
+    x["wheel_rear_rel_edge_m"].fill_(0.06)
+    for _ in range(50):
+        p.observe(x, approach=off, stair=on)
+    assert window.first.tolist() == [50] * 3
+    assert window.length.tolist() == [length] * 3
+    assert not p.terminal_decision(off, controlled=on)[0].any()
+    paid = receive.landing.milestone_bonus.clone()
+
+    # A one-sample flash clears raw support. Actual geometry separates in
+    # another row. Neither event restarts the post-latch wall clock.
+    x["wheel_top_N"][:2] = 0.0
+    x["wheel_bottom_rel_tread_m"][1] = 0.013
+    x["whole_front_rel_edge_m"][1] = 0.80
+    p.observe(x, approach=off, stair=on)
+    assert receive.dwell.tolist() == [0, 0, 51]
+    assert window.air_peak.tolist() == [0, 1, 0]
+    assert window.first.tolist() == [50] * 3
+    assert receive.landing.front_cost[1] > 0
+    x["wheel_top_N"].fill_(30.0)
+    x["wheel_bottom_rel_tread_m"].zero_()
+    x["whole_front_rel_edge_m"][1] = 0.56
+    # Short linkage/large virtual swing only affects scoring, never ST02.
+    x["receive_wheel_to_root_m"][0] = 0.18
+    x["receive_swing_rad"][0, 1] = 0.90
+    for i in range(1, length - 1):
+        if i % 10 == 0:
+            window.policy_step(on)
+        p.observe(x, approach=off, stair=on)
+    assert not p.terminal_decision(off, controlled=on)[0].any()
+    x["wheel_top_N"][1, 0] = 0
+    x["wheel_rear_rel_edge_m"][2] = 0.045
+    p.observe(x, approach=off, stair=on)
+    done, stood = p.finish(off, controlled=on)
+    assert done.all() and stood.tolist() == [True, False, False]
+    assert window.samples.tolist() == [length] * 3
+    assert window.raised.tolist() == [1, length, length]
+    assert window.support.tolist() == [length - 1, length - 2, length]
+    assert window.front_high[1].item() == pytest.approx(0.80)
+    assert window.policy_steps.tolist() == [length // 10 - 1] * 3
+    torch.testing.assert_close(receive.landing.milestone_bonus, paid, rtol=0, atol=0)
+
+    course = Course(MOTION_RECEIVE_HOLD_COURSE)
+    course.record(p.drain_counts(), histograms=receive.drain_histograms())
+    saved = course.state_dict()
+    restored = Course(MOTION_RECEIVE_HOLD_COURSE)
+    restored.restore(saved)
+    assert restored.state_dict() == saved
+    metrics = restored.review(REVIEW_EVERY)["motion_receive_summary"]
+    assert metrics["handoff_hold"]["hold_failed"] == 2
+    assert metrics["observations"]["hold_duration_ms"]["median"] == length
+    assert metrics["observations"]["impact_to_first_eligible50_s"]["count"] == 3
+    saved["receive_histograms"][0][-1][1] += 1
+    with pytest.raises(ValueError, match="histogram counts"):
+        restored.restore(saved)
+    p.reset(torch.tensor([1]), 0)
+    assert window.first.tolist() == [50, -1, 50]
+    assert window.samples.tolist() == [length, 0, length]
+    assert window.expired.tolist() == [True, False, True]
+
+
+def test_hold_protection_wins_while_waiting_and_at_deadline():
+    p, x, on, off = _receive_landing(MOTION_RECEIVE_HOLD_REWARD, 2)
+    window = p.continuous.motion_receive.handoff_hold
+    window.select_duration(torch.arange(2), torch.zeros(2))
+    x["wheel_rear_rel_edge_m"].fill_(0.06)
+    for _ in range(65):
+        p.observe(x, approach=off, stair=on)
+    x["angles_rad"][0, 0] = -0.86
+    p.observe(x, approach=off, stair=on)
+    done, stood = p.finish(off, controlled=on)
+    assert done.tolist() == [True, False] and not stood.any()
+    assert not window.expired.any()
+    p.reset(torch.tensor([0]), 0)
+    on[0] = False
+    for _ in range(334):
+        p.observe(x, approach=off, stair=on)
+    assert window.expired.tolist() == [False, True]
+    done, stood = p.finish(on, controlled=on)
+    assert done.tolist() == [False, True] and not stood.any()
+
+
+def test_hold_isaac_receive_pose_matches_frozen_b2_fk_and_bridge_readback():
+    from native_stand.simulation.isaac.stair_receive_pose import receive_pose
+
+    # Two asymmetric rows from the read-only B2 10931a07 host, one on
+    # either side of the receiving-pose gate. Angle signs and side order matter.
+    q = torch.tensor(
+        [
+            [-0.61282879, 0.04453157, 0.44104058, 0.46039140],
+            [0.02263762, -0.22406679, 0.70869678, 0.44718683],
+        ]
+    )
+    orientation = torch.tensor(
+        [
+            [0.80471718, -0.04545977, 0.04978544, 0.58981782],
+            [0.83915991, -0.09877899, 0.08195935, 0.52852249],
+        ]
+    )
+    height, swing = receive_pose(q, orientation)
+    torch.testing.assert_close(
+        height,
+        torch.tensor([[0.33256623, 0.35416937], [0.29840636, 0.34167823]]),
+        atol=2e-6,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        swing,
+        torch.tensor([[-0.75753204, -0.63549642], [-1.03469275, -0.33339892]]),
+        atol=2e-6,
+        rtol=0,
+    )
+    assert (
+        (height.mean(-1) >= 0.20) & (swing.abs().amax(-1) <= handoff_hold.MAX_SWING_RAD)
+    ).tolist() == [True, False]
+
+
+@pytest.mark.parametrize("version", [MOTION_RECEIVE_SETTLE_COURSE, MOTION_RECEIVE_HOLD_COURSE])
+def test_settle_resume_keeps_engineering_smoke_outside_forty_critic_updates(version):
+    course = Course(version)
     count = {
         f"speed_{key}_{field}": 10
         for _, _, key in motion_receive.SPEED_BUCKETS
@@ -3506,7 +3664,7 @@ def test_settle_resume_keeps_engineering_smoke_outside_forty_critic_updates():
 
     for i in range(1, 4):
         assert observe(course, i) is None
-    resumed = Course(MOTION_RECEIVE_SETTLE_COURSE)
+    resumed = Course(version)
     resumed.restore(course.state_dict())
     for i in range(4, 51):
         review = observe(resumed, i)
@@ -3518,8 +3676,8 @@ def test_settle_resume_keeps_engineering_smoke_outside_forty_critic_updates():
     assert review["buckets_mps"]["1.2-1.6"]["impacts"] == 70
 
 
-@pytest.mark.parametrize("new_grant", [False, True])
-def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_grant):
+@pytest.mark.parametrize("recipe", [QUICK_TUCK_RECIPE, SETTLE_RECIPE, HOLD_RECIPE])
+def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, recipe):
     from native_stand.simulation.isaac.stair_backend import (
         ATOMIC_BUDGET_KEY,
         SETTLE_ZERO_UPDATE_REPAIR,
@@ -3530,10 +3688,13 @@ def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_
     def ref(p):
         return {"path": str(p), "sha256": file_sha256(p)}
 
+    new_grant = recipe != QUICK_TUCK_RECIPE
     old_job = load_job_config(QUICK_TUCK_RECIPE if new_grant else EARLY_RECEIVE_RECIPE)
-    next_job = load_job_config(SETTLE_RECIPE if new_grant else QUICK_TUCK_RECIPE)
-    assert next_job.ppo.learning_rate == pytest.approx(1.2e-5)
-    assert next_job.ppo.exploration_leg_rad == pytest.approx(0.018)
+    next_job = load_job_config(recipe)
+    assert next_job.ppo.learning_rate == pytest.approx(1.0e-5 if recipe == HOLD_RECIPE else 1.2e-5)
+    assert next_job.ppo.exploration_leg_rad == pytest.approx(
+        0.015 if recipe == HOLD_RECIPE else 0.018
+    )
     assert next_job.ppo.exploration_wheel_rad_s == pytest.approx(2.0)
     assert next_job.ppo.critic_warmup_updates == (43 if new_grant else 40)
 
@@ -3610,7 +3771,9 @@ def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_
             write_json(
                 tmp_path / "allocation.json",
                 {
-                    "version": MOTION_RECEIVE_SETTLE_GRANT
+                    "version": MOTION_RECEIVE_HOLD_GRANT
+                    if recipe == HOLD_RECIPE
+                    else MOTION_RECEIVE_SETTLE_GRANT
                     if new_grant
                     else MOTION_RECEIVE_QUICK_TUCK_TRANSFER,
                     "predecessor_run": str(old_dir),
@@ -3631,6 +3794,17 @@ def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_
     )
     validate_submission_target(job, tmp_path, run_id)
     assert atomic_dependencies(job)["atomic_stair_seed"] == ref(save)
+    if recipe == HOLD_RECIPE:
+        predecessor = read_json(old_dir / "run.json")
+        bad = write_json(
+            old_dir / "run.json",
+            {**predecessor, "config": load_job_config(SETTLE_RECIPE).as_run_record()},
+        )
+        with pytest.raises(ValueError, match="settled predecessor"):
+            atomic_dependencies(
+                replace(job, assets={**job.assets, ATOMIC_BUDGET_KEY: {**table, "run": ref(bad)}})
+            )
+        write_json(old_dir / "run.json", predecessor)
     for bad_limit in (allowed - 1, allowed + 1):
         with pytest.raises(ValueError, match="remaining budget"):
             atomic_dependencies(replace(job, limits=replace(job.limits, formal_updates=bad_limit)))
@@ -3641,7 +3815,7 @@ def test_early_stair_reuses_exact_actor_and_only_approved_updates(tmp_path, new_
             replace(job, initialization=replace(job.initialization, sha256="0" * 64))
         )
 
-    if not new_grant:
+    if recipe != SETTLE_RECIPE:
         return
     # A repaired release may use the original grant only before any charge
     # and with the same effective learner and execution contracts.

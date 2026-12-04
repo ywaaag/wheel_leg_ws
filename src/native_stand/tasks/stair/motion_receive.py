@@ -5,7 +5,7 @@ from statistics import median as exact_median
 
 import torch
 
-from . import landing_settle
+from . import handoff_hold, landing_settle
 from .spec import (
     ATOMIC_STAND_HEIGHT,
     ATTITUDE_GUARD_PITCH_RAD,
@@ -154,9 +154,13 @@ def wrap_pi(angle):
     return torch.atan2(torch.sin(angle), torch.cos(angle))
 
 
-def histogram_layout(symmetric, *, early=False, quick_tuck=False, settle=False):
+def histogram_layout(symmetric, *, early=False, quick_tuck=False, settle=False, hold=False):
     if settle:
-        return (*histogram_layout(True, early=True, quick_tuck=True), *landing_settle.HISTOGRAMS)
+        return (
+            *histogram_layout(True, early=True, quick_tuck=True),
+            *landing_settle.HISTOGRAMS,
+            *(handoff_hold.HISTOGRAMS if hold else ()),
+        )
     if quick_tuck:
         return (
             _EARLY_BASE_HISTOGRAMS + TRAINED_HISTOGRAMS + EARLY_HISTOGRAMS + QUICK_TUCK_HISTOGRAMS
@@ -206,9 +210,11 @@ def stages(*, dense=False, symmetric=False, early=False, quick_tuck=False, settl
     )
 
 
-def reward_fields(*, dense=False, symmetric=False, early=False, quick_tuck=False, settle=False):
+def reward_fields(
+    *, dense=False, symmetric=False, early=False, quick_tuck=False, settle=False, hold=False
+):
     if settle:
-        return landing_settle.reward_fields()
+        return landing_settle.reward_fields(hold=hold)
     early_mode = early or quick_tuck
     result = {
         "receiver": "motion_hold_025",
@@ -311,17 +317,21 @@ def wheel_support(underbody, sample, foreground):
     )
 
 
-def empty_histograms(*, symmetric=False, early=False, quick_tuck=False, settle=False):
+def empty_histograms(*, symmetric=False, early=False, quick_tuck=False, settle=False, hold=False):
     return [
         [0] * HISTOGRAM_BINS
-        for _ in histogram_layout(symmetric, early=early, quick_tuck=quick_tuck, settle=settle)
+        for _ in histogram_layout(
+            symmetric, early=early, quick_tuck=quick_tuck, settle=settle, hold=hold
+        )
     ]
 
 
 def validate_histograms(
-    row, histograms, *, symmetric=False, early=False, quick_tuck=False, settle=False
+    row, histograms, *, symmetric=False, early=False, quick_tuck=False, settle=False, hold=False
 ):
-    layout = histogram_layout(symmetric, early=early, quick_tuck=quick_tuck, settle=settle)
+    layout = histogram_layout(
+        symmetric, early=early, quick_tuck=quick_tuck, settle=settle, hold=hold
+    )
     if len(histograms) != len(layout):
         raise ValueError("Stair receive histogram schema differs")
     for (_, _, _, count), histogram in zip(layout, histograms, strict=True):
@@ -356,7 +366,15 @@ def median(histogram, lower, width):
 
 
 def window_summary(
-    row, histograms, *, dense=False, symmetric=False, early=False, quick_tuck=False, settle=False
+    row,
+    histograms,
+    *,
+    dense=False,
+    symmetric=False,
+    early=False,
+    quick_tuck=False,
+    settle=False,
+    hold=False,
 ):
     def rate(count, denominator):
         return count / denominator if denominator else None
@@ -383,7 +401,7 @@ def window_summary(
         }
     samples = {}
     for (name, lower, width, count), histogram in zip(
-        histogram_layout(symmetric, early=early, quick_tuck=quick_tuck, settle=settle),
+        histogram_layout(symmetric, early=early, quick_tuck=quick_tuck, settle=settle, hold=hold),
         histograms,
         strict=True,
     ):
@@ -406,6 +424,7 @@ def window_summary(
         "first_adoption_range_ms": [adoption_ms[0], adoption_ms[-1]] if adoption_ms else None,
         "first_adoption_out_of_range": row["first_adoption_out_of_range"],
         "observations": samples,
+        **({"handoff_hold": handoff_hold.summary(row)} if hold else {}),
         **(
             {
                 "chassis_guard_rate": rate(row["v2_chassis_guard_count"], row["impact"]),
@@ -514,12 +533,14 @@ class MotionReceive:
         early=False,
         quick_tuck=False,
         settle=False,
+        hold=False,
     ):
         self.dense = dense or quick_tuck
         self.symmetric = symmetric or quick_tuck
         self.early = early or quick_tuck
         self.quick_tuck = quick_tuck
-        self.landing = landing_settle.Landing(age) if settle else None
+        self.landing = landing_settle.Landing(age, hold=hold) if settle else None
+        self.handoff_hold = self.landing.window if self.landing is not None else None
         self.dwell_ms = EARLY_DWELL_MS if self.early else DWELL_MS
         self.dwell = torch.zeros_like(age)
         self.peak_dwell = self.dwell.clone()
@@ -542,7 +563,7 @@ class MotionReceive:
         self.forward_cost = self.clear_forward.clone()
         self.acceleration_cost = self.clear_forward.clone()
         layout = histogram_layout(
-            self.symmetric, early=self.early, quick_tuck=self.quick_tuck, settle=settle
+            self.symmetric, early=self.early, quick_tuck=self.quick_tuck, settle=settle, hold=hold
         )
         self.histograms = torch.zeros(
             level_count, len(layout), HISTOGRAM_BINS, device=age.device, dtype=torch.int64
@@ -580,11 +601,12 @@ class MotionReceive:
             self.post_clear_peak_height = self.clear_forward.clone()
 
     def any_guard(self):
-        return (
+        guard = (
             self.guard_hit
             if self.landing is None
             else (self.guard_hit | self.landing.chassis_guard)
         )
+        return guard if self.handoff_hold is None else guard | self.handoff_hold.edge_drop
 
     def reset(self, ids):
         if self.landing is not None:
@@ -639,7 +661,7 @@ class MotionReceive:
         from .progress import wide_narrow
 
         if self.landing is not None:
-            return wide_narrow((front - landing_settle.FRONT_SOFT_M).clamp_min(0), 0.25, 0.08)
+            return wide_narrow((front - self.landing.front_soft_m).clamp_min(0), 0.25, 0.08)
         if self.quick_tuck:
             return wide_narrow((front - QUICK_TUCK_FRONT_LIMIT_M).clamp_min(0), 0.22, 0.06)
         if self.early:
@@ -683,6 +705,8 @@ class MotionReceive:
             if self.landing is None
             else (valid & carries)
         )
+        if self.handoff_hold is not None:
+            supported = supported & wheel_over
         if self.symmetric:
             fore_l, fore_r = sample["wheel_fore_offset_m"].unbind(-1)
             len_l, len_r = sample["leg_length_m"].unbind(-1)
@@ -1021,8 +1045,12 @@ class MotionReceive:
             reward += 1.5 * gain * early
             reward += first_load * early * (1.0 + 1.25 * position * quiet * smooth)
         else:
-            # Failed or interrupted short load windows don't end an episode.
-            self.training_accepted.copy_(self.landing.eligible)
+            # v13 finishes only at the physical window deadline (or a guard).
+            self.training_accepted.copy_(
+                self.landing.eligible
+                if self.handoff_hold is None
+                else self.handoff_hold.end_eligible
+            )
 
         pitch_cost = ((pitch - 0.60).clamp_min(0) / 0.25).square()
         roll_cost = ((roll - 0.32).clamp_min(0) / 0.18).square()
@@ -1033,6 +1061,8 @@ class MotionReceive:
 
     def confirmation_tick(self, tick):
         if self.landing is not None:
+            if self.handoff_hold is not None:
+                return (self.handoff_hold.first + self.handoff_hold.length).clamp_min(0)
             return self.landing.confirmed_at.clamp_min(0)
         return (tick - (self.dwell - self.dwell_ms).clamp_min(0)).clamp_min(0)
 
@@ -1075,6 +1105,16 @@ class MotionReceive:
             )
             late = (confirm_tick * PHYSICS_DT - landing_settle.EARLY_TARGET_S).clamp_min(0)
             bonus = (1.50 + 4.5 * alignment) * wide_narrow(late, 0.45, 0.20) * ready
+            if self.handoff_hold is not None:
+                # Pay quality over the whole window, including its worst edges.
+                late = (
+                    self.handoff_hold.first * PHYSICS_DT - landing_settle.EARLY_TARGET_S
+                ).clamp_min(0)
+                bonus = (
+                    (1.50 + 4.5 * self.handoff_hold.quality())
+                    * wide_narrow(late, 0.45, 0.20)
+                    * ready
+                )
 
         guard = done & self.guard_hit
         protected = done & self.any_guard()

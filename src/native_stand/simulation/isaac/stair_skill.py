@@ -108,6 +108,19 @@ class StairSkill(StairGeometry):
         self.progress = Progress(env.num_envs, env.device, reward_version=self.reward_version)
         self.compiled_progress = None
         cuda = torch.device(env.device).type == "cuda"
+        if self.progress.receive_hold:
+            from .stair_receive_pose import receive_pose
+
+            self.receive_pose = (
+                torch.compile(
+                    receive_pose,
+                    fullgraph=True,
+                    dynamic=False,
+                    options={"triton.cudagraphs": False, "emulate_precision_casts": True},
+                )
+                if self.compact_execution and cuda
+                else receive_pose
+            )
         if self.compact_execution and cuda:
             self.compiled_progress = torch.compile(
                 self.progress.observe,
@@ -225,7 +238,7 @@ class StairSkill(StairGeometry):
                 "settle": self.progress.receive_settle,
             }
             env.motion_stair_readback["motion_receive"] = {
-                **reward_fields(**mode),
+                **reward_fields(**mode, hold=self.progress.receive_hold),
                 "stages": stages(**mode),
                 "approach_speed_cmd_mps": list(APPROACH_SPEED_RANGE_MPS),
                 "approach_yaw_cmd_rad_s": list(APPROACH_YAW_RANGE_RAD_S),
@@ -285,6 +298,15 @@ class StairSkill(StairGeometry):
                 self.progress.handoff_delay_ticks[ids] = (
                     d_lo + (u_delay * (d_hi - d_lo + 1)).long()
                 ).clamp(d_lo, d_hi)
+        if self.progress.receive_hold:
+            # A separate seeded stream leaves all approach and delay draws intact.
+            try:
+                from runtime_support import noise
+
+                draw = 0.5 * (noise(env.identified_dr.episodes[ids], ids, 1, 16843)[:, 0] + 1)
+            except (ImportError, AttributeError):
+                draw = torch.rand(len(ids), device=env.device)
+            self.progress.continuous.motion_receive.handoff_hold.select_duration(ids, draw)
         self.geometry_cache = None
 
     def ordinary(self, env):
@@ -331,6 +353,8 @@ class StairSkill(StairGeometry):
         ordinary = self.ordinary(env)
         stair = ordinary & self.progress.stair_ready
         motion = ordinary & ~stair
+        if self.progress.receive_hold:
+            self.progress.continuous.motion_receive.handoff_hold.policy_step(stair)
         age = self.stair_age
         adopted = env.motion_timing.base.adopted
         first = stair & (self.progress.stair_ticks == 0)
@@ -489,6 +513,11 @@ class StairSkill(StairGeometry):
         if self.progress.receive_settle:
             result["chassis_up_N"] = forces[:, self.chassis_sensor_id, 2].clamp_min(0)
             result["vertical_speed_mps"] = speed[:, 2]
+        if self.progress.receive_hold:
+            leg_q, _ = timing.measurement()
+            heights, swings = self.receive_pose(leg_q[:, LEGS], orient)
+            result["receive_wheel_to_root_m"] = heights
+            result["receive_swing_rad"] = swings
         self.geometry_cache = (tick, epoch, result)
         return result
 

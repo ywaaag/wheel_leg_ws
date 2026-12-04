@@ -49,7 +49,14 @@ MOTION_RECEIVE_QUICK_TUCK_TRANSFER = "stair_quick_tuck_stick_balance_v1"
 MOTION_RECEIVE_SETTLE_REWARD = "stair020_settle_early_support025_v12"
 MOTION_RECEIVE_SETTLE_COURSE = "stair020_settle_early_support025_v11"
 MOTION_RECEIVE_SETTLE_GRANT = "stair_settle_v12_actor_new_grant_v1"
-MOTION_RECEIVE_QUICK_TUCK_REWARDS = (MOTION_RECEIVE_QUICK_TUCK_REWARD, MOTION_RECEIVE_SETTLE_REWARD)
+MOTION_RECEIVE_HOLD_REWARD = "stair020_handoff_hold025_v13"
+MOTION_RECEIVE_HOLD_COURSE = "stair020_handoff_hold025_v12"
+MOTION_RECEIVE_HOLD_GRANT = "stair_handoff_hold_v13_actor_new_grant_v1"
+MOTION_RECEIVE_PURE_SUPPORT_REWARDS = (MOTION_RECEIVE_SETTLE_REWARD, MOTION_RECEIVE_HOLD_REWARD)
+MOTION_RECEIVE_QUICK_TUCK_REWARDS = (
+    MOTION_RECEIVE_QUICK_TUCK_REWARD,
+    *MOTION_RECEIVE_PURE_SUPPORT_REWARDS,
+)
 MOTION_RECEIVE_EARLY_REWARDS = (MOTION_RECEIVE_EARLY_REWARD, *MOTION_RECEIVE_QUICK_TUCK_REWARDS)
 MOTION_RECEIVE_SYMMETRIC_REWARDS = (MOTION_RECEIVE_SYM_REWARD, *MOTION_RECEIVE_EARLY_REWARDS)
 MOTION_RECEIVE_TRAINING_REWARDS = (MOTION_RECEIVE_DENSE_REWARD, *MOTION_RECEIVE_SYMMETRIC_REWARDS)
@@ -148,6 +155,7 @@ REWARD_CONTRACTS = {
     MOTION_RECEIVE_EARLY_REWARD: (MOTION_RECEIVE_EARLY_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_QUICK_TUCK_REWARD: (MOTION_RECEIVE_QUICK_TUCK_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_SETTLE_REWARD: (MOTION_RECEIVE_SETTLE_COURSE, SETTLE_WEIGHTS),
+    MOTION_RECEIVE_HOLD_REWARD: (MOTION_RECEIVE_HOLD_COURSE, SETTLE_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -236,7 +244,8 @@ def build_task(job):
     receive = job.reward.version in MOTION_RECEIVE_REWARDS
     symmetric = job.reward.version in MOTION_RECEIVE_SYMMETRIC_REWARDS
     quick_tuck = job.reward.version in MOTION_RECEIVE_QUICK_TUCK_REWARDS
-    settle = job.reward.version == MOTION_RECEIVE_SETTLE_REWARD
+    settle = job.reward.version in MOTION_RECEIVE_PURE_SUPPORT_REWARDS
+    hold = job.reward.version == MOTION_RECEIVE_HOLD_REWARD
     warmup = (
         40
         if receive
@@ -257,7 +266,7 @@ def build_task(job):
             "settle": settle,
         }
         fields, stages = (
-            motion_receive.reward_fields(**options),
+            motion_receive.reward_fields(**options, hold=hold),
             motion_receive.stages(**options),
         )
     new = job.reward.version in CONTINUOUS_REWARDS
@@ -351,7 +360,9 @@ def build_task(job):
                 job.ppo.exploration_wheel_rad_s,
             )
             != (
-                (1.2e-5, 0.018, 2.0)
+                (1.0e-5, 0.015, 2.0)
+                if hold
+                else (1.2e-5, 0.018, 2.0)
                 if quick_tuck
                 else (1e-5, 0.015, 2.0)
                 if symmetric

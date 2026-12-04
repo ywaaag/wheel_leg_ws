@@ -430,6 +430,7 @@ class ContinuousSupport:
         receive_early=False,
         receive_quick_tuck=False,
         receive_settle=False,
+        receive_hold=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
@@ -458,6 +459,7 @@ class ContinuousSupport:
                 early=receive_early,
                 quick_tuck=receive_quick_tuck,
                 settle=receive_settle,
+                hold=receive_hold,
             )
             if receive_levels
             else None

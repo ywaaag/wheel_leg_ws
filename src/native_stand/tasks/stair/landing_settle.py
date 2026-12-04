@@ -4,8 +4,9 @@ import math
 
 import torch
 
+from . import handoff_hold
 from .capability_v2 import LOAD_MS, REAR_M
-from .spec import PHYSICS_DT
+from .spec import ATTITUDE_GUARD_PITCH_RAD, ATTITUDE_GUARD_ROLL_RAD, PHYSICS_DT
 
 WARMUP_UPDATES = 40
 SMOKE_UPDATES = 3
@@ -45,8 +46,8 @@ HISTOGRAMS = (
 )
 
 
-def reward_fields():
-    return dict(
+def reward_fields(*, hold=False):
+    result = dict(
         receiver="motion_hold_025_pure_support_v2",
         dwell_ms=LOAD_MS,
         min_each_wheel_N=2.0,
@@ -76,10 +77,13 @@ def reward_fields():
         end_training_on_support_even_if_not_motion_ready=False,
         tread_transfer_quick_tuck=True,
     )
+    return {**result, **handoff_hold.reward_fields()} if hold else result
 
 
 class Landing:
-    def __init__(self, age):
+    def __init__(self, age, *, hold=False):
+        self.window = handoff_hold.HoldWindow(age) if hold else None
+        self.front_soft_m = handoff_hold.FRONT_M if hold else FRONT_SOFT_M
         f = torch.zeros_like(age, dtype=torch.float32)
         self.chassis_guard = torch.zeros_like(age, dtype=torch.bool)
         self.eligible = self.chassis_guard.clone()
@@ -98,6 +102,8 @@ class Landing:
         self.milestone_bonus = f.clone()
 
     def reset(self, ids):
+        if self.window is not None:
+            self.window.reset(ids)
         for timer in (self.first_loaded, self.confirmed_at):
             timer[ids] = -1
         for value in (
@@ -169,8 +175,10 @@ class Landing:
         # only new front high water; reversing cannot refund the overshoot.
         base_front = torch.where(new_clear, front, self.peak_front)
         peak_front = torch.where(after, torch.maximum(base_front, front), self.peak_front)
-        old_excess = (base_front - FRONT_SOFT_M).clamp_min(0)
-        new_excess = (peak_front - FRONT_SOFT_M).clamp_min(0)
+        old_excess = (base_front - self.front_soft_m).clamp_min(0)
+        new_excess = (peak_front - self.front_soft_m).clamp_min(0)
+        if self.window is not None:
+            old_excess = torch.where(new_clear, 0, old_excess)
         drift = FRONT_COST_PER_M * (new_excess - old_excess) * (1 + 3 * (new_excess + old_excess))
         self.peak_front.copy_(peak_front)
         self.front_cost.add_(drift)
@@ -222,6 +230,23 @@ class Landing:
         chassis_cost = 4.0 * PHYSICS_DT * after * (chassis / weight).clamp(0, 1)
         rising = (sample["vertical_speed_mps"] - 0.28).clamp_min(0)
         rebound_cost = 1.8 * PHYSICS_DT * weak * (rising / 0.38).square()
+        waiting = 0
+        if self.window is not None:
+            pitch_abs, roll_abs = sample["angles_rad"].abs().unbind(-1)
+            hold_valid = (
+                valid
+                & ~self.chassis_guard
+                & ((pitch_abs < ATTITUDE_GUARD_PITCH_RAD) & (roll_abs < ATTITUDE_GUARD_ROLL_RAD))
+            )
+            waiting = self.window.observe(
+                sample,
+                tick=tick,
+                valid=hold_valid,
+                eligible=self.eligible,
+                supported=supported,
+                airborne=airborne,
+                weak=weak,
+            )
         return (
             progress
             + feedback
@@ -232,18 +257,22 @@ class Landing:
             - over_h
             - chassis_cost
             - rebound_cost
+            + waiting
         )
 
     def ended(self, *, done, ready, crossed, load50_tick):
         first = done & (self.first_loaded >= 0)
         load50 = done & (load50_tick >= 0)
         mask = (first, load50, crossed, crossed, crossed, ready)
+        confirmed_at = (
+            self.confirmed_at if self.window is None else self.window.first + self.window.length
+        )
         stats = (
             first,
             done & (self.peak_dwell >= PROGRESS_MS[0]),
             done & (self.peak_dwell >= PROGRESS_MS[1]),
             done & self.chassis_guard,
-            ready & (self.confirmed_at * PHYSICS_DT <= EARLY_TARGET_S),
+            ready & (confirmed_at * PHYSICS_DT <= EARLY_TARGET_S),
             *(
                 torch.where(done, x, 0)
                 for x in (
@@ -262,4 +291,7 @@ class Landing:
             self.air_peak,
             self.ready_rear,
         )
+        if self.window is not None:
+            values, observed, included = self.window.ended(done=done, ready=ready)
+            return (*stats, *values), (*samples, *observed), (*mask, *included)
         return stats, samples, mask

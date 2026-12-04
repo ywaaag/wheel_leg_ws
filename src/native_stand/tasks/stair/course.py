@@ -1,6 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from . import firmware_relay, motion_receive
+from . import firmware_relay, handoff_hold, motion_receive
 from .continuous_support import (
     BODY_LOAD_FIELDS,
     EDGE_CATCH_FIELDS,
@@ -18,6 +18,7 @@ from .spec import (
     MOTION_RECEIVE_COURSE,
     MOTION_RECEIVE_DENSE_COURSE,
     MOTION_RECEIVE_EARLY_COURSE,
+    MOTION_RECEIVE_HOLD_COURSE,
     MOTION_RECEIVE_QUICK_TUCK_COURSE,
     MOTION_RECEIVE_SETTLE_COURSE,
     MOTION_RECEIVE_SYM_COURSE,
@@ -76,7 +77,8 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-QUICK_TUCK_COURSES = (MOTION_RECEIVE_QUICK_TUCK_COURSE, MOTION_RECEIVE_SETTLE_COURSE)
+PURE_SUPPORT_COURSES = (MOTION_RECEIVE_SETTLE_COURSE, MOTION_RECEIVE_HOLD_COURSE)
+QUICK_TUCK_COURSES = (MOTION_RECEIVE_QUICK_TUCK_COURSE, *PURE_SUPPORT_COURSES)
 RECEIVE_EARLY_COURSES = (MOTION_RECEIVE_EARLY_COURSE, *QUICK_TUCK_COURSES)
 RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, *RECEIVE_EARLY_COURSES)
 RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, *RECEIVE_SYMMETRIC_COURSES)
@@ -89,6 +91,11 @@ ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
 SHORT_TREAD_STOP_ALL_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *SHORT_TREAD_STOP_FIELDS)
 RECEIVE_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS)
 DENSE_RECEIVE_FIELDS = (*RECEIVE_FIELDS, *motion_receive.DENSE_FIELDS)
+PURE_SUPPORT_FIELDS = (
+    *DENSE_RECEIVE_FIELDS,
+    *motion_receive.EARLY_FIELDS,
+    *motion_receive.landing_settle.FIELDS,
+)
 COURSES = {
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
@@ -121,11 +128,11 @@ COURSES = {
     ),
     MOTION_RECEIVE_SETTLE_COURSE: (
         motion_receive.LEVELS,
-        (
-            *DENSE_RECEIVE_FIELDS,
-            *motion_receive.EARLY_FIELDS,
-            *motion_receive.landing_settle.FIELDS,
-        ),
+        PURE_SUPPORT_FIELDS,
+    ),
+    MOTION_RECEIVE_HOLD_COURSE: (
+        motion_receive.LEVELS,
+        (*PURE_SUPPORT_FIELDS, *handoff_hold.FIELDS),
     ),
     firmware_relay.COURSE: (
         tuple(
@@ -153,7 +160,8 @@ class Course:
             "symmetric": version in RECEIVE_SYMMETRIC_COURSES,
             "early": version in RECEIVE_EARLY_COURSES,
             "quick_tuck": version in QUICK_TUCK_COURSES,
-            "settle": version == MOTION_RECEIVE_SETTLE_COURSE,
+            "settle": version in PURE_SUPPORT_COURSES,
+            "hold": version == MOTION_RECEIVE_HOLD_COURSE,
         }
         self.receive_histograms = self._new_receive_histograms()
         self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None
@@ -569,6 +577,8 @@ class Course:
                     and all(parsed[key] >= 0 for key in motion_receive.landing_settle.FIELDS)
                 ):
                     raise ValueError("Stair v2 landing support counts differ")
+                if self.receive_options["hold"]:
+                    handoff_hold.validate_counts(parsed)
                 for _, _, key in motion_receive.SPEED_BUCKETS:
                     hit, clear, guard, ready = (
                         parsed[f"speed_{key}_{name}"] for name in motion_receive.BUCKET_FIELDS
@@ -581,7 +591,8 @@ class Course:
                         <= min(
                             hit,
                             parsed["attitude_guard_triggered"]
-                            + parsed.get("v2_chassis_guard_count", 0),
+                            + parsed.get("v2_chassis_guard_count", 0)
+                            + parsed.get("hold_edge_drop_count", 0),
                         )
                         and ready + guard <= hit
                     ):
