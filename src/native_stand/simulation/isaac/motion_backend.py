@@ -111,11 +111,16 @@ def validate_job(job):
         or "downhill" in job.reward.fields
     ):
         raise ValueError("Downhill is only supported by the explicit Motion v4 course")
-    if job.reward.fields.get("outcome_scoring") != (
-        unified.outcome_scoring_configuration(zero_speed=zero_speed, maneuver=maneuver)
+    outcomes = job.reward.fields.get("outcome_scoring")
+    audited = maneuver and (outcomes or {}).get("version") == unified.AUDITED_OUTCOME_VERSION
+    expected = (
+        unified.outcome_scoring_configuration(
+            zero_speed=zero_speed, maneuver=maneuver, audited=audited
+        )
         if outcome
         else None
-    ):
+    )
+    if outcomes != expected:
         raise ValueError("Motion outcome course requires its explicit scoring contract")
 
     if job.curriculum.version != LEGACY_VERSION:

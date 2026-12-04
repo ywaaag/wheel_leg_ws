@@ -75,6 +75,13 @@ def episode_class(base_class, *, version=VERSION):
             self.matrix = program in matrix.PROGRAMS
             self.zero_speed = program in matrix.ZERO_SPEED_PROGRAMS
             self.maneuver = program == matrix.MANEUVER_PROGRAM
+            self.audited = (
+                env.stage_spec.get("outcome_scoring_version") == unified.AUDITED_OUTCOME_VERSION
+            )
+            if self.audited:
+                self.parking_count = self.n.clone()
+                self.parking_peak = self.n.clone()
+                self.parking_groups = torch.zeros(k, 4, device=device)
             if self.zero_speed:
                 keys = env.stage_spec["cohort_keys"]
                 self.low_stand_cohort = next(
@@ -151,6 +158,8 @@ def episode_class(base_class, *, version=VERSION):
                 names.extend(("stand_drift_groups", "stand_drift_peak"))
             if self.zero_speed:
                 names.append("low_stand_window")
+            if self.audited:
+                names.append("parking_groups")
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -218,6 +227,9 @@ def episode_class(base_class, *, version=VERSION):
                 self.response_sums[ids] = 0
             if self.outcome:
                 self.dynamic_response.reset(ids)
+            if self.audited:
+                self.parking_count[ids] = 0
+                self.parking_peak[ids] = 0
 
         def observe(self, result):
             # Called by the frozen layer before the final mode-aware reward.
@@ -281,6 +293,20 @@ def episode_class(base_class, *, version=VERSION):
                     posture=p,
                     valid=valid & dynamic_rows,
                 )
+                if self.audited:
+                    planar_speed = s[:, 7:9].norm(dim=-1)
+                    parking = (
+                        valid
+                        & (u.axis == unified.SLOPE)
+                        & (ticks >= unified.SLOPE_PARK_START_STEP)
+                        & (ticks < unified.SLOPE_PARK_END_STEP)
+                        & (c[:, :2].abs() <= 1e-6).all(-1)
+                        & torch.isfinite(planar_speed)
+                    )
+                    self.parking_count.add_(parking)
+                    self.parking_peak.copy_(
+                        torch.maximum(self.parking_peak, torch.where(parking, planar_speed, 0))
+                    )
             self.n.add_(valid.float())
             self.hold.add_(window.float())
             support = (s[:, 10:12] > 2).all(-1)
@@ -552,6 +578,29 @@ def episode_class(base_class, *, version=VERSION):
                         stable & tracked & yaw_ok & (mean[:, 9] <= 0.30),
                         stable_pass,
                     )
+                    if self.audited:
+                        slope = axis == unified.SLOPE
+                        tested = self.parking_count[ids]
+                        peak = self.parking_peak[ids]
+                        parked = tested == (
+                            unified.SLOPE_PARK_END_STEP - unified.SLOPE_PARK_START_STEP
+                        )
+                        stopped = parked & (peak <= unified.ZERO_SPEED_MPS)
+                        self.parking_groups.index_add_(
+                            0,
+                            index,
+                            torch.stack((tested, peak * parked, parked, stopped), -1)
+                            * slope[:, None],
+                        )
+                        full &= ~slope | parked
+                        stable &= ~slope | (full & ~u.matrix.native_hit[ids])
+                        stable_pass &= ~slope | (stable & stopped)
+                        road = axis == unified.ROUGH
+                        road_clear = ~(
+                            u.matrix.road_body_hit[ids] | u.matrix.road_contact_invalid[ids]
+                        )
+                        stable &= ~road | road_clear
+                        stable_pass &= ~road | road_clear
                 real_finish = (self.n[ids] >= unified.SHORT_STEPS) & ~result[0][ids]
                 full = torch.where(transient, real_finish, full)
                 quality = torch.where(transient, real_finish & qualified, stable)
@@ -589,7 +638,8 @@ def episode_class(base_class, *, version=VERSION):
                                 push_ok & push,
                                 rt.push_time[ids].clamp_min(0).float() * 0.01 * push,
                                 curb_pass & curb,
-                                rt.native_hit[ids],
+                                rt.native_hit[ids]
+                                | (rt.road_body_hit[ids] if self.audited else False),
                             ),
                             -1,
                         ).to(self.matrix_groups),
@@ -711,6 +761,7 @@ def episode_class(base_class, *, version=VERSION):
             matrix_values = self.matrix_groups.cpu().tolist() if self.matrix else None
             drift_values = self.stand_drift_groups.cpu().tolist() if self.maneuver else None
             drift_peak = self.stand_drift_peak.cpu().tolist() if self.maneuver else None
+            parking_values = self.parking_groups.cpu().tolist() if self.audited else None
             if self.relay_receive:
                 from .relay_receive import report as relay_report
 
@@ -869,6 +920,16 @@ def episode_class(base_class, *, version=VERSION):
                             abs(stage["commands"][i][0]),
                             zero_speed=self.zero_speed,
                         )
+                    if self.audited and axis == matrix.SLOPE:
+                        sampled, peaks, covered, stopped = parking_values[i]
+                        rows[-1]["slope_parking"] = dict(
+                            samples=int(sampled),
+                            complete_episodes=int(covered),
+                            stopped_episodes=int(stopped),
+                            mean_complete_episode_peak_planar_speed_mps=(
+                                peaks / covered if covered else None
+                            ),
+                        )
                     if self.outcome and axis == "level_turn":
                         rows[-1]["turn_transition"] = {
                             phase: {
@@ -916,6 +977,8 @@ def episode_class(base_class, *, version=VERSION):
                 self.turn_groups.zero_()
             if self.matrix:
                 self.matrix_groups.zero_()
+            if self.audited:
+                self.parking_groups.zero_()
             if self.maneuver:
                 self.stand_drift_groups.zero_()
                 self.stand_drift_peak.zero_()

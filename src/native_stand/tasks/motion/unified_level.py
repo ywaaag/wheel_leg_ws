@@ -110,6 +110,9 @@ ANGLE_RMS = math.radians(3)
 MIRROR_RMS = 0.06
 DEADBAND = 0.03
 ZERO_SPEED_MPS = 0.30
+AUDITED_OUTCOME_VERSION = "motion050_segmented_outcomes_v5"
+SLOPE_PARK_START_STEP, SLOPE_PARK_END_STEP = 1300, SHORT_FOCUS_STEPS
+ROUGH_BODY_CONTACT_N = 2.0
 RECEIVE_HEIGHTS = (0.20, 0.22, 0.24, 0.25, 0.26, 0.28)
 DROP_LENGTHS = (0.24, 0.275, 0.30, 0.325, 0.35)
 # roll, pitch, forward wheel offset, angular speed, vertical speed, speed interval
@@ -190,7 +193,7 @@ def short_focus(axis):
     )
 
 
-def outcome_scoring_configuration(*, zero_speed=False, maneuver=False):
+def outcome_scoring_configuration(*, zero_speed=False, maneuver=False, audited=False):
     config = {
         "version": "motion050_segmented_outcomes_v2",
         "short_focus_steps": SHORT_FOCUS_STEPS,
@@ -233,6 +236,23 @@ def outcome_scoring_configuration(*, zero_speed=False, maneuver=False):
                 "policy_dt_s": 0.01,
                 "reported_exceedance_mps": [ZERO_SPEED_MPS, matrix.DR_STAND_PEAK_MPS],
             },
+        )
+    if audited:
+        if not (maneuver and zero_speed):
+            raise ValueError("Audited outcomes require the core maneuver course")
+        config.update(
+            version=AUDITED_OUTCOME_VERSION,
+            turn_symmetry_clock="height_delayed_yaw_entry_and_original_exit",
+            slope_parking=dict(
+                policy_steps=[SLOPE_PARK_START_STEP, SLOPE_PARK_END_STEP],
+                required_samples=SLOPE_PARK_END_STEP - SLOPE_PARK_START_STEP,
+                planar_speed_peak_mps=ZERO_SPEED_MPS,
+            ),
+            rough_nonwheel_contact=dict(
+                scope="own_H1_lane_only_excludes_main_and_guide_wheels",
+                force_n_strictly_above=ROUGH_BODY_CONTACT_N,
+                sample_dt_s=0.001,
+            ),
         )
     return config
 
@@ -355,6 +375,12 @@ def descent_variants(target, *, transition):
 def maneuver_height_delay(goals):
     duration = (goals - 0.34).abs() / 0.02
     return torch.where(duration > 1e-5, (200 + duration * 100).round().long(), 0)
+
+
+def turn_entry_delay_steps(goals):
+    delay = maneuver_height_delay(goals)
+    # The reference .34 m row already spends its first .5 s waiting.
+    return torch.where(delay > 0, delay - 50, 0)
 
 
 def dynamic_speed(age, target, kind):

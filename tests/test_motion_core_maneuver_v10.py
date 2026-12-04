@@ -475,6 +475,184 @@ def test_slope_full_uses_dynamic_coverage_at_1500_steps():
     assert s.passed.tolist() == [1, 0]
 
 
+def test_audited_turn_symmetry_follows_height_delayed_yaw_entry():
+    rt = UnifiedRuntime.__new__(UnifiedRuntime)
+    rt.progress = Progress(6, device="cpu", outcome=True, maneuver=True)
+    rt.progress.reset(torch.arange(6), 0, torch.zeros(6))
+    rt.axis = torch.tensor([u.TURN, u.MULTI_HEIGHT] * 3)
+    rt.progressive = True
+    rt.height_turn = None
+    heights = torch.tensor([0.25, 0.25, 0.40, 0.40, 0.34, 0.34])
+    rt.env = SimpleNamespace(
+        stage_spec={"outcome_scoring_version": u.AUDITED_OUTCOME_VERSION},
+        command_index=torch.arange(6),
+        motion_flat_terrain=torch.ones(6, dtype=torch.bool),
+        motion_timing=SimpleNamespace(tick=0),
+        maneuver_goal_height=heights,
+    )
+    targets = torch.tensor([[1.5, 0.4], [1.5, 0.0]] * 3)
+    for ms, expected in (
+        (4490, [True, True, True]),
+        (4500, [True, True, False]),
+        (8000, [True, True, False]),
+        (8990, [True, True, False]),
+        (9000, [True, False, False]),
+        (10490, [True, False, False]),
+        (10500, [False, False, False]),
+        (25990, [False, False, False]),
+        (26000, [True, True, True]),
+    ):
+        rt.env.motion_timing.tick = ms
+        cmd, _ = u.schedule(
+            torch.full((6,), ms * 0.001),
+            targets,
+            heights,
+            rt.axis,
+            torch.zeros(6),
+            torch.zeros(6),
+            torch.zeros(6, 4),
+            outcome=True,
+        )
+        masks = rt.modes(cmd)["symmetry_required"]
+        assert masks[::2].tolist() == expected
+        assert masks[1::2].all()
+        if ms == 8000:
+            assert torch.equal(cmd[0], cmd[1]) and torch.equal(cmd[2], cmd[3])
+            rt.env.stage_spec.clear()
+            assert rt.modes(cmd)["symmetry_required"][::2].tolist() == [False] * 3
+            rt.env.stage_spec["outcome_scoring_version"] = u.AUDITED_OUTCOME_VERSION
+
+
+@pytest.mark.parametrize(
+    ("axis", "bad_tail", "complete"),
+    [
+        (u.SLOPE, "longitudinal", 1),
+        (u.SLOPE, "lateral", 1),
+        (u.SLOPE, "missing_sample", 0),
+        (u.ROUGH, "nonwheel", 1),
+    ],
+)
+def test_audited_episode_rejects_unstable_parking_and_h1_body_contact(axis, bad_tail, complete):
+    from native_stand.simulation.isaac.motion_matrix_runtime import Runtime
+
+    slope = axis == u.SLOPE
+    task = "slope_ramp" if slope else "rough_h1"
+    suffix = "0_grade_1_ramp" if slope else "0_waves_1"
+    names = [f"focus_{task}_{suffix}_{p}" for p in (-1, 0)]
+    e = environment()
+    e.stage_spec.update(
+        command_program_version=m.MANEUVER_PROGRAM,
+        outcome_scoring_version=u.AUDITED_OUTCOME_VERSION,
+        commands=[[1.0, 0.0]] * 2,
+        cohort_keys=[[n] for n in names],
+        cohort_purposes=names,
+        maneuver_tasks=[task] * 2,
+        terrain_families=["grade" if slope else "steep_waves_H1"] * 2,
+        sampling_slots=[0, 1],
+    )
+    e.student_actor_valid[:] = True
+    e.standing_snapshot = torch.zeros(2, 10)
+    e.motion_flat_terrain = torch.zeros(2, dtype=torch.bool)
+    e.target_xy = torch.tensor([[1.0, 0.0]] * 2)
+    e.motion_timing = SimpleNamespace(tick=0, dr=SimpleNamespace(profiles=torch.tensor([-1, 0])))
+    clear = torch.zeros(2, dtype=torch.bool)
+    rt = UnifiedRuntime.__new__(UnifiedRuntime)
+    rt.env = e
+    rt.maneuver = rt.outcome = True
+    rt.progressive = True
+    rt.height_turn = None
+    rt.axis = torch.full((2,), axis)
+    rt.wave = torch.zeros(2, 4)
+    rt.dynamic_kind = torch.full((2,), int(slope), dtype=torch.long)
+    rt.relaxed_retention = clear
+    rt.progress = Progress(2, device="cpu", outcome=True, zero_speed=True, maneuver=True)
+    rt.matrix = Runtime.__new__(Runtime)
+    t = rt.matrix
+    t.env = e
+    t.ids = torch.empty(0, dtype=torch.long)
+    t.push_ids = torch.empty(0, dtype=torch.long)
+    t.push_end = 660
+    t.push_time = torch.zeros(2)
+    t.push_mask = clear
+    t.native_hit = clear
+    t.curb_pass = clear
+    t.road_body_hit = clear.clone()
+    t.road_contact_invalid = clear.clone()
+    t.fresh_tick = torch.zeros(2, dtype=torch.long)
+    t.road_contact = SimpleNamespace(
+        ids=torch.arange(2),
+        read=lambda: (torch.tensor([2.0, 2.01]), clear),
+    )
+    e.motion_unified = rt
+    s = episode_class(object, version=RESPONSE_VERSION)(e)
+    for step in range(1, 1501):
+        e.rise_hold.episode.steps[:] = step
+        e.motion_timing.tick = step * 10
+        age = (e.rise_hold.episode.steps - 1) * 0.01
+        cmd, _ = rt.command(age, e.target_xy, e.maneuver_goal_height)
+        e.motion_action_command = cmd
+        e.recovery_snapshot[:, 7] = cmd[:, 0]
+        if step >= 1301:
+            if bad_tail in ("longitudinal", "lateral"):
+                e.recovery_snapshot[1, 7 + int(bad_tail == "lateral")] = 0.55
+            if bad_tail == "missing_sample":
+                e.student_actor_valid[1] = step != 1301
+        if step == 1000 and bad_tail == "nonwheel":
+            t.sample(step * 10 - 3)  # A real 1 ms latch, off the scoring grid.
+        s.observe_final((clear, ~clear if step == 1500 else clear))
+    assert s.complete.tolist() == [1, complete]
+    assert s.passed.tolist() == [1, 0]
+    if slope:
+        assert s.dynamic_response.count[:, 0].tolist() == [1200, 1200]
+        assert s.parking_count.tolist() == [200, 200 if complete else 199]
+    else:
+        assert t.road_body_hit.tolist() == [False, True]
+        assert s.matrix_groups[:, -1].tolist() == [0, 1]
+
+
+def test_h1_contact_view_checks_one_road_and_excludes_main_and_guide_wheels(monkeypatch):
+    import sys
+
+    from native_stand.simulation.isaac.terrain_scene import RoadBodyContacts
+
+    names = ["left_wheel", "right_wheel", "guide_wheel_upper_left", "frame", "leg"]
+    prims = [f"/World/envs/env_{i}/Robot/{name}" for i in range(3) for name in names]
+    filters = {
+        row: tuple(f"/World/MotionRoads/road_{row}/tile_{i}/Surface" for i in range(2))
+        for row in (1, 2)
+    }
+    forces = torch.zeros(4, 2, 3)
+    forces[3, :, 2] = torch.tensor([1.25, -1.25])
+
+    def create(paths, filter_patterns):
+        assert paths == [prims[i] for i in (8, 9, 13, 14)]
+        assert filter_patterns == [list(filters[i]) for i in (1, 1, 2, 2)]
+        return SimpleNamespace(
+            sensor_paths=paths[::-1],
+            filter_paths=filter_patterns[::-1],
+            sensor_count=4,
+            filter_count=2,
+            get_contact_force_matrix=lambda *, dt: forces.flip(0) if dt == 0.001 else None,
+        )
+
+    factory = SimpleNamespace(create_rigid_contact_view=create)
+    monkeypatch.setitem(
+        sys.modules,
+        "isaaclab_physx.physics",
+        SimpleNamespace(PhysxManager=SimpleNamespace(get_physics_sim_view=lambda: factory)),
+    )
+    e = SimpleNamespace(
+        motion_road_contact_filters=filters,
+        sensor=SimpleNamespace(body_names=names, body_physx_view=SimpleNamespace(prim_paths=prims)),
+        device="cpu",
+        physics_dt=0.001,
+    )
+    pairs = RoadBodyContacts(e, torch.tensor([3, 4]))
+    assert pairs.ids.tolist() == [1, 2]
+    peak, invalid = pairs.read()
+    assert peak.tolist() == [0.0, 2.50] and not invalid.any()
+
+
 def test_explicit_spin_launch_waiver_never_accepts_an_incomplete_or_standing_row():
     from native_stand.artifacts.motion_actor_admission import _baseline_cohort_passes
 

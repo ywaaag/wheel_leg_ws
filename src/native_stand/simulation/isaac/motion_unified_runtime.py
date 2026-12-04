@@ -361,10 +361,18 @@ class UnifiedRuntime:
             self.probe_capture(e, tick, loads, body)
 
     def modes(self, command):
+        audited = (
+            getattr(self.env, "stage_spec", {}).get("outcome_scoring_version")
+            == u.AUDITED_OUTCOME_VERSION
+        )
         return u.modes(
             command,
             self.axis,
-            asymmetric=self.progress.asymmetric(self.axis, self.env.motion_timing.tick),
+            asymmetric=self.progress.asymmetric(
+                self.axis,
+                self.env.motion_timing.tick,
+                goals=self.env.maneuver_goal_height if audited else None,
+            ),
             is_flat=getattr(self.env, "motion_flat_terrain", None),
             progressive=self.progressive,
             turning_height=(
@@ -545,5 +553,6 @@ class UnifiedRuntime:
             result["downhill"] = e.motion_downhill_readback
         if self.matrix is not None:
             self.matrix.open()
+            self.matrix.open_road_contacts()
             result["full_matrix"] = e.motion_matrix_readback
         return result

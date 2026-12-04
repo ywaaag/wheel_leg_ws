@@ -118,6 +118,14 @@ class Runtime:
         self.wheels = unified.weight.new_tensor(e.wheel_body_ids, dtype=torch.long)
         self.fresh_tick = torch.zeros(e.num_envs, device=e.device, dtype=torch.long)
         self.native_hit = self.fresh_tick.bool()
+        self.road_contact = None
+        self.road_body_hit = self.road_contact_invalid = None
+        if e.stage_spec.get("outcome_scoring_version") == u.AUDITED_OUTCOME_VERSION:
+            self.road_body_hit = self.native_hit.clone()
+            self.road_contact_invalid = self.native_hit.clone()
+            rough = (unified.axis == u.ROUGH).nonzero().flatten().tolist()
+            if set(rough) - getattr(e, "motion_road_contact_filters", {}).keys():
+                raise RuntimeError("Audited H1 rows are missing their owning collision lane")
         self.invalid = self.native_hit.clone()
         self.penetration = unified.weight.new_zeros(e.num_envs)
         self.load = unified.weight.new_zeros(e.num_envs, 2)
@@ -181,10 +189,25 @@ class Runtime:
             self.contact = ContactPairs(self.env, self.ids, custom_collider=collider)
         return self.contact
 
+    def open_road_contacts(self):
+        if self.road_contact is None and getattr(self.env, "motion_road_contact_filters", None):
+            from .terrain_scene import RoadBodyContacts
+
+            self.road_contact = RoadBodyContacts(self.env, self.parent.nonwheels)
+            self.env.motion_matrix_readback["H1_body_contacts"] = dict(
+                rows=len(self.road_contact.ids),
+                filters_per_body=self.road_contact.view.filter_count,
+                tick_s=self.road_contact.dt,
+                own_collision_lane_only=True,
+                exclusions=["main_wheels", "guide_wheels", "self_contact"],
+            )
+        return self.road_contact
+
     def close(self):
         if self.contact is not None:
             self.contact.close()
             self.contact = None
+        self.road_contact = None
 
     def seed(self, ids, draw):
         e = self.env
@@ -200,6 +223,9 @@ class Runtime:
             self.push_dwell,
         ):
             t[ids] = 0
+        if self.road_body_hit is not None:
+            self.road_body_hit[ids] = False
+            self.road_contact_invalid[ids] = False
         self.push_time[ids] = -1
         self.curb_max_progress[ids] = m.CURB_ENTRY
         if self.curb_witness is not None:
@@ -274,7 +300,15 @@ class Runtime:
         self._write_wrench()
 
     def sample(self, tick):
-        if not len(self.ids) or not tick:
+        if not tick:
+            return
+        if (road := self.open_road_contacts()) is not None:
+            load, invalid = road.read()
+            rows = road.ids
+            fresh = tick > self.fresh_tick[rows]
+            self.road_body_hit[rows] |= fresh & ~invalid & (load > u.ROUGH_BODY_CONTACT_N)
+            self.road_contact_invalid[rows] |= fresh & invalid
+        if not len(self.ids):
             return
         pairs = self.open()
         _, body, _, invalid = pairs.read()

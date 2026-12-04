@@ -75,6 +75,11 @@ def build_environment_spec(template, source, job, *, stage_builder):
         raise ValueError("来源Actor架构不能根据形状静默转换")
     state = copy.deepcopy(source["motion_course_state"])
     stage = stage_builder(state["stage"], job.runtime.envs, state=state)
+    from .unified_level import AUDITED_OUTCOME_VERSION
+
+    scoring = job.reward.fields.get("outcome_scoring", {})
+    if scoring.get("version") == AUDITED_OUTCOME_VERSION:
+        stage = {**stage, "outcome_scoring_version": AUDITED_OUTCOME_VERSION}
     spec.update(
         experiment=job.name,
         seed=job.runtime.seed,

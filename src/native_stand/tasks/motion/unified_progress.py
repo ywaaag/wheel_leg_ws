@@ -185,7 +185,7 @@ class Progress:
             self.impact_max[ids], torch.where(fresh, load.sum(-1), 0)
         )
 
-    def asymmetric(self, axis, tick):
+    def asymmetric(self, axis, tick, *, goals=None):
         air, buffer = u.cushion_window(self.touch_ms, tick)
         brakes = ((axis == u.BRAKE) | (axis == u.LAUNCH)) & (self.brake_tick < 0)
         asymmetric = brakes | ((axis == u.DROP) & (air | buffer))
@@ -193,10 +193,11 @@ class Progress:
             asymmetric |= (axis == u.DROP) & (self.settle_ms < 0)
         if self.outcome:
             age_ms = tick - self.start_tick
+            entry_ms = round(1000 * u.TURN_ENTER_S)
+            if goals is not None:
+                entry_ms = entry_ms + 10 * u.turn_entry_delay_steps(goals)
             asymmetric |= (
-                (axis == u.TURN)
-                & (age_ms < 1000 * u.TURN_RECOVERED_S)
-                & (age_ms >= 1000 * u.TURN_ENTER_S)
+                (axis == u.TURN) & (age_ms < 1000 * u.TURN_RECOVERED_S) & (age_ms >= entry_ms)
             )
         return asymmetric
 
@@ -360,9 +361,7 @@ class Progress:
             age = step - 1  # The command in this physical sample was sent before increment.
             entry_age = age
             if self.maneuver:
-                # For turns only, shift relative to the .34 m linear ramp starting at .5 s.
-                delay = u.maneuver_height_delay(goals)
-                entry_age = age - torch.where(delay > 0, delay - 50, 0)
+                entry_age = age - u.turn_entry_delay_steps(goals)
             enter = (entry_age >= round(100 * u.TURN_ENTER_S)) & (
                 entry_age < round(100 * u.TURN_STEADY_S)
             )
