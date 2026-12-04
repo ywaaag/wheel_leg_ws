@@ -73,7 +73,7 @@ def validate_job(job):
     maneuver = job.curriculum.version == complete_matrix.MANEUVER_COURSE
     matrix_scene = job.assets.get(complete_matrix.SCENE)
     valid_scenes = (
-        (complete_matrix.maneuver_scene(),)
+        (complete_matrix.maneuver_scene(), complete_matrix.maneuver_scene(compact_grid=True))
         if maneuver
         else complete_matrix.scene_configurations()
         if full_matrix
@@ -83,6 +83,10 @@ def validate_job(job):
         raise ValueError("Motion v10 requires H1 and cannot inherit v8 matrix evidence")
     if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
+    if (grid := (matrix_scene or {}).get("origin_grid")) is not None and (
+        max(job.runtime.envs, job.evaluation.envs) > grid["max_envs"]
+    ):
+        raise ValueError("Motion compact grid is limited to 4096 environments")
     grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))
     if descending:
         progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES

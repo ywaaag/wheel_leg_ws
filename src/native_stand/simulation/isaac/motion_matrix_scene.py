@@ -273,7 +273,11 @@ def articulation_solver(env, row, *, override=None):
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if config not in (*m.scene_configurations(), m.maneuver_scene()):
+    if config not in (
+        *m.scene_configurations(),
+        m.maneuver_scene(),
+        m.maneuver_scene(compact_grid=True),
+    ):
         raise ValueError("Motion matrix collision declaration differs")
     grade_contact = config.get("grade_contact")
     stage = env.sim.stage
@@ -383,6 +387,11 @@ def setup(env, config):
             terrain_count=sum(bool(f) for f, _ in keys),
         ),
     )
+    if (grid := config.get("origin_grid")) is not None:
+        env.motion_matrix_readback["origin_grid"] = {
+            **grid,
+            "max_abs_initial_xy_m": origins[:, :2].abs().amax(dim=0).tolist(),
+        }
     if grade_iterations != matrix_iterations:
         env.motion_matrix_readback["solver_scope"].update(
             regular_grade=list(grade_iterations),

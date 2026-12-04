@@ -19,6 +19,39 @@ from native_stand.tasks.motion.unified_progress import Progress
 FROZEN_TEST_SCOPE = "PORTABLE"
 
 
+def test_compact_motion_grid_is_opt_in_and_part_of_the_confirmation_identity():
+    from dataclasses import replace
+
+    from native_stand.experiments.config import load_job_config
+    from native_stand.simulation.isaac.environment import configure_scene_grid
+    from native_stand.tasks.motion.branch_state import confirmation_execution_identity
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "configs/jobs/motion050_core_maneuver_v10_actor_prepared.json"
+    )
+    v10 = load_job_config(path)
+    compact = m.maneuver_scene(compact_grid=True)
+    candidate = replace(v10, assets={**v10.assets, m.SCENE: compact})
+    assert (
+        confirmation_execution_identity(v10)
+        == v10.assets["branch_course"]["confirmation_execution_sha256"]
+    )
+    assert confirmation_execution_identity(candidate) != confirmation_execution_identity(v10)
+
+    scene = SimpleNamespace(num_envs=4096, env_spacing=3.0, filter_collisions=True)
+    configure_scene_grid(scene, comprehensive_dr=True, matrix_scene=v10.assets[m.SCENE])
+    assert scene.env_spacing == 3.0 and not scene.filter_collisions
+    configure_scene_grid(scene, comprehensive_dr=True, matrix_scene=compact)
+    assert (64 - 1) * scene.env_spacing / 2 == 47.25
+    assert not scene.filter_collisions
+    with pytest.raises(ValueError, match="isolated collision groups"):
+        configure_scene_grid(scene, comprehensive_dr=False, matrix_scene=compact)
+    scene.num_envs = 4097
+    with pytest.raises(ValueError, match="4096"):
+        configure_scene_grid(scene, comprehensive_dr=True, matrix_scene=compact)
+
+
 def test_v10_review_can_advance_all_axes_with_feasible_sample_counts():
     path = (
         Path(__file__).resolve().parents[1]

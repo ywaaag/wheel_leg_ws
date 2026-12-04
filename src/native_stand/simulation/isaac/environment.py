@@ -30,6 +30,16 @@ def control_router(job, source, prefix):
     )
 
 
+def configure_scene_grid(scene, *, comprehensive_dr, matrix_scene):
+    grid = (matrix_scene or {}).get("origin_grid")
+    if grid is not None and (not comprehensive_dr or scene.num_envs > grid["max_envs"]):
+        raise ValueError("Compact Motion grid requires isolated collision groups and <=4096 envs")
+    if comprehensive_dr:
+        scene.env_spacing = grid["spacing_m"] if grid is not None else 3.0
+        # The native ground factory isolates each robot and its own surfaces.
+        scene.filter_collisions = False
+
+
 def environment(
     spec, role, *, envs, job, source, prefix, corrections, measurement=None, skill=None
 ):
@@ -77,9 +87,11 @@ def environment(
     if performance.get("contact_history_disabled"):
         cfg.scene.contact_forces.history_length = 0
     cfg.recovery_dr_materials = True
-    if spec.get("motion_comprehensive_dr"):
-        cfg.scene.env_spacing = 3.0
-        cfg.scene.filter_collisions = False
+    configure_scene_grid(
+        cfg.scene,
+        comprehensive_dr=spec.get("motion_comprehensive_dr"),
+        matrix_scene=job.assets.get(MATRIX_SCENE),
+    )
     cls = QualityMotionStudentEnv
     if skill is not None:
         from .motion_base import MotionStudentEnv

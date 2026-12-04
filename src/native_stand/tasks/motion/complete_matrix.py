@@ -260,7 +260,7 @@ def configuration(
     return result
 
 
-def maneuver_scene():
+def maneuver_scene(*, compact_grid=False):
     result = configuration(grade_contact_repair=True)
     for key in ("curb_rise_m", "threshold_depth_m", "curb_runout_y_m", "single_side_max_cell_m"):
         del result[key]
@@ -270,6 +270,11 @@ def maneuver_scene():
         families=["grade"],
         solver_scope="regular_grade_articulations_only",
     )
+    if compact_grid:
+        result.update(
+            version="motion050_regular_grade_compact_grid_v1",
+            origin_grid={"spacing_m": 1.50, "max_envs": 4096},
+        )
     return result
 
 
