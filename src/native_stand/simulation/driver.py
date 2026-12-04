@@ -289,6 +289,8 @@ def run_stage(
 
             # 首个更新落一份可恢复状态；其余按周期与阶段末尾保存。
             enqueued = due and background and index > 1 and not at_stage_end
+            if enqueued and (can_defer := getattr(adapter, "can_defer_checkpoint", None)):
+                enqueued = can_defer()
             if due:
                 save_now(update, actor_steps, defer=enqueued)
             if timer.enabled:

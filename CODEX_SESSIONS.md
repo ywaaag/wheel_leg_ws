@@ -9,7 +9,7 @@
 | 引用键 | 会话职责 | HAPI Session ID | 会话引用 | 最近核实 |
 |---|---|---|---|---|
 | `public-integration` | 公共框架、只读训练看板与跨领域集成；唯一 main 串行集成人 | `76f769e5-de2c-40a7-881a-174c5ad24cef` | [公共框架与最终集成](/sessions/76f769e5-de2c-40a7-881a-174c5ad24cef) | 2026-11-18 |
-| `motion-spin` | Motion／Spin 领域；Motion PPO 与 Stair 训练唯一负责人 | `a7045b76-7848-4211-9af5-1ea5d5f38b6a` | [Motion／Spin 领域与训练](/sessions/a7045b76-7848-4211-9af5-1ea5d5f38b6a) | 2026-11-18 |
+| `motion-spin` | Motion／Spin 领域；Motion PPO 与 Stair 训练唯一负责人 | `efdb6e8c-3b9f-4924-af78-0182cfda2298` | [Motion／Spin 领域与训练](/sessions/efdb6e8c-3b9f-4924-af78-0182cfda2298) | 2026-12-04 |
 | `recovery-training` | Recovery 起身训练领域；奖励、课程、完整恢复、来源保护及训练分支集成；Recovery PPO 唯一负责人 | `28fcbdf7-17ad-4af3-958f-96e5dbd17c4b` | [Recovery 领域与训练](/sessions/28fcbdf7-17ad-4af3-958f-96e5dbd17c4b) | 2026-11-18 |
 | `distill-deploy` | 跨任务蒸馏、部署导出与训练／电控合同集成；Motion 三Teacher自动BC补教负责人 | `7e855c08-0408-4c8a-aafd-3b6b29238d96` | [蒸馏、部署与电控合同集成](/sessions/7e855c08-0408-4c8a-aafd-3b6b29238d96) | 2026-11-18 |
 | `jump` | Jump 领域实现、集成验收与唯一 Jump 训练负责人 | `bd9b1e6d-f441-479c-9565-9b42574e9395` | [Jump 领域与训练](/sessions/bd9b1e6d-f441-479c-9565-9b42574e9395) | 2026-11-18 |
@@ -46,16 +46,17 @@ See session "公共框架与最终集成" (/sessions/76f769e5-de2c-40a7-881a-174
 
 ## Motion／Spin 领域与训练
 
-- HAPI Session ID：`a7045b76-7848-4211-9af5-1ea5d5f38b6a`。
-- Codex Thread ID：`01a1d3cc-117d-7331-8dd1-a182462ab43b`，本次从进程环境核实。它与 HAPI Session ID 不同，HAPI 引用使用上表的 ID；底层会话重建后应重新核实。
+- HAPI Session ID：`efdb6e8c-3b9f-4924-af78-0182cfda2298`。
+- Codex Thread ID：`01a235bf-0452-7d00-a817-8262af3f475e`，从当前进程环境核实。HAPI 引用和训练终态提醒使用上表的 HAPI ID；会话重建后重新核实。
 - 负责 Motion／Spin 的任务语义、动作与观测合同、课程、奖励、质量门、来源保护和领域验收；负责 Motion PPO／Stair 的训练接续与预算核对。
+- 负责数据根 `motion_preservation` 和本会话名下的 Motion PPO／Stair 产物。Motion050 蒸馏目录归 `distill-deploy`。
 - 与独立蒸馏／部署负责人协作处理 Teacher 资格、路由与能力矩阵，不接管对方活动 BC 任务；Jump、Recovery、公共生命周期和 main 集成由各自负责人管理。
 - Spin 的目标与来源按 [Spin 能力矩阵](docs/SPIN_CAPABILITY_MATRIX.md)维护；本项登记不表示已启动 Spin 训练。
 
 可直接复制的会话引用：
 
 ```text
-See session "Motion／Spin 领域与训练" (/sessions/a7045b76-7848-4211-9af5-1ea5d5f38b6a) for context.
+See session "Motion／Spin 领域与训练" (/sessions/efdb6e8c-3b9f-4924-af78-0182cfda2298) for context.
 ```
 
 领域与任务定位：

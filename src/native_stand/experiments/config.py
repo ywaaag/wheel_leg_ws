@@ -315,10 +315,10 @@ class JobConfig:
         if self.storage.background_checkpoints:
             if (
                 (self.backend, self.algorithm) != ("isaac", "ppo")
-                or self.task not in ("jump", "stair")
+                or self.task not in ("jump", "stair", "motion")
                 or not self.runtime.device.startswith("cuda:")
             ):
-                raise ConfigError("后台保存当前仅支持 CUDA Isaac 的 Jump 和 Stair PPO")
+                raise ConfigError("后台保存当前仅支持 CUDA Isaac 的 Jump、Stair 和 Motion PPO")
             if self.task == "jump" and 100 % self.storage.checkpoint_every_updates != 0:
                 raise ConfigError("Jump 后台保存间隔须整除 100 更候选周期")
 

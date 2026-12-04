@@ -87,7 +87,7 @@ def rigid_material_grid(request, strength):
     return grid[order], allowed.gather(1, order)
 
 
-def write_verified_rigid(view, buffer, rows, strength, *, measurement):
+def write_verified_rigid(view, buffer, rows, strength, *, measurement, force=False):
     """Reject a misassigned PhysX material; only step with a checked legal assignment."""
     original = buffer[rows, 0].clone()
     chosen = original.clone()
@@ -111,8 +111,8 @@ def write_verified_rigid(view, buffer, rows, strength, *, measurement):
 
     ref = read_material()
     wrong = ~torch.isclose(physics_tensor(ref)[rows, 0], chosen, atol=1e-6, rtol=0).all(-1)
-    if bool(wrong.any()):
-        ref, wrong = write(ref, wrong)
+    if force or bool(wrong.any()):
+        ref, wrong = write(ref, torch.ones_like(wrong) if force else wrong)
     if bool(wrong.any()):
         alternatives, allowed = rigid_material_grid(original, strength)
         for options, eligible in zip(alternatives.unbind(1), allowed.unbind(1), strict=True):
@@ -130,6 +130,11 @@ def write_verified_rigid(view, buffer, rows, strength, *, measurement):
     changed = int((chosen != original).any(-1).sum())
     count(measurement, "motion.ordinary_material_reselected_wheels", changed)
     return physics_tensor(ref)[rows, 0], changed
+
+
+def _ordinary_mismatch(actual, expected, soft):
+    wrong = ~torch.isclose(actual, expected, atol=1e-6, rtol=0)
+    return wrong[..., :2].any(-1) | (wrong[..., 2] & ~soft[:, None])
 
 
 def check_scene_materials(env):
@@ -180,7 +185,9 @@ class ContactMaterials:
             getattr(dr.env, "motion_matrix_wheel_material_write", None) == VERIFIED_WHEEL_MATERIAL
         )
         self.material_reselections = self.rigid_wheel_assignments = 0
+        self.cross_view_repairs = 0
         self._possibly_soft = torch.ones(dr.n, dtype=torch.bool)
+        self._wheel_frontends = [None, None]
 
     def reset_verified(self, ids, host, desired, friction, bounce, strength):
         with section(self.measurement, "motion.contact_reset"):
@@ -212,6 +219,85 @@ class ContactMaterials:
             expected[active] = sample(u, dr.amplitude[selected, 0], config)
         return expected
 
+    def _read_ordinary(self, view, rows):
+        return read_native(
+            view, "get_material_properties", measurement=self.measurement, used_rows=len(rows)
+        )
+
+    def _write_compliance(self, side, rows, reference=None):
+        view = self.wheels[side]
+        if reference is None:
+            # Only the wrapper type is needed for the setter. Keep one reference
+            # per view; these old values are never used as evidence of a write.
+            reference = self._wheel_frontends[side]
+            if reference is None:
+                reference = self._wheel_frontends[side] = self._read_ordinary(view, ())
+        write_native(
+            view,
+            "set_compliant_material_properties",
+            (self._compliant, self._modes, rows),
+            measurement=self.measurement,
+            material_source=reference,
+        )
+
+    def _read_final_ordinary(self, host):
+        return cpu(
+            self.tensor(self._read_ordinary(self.view, host)),
+            self.measurement,
+            reason="articulation_material_to_host",
+        )[host[:, None], self._columns[None]]
+
+    def _repair_final_ordinary(self, host, checked, desired, soft, strength, wrong):
+        initial = checked.clone()
+        measurement = self.measurement
+        for attempt in range(3):
+            for side, view in enumerate(self.wheels):
+                pending = wrong[:, side]
+                soft_pending = host[pending & soft]
+                if len(soft_pending):
+                    self._compliant[soft_pending, 0, :2] = checked[pending & soft, side, :2]
+                    self._compliant[soft_pending, 0, 2] = desired[pending & soft, side]
+                    self._compliant[soft_pending, 0, 3] = desired[pending & soft, side + 2]
+                    self._write_compliance(side, soft_pending.int())
+                rigid = pending & ~soft
+                rows = host[rigid]
+                if not len(rows):
+                    continue
+                local_strength = strength[rigid]
+                requested = checked[rigid, side]
+                if attempt:
+                    # A verified local assignment can still conflict after the
+                    # other wheel writes. Keep alternate draws on the V4 grid.
+                    options, eligible = rigid_material_grid(initial[rigid, side], local_strength)
+                    rank = attempt - 1
+                    requested = torch.where(eligible[:, rank, None], options[:, rank], requested)
+                self._ordinary[rows, 0] = requested
+                accepted, _ = write_verified_rigid(
+                    view, self._ordinary, rows, local_strength, measurement=measurement, force=True
+                )
+                changed = int((accepted != checked[rigid, side]).any(-1).sum())
+                self.material_reselections += changed
+                count(measurement, "motion.ordinary_material_cross_view_reselected_wheels", changed)
+                checked[rigid, side] = accepted
+            actual = self._read_final_ordinary(host)
+            wrong = _ordinary_mismatch(actual, checked, soft)
+            if not bool(wrong.any()):
+                self.cross_view_repairs += 1
+                count(measurement, "motion.ordinary_material_cross_view_repairs")
+                return actual
+        bad = wrong.any(-1).nonzero().flatten()[:8]
+        rows = host[bad]
+        named = torch.stack(
+            [self.tensor(self._read_ordinary(view, rows))[rows, 0] for view in self.wheels], 1
+        )
+        raise RuntimeError(
+            "Final wheel material does not match its verified native assignment after 3 repairs: "
+            f"rows={rows.tolist()}, bad_wheels={wrong[bad].tolist()}, soft={soft[bad].tolist()}, "
+            f"strength={strength[bad].tolist()}, initially_verified={initial[bad].tolist()}, "
+            f"expected={checked[bad].tolist()}, articulation={actual[bad].tolist()}, "
+            f"wheel_views={named.tolist()}"
+        )
+
     def _reset(self, ids, host, desired, *, ordinary_plan=None):
         dr, measurement = self.dr, self.measurement
         soft_mask = (desired[:, :2] > 0).any(-1)
@@ -227,14 +313,12 @@ class ContactMaterials:
             # (or is fresh), clear the old K/C and verify the final material.
             writes = host[soft_mask | self._possibly_soft[host]]
         for side, view in enumerate(self.wheels):
-            material_source = read_native(
-                view, "get_material_properties", measurement=measurement, used_rows=len(ids)
-            )
-            material = cpu(
-                self.tensor(material_source),
-                measurement,
-                reason="wheel_material_to_host",
-            )
+            material_source = None
+            if checked is None:
+                material_source = self._read_ordinary(view, host)
+                material = cpu(
+                    self.tensor(material_source), measurement, reason="wheel_material_to_host"
+                )
             # The native setter consumes only indexed rows, and each named
             # wheel view has one shape. Both K/C columns are replaced there.
             data[host, :, :2] = (
@@ -248,13 +332,7 @@ class ContactMaterials:
             # setter uses an extra shape axis). Only wheel links are touched.
             compliance_rows = index if checked is None else writes.int()
             if len(compliance_rows):
-                write_native(
-                    view,
-                    "set_compliant_material_properties",
-                    (data, self._modes, compliance_rows),
-                    measurement=measurement,
-                    material_source=material_source,
-                )
+                self._write_compliance(side, compliance_rows, material_source)
             if len(rigid):
                 # Clear residual damping first, then restore ordinary bounce.
                 if checked is None:
@@ -273,20 +351,27 @@ class ContactMaterials:
                     checked[~soft_mask, side] = accepted
                     self.material_reselections += changed
                     self.rigid_wheel_assignments += len(rigid)
+            if checked is not None:
+                # A side read made before writing the other wheel cannot prove
+                # the final friction. The rigid writer and final articulation
+                # read below already cover both scopes.
+                continue
             after = cpu(
-                self.tensor(
-                    read_native(
-                        view, "get_material_properties", measurement=measurement, used_rows=len(ids)
-                    )
-                ),
+                self.tensor(self._read_ordinary(view, host)),
                 measurement,
                 reason="wheel_material_readback_to_host",
             )
-            expected_sf = data[host, :, :2] if checked is None else checked[:, side, None, :2]
-            if not torch.allclose(after[host, :, :2], expected_sf, atol=1e-6, rtol=0):
+            if not torch.allclose(after[host, :, :2], data[host, :, :2], atol=1e-6, rtol=0):
                 raise RuntimeError("Compliance update changed wheel friction")
         # Cross-view readback from the original articulation proves the named
         # wheel setters reached the same shapes used by the existing DR.
+        ordinary_material = self._read_final_ordinary(host)
+        if checked is not None:
+            wrong = _ordinary_mismatch(ordinary_material, checked, soft_mask)
+            if bool(wrong.any()):
+                ordinary_material = self._repair_final_ordinary(
+                    host, checked, desired, soft_mask, strength, wrong
+                )
         actual_sd, actual_modes = read_native(
             self.view,
             "get_compliant_material_properties",
@@ -302,26 +387,7 @@ class ContactMaterials:
         columns = self._columns
         actual = actual_sd[host[:, None], columns[None]]
         raw_stiffness = actual[..., 0]
-        ordinary_material = cpu(
-            self.tensor(
-                read_native(
-                    self.view,
-                    "get_material_properties",
-                    measurement=measurement,
-                    used_rows=len(ids),
-                )
-            ),
-            measurement,
-            reason="articulation_material_to_host",
-        )[host[:, None], columns[None]]
         ordinary = ordinary_material[..., 2]
-        if checked is not None and (
-            not torch.allclose(ordinary_material[..., :2], checked[..., :2], atol=1e-6, rtol=0)
-            or not torch.allclose(
-                ordinary[~soft_mask], checked[~soft_mask, :, 2], atol=1e-6, rtol=0
-            )
-        ):
-            raise RuntimeError("Final wheel material does not match its verified native assignment")
         # PhysX6 returns +inf stiffness for a rigid material. Preserve that raw
         # identity and encode disabled compliance as0 in the finite Critic.
         # Only positive-infinite K with ordinary restitution and zero C is
@@ -403,6 +469,7 @@ class ContactMaterials:
                 material_write_version=VERIFIED_WHEEL_MATERIAL,
                 material_reselections=self.material_reselections,
                 rigid_wheel_assignments=self.rigid_wheel_assignments,
+                cross_view_repairs=self.cross_view_repairs,
             )
         dr.last_readback["wheel_contact"] = self.last_readback
 

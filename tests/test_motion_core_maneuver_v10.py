@@ -485,3 +485,104 @@ def test_explicit_spin_launch_waiver_never_accepts_an_incomplete_or_standing_row
     assert not _baseline_cohort_passes(key, {**row, "full": 15}, (key,))
     assert not _baseline_cohort_passes(key, {**row, "profile": -1}, (key,))
     assert not _baseline_cohort_passes("anchor_low_stand025_0", row, (key,))
+
+
+def test_material_restart_binds_latest_full_point_without_refunding_updates(tmp_path):
+    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE, read_branch
+    from native_stand.artifacts.io import file_sha256, write_json
+
+    def reference(name, value):
+        path = tmp_path / name
+        write_json(path, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    error = "RuntimeError('Final wheel material does not match its verified native assignment')"
+    checkpoint = reference("checkpoints/model_update_300.pt", {"identity": "complete"})
+    update = 300
+    used = 314
+    historical = 1251
+    run = reference(
+        "run.json",
+        dict(
+            run_id=tmp_path.name,
+            logical_run_id="settled-donor",
+            config=dict(
+                task="motion",
+                algorithm="ppo",
+                backend="isaac",
+                assets=dict(historical_online_updates=historical, original_online_limit=10000),
+                curriculum=dict(version=m.MANEUVER_COURSE),
+                limits=dict(smoke_updates=0, formal_updates=8749),
+                storage=dict(checkpoint_every_updates=100),
+            ),
+        ),
+    )
+    state = reference(
+        "state.json",
+        dict(
+            run_id=tmp_path.name,
+            status="FAILED",
+            failure=error,
+            attempt_id="previous",
+            updates_used=used,
+            latest_model=dict(
+                checkpoint=checkpoint["path"], sha256=checkpoint["sha256"], update=update
+            ),
+        ),
+    )
+    budget = reference(
+        "budget.json",
+        dict(
+            authorized=True,
+            limits=dict(smoke=0, formal=8749),
+            used=dict(smoke=0, formal=used),
+            attempts=dict(
+                previous=dict(status="FAILED", stage="formal", updates=used, reason=error)
+            ),
+        ),
+    )
+    failure = dict(
+        reference(
+            "engine_failure.json",
+            dict(error=error, updates_used=used, reported_before_application_shutdown=True),
+        ),
+        charged_without_checkpoint=14,
+    )
+    settlement = reference(
+        "settlement.json",
+        dict(
+            state=state,
+            budget=budget,
+            consumed_total=historical + used,
+            retired_remaining_updates=0,
+            material_failure=failure,
+        ),
+    )
+    contract = reference("output_contract.json", {"version": "050/80"})
+    binding = reference("center_binding.json", {"version": "original-center"})
+    record = dict(
+        version=CONTINUED_COURSE,
+        branch="motion",
+        branch_updates=0,
+        budget_status="MOTION_TRAINING",
+        source=dict(checkpoint, model_local_update=update, full_checkpoint=True),
+        source_run=run,
+        observed_state=state,
+        observed_budget=budget,
+        output_contract=contract,
+        center_binding=binding,
+        material_failure=failure,
+        settlement=settlement,
+        preserve_course=True,
+        source_model_online_updates=historical + update,
+        rolled_back_updates_not_refunded=True,
+        authorization_spent_updates=historical + used,
+        shared_remaining_updates=8435,
+    )
+    bound = read_branch({"branch_initialization": reference("branch.json", record)})
+    assert bound["selected"]["model_local_update"] == 300
+    assert bound["authorization_spent_updates"] == 1565
+    assert bound["shared_remaining_updates"] == 8435
+    record["material_failure"] = dict(failure, charged_without_checkpoint=0)
+    with pytest.raises(ValueError, match="settled latest v10 checkpoint"):
+        read_branch({"branch_initialization": reference("refunded.json", record)})

@@ -138,6 +138,7 @@ def validate_job(job):
             if branch is None or branch["branch"] != configuration["branch"]:
                 raise ValueError("新目标分支必须显式绑定选择与停止结算")
             from native_stand.artifacts.branch_initialization import (
+                CONTINUED_COURSE,
                 COURSE_RECORDS,
                 PREPARATION,
             )
@@ -187,6 +188,9 @@ def validate_job(job):
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
             from native_stand.artifacts.motion_actor_admission import PREPARED, WARM_START
 
+            material_restart = (
+                maneuver and branch["version"] == CONTINUED_COURSE and "material_failure" in branch
+            )
             if descending and branch["version"] != PREPARED:
                 from native_stand.experiments.config import job_from_record
 
@@ -203,8 +207,6 @@ def validate_job(job):
                     )
                 )
                 if fast_tgs_continuation:
-                    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
-
                     if (
                         branch["version"] != CONTINUED_COURSE
                         or branch.get("preserve_course")
@@ -233,8 +235,10 @@ def validate_job(job):
                     require_downhill_evidence(descent_donor)
                 elif not outcome:
                     require_physical_evidence(parent)
-            if zero_speed and branch["version"] not in (
-                (PREPARED, WARM_START) if maneuver else (PREPARED,)
+            if (
+                zero_speed
+                and branch["version"] not in ((PREPARED, WARM_START) if maneuver else (PREPARED,))
+                and not material_restart
             ):
                 raise ValueError(
                     "Motion zero-speed preparation does not have an authorized Actor allocation yet"
@@ -249,7 +253,7 @@ def validate_job(job):
                         from .motion_unified_assets import require_matrix_evidence
 
                         require_matrix_evidence(job, donor=parent if grade_contact_repair else None)
-                elif branch["version"] != WARM_START:
+                elif branch["version"] != WARM_START and not material_restart:
                     require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
@@ -939,6 +943,12 @@ class MotionProductionAdapter:
                         references["branch_" + key] = paths.view(branch[key])
                 for key, ref in branch.get("paired_credit", {}).items():
                     references["paired_credit_" + key] = paths.view(ref)
+                if "material_failure" in branch:
+                    references["branch_material_failure"] = paths.view(branch["material_failure"])
+                    original = paths.read(branch["source_run"]["path"])["config"]
+                    references["branch_original_actor_admission"] = paths.view(
+                        original["assets"]["wide_actor_admission"]
+                    )
             else:
                 for key in ("selection", "settlement"):
                     references["branch_" + key] = paths.view(branch[key])
@@ -1178,7 +1188,12 @@ class MotionProductionAdapter:
                 "RNG_restored_after_environment_construction": not self.fresh_actor,
                 "warmup_repeated": False,
                 "course_state_restored": not self.fresh_actor
-                and (self.same_run or not job.assets.get("branch_initialization")),
+                and (
+                    self.same_run
+                    or not job.assets.get("branch_initialization")
+                    or self.source.get("branch_initialization_record", {}).get("preserve_course")
+                    is True
+                ),
                 "new_target_branch": bool(job.assets.get("branch_initialization")),
                 "source_model_online_updates": self.source.get("model_online_updates"),
                 "physical_state_restored": False,
@@ -1550,6 +1565,13 @@ class MotionProductionAdapter:
         if self._needs_rebuild:
             self._rebuild_environment()
             self._needs_rebuild = False
+
+    def can_defer_checkpoint(self):
+        # Keep stage changes and window publication ordered after a durable save.
+        return not self._needs_rebuild and self._candidate_pending is None
+
+    def checkpoint_publication(self, context, state):
+        return None, ()
 
     def _publish_candidate(self, context, reference):
         """候选引用在公共driver轮换之前登记。"""

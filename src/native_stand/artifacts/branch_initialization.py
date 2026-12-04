@@ -90,6 +90,58 @@ def _verify_runout_terminal_gap(record, paths, state, budget, selected, interval
     )
 
 
+def _verify_material_failure(record, paths, run, state, budget, selected):
+    """Bind the latest v10 full point to the actual failed reset and paid updates."""
+    failure = record["material_failure"]
+    if set(failure) != {"path", "sha256", "charged_without_checkpoint"}:
+        raise ValueError("Motion material failure receipt fields differ")
+    run_path = Path(paths.resolve(record["source_run"]["path"])).resolve()
+    directory = run_path.parent
+    for ref, target in (
+        (record["observed_state"], directory / "state.json"),
+        (record["observed_budget"], directory / "budget.json"),
+        (failure, directory / "engine_failure.json"),
+    ):
+        if Path(paths.resolve(ref["path"])).resolve() != target:
+            raise ValueError("Motion material failure evidence must belong to its source run")
+    if file_sha256(paths.resolve(failure["path"])) != failure["sha256"]:
+        raise ValueError("Motion material failure receipt SHA differs")
+    receipt = paths.read(failure["path"])
+    config = run["config"]
+    attempts = budget["attempts"]
+    attempt = attempts.get(state.get("attempt_id"), {})
+    error = "RuntimeError('Final wheel material does not match its verified native assignment')"
+    used = state["updates_used"]
+    gap = used - selected["model_local_update"]
+    if (
+        record["version"] != CONTINUED_COURSE
+        or record.get("preserve_course") is not True
+        or run_path.name != "run.json"
+        or run["run_id"] != directory.name
+        or not run.get("logical_run_id")
+        or (config["task"], config["backend"], config["algorithm"]) != ("motion", "isaac", "ppo")
+        or config["curriculum"]["version"] != "motion050_core_maneuver_branch_v10"
+        or state["status"] != "FAILED"
+        or state["failure"] != error
+        or receipt["error"] != error
+        or receipt["updates_used"] != used
+        or receipt["reported_before_application_shutdown"] is not True
+        or not budget["authorized"]
+        or budget["limits"] != {k: config["limits"][k + "_updates"] for k in ("smoke", "formal")}
+        or budget["used"] != {"smoke": 0, "formal": used}
+        or any(a["status"] in ("RUNNING", "SUBMITTED") for a in attempts.values())
+        or sum(a["updates"] for a in attempts.values()) != used
+        or attempt.get("status") != "FAILED"
+        or attempt.get("stage") != "formal"
+        or attempt.get("reason") != error
+        or failure["charged_without_checkpoint"] != gap
+        or not 0 <= gap < config["storage"]["checkpoint_every_updates"]
+        or Path(selected["path"]).resolve().parent != directory / "checkpoints"
+        or record.get("selected_checkpoint_inventory") is not None
+    ):
+        raise ValueError("Motion material restart requires its settled latest v10 checkpoint")
+
+
 def _read_preparation(record, paths):
     """Bind preparation, a new grant or an explicit remaining-budget course continuation."""
     if (
@@ -135,6 +187,8 @@ def _read_preparation(record, paths):
     ):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
     _check_selected_stair_checkpoint(record, paths, state, selected)
+    if "material_failure" in record:
+        _verify_material_failure(record, paths, run, state, budget, selected)
     if record["version"] == TRANSFERRED_MOTION_COURSE:
         from .motion_relay_transfer import settled_motion_credit
 
@@ -221,6 +275,7 @@ def _read_preparation(record, paths):
                 and settlement.get("terminal_checkpoint_gap")
                 != record.get("terminal_checkpoint_gap")
             )
+            or settlement.get("material_failure") != record.get("material_failure")
         ):
             raise ValueError("旧结算未绑定实际消耗和退役余额")
     return {
@@ -784,6 +839,8 @@ def require_allocated(job):
         or job.assets["original_online_limit"] != record["adopted_grant_updates"]
     ):
         raise ValueError("Transferred Motion credit is bound to one notified and unrefreshed run")
+    if "material_failure" in record:
+        _require_material_restart(job, record, paths, entries, entry, available)
     if (
         job.limits.smoke_updates != entry["smoke_updates"]
         or job.limits.formal_updates != entry["formal_updates"]
@@ -794,3 +851,59 @@ def require_allocated(job):
     ):
         raise ValueError("正式配方与有界分配不一致")
     return entry
+
+
+def _require_material_restart(job, record, paths, entries, entry, available):
+    from native_stand.experiments.config import job_from_record
+
+    from .motion_actor_admission import WARM_START, read_admission
+
+    original = job_from_record(paths.read(record["source_run"]["path"])["config"])
+    admission = read_admission(original)
+    old, current = original.as_run_record(), job.as_run_record()
+    allowed_assets = {
+        "wide_actor_admission",
+        "branch_initialization",
+        "source_release",
+        "historical_online_updates",
+    }
+    if (
+        admission["version"] != WARM_START
+        or Path(paths.resolve(admission["run_path"])).resolve()
+        != Path(paths.resolve(record["source_run"]["path"])).resolve().parent
+        or any(
+            old[k] != current[k]
+            for k in (
+                "task",
+                "backend",
+                "algorithm",
+                "model",
+                "observation",
+                "action",
+                "control",
+                "reward",
+                "curriculum",
+                "evaluation",
+                "ppo",
+                "runtime",
+                "diagnostics",
+            )
+        )
+        or {k: v for k, v in old["assets"].items() if k not in allowed_assets}
+        != {k: v for k, v in current["assets"].items() if k not in allowed_assets}
+        or old["storage"]
+        != {k: v for k, v in current["storage"].items() if k != "background_checkpoints"}
+        or "wide_actor_admission" in job.assets
+        or job.initialization.mode != "full"
+        or len(entries) != 1
+        or not Path(entry.get("run_path", "")).is_absolute()
+        or Path(entry["run_path"]).name != job.name
+        or Path(entry["run_path"]).resolve() == Path(admission["run_path"]).resolve()
+        or entry["smoke_updates"] != 0
+        or entry["formal_updates"] != available
+        or job.limits.chain_wall_s is not None
+        or job.limits.sample_limit is not None
+        or not job.notifications.enabled
+        or job.notifications.when != "terminal"
+    ):
+        raise ValueError("Motion material restart must keep the original v10 contract and credit")
