@@ -53,9 +53,9 @@ class PlaybackPlan:
             result["spawn"] = dict(name=spawn, xy_m=scene["spawns"][spawn])
             result["rm_collision"] = scene["collision"]
             if scene["collision"] == "static-cache":
-                from .rmuc_scene import STATIC_CACHE_RUNTIME
+                from .rmuc_scene import STATIC_CACHE_RUNTIMES
 
-                result["mujoco_runtime_required"] = STATIC_CACHE_RUNTIME
+                result["mujoco_runtime_required"] = " 或 ".join(STATIC_CACHE_RUNTIMES)
         if manual := self.assets.get("stair_manual"):
             result.update(task="stair_manual", scene=manual["scene"])
             result["stair_manual"] = {
@@ -86,6 +86,13 @@ class PlaybackPlan:
                 role: dict(checkpoint=row["checkpoint"], sha256=row["sha256"])
                 for role, row in models.items()
             }
+        if models := self.assets.get("relay_models"):
+            live = self.assets["relay_live_motion"]
+            result["relay_pair"]["motion_frozen_for_jump"] = result["relay_pair"]["motion"]
+            result["relay_pair"]["motion"] = dict(
+                path=live["checkpoint"], sha256=live["sha256"], input_dim=31, output_dim=6
+            )
+            result["relay_models"] = models
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -123,6 +130,7 @@ def plan(
     checkpoint_sha256=None,
     terrain_map=False,
     relay_inputs=None,
+    relay_models=None,
     stair_pin=None,
     recovery_checkpoint=None,
     recovery_sha256=None,
@@ -136,7 +144,11 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
-    manual_relay = relay_inputs is not None and (stair_pin is not None or recovery_checkpoint)
+    if relay_models is not None and (relay_inputs is None or stair_pin is not None):
+        raise ValueError("--relay-models 需要 --relay-inputs，且不与旧 --stair-pin 混用")
+    manual_relay = relay_inputs is not None and (
+        stair_pin is not None or recovery_checkpoint or relay_models is not None
+    )
     if recovery_sha256 is not None and recovery_checkpoint is None:
         raise ValueError("--recovery-sha256 需要 --recovery-checkpoint")
     if recovery_checkpoint is not None and relay_inputs is None:
@@ -196,6 +208,7 @@ def plan(
                 stair_pin=stair_pin,
                 recovery_checkpoint=recovery_checkpoint,
                 recovery_sha256=recovery_sha256,
+                relay_models=relay_models,
             )
         return prepared
     if engine not in (None, "mujoco"):
@@ -434,16 +447,18 @@ class Controls:
             self.yaw -= 0.25
 
 
-def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
+def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False, viewer_fps=None):
     """暂停不推进任何时钟；切模保持现场；只有显式reset重建物理初态。"""
     import time
 
     completed = 0
-    render_at = 0.0
     model_overlay = None
     controller = getattr(plant, "playback_controller", None)
     discard_jump_input = getattr(plant, "discard_jump_input", None)
-    started_at = next_tick_at = time.monotonic()
+    started_at = next_tick_at = render_at = time.monotonic()
+    frame_interval = 1 / (viewer_fps or (30 if viewer_state_only else 60))
+    max_lag_s = 0.030
+    was_paused = controls.paused
     while steps is None or completed < steps:
         if viewer is not None and not viewer.is_running():
             break
@@ -451,9 +466,12 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
             controls.sync(plant)
         if controls.quit_requested:
             break
-        if controls.reset_requested:
+        reset = controls.reset_requested
+        if reset:
             plant.reset()
             controls.reset_requested = False
+        if viewer is not None and (reset or (was_paused and not controls.paused)):
+            next_tick_at = render_at = time.monotonic()
         if controls.paused:
             if discard_jump_input is not None:
                 discard_jump_input(controls)
@@ -467,7 +485,7 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
                 controls.fault(str(error))
         if viewer is not None:
             now = time.monotonic()
-            if controls.paused or now >= render_at:
+            if now >= render_at:
                 if (
                     getattr(plant, "web_owner", False) or getattr(plant, "follow_camera", False)
                 ) and hasattr(plant, "data"):
@@ -481,14 +499,13 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
                     viewer.sync(state_only=True)
                 else:
                     viewer.sync()
-                render_at = now + 1 / 60
+                render_at = now + frame_interval
             if controls.paused:
-                time.sleep(1 / 60)
-                next_tick_at = time.monotonic()
+                time.sleep(1 / 60)  # Input poll cadence is independent of rendering.
             else:
-                # Sleep only the remainder; slow physics must not pay an extra dt.
+                # Recover short render stalls without replaying an unbounded wall-time backlog.
                 now = time.monotonic()
-                next_tick_at = max(next_tick_at + plant.physics_dt, now)
+                next_tick_at = max(next_tick_at + plant.physics_dt, now - max_lag_s)
                 remaining = next_tick_at - now
                 if remaining > 0:
                     time.sleep(remaining)
@@ -497,6 +514,7 @@ def run_loop(plant, controls, *, steps, viewer=None, viewer_state_only=False):
                 time.sleep(0.02)
             else:
                 raise ValueError("headless暂停需要外部输入源，拒绝无界空转")
+        was_paused = controls.paused
     return dict(
         physics_steps=completed,
         control_tick=plant.execution.tick,
@@ -611,6 +629,7 @@ def run(
     jump_at_ms=None,
     capture_dir=None,
     telemetry_dir=None,
+    viewer_fps=None,
 ):
     import shutil
     import tempfile
@@ -618,8 +637,17 @@ def run(
     manual = prepared.assets.get("stair_manual")
     if manual and (panel_port is None or vx or yaw or jump_at_ms is not None):
         raise ValueError("Stair 手动播放须用网页控杆且从零杆暂停启动")
-    if prepared.assets.get("relay_manual_models") and (
-        panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None
+    fixed_rm_run = (
+        prepared.assets.get("relay_models")
+        and headless
+        and panel_port is None
+        and steps is not None
+        and steps > 0
+    )
+    if (
+        prepared.assets.get("relay_manual_models")
+        and not fixed_rm_run
+        and (panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None)
     ):
         raise ValueError("RM 手动选模须用网页并从零杆暂停启动")
     if telemetry_dir is not None:
@@ -677,6 +705,7 @@ def run(
             yaw=yaw,
             jump_at_ms=jump_at_ms,
             capture_dir=capture_dir,
+            viewer_fps=viewer_fps,
         )
     finally:
         if no_save:
@@ -699,6 +728,7 @@ def _run_player(
     yaw=0.0,
     jump_at_ms=None,
     capture_dir=None,
+    viewer_fps=None,
 ):
     server = None
     try:
@@ -792,6 +822,7 @@ def _run_player(
                     steps=steps,
                     viewer=viewer,
                     viewer_state_only=bool(arena and arena["collision"] == "static-cache"),
+                    viewer_fps=viewer_fps,
                 )
             finally:
                 # Ctrl+C must take the same render teardown path as normal exit.

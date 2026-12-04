@@ -297,15 +297,15 @@ PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stan
 
 要录制平地 sim2sim 的同条件回放，使用 `wheel-leg play --checkpoint CHECKPOINT --relay-capture-protocol PROTOCOL.json --engine isaac|mujoco --scene source --headless --capture-dir NEW_DIR`。协议须为单速度；它绑定斜坡、触发、时序和步数，不能另给 `--vx` 或 `--jump-at-ms`。这是一次独立重放，保存 1 ms 实际刚体位姿与故障前的部分轨迹；`record --trace` 随后只渲染这些位姿。
 
-MuJoCo接力默认`--robot-visuals collision`显示轻量机器人外形；`--robot-visuals cad`才加载SHA绑定USD原始视觉网格与基础色，不导入纹理。场地始终显示完整OBJ，并隐藏重复的三角flex绘制。GPU负责OpenGL绘制；碰撞与闭链求解在CPU。GUI仅等待下一物理tick剩余的墙钟。播放结束的`real_time_factor`为仿真时长除以循环墙钟，包含暂停，不含模型构建和窗口初始化。
+MuJoCo接力默认 `--robot-visuals collision`，使用轻量机器人外形；`--robot-visuals cad` 才加载绑定 SHA 的 USD 网格和基础色。场地始终显示完整 OBJ，隐藏重复的三角 flex。GPU 用于 OpenGL 渲染，物理碰撞和闭链求解仍在 CPU。MuJoCo GUI 可用 `--viewer-fps 20` 减少画面同步；静态缓存 RM 默认 30 Hz，其余默认 60 Hz。同步短暂卡顿后最多追赶 30 ms，暂停或重置后重新计时；物理、PD 和策略时钟不变。网页「执行与反馈」显示最近活动时间窗的实时倍率（1× = 实时，暂停及重置后暂不显示数字）。结束时 JSON 的 `real_time_factor` 包含所有暂停时间，不含模型构建和窗口初始化。
 
 播放器默认 `--scene rmuc2027`，使用数据根 `assets/terrains/RM/flat_base_v4/` 的 `rmuc_2027.usdc`、`rmuc_2027.mjcf.xml` 和同目录 `rmuc_2027.obj`，三者均按SHA核验。数据根读取 `WHEEL_LEG_DATA_ROOT`，未设置时使用用户目录下 `wheel_leg_training_data`。显式 `--map-assets-dir` 可指向原始几何 `verified_triangle_v2` 或搬迁后的任一版本目录；按已登记的资产指纹识别版本，三个文件须来自同一版本。
 
 MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，出生高度依据同源三角面射线计算。全RM的115D Jump接力默认从「平台下坡」（13.66, 9.20）m、台面Z约0.720m出生，车头沿场地+Y，向前即可下坡。网页可选择「平地」（1.0, 3.5）m并点击「重置到此区域」回到原起点。其余RM播放器仍从平地出生。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载；两引擎接触求解不宣称等价，摩擦0.5为地图原占位值。机器人全场通行与跳跃能力尚未验收。
 
-两种RM地图都可加 `--rm-collision static-cache`。它保留所选资产的全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面），仅缓存固定场地的顶点与碰撞树；GUI同步积分状态，无需每帧复制碰撞模型。此模式只支持MuJoCo的RM场景。Linux需使用3.8.0 Python绑定和专用原生库 `3.8.0+wheelleg.rm1`，缺库时启动会报错；dry-run只检查计划。
+两种 RM 地图都可加 `--rm-collision static-cache`。它保留全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面）；GUI 只同步积分状态。此模式只支持 MuJoCo 的 RM 场景。Linux 使用 3.8.0 Python 绑定和专用原生库 `3.8.0+wheelleg.rm2`。旧库 `3.8.0+wheelleg.rm1` 仍可用于相同命令，只有 rm2 加速高度射线的碰撞树遍历。缺库时启动会报错；dry-run 只检查计划。
 
-本机已构建专用库：`$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v1/lib`（`WHEEL_LEG_DATA_ROOT` 未设时为 `$HOME/wheel_leg_training_data`）。把对应目录作为**本次命令**的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击“继续”后计时和控制才推进。回退时去掉专用库环境参数并使用 `--rm-collision original`。
+本机 rm2 路径为 `$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v2/lib`（数据根未设时用 `$HOME/wheel_leg_training_data`）。把对应目录作为本次命令的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击「继续」后计时和控制才推进。可将路径切回 `mujoco-3.8.0-rm-static-v1/lib` 使用原缓存库；完全关闭缓存时去掉专用库环境参数并使用 `--rm-collision original`。
 
 在同一张 RM 全场地图手动选模，可在 Jump／Motion 配对后加 `--stair-pin` 和 `--recovery-checkpoint`：
 
@@ -318,6 +318,12 @@ wheel-leg play --checkpoint JUMP.pt --relay-inputs HANDOFF.json --scene rmuc2027
 Stair pin 复用固定 v10 u4200，并核对配对中的 Motion 导出源和 pin 中的 v3 u2900 相同。Recovery 使用原 1 ms 完整来源 checkpoint 的 Actor，例如 Recovery u2100；不加载 0.5 ms 的监督部署包。网页「模型切换」可直接选 Motion、Stair 或 Recovery。切换保持姿态、接触和 V4 队列，清空前进和转向指令。Stair 用固定 0.25 m，Recovery 用固定 0.34 m；切回 Motion 后再发运动指令。暂停时可以先选，继续后采用；面板按实际采用的 V4 包显示模型。
 
 Jump 从 Motion 发起，需五帧历史；点击「Jump · J」或启用网页键盘按 J。保留合同接管时间和双向 30 ms 插值，接管和回切期间禁用直切。RM 版 Stair 与 Recovery 共用 Jump 的机器人、膝止挡和场地，不开启两级 Stair 自动门或 Recovery 自动起身后的交回判定。这个入口用于手动测试；原两级场景仍然单独使用 `--stair-pin`。
+
+要改用显式的小模型组合，可将旧 `--stair-pin` 换为 `--relay-models LOCAL_MODELS.json`；Jump 权重和原配对仍由 `--checkpoint`、`--relay-inputs` 指定。清单版本为 `rm_mujoco_relay_models_v1`，`motion` 和 `stair` 各含 `path`、完整 `sha256`、`run: {path, sha256}`，Stair 另填整数 `update`。Motion 必须是相同 31D / 050 解码和 V4 时序的 Actor；dry-run 同时列出实际 Motion 和 Jump 冻结时的 Motion。两者行为不同，原配对成绩不能转给新组合。
+
+清单若含 `stair_c: {path, sha256, variant}`，其中 `path` 是归档的 B2 候选清单，网页增加「Stair C 自动」。可选 `bstar`、`b2-low`、`b2-combined`。启动仍为 Motion 和暂停模式。点击继续，选「Stair C 自动」，让 Motion 抬到 0.40 m，再主动给超过 1.20 m/s 的前进指令。C 使用 IMU、编码器和 V4 电机反馈代理，场景接触只显示。自动交回沿用 C 的 160/150 ms 支撑窗与原保护，清杆并以 `[0, 0, 0.25]` 接回；保护退出时暂停并提示重置。自动 Stair 与 Jump 互斥；切回 Motion 后重新积累五帧再按 J。这个入口沿用 RM 的机器人和碰撞模型；0.80 m 两级 vM1 的 B*／B2 评分属于独立的 sim2sim 验证。
+
+仅验证组合的定时 Jump 时，可去掉网页参数，使用 `--headless --steps 1500 --jump-at-ms 300 --no-save`；此命令不启动 Stair C 自动。
 
 需要在其他机器重建时，在源码根执行 `PYTHONPATH=src python -B scripts/build_rm_mujoco.py --output NEW_RUNTIME_DIR`（Python 3.12、C 编译器、CMake、Ninja）。工具验证对应上游源码SHA，输出独立库、依赖许可证及清单；已有压缩包可用 `--archives` 离线构建。不要将该库安装到训练环境。
 

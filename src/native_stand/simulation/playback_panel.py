@@ -41,6 +41,11 @@ class PlaybackCommands(Plan):
         self.jump_supported = bool(assets.get("relay_inputs"))
         self.stair_manual = bool(assets.get("stair_manual"))
         self.relay_manual = bool(assets.get("relay_manual_models"))
+        self.stair_c = assets.get("relay_stair_c")
+        if self.stair_c:
+            self.bounds = assets["relay_live_motion"]["inference_spec"]["output_contract"][
+                "height_command_range_m"
+            ]
         if self.stair_manual:
             from native_stand.tasks.stair.manual_playback import MODEL_SELECTIONS
 
@@ -49,6 +54,7 @@ class PlaybackCommands(Plan):
             self.model_selections = (
                 "Motion",
                 *(role.capitalize() for role in assets["relay_manual_models"]),
+                *(("Auto",) if self.stair_c else ()),
             )
         else:
             self.model_selections = ()
@@ -57,6 +63,7 @@ class PlaybackCommands(Plan):
         self._model_selection = "Motion" if self.relay_manual else "Auto"
         self._model_selection_pending = None
         self._model_switch_ready = True
+        self._available_models = self.model_selections
         self.recording = plant.recording or (
             self.stair_manual and plant.playback_controller.journal is not None
         )
@@ -118,9 +125,23 @@ class PlaybackCommands(Plan):
             raise ValueError("未知地形")
         applied = dict(payload)
         with self._lock:
+            selection = payload.get("model_selection", self._model_selection)
             if "model_selection" in payload and not self._model_switch_ready:
-                raise ValueError("Jump 接管或回切插值尚未完成")
-            if self.stair_manual and (
+                if self.stair_c and self._model_selection == "Auto":
+                    raise ValueError("Stair C 接管、回切或保护暂停，当前不能选模")
+                raise ValueError("Jump 接管或回切尚未完成")
+            if "model_selection" in payload and selection not in self._available_models:
+                raise ValueError("先切回 Motion 再启用 Stair C 自动")
+            if self.stair_c:
+                if "height" in payload and selection != "Auto" and payload["height"] != 0.34:
+                    raise ValueError("仅 Stair C 自动模式允许改变高度")
+                if (
+                    selection == "Auto"
+                    and not self._model_switch_ready
+                    and (values.get("vx") or values.get("yaw") or "height" in payload)
+                ):
+                    raise ValueError("Stair C 接管中；交回后重新输入")
+            if (self.stair_manual or self.stair_c) and (
                 (values.get("vx") or values.get("yaw") or "height" in payload)
                 and (
                     type(payload.get("drive_epoch")) is not int
@@ -164,6 +185,9 @@ class PlaybackCommands(Plan):
                 if self._pending["reset"] or "model_selection" in payload:
                     self._zero_motion()
                     self._jump_pending = False
+                    if self.stair_c:
+                        self._height = 0.34
+                        self._drive_epoch += 1
             if payload.get("quit"):
                 self._quit = True
             if (
@@ -172,7 +196,7 @@ class PlaybackCommands(Plan):
                 or self._quit
                 or payload.get("stop")
                 or "model_selection" in payload
-                or (self.relay_manual and self._model_selection != "Motion")
+                or (self.relay_manual and self._model_selection not in ("Motion", "Auto"))
             ):
                 if self._keyboard_drive:
                     self._zero_motion()
@@ -199,13 +223,19 @@ class PlaybackCommands(Plan):
             self.requests += 1
         return applied
 
-    def set_relay_gates(self, jump_ready, switch_ready):
+    def set_relay_gates(self, jump_ready, switch_ready, available=None):
         # The player thread publishes changes to the trigger gate separately
         # from throttled telemetry. HTTP threads never read the physics state.
-        if (jump_ready, switch_ready) != (self._jump_ready, self._model_switch_ready):
+        models = self.model_selections if available is None else available
+        if (jump_ready, switch_ready, models) != (
+            self._jump_ready,
+            self._model_switch_ready,
+            self._available_models,
+        ):
             with self._lock:
                 self._jump_ready = jump_ready
                 self._model_switch_ready = switch_ready
+                self._available_models = models
                 if not jump_ready:
                     self._jump_pending = False
 
@@ -231,6 +261,10 @@ class PlaybackCommands(Plan):
             with self._lock:
                 result["model_selections"] = self.model_selections
                 result["requested_model_selection"] = self._model_selection
+                if self.stair_c:
+                    result["drive_epoch"] = self._drive_epoch
+                    result["stair_c_variant"] = self.stair_c["variant"]
+                    result["available_models"] = self._available_models
         return result
 
     def clear_motion(self, *, height=None):
@@ -273,6 +307,8 @@ class WebControls(Controls):
         self.next_read = 0.0
         self.next_publish = 0.0
         self._keyboard_ramp = None
+        self._rate_anchor = None
+        self._rate = None
 
     def key(self, keycode):
         # GLFW keyboard never competes with the web command owner.
@@ -301,6 +337,7 @@ class WebControls(Controls):
             self.plan.set_relay_gates(
                 plant.jump_block() is None,
                 not self.plan.relay_manual or plant.model_switch_block() is None,
+                plant.selectable_models() if self.plan.stair_c else None,
             )
         now = time.monotonic()
         if self._keyboard_ramp is not None:
@@ -333,11 +370,24 @@ class WebControls(Controls):
                 self.model_selection = None
                 self.plan.error = None
             self.next_read = now + 0.02
+        if self.paused or self.reset_requested:
+            self._rate_anchor = self._rate = None
         if now >= self.next_publish:
             telemetry = plant.telemetry()
             if self._keyboard_ramp is not None:
                 telemetry = dict(telemetry, keyboard_command=[self.vx, self.yaw])
-            self.plan.publish(telemetry)
+            simulated = telemetry.get("simulation_time_s")
+            if simulated is None:
+                self._rate_anchor = self._rate = None
+            elif not (self.paused or self.reset_requested):
+                anchor = self._rate_anchor
+                if anchor is None or simulated < anchor[1]:
+                    self._rate_anchor = (now, simulated)
+                    self._rate = None
+                elif now - anchor[0] >= 0.5:
+                    self._rate = (simulated - anchor[1]) / (now - anchor[0])
+                    self._rate_anchor = (now, simulated)
+            self.plan.publish(dict(telemetry, real_time_factor=self._rate))
             self.next_publish = now + 0.1
 
 

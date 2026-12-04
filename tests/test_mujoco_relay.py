@@ -3,18 +3,160 @@
 import ctypes as C
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_relay_execution import RelayDrive
 from native_stand.simulation.jump_shared_c import Frame
-from native_stand.simulation.mujoco_relay import HostControl, NativeControls
+from native_stand.simulation.mujoco_relay import HostControl, MujocoWorld, NativeControls
 from native_stand.simulation.playback_panel import WebControls
 from native_stand.simulation.relay_playback import RelayPlayer
 from native_stand.tasks.motion.encoding import encode_task
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_cached_rm_loads_only_solved_main_wheel_contacts_in_order():
+    world = MujocoWorld.__new__(MujocoWorld)
+    contacts = SimpleNamespace(
+        geom=np.array([[-1, 2], [1, -1], [0, -1], [-1, 1], [1, 2], [-1, 2], [2, -1]]),
+        flex=np.array([[7, -1], [-1, 7], [-1, 7], [7, -1], [-1, -1], [8, -1], [-1, 7]]),
+        efc_address=np.array([4, 8, 12, -1, 16, 20, 24]),
+    )
+    world.data = SimpleNamespace(ncon=7, contact=contacts)
+    world.model = object()
+    world.terrain = SimpleNamespace(flex_id=7)
+    world._wheel_slot_by_geom = np.array([-1, 0, 1])
+    world._contact_force, world.normal = np.empty(6), np.zeros(2)
+    solved = []
+
+    def read_force(model, data, index, force):
+        assert model is world.model and data is world.data
+        solved.append(index)
+        force[:] = [3.0, 4.0, 0, 0, 0, 0] if index == 0 else [5.0, 1.0, 0, 0, 0, 0]
+
+    world.mj = SimpleNamespace(mj_contactForce=read_force)
+    world._read_rm_wheel_contacts()
+    assert solved == [0, 1, 6]
+    np.testing.assert_array_equal(world.normal, [5.0, 8.0])
+
+
+def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path):
+    from native_stand.simulation.playback import Controls, run_loop
+
+    drive = RelayDrive(
+        fit(),
+        build(tmp_path / "control.so"),
+        tmp_path / "unused",
+        1,
+        "cpu",
+        [40.0, 40.0, 4.8, 40.0, 40.0, 4.8],
+        track_hp10=False,
+        control_factory=HostControl,
+    )
+    q = torch.tensor([[0.21, 0.23, 0.0, -0.57, 0.54, 0.0]])
+    dq = torch.zeros_like(q)
+    target = q + torch.tensor([[0.05, 0.02, 2.0, -0.02, -0.03, 2.0]])
+    sample = dict(
+        length=torch.full((1, 2), 0.28),
+        omega=torch.zeros(1, 3),
+        gravity=torch.tensor([[0.0, -1.0, 0.0]]),
+        root=torch.zeros(1, 13),
+        COMv=torch.zeros(1, 3),
+        tilt=torch.zeros(1, 2),
+        normal=torch.zeros(1, 2),
+        clearance=torch.zeros(1, 2),
+    )
+    world = SimpleNamespace(
+        device="cpu",
+        drive=drive,
+        jump_ms=850,
+        command=torch.tensor([[0.0, 0.0, 0.34]]),
+        control_fault=torch.zeros(1, dtype=torch.bool),
+        _begin=lambda *, nominal: drive.fresh_episode(q, dq, torch.ones(1, 1)),
+        _binding_packet=lambda: (q, dq),
+        _motion_target=lambda: q,
+        motion=None,
+        sample=sample,
+    )
+    world._motion_obs = lambda: (
+        torch.cat((drive.report(torch.zeros(1, 16), q, dq)[:, :22], encode_task(world.command)), 1),
+        None,
+    )
+    published = []
+    physical = []
+    world.scene = SimpleNamespace(
+        measured=lambda: sample,
+        apply_effort=lambda motor, net: physical.append((drive.tick - 1, drive.adopted.clone())),
+    )
+
+    class ScriptedHost:
+        binding = {"variant": "fixture"}
+        faulted = False
+        frame = None
+        packet = None
+
+        def reset(self, tick, adopted, height):
+            assert tick == 0 and height == pytest.approx(0.34)
+            np.testing.assert_array_equal(adopted, q[0])
+            self.engaged = False
+
+        def pd(self, env, command):
+            tick = env.drive.tick
+            assert drive.target_delay.item() == 0
+            self.engaged = 10 <= tick < 35
+            if tick == 0:
+                assert command == (0, 0, 0.34)
+            if tick == 10:
+                assert command == (2, 0, 0.40)
+            if tick >= 15:
+                assert command == (0, 0, 0.25)
+            owner = "stair" if 15 <= tick < 35 else "motion"
+            self.packet = (tick, owner, (0, 0, 0.25))
+            self.frame = SimpleNamespace(
+                adopted_now=tick in (5, 15, 35),
+                blend_remaining=0,
+                return_tick=35,
+                phase=1 if self.engaged else 0,
+            )
+            return self.frame, target if tick >= 15 else q
+
+        def publish(self, observation, motion, stair):
+            published.append((drive.tick, drive.adopted.clone()))
+
+    p = RelayPlayer.__new__(RelayPlayer)
+    p._initialize(
+        SimpleNamespace(assets={"solver_profile": "closure_contact_tight_v1"}),
+        SimpleNamespace(actor=torch.nn.Identity()),
+        world,
+        manual_models={"stair": object()},
+        stair_c=ScriptedHost(),
+    )
+    controls = Controls(model_selection="Auto")
+    rings = drive.targets, drive.packet, drive.leg.queue
+    run_loop(p, controls, steps=6)
+    assert p.jump_block() == "stair_auto"
+    controls.vx, controls.height = 2.0, 0.40
+    run_loop(p, controls, steps=9)
+    assert p.active_owner == "motion" and p.model_switch_block() == "stair_c_busy"
+    run_loop(p, controls, steps=1)
+    assert p.active_owner == "stair"
+    torch.testing.assert_close(dict(physical)[15], target)
+    run_loop(p, controls, steps=20)
+    assert p.active_owner == "motion" and controls.vx == 0 and controls.height == 0.25
+    assert [x["tick"] for x in p.model_events] == [5, 15, 35]
+    torch.testing.assert_close(dict(published)[30], target)
+    controls.model_selection = "Motion"
+    run_loop(p, controls, steps=5)
+    assert drive.target_delay.item() == 5 and p.handover.count == 1
+    torch.testing.assert_close(dict(physical)[40], target)
+    run_loop(p, controls, steps=44)
+    assert p.jump_block() is None
+    assert all(
+        a is b for a, b in zip(rings, (drive.targets, drive.packet, drive.leg.queue), strict=True)
+    )
 
 
 def fit():
