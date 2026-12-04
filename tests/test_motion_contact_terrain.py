@@ -164,7 +164,8 @@ def test_verified_reset_recovers_left_wheel_after_final_cross_view_mismatch():
     def alias_after_right_write(data, ids):
         right_set(data, ids)
         # The left wheel passed its individual readback before this write.
-        io.mat[0, left.column, 2] = 0.0
+        io.mat[0, left.column, 2] = -388178.1875
+        io.sd[0, left.column] = torch.tensor([388178.1875, 1302.529296875])
         io.mat[1, left.column, :2] = 0.5
         io.sd[1, left.column] = 0
 

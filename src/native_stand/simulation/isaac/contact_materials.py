@@ -253,12 +253,15 @@ class ContactMaterials:
         for attempt in range(3):
             for side, view in enumerate(self.wheels):
                 pending = wrong[:, side]
-                soft_pending = host[pending & soft]
-                if len(soft_pending):
-                    self._compliant[soft_pending, 0, :2] = checked[pending & soft, side, :2]
-                    self._compliant[soft_pending, 0, 2] = desired[pending & soft, side]
-                    self._compliant[soft_pending, 0, 3] = desired[pending & soft, side + 2]
-                    self._write_compliance(side, soft_pending.int())
+                selected = host[pending]
+                if not len(selected):
+                    continue
+                # A corrupted rigid wheel can now carry soft K/C. As on a
+                # normal soft-to-rigid reset, clear C before restoring bounce.
+                self._compliant[selected, 0, :2] = checked[pending, side, :2]
+                self._compliant[selected, 0, 2] = desired[pending, side]
+                self._compliant[selected, 0, 3] = desired[pending, side + 2]
+                self._write_compliance(side, selected.int())
                 rigid = pending & ~soft
                 rows = host[rigid]
                 if not len(rows):
