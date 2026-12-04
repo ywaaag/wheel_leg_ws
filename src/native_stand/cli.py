@@ -1213,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument(
         "--relay-models",
         type=Path,
-        help="MuJoCo RM 接力的 SHA 清单：替换在线 Motion、选择 Stair Actor 和可选 Stair C；保留 Jump 原配对",
+        help="MuJoCo RM 接力的 SHA 清单：替换在线 Motion、选择 Stair Actor；绑定 Stair C 时网页默认自动，M 切回纯 Motion",
     )
     play.add_argument(
         "--engine", choices=("isaac", "mujoco"), help="默认mujoco；isaac为显式接力参考"
@@ -1245,7 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scene",
         choices=("rmuc2027", "source", "stair-two-step", "downhill10"),
         help=(
-            "默认RMUC 2027；source沿来源；stair-two-step用于单独的--stair-pin；"
+            "默认RMUC 2027（四边各扩3m实体地面）；source沿来源；stair-two-step用于单独的--stair-pin；"
             "downhill10为兼容Motion合同的十级下阶；--terrain-map改用H1"
         ),
     )
@@ -1266,7 +1266,7 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument(
         "--panel-port",
         type=int,
-        help="本机网页独占控制端口；键盘加减速斜坡，断线保持最后目标；默认不保存",
+        help="网页独占控制；启用键盘后：空格暂停/继续、R重生、Q降/E升各1cm、M/J/T选模或跳跃；断线保持最后目标",
     )
     play.add_argument(
         "--panel-host",

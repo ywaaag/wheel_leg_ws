@@ -52,6 +52,8 @@ class PlaybackPlan:
             spawn = scene["default_spawn"]
             result["spawn"] = dict(name=spawn, xy_m=scene["spawns"][spawn])
             result["rm_collision"] = scene["collision"]
+            if scene.get("border"):
+                result["rm_border"] = scene["border"]
             if scene["collision"] == "static-cache":
                 from .rmuc_scene import STATIC_CACHE_RUNTIMES
 
@@ -93,6 +95,8 @@ class PlaybackPlan:
                 path=live["checkpoint"], sha256=live["sha256"], input_dim=31, output_dim=6
             )
             result["relay_models"] = models
+            if self.assets.get("relay_stair_c"):
+                result["panel_default_model_selection"] = "Auto"
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -264,7 +268,9 @@ def plan(
     if arena:
         from .rmuc_scene import scene_config
 
-        model_assets["arena_scene"] = scene_config(arena_directory, collision=rm_collision)
+        model_assets["arena_scene"] = scene_config(
+            arena_directory, collision=rm_collision, playback_border=True
+        )
     if terrain_map:
         if job.task != "motion":
             raise ValueError("H1交互地图只支持Motion")
@@ -423,10 +429,12 @@ class Controls:
     model_selection: str | None = None
     teacher_supported: bool = True
 
-    def clear_motion(self, *, height=None):
+    def clear_motion(self, *, height=None, selected_model=None):
         self.vx = self.yaw = 0.0
         if height is not None:
             self.height = height
+        if selected_model is not None:
+            self.model_selection = None
 
     def key(self, keycode):
         if keycode == 32:

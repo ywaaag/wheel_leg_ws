@@ -10,8 +10,8 @@
 <div id="model-control" hidden>
   <h2>模型切换</h2>
   <div class="buttons model-buttons" role="group" aria-label="模型切换">
-    <button id="model-motion" aria-pressed="false">直接切到 Motion</button>
-    <button id="model-stair" aria-pressed="false">直接切到 Stair</button>
+    <button id="model-motion" aria-pressed="false">直接切到 Motion · M</button>
+    <button id="model-stair" aria-pressed="false">直接切到 Stair · T</button>
     <button id="model-recovery" aria-pressed="false" hidden>直接切到 Recovery</button>
     <button id="model-jump" class="primary" hidden disabled>Jump · J</button>
     <button id="model-auto" aria-pressed="false">恢复自动</button>
@@ -22,8 +22,10 @@
 <div class="field"><label for="vx">前进速度 m/s</label><input id="vx" type="number" step="0.25" value="0"></div>
 <div class="field"><label for="yaw">yaw rad/s</label><input id="yaw" type="number" step="0.25" value="0"></div>
 <div class="field"><label for="height">高度 m</label><input id="height" type="number" step="0.01" min="0.20" max="0.40" value="0.34"></div>
+<div class="buttons"><button id="height-down" disabled>降 1 cm · Q</button><button id="height-up" disabled>升 1 cm · E</button></div>
+<p id="height-hint" class="note"></p>
 <button id="send" class="primary">发送数值命令</button>
-<div class="buttons"><button id="pause">暂停</button><button id="resume" class="primary">继续</button><button id="stop">停止命令</button><button id="jump" class="primary" disabled>跳跃 · J</button><button id="reset">重置当前区域</button></div>
+<div class="buttons"><button id="pause">暂停</button><button id="resume" class="primary">继续</button><button id="stop">停止命令</button><button id="jump" class="primary" disabled>跳跃 · J</button><button id="reset">重生 · R</button></div>
 <hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2>网页键盘</h2>
 <p id="jump-hint" class="note">接力跳跃状态读取中</p>
 <button id="keyboard" aria-pressed="false">启用键盘控制</button>
@@ -41,7 +43,7 @@
 </div>
 <p id="key-state" class="note">键盘未启用；先点击启用，再将焦点移出输入框。</p>
 <p id="keyboard-ramp" class="note"></p>
-<p class="note">按住 WASD 或方向键逐渐加速，松键逐渐归零，反向会经过零。空格立即清杆，Esc 清杆并暂停，R 重置；J 按下触发一次跳跃。失焦会释放按键。页面方向按钮逐渐达到目标，保持到下一条指令。</p>
+<p class="note">WASD 或方向键前后转向，松键渐进归零。空格暂停／继续，Esc 清杆并暂停，R 回到当前出生点。Q 降、E 升，一次 1 cm；M 切 Motion，T 切 Stair，J 跳一次。只启用当前绑定的模型。失焦会释放按键。</p>
 <hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2>碰撞地图与区域</h2>
 <select id="scene" aria-label="重置区域"></select><div class="buttons"><button id="spawn">重置到此区域</button><button id="quit" class="danger">关闭播放器</button></div>
 <p class="note">重置到此区域会移动出生点并清空速度和控制历史，保留当前碰撞地图。手动驶过不同区域不会重置。</p>
