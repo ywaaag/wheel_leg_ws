@@ -2,6 +2,8 @@
 
 目标版本：`stair_capability_matrix_v2`。由独立 Stair 负责人在 `dev/stair` 维护。目标、课程晋级、固定模型成绩和实机验收分别记录。本文不改变已有控制器或评分；物理、时序和历史配方见 [Motion／Stair 执行口径](MOTION_EXECUTION_ALIGNMENT.md)。
 
+长期越障与防顶翻演进另见 [Stair 二阶段能力矩阵](STAIR_PHASE2_CAPABILITY_MATRIX.md)；不改变本页一阶段 v2 验收。
+
 ## 领域边界与优先级
 
 实机目标是飞手操作上**两级各高 20 cm、中间踏面深 0.80 m** 的台阶。0.50 m 保留为挑战与回归场景。Motion 以 0.40 m 高姿接近；Stair 负责越棱、让双主轮撑住机体并尽快交回。接回后的姿态、轮位、速度及刹停由 Motion 处理。真实固件 C 保留检测、控制权、动作包采用和原保护。

@@ -46,6 +46,8 @@ Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](do
 
 独立 Stair 的蒸馏、补教与验收使用 [Stair 能力矩阵](docs/STAIR_CAPABILITY_MATRIX.md)。宽单阶验宽速、快提轮和少后摆；Stair 双主轮连续承重 50 ms 后尽快交回。系统必达目标是两级各高 20 cm、中间踏面 0.80 m，末阶由 Motion 低姿停稳。0.50 m 保留为挑战项；各格分别记录 Teacher 资格、数据覆盖和独立验收。
 
+Stair 的长期越障与防顶翻方案见 [二阶段能力矩阵](docs/STAIR_PHASE2_CAPABILITY_MATRIX.md)；当前为独立规划，一阶段仍按 v2 验收。
+
 训练、sim2sim、播放与部署共同遵循[Motion执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md)：Isaac和MuJoCo使用同源完整V4，不额外叠加旧弹簧／C补偿；已有015实机保留原补偿。V4表示等效响应，采集力矩扣除补偿不消除实测q／dq中的补偿影响；当前共享C播放不等于完整电控补偿链验证。采集版本绑定和新050部署边界见该说明。
 
 第二轮第一块的准备配置为`configs/jobs/motion_u1500_turn_focus_v3_prepared.json`：约36%转弯、9%地形和55%基础复习，0.34m固定高度，细化yaw阶梯并检查基础保留。完整u1500来源和准备记录通过数据根SHA引用，缺材料不能直接运行。正式CLI计划检查：`PYTHONPATH=src /home/kellen/anaconda3/envs/issaclab/bin/python -B -m native_stand train --config configs/jobs/motion_u1500_turn_focus_v3_prepared.json --dry-run --json`。配置为零额度，正式提交仍被拒绝；不代表已有GPU或能力验证。具体设计和接续边界见矩阵末节。
