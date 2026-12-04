@@ -3,6 +3,7 @@
 import math
 import time
 from pathlib import Path
+from threading import RLock
 
 from native_stand.students.motion_panel import Plan, ThreadingHTTPServer, handler_for
 
@@ -26,10 +27,16 @@ class PlaybackCommands(Plan):
             if getattr(plant.plan, "assets", {}).get("engine") == "isaac"
             else "MuJoCo",
         )
+        self._lock = RLock()  # Snapshot both the common Plan and the playback gates atomically.
         self.pause_supported = True
         self._paused = True
-        self._height = plant.plan.job.control.height_command_m
-        self.bounds = plant.plan.output_contract.get("height_command_range_m", [0.34, 0.34])
+        self._default_height = self._height = plant.plan.job.control.height_command_m
+        self.bounds = plant.plan.output_contract.get(
+            "height_command_range_m", [self._height, self._height]
+        )
+        self.motion_height_bounds = getattr(plant, "motion_height_bounds", None)
+        if self.motion_height_bounds is not None:
+            self.bounds = self.motion_height_bounds
         self.spawns = list(plant.terrain.spawns) if plant.terrain else ["flat"]
         self._scene_request = None
         self._keyboard_drive = False
@@ -60,7 +67,8 @@ class PlaybackCommands(Plan):
             self.model_selections = ()
         self._drive_epoch = 0
         self._raise_pending = False
-        self._model_selection = "Motion" if self.relay_manual else "Auto"
+        self._default_model = "Motion" if self.relay_manual else "Auto"
+        self._model_selection = self._default_model
         self._model_selection_pending = None
         self._model_switch_ready = True
         self._available_models = self.model_selections
@@ -73,13 +81,40 @@ class PlaybackCommands(Plan):
         self._target = [0.0, 0.0]
         self._keyboard_drive = False
 
+    def _height_block(self):
+        if self._pending["reset"] or self._model_selection_pending is not None:
+            return "等待重生或切模完成"
+        if self.stair_manual and (
+            self._model_selection == "Stair"
+            or self._telemetry.get("owner") == "Stair"
+            or self._model_selection == "Auto"
+            and self._telemetry.get("passed_steps", 0)
+        ):
+            return "当前台阶阶段使用固定高度"
+        if self.jump_supported:
+            if not self._model_switch_ready:
+                return "接管或回切期间不能修改高度"
+            if self._model_selection == "Auto" and self.stair_c:
+                return None
+            if (
+                self.motion_height_bounds is None
+                or self.relay_manual
+                and self._model_selection != "Motion"
+            ):
+                return "当前模型使用固定高度"
+        if self.bounds[0] == self.bounds[1]:
+            return "当前模型使用固定高度"
+        return None
+
     def apply(self, payload):
         allowed = {
             "vx",
             "yaw",
             "keyboard_drive",
             "height",
+            "height_step_cm",
             "paused",
+            "toggle_pause",
             "stop",
             "reset",
             "scene",
@@ -112,9 +147,27 @@ class PlaybackCommands(Plan):
                 raise ValueError(k + "必须为有限数值")
         if "height" in payload and not self.bounds[0] <= payload["height"] <= self.bounds[1]:
             raise ValueError("height超出模型合同")
-        for k in ("paused", "stop", "reset", "quit", "jump_key", "jump", "raise_height"):
+        if "height_step_cm" in payload and (
+            type(payload["height_step_cm"]) is not int
+            or payload["height_step_cm"] not in (-1, 1)
+            or "height" in payload
+        ):
+            raise ValueError("height_step_cm 必须为 -1 或 1，不能同时发送绝对高度")
+        height_requested = "height" in payload or "height_step_cm" in payload
+        for k in (
+            "paused",
+            "toggle_pause",
+            "stop",
+            "reset",
+            "quit",
+            "jump_key",
+            "jump",
+            "raise_height",
+        ):
             if k in payload and type(payload[k]) is not bool:
                 raise ValueError(k + "必须是bool")
+        if "toggle_pause" in payload and "paused" in payload:
+            raise ValueError("toggle_pause 不能与 paused 同时发送")
         if (payload.get("jump") or payload.get("jump_key")) and not self.jump_supported:
             raise ValueError("当前模型不支持接力跳跃")
         if payload.get("raise_height") and not self.stair_manual:
@@ -126,31 +179,53 @@ class PlaybackCommands(Plan):
         applied = dict(payload)
         with self._lock:
             selection = payload.get("model_selection", self._model_selection)
+            reset = bool(payload.get("reset") or "scene" in payload)
+            if height_requested:
+                if reset or "model_selection" in payload:
+                    raise ValueError("请在重生或切模后单独调整高度")
+                if block := self._height_block():
+                    raise ValueError(block)
             if "model_selection" in payload and not self._model_switch_ready:
                 if self.stair_c and self._model_selection == "Auto":
                     raise ValueError("Stair C 接管、回切或保护暂停，当前不能选模")
                 raise ValueError("Jump 接管或回切尚未完成")
             if "model_selection" in payload and selection not in self._available_models:
                 raise ValueError("先切回 Motion 再启用 Stair C 自动")
-            if self.stair_c:
-                if "height" in payload and selection != "Auto" and payload["height"] != 0.34:
-                    raise ValueError("仅 Stair C 自动模式允许改变高度")
-                if (
-                    selection == "Auto"
-                    and not self._model_switch_ready
-                    and (values.get("vx") or values.get("yaw") or "height" in payload)
-                ):
-                    raise ValueError("Stair C 接管中；交回后重新输入")
-            if (self.stair_manual or self.stair_c) and (
-                (values.get("vx") or values.get("yaw") or "height" in payload)
-                and (
-                    type(payload.get("drive_epoch")) is not int
-                    or payload["drive_epoch"] != self._drive_epoch
+            if (
+                self.stair_c
+                and selection == "Auto"
+                and not self._model_switch_ready
+                and (values.get("vx") or values.get("yaw"))
+            ):
+                raise ValueError("Stair C 接管中；交回后重新输入")
+            if (
+                values.get("vx")
+                or values.get("yaw")
+                or height_requested
+                or payload.get("jump")
+                or payload.get("raise_height")
+            ) and (
+                self._pending["reset"]
+                or (
+                    (
+                        "drive_epoch" in payload
+                        or (self.stair_manual or self.stair_c)
+                        and (values.get("vx") or values.get("yaw") or height_requested)
+                    )
+                    and (
+                        type(payload.get("drive_epoch")) is not int
+                        or payload["drive_epoch"] != self._drive_epoch
+                    )
                 )
             ):
                 raise ValueError("操控已清杆，请松杆后重新输入")
+            paused = (
+                not self._paused
+                if payload.get("toggle_pause")
+                else payload.get("paused", self._paused)
+            )
             if payload.get("raise_height"):
-                if self._paused or payload.get("paused") is True:
+                if self._paused or paused or reset:
                     raise ValueError("先继续仿真再抬升")
                 self._raise_pending = True
             if "model_selection" in payload:
@@ -161,42 +236,42 @@ class PlaybackCommands(Plan):
                     self._target[i] = float(payload[k])
             if "height" in payload:
                 self._height = float(payload["height"])
-            if "paused" in payload:
-                self._paused = payload["paused"]
-            if payload.get("stop"):
-                self._zero_motion()
-            if payload.get("reset"):
-                self._pending["reset"] = True
+            if "height_step_cm" in payload:
+                goal = round(self._height + payload["height_step_cm"] * 0.01, 10)
+                self._height = min(self.bounds[1], max(self.bounds[0], goal))
+                applied["height"] = self._height
+            self._paused = paused
+            if payload.get("toggle_pause"):
+                applied["paused"] = paused
             if "scene" in payload:
                 self._scene_request = payload["scene"]
-                self._zero_motion()
+            if reset:
                 self._pending["reset"] = True
-            if self.stair_manual and (payload.get("reset") or "scene" in payload):
-                self._zero_motion()
-                self._height = 0.34
+                self._height = self._default_height
                 self._raise_pending = False
-                self._model_selection = "Auto"
+                self._model_selection = self._default_model
                 self._model_selection_pending = None
-                self._drive_epoch += 1
-            if self.relay_manual:
-                if self._pending["reset"]:
-                    self._model_selection = "Motion"
-                    self._model_selection_pending = None
-                if self._pending["reset"] or "model_selection" in payload:
-                    self._zero_motion()
-                    self._jump_pending = False
-                    if self.stair_c:
-                        self._height = 0.34
-                        self._drive_epoch += 1
+                self._jump_ready = False
+            elif self.relay_manual and "model_selection" in payload:
+                self._height = self._default_height
             if payload.get("quit"):
                 self._quit = True
             if (
-                self._paused
-                or self._pending["reset"]
-                or self._quit
+                reset
+                or payload.get("paused") is True
+                or payload.get("toggle_pause")
                 or payload.get("stop")
                 or "model_selection" in payload
-                or (self.relay_manual and self._model_selection not in ("Motion", "Auto"))
+                or self._quit
+            ):
+                self._zero_motion()
+                self._jump_pending = False
+                self._drive_epoch += 1
+            elif (
+                self._paused
+                or self._pending["reset"]
+                or self.relay_manual
+                and self._model_selection not in ("Motion", "Auto")
             ):
                 if self._keyboard_drive:
                     self._zero_motion()
@@ -215,6 +290,7 @@ class PlaybackCommands(Plan):
                     and not self._pending["reset"]
                     and not self._quit
                     and not self._jump_pending
+                    and not payload.get("stop")
                     and "model_selection" not in payload
                     and (not self.relay_manual or self._model_selection == "Motion")
                 )
@@ -240,29 +316,30 @@ class PlaybackCommands(Plan):
                     self._jump_pending = False
 
     def snapshot(self):
-        result = super().snapshot()
-        result.update(
-            scenes=self.spawns,
-            jump_supported=self.jump_supported,
-            disconnect_behavior="保持最后命令；请先停止或暂停再关闭网页",
-            height_bounds=self.bounds,
-            recording=self.recording,
-            error=self.error,
-            stair_manual=self.stair_manual,
-            keyboard_ramp=dict(
-                vx_accel_m_s2=KEYBOARD_ACCEL_M_S2, yaw_accel_rad_s2=KEYBOARD_YAW_ACCEL_RAD_S2
-            ),
-        )
-        if self.stair_manual:
-            with self._lock:
-                result["drive_epoch"] = self._drive_epoch
+        with self._lock:
+            result = super().snapshot()
+            result.update(
+                scenes=self.spawns,
+                jump_supported=self.jump_supported,
+                jump_ready=self._jump_ready
+                and not self._jump_pending
+                and not self._pending["reset"],
+                disconnect_behavior="保持最后命令；请先停止或暂停再关闭网页",
+                height_bounds=self.bounds,
+                height_block=self._height_block(),
+                drive_epoch=self._drive_epoch,
+                recording=self.recording,
+                error=self.error,
+                stair_manual=self.stair_manual,
+                keyboard_ramp=dict(
+                    vx_accel_m_s2=KEYBOARD_ACCEL_M_S2, yaw_accel_rad_s2=KEYBOARD_YAW_ACCEL_RAD_S2
+                ),
+            )
+            if self.stair_manual or self.relay_manual:
                 result["requested_model_selection"] = self._model_selection
-        if self.relay_manual:
-            with self._lock:
+            if self.relay_manual:
                 result["model_selections"] = self.model_selections
-                result["requested_model_selection"] = self._model_selection
                 if self.stair_c:
-                    result["drive_epoch"] = self._drive_epoch
                     result["stair_c_variant"] = self.stair_c["variant"]
                     result["available_models"] = self._available_models
         return result
@@ -322,21 +399,22 @@ class WebControls(Controls):
 
     def fault(self, error):
         self.paused = True
-        if self._keyboard_ramp is not None:
-            self._keyboard_ramp = None
-            super().clear_motion()
+        self._keyboard_ramp = None
+        self.jump_requested = self.raise_requested = False
+        super().clear_motion()
         with self.plan._lock:
             self.plan._paused = True
-            if self.plan._keyboard_drive:
-                self.plan._zero_motion()
-            self.plan._jump_pending = False
+            self.plan._zero_motion()
+            self.plan._drive_epoch += 1
+            self.plan._jump_pending = self.plan._raise_pending = False
             self.plan.error = error
 
     def sync(self, plant):
         if self.plan.jump_supported:
             self.plan.set_relay_gates(
                 plant.jump_block() is None,
-                not self.plan.relay_manual or plant.model_switch_block() is None,
+                not (self.plan.relay_manual or self.plan.motion_height_bounds is not None)
+                or plant.model_switch_block() is None,
                 plant.selectable_models() if self.plan.stair_c else None,
             )
         now = time.monotonic()
@@ -368,7 +446,9 @@ class WebControls(Controls):
             if row["reset"]:
                 self.raise_requested = False
                 self.model_selection = None
-                self.plan.error = None
+                with self.plan._lock:
+                    self.plan.error = None
+                self.next_publish = 0.0
             self.next_read = now + 0.02
         if self.paused or self.reset_requested:
             self._rate_anchor = self._rate = None

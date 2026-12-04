@@ -178,6 +178,7 @@ class MujocoWorld:
             from .rmuc_scene import Arena
 
             self.terrain = Arena(prepared.assets["arena_scene"])
+            self.motion_height_bounds = self.decoder.center.height_range_m
         self.model, self.refs = model_from_description(
             description,
             physical_probe=True,
@@ -417,7 +418,10 @@ class MujocoWorld:
         obs, _ = self._motion_obs()
         with torch.inference_mode():
             raw = self.motion.mean(obs)
-        target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
+        if self.terrain is not None and not torch.equal(self.command[:, 2], self.height):
+            target = self.decoder.decode(raw, self.command[:, 2])["requested_target"]
+        else:
+            target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
         return (target, raw) if return_mean else target
 
     def apply_effort(self, motor, NET):
@@ -455,13 +459,13 @@ class MujocoWorld:
         if not d.ncon:
             return
         contacts = d.contact
-        flex = self.terrain.flex_id
+        ground_geom = self.terrain.contact_geom
         rows = zip(contacts.geom, contacts.flex, contacts.efc_address, strict=True)
         # Read the columns as views without constructing a Python MjContact per row.
         for index, ((a, b), (fa, fb), address) in enumerate(rows):
             if address < 0:
                 continue
-            geom = b if fa == flex and b >= 0 else a if fb == flex else -1
+            geom = ground_geom(a, b, fa, fb)
             if geom >= 0 and (slot := self._wheel_slot_by_geom[geom]) >= 0:
                 mj.mj_contactForce(m, d, index, self._contact_force)
                 self.normal[slot] += max(0.0, float(self._contact_force[0]))

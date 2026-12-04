@@ -52,6 +52,8 @@ class PlaybackPlan:
             spawn = scene["default_spawn"]
             result["spawn"] = dict(name=spawn, xy_m=scene["spawns"][spawn])
             result["rm_collision"] = scene["collision"]
+            if scene.get("border"):
+                result["rm_border"] = scene["border"]
             if scene["collision"] == "static-cache":
                 from .rmuc_scene import STATIC_CACHE_RUNTIMES
 
@@ -264,7 +266,9 @@ def plan(
     if arena:
         from .rmuc_scene import scene_config
 
-        model_assets["arena_scene"] = scene_config(arena_directory, collision=rm_collision)
+        model_assets["arena_scene"] = scene_config(
+            arena_directory, collision=rm_collision, playback_border=True
+        )
     if terrain_map:
         if job.task != "motion":
             raise ValueError("H1交互地图只支持Motion")

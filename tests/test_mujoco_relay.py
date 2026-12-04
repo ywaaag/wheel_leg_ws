@@ -19,6 +19,7 @@ from native_stand.simulation.mujoco_relay import (
 )
 from native_stand.simulation.playback_panel import WebControls
 from native_stand.simulation.relay_playback import RelayPlayer
+from native_stand.simulation.rmuc_scene import Arena
 from native_stand.tasks.motion.encoding import encode_task
 
 FROZEN_TEST_SCOPE = "PORTABLE"
@@ -51,13 +52,15 @@ def test_measurement_snapshot_keeps_cpu_values_and_owns_readback():
 def test_cached_rm_loads_only_solved_main_wheel_contacts_in_order():
     world = MujocoWorld.__new__(MujocoWorld)
     contacts = SimpleNamespace(
-        geom=np.array([[-1, 2], [1, -1], [0, -1], [-1, 1], [1, 2], [-1, 2], [2, -1]]),
-        flex=np.array([[7, -1], [-1, 7], [-1, 7], [7, -1], [-1, -1], [8, -1], [-1, 7]]),
-        efc_address=np.array([4, 8, 12, -1, 16, 20, 24]),
+        geom=np.array([[-1, 2], [1, -1], [0, -1], [-1, 1], [1, 2], [-1, 2], [2, -1], [1, 3]]),
+        flex=np.array([[7, -1], [-1, 7], [-1, 7], [7, -1], [-1, -1], [8, -1], [-1, 7], [-1, -1]]),
+        efc_address=np.array([4, 8, 12, -1, 16, 20, 24, 28]),
     )
-    world.data = SimpleNamespace(ncon=7, contact=contacts)
+    world.data = SimpleNamespace(ncon=8, contact=contacts)
     world.model = object()
-    world.terrain = SimpleNamespace(flex_id=7)
+    world.terrain = Arena.__new__(Arena)
+    world.terrain.flex_id = 7
+    world.terrain.border_ids = frozenset({3})
     world._wheel_slot_by_geom = np.array([-1, 0, 1])
     world._contact_force, world.normal = np.empty(6), np.zeros(2)
     solved = []
@@ -69,8 +72,8 @@ def test_cached_rm_loads_only_solved_main_wheel_contacts_in_order():
 
     world.mj = SimpleNamespace(mj_contactForce=read_force)
     world._read_rm_wheel_contacts()
-    assert solved == [0, 1, 6]
-    np.testing.assert_array_equal(world.normal, [5.0, 8.0])
+    assert solved == [0, 1, 6, 7]
+    np.testing.assert_array_equal(world.normal, [10.0, 8.0])
 
 
 def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path):
@@ -295,6 +298,9 @@ def test_native_j_release_and_focus_loss_do_not_repeat():
 
 
 def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_path):
+    from native_stand.tasks.motion.action_contract import ActionDecoder
+    from native_stand.tasks.motion.spec import CenterSpec
+
     drive = RelayDrive(
         fit(),
         build(tmp_path / "control.so"),
@@ -317,20 +323,56 @@ def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_
         normal=torch.zeros(1, 2),
         clearance=torch.zeros(1, 2),
     )
-    world = SimpleNamespace(
+    world = MujocoWorld.__new__(MujocoWorld)
+    world.__dict__.update(
         device="cpu",
         drive=drive,
         jump_ms=850,
         command=torch.tensor([[0.0, 0.0, 0.34]]),
+        terrain=SimpleNamespace(
+            config={"version": "RM"},
+            spawns={"flat": [0, 0]},
+            default_spawn="flat",
+            region=lambda _xy: "RM",
+        ),
+        motion_height_bounds=(0.20, 0.40),
         control_fault=torch.zeros(1, dtype=torch.bool),
-        _begin=lambda *, nominal: drive.fresh_episode(q, dq, torch.ones(1, 1)),
+        _begin=lambda *, nominal, spawn: drive.fresh_episode(q, dq, torch.ones(1, 1)),
         _binding_packet=lambda: (q, dq),
-        _motion_target=lambda: q,
         sample=sample,
-        leg_center=torch.zeros(1, 4),
         action_scale=torch.tensor([[1.5, 1.5, 80.0] * 2]),
         action_cap=torch.tensor([[1.5, 1.5, 80.0] * 2]),
     )
+    center = CenterSpec(
+        hip_above_root_m=0.035,
+        wheel_radius_m=0.06,
+        equivalent_upper_m=0.20,
+        equivalent_lower_m=0.20,
+        hip_zero_deg=47.1,
+        active_zero_deg=47.1,
+        support_offset_rad=(0.02, 0.03, -0.02, 0.03),
+        height_range_m=(0.20, 0.40),
+        height_command_m=0.34,
+    )
+    world.decoder = ActionDecoder("fixture", center, 0.50, 80.0)
+    world.height = torch.tensor([0.34])
+    world.leg_center = center.centers(world.height)
+    mean = torch.tensor([[0.1, 0.2, 0.03, -0.1, 0.2, 0.03]])
+    world.motion_center = world.decoder.decode(torch.zeros_like(mean), world.height)[
+        "requested_target"
+    ]
+    world.motion_scale = mean.new_tensor([0.5, 0.5, 80.0] * 2)
+    motion_seen, jump_seen = [], []
+
+    def motion_mean(obs):
+        motion_seen.append(obs.clone())
+        return mean
+
+    def jump_mean(obs):
+        jump_seen.append(obs.clone())
+        return torch.zeros_like(mean)
+
+    world.motion = SimpleNamespace(mean=motion_mean)
     physics = []
     world.scene = SimpleNamespace(
         measured=lambda: sample, apply_effort=lambda motor, net: physics.append(drive.tick)
@@ -360,7 +402,7 @@ def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_
             job=SimpleNamespace(control=SimpleNamespace(height_command_m=0.34)),
             output_contract={},
         ),
-        SimpleNamespace(actor=torch.nn.Identity(), mean=lambda obs: q.new_zeros(1, 6)),
+        SimpleNamespace(actor=torch.nn.Identity(), mean=jump_mean),
         world,
         manual_models={role: actor(role) for role in targets},
     )
@@ -402,24 +444,39 @@ def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_
     key.plan.apply({"model_selection": "Motion"})
     advance(61)
     assert p.active_owner == "motion" and p.jump_block() is None
+    key.plan.apply({"height": 0.25})
+    advance(75)
+    assert p.telemetry()["adopted_command"][2] == 0.34
+    assert motion_seen[-1][0, 24].item() == pytest.approx(0.50)
+    advance(76)
+    assert p.telemetry()["adopted_command"][2] == 0.25
+    torch.testing.assert_close(
+        drive.adopted, world.decoder.decode(mean, torch.tensor([0.25]))["requested_target"]
+    )
+    assert drive.command[0, 2].item() == pytest.approx(0.34)
     sync()
     assert key.plan.apply({"jump": True})["jump_accepted"]
-    advance(77)
+    advance(87)
     assert p.active_owner == "jump"
+    torch.testing.assert_close(jump_seen[0][0, 112], torch.tensor(0.68))
+    assert p.telemetry()["adopted_command"][2] == 0.34
     with pytest.raises(ValueError, match="Jump 接管"):
         key.plan.apply({"model_selection": "Recovery"})
-    advance(927)
+    with pytest.raises(ValueError, match="回切期间"):
+        key.plan.apply({"height_step_cm": 1})
+    advance(937)
     assert p.active_owner == "motion"
+    assert p.telemetry()["adopted_command"][2] == 0.25
     with pytest.raises(ValueError, match="回切"):
         key.plan.apply({"model_selection": "Stair"})
-    advance(951)
+    advance(961)
     assert p.jump_block() is None and p.resets == 1
     assert [(e["tick"], e["owner"]) for e in p.model_events] == [
         (5, "stair"),
         (15, "recovery"),
         (25, "motion"),
-        (75, "jump"),
-        (925, "motion"),
+        (85, "jump"),
+        (935, "motion"),
     ]
     assert all(
         a is b
@@ -429,4 +486,4 @@ def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_
             strict=True,
         )
     )
-    assert physics == list(range(1, 952))
+    assert physics == list(range(1, 962))

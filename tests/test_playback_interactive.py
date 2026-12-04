@@ -107,6 +107,7 @@ def test_panel_rate_uses_active_simulation_time_and_resets_after_pause(monkeypat
 
 def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
     p = plant_stub()
+    p.motion_height_bounds = (0.20, 0.40)
     p.plan.assets = {
         "relay_inputs": "jump",
         "relay_manual_models": {"stair": {}},
@@ -117,17 +118,27 @@ def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
     }
     panel = PlaybackCommands(p)
     assert panel.snapshot()["model_selections"] == ("Motion", "Stair", "Auto")
-    with pytest.raises(ValueError, match="自动模式允许"):
-        panel.apply({"height": 0.40})
+    epoch = panel.snapshot()["drive_epoch"]
+    panel.apply({"height": 0.20, "drive_epoch": epoch})
+    for step, expected in [(1, 0.21), (1, 0.22), (-1, 0.21), (-1, 0.20), (-1, 0.20)]:
+        assert panel.apply({"height_step_cm": step, "drive_epoch": epoch})["height"] == expected
+    panel.apply({"model_selection": "Stair"})
+    panel.consume()
+    with pytest.raises(ValueError, match="固定高度"):
+        panel.apply({"height_step_cm": 1})
+    panel.apply({"model_selection": "Motion"})
     panel.set_relay_gates(False, True, ("Motion", "Stair"))
     with pytest.raises(ValueError, match="先切回 Motion"):
         panel.apply({"model_selection": "Auto"})
     panel.set_relay_gates(False, True, ("Motion", "Stair", "Auto"))
     panel.apply({"model_selection": "Auto", "paused": False})
     epoch = panel.snapshot()["drive_epoch"]
+    assert panel.consume()["model_selection"] == "Auto"
     panel.apply({"height": 0.40, "vx": 1.7, "drive_epoch": epoch})
     assert panel.snapshot()["height"] == 0.40 and not panel.apply({"jump": True})["jump_accepted"]
     panel.set_relay_gates(False, False)
+    with pytest.raises(ValueError, match="回切期间"):
+        panel.apply({"height_step_cm": -1, "drive_epoch": epoch})
     with pytest.raises(ValueError, match="Stair C 接管"):
         panel.apply({"vx": 1.7, "drive_epoch": epoch})
     panel.clear_motion(height=0.25)
@@ -137,6 +148,37 @@ def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
     assert panel.snapshot()["height"] == 0.25 and panel.snapshot()["target"]["vx"] == 0
     panel.apply({"reset": True})
     assert panel.snapshot()["requested_model_selection"] == "Motion"
+
+
+def test_space_toggles_server_pause_and_respawn_clears_fault_and_commands():
+    plant = plant_stub()
+    controls = WebControls(plant)
+    assert controls.plan.apply({"toggle_pause": True})["paused"] is False
+    epoch = controls.plan.snapshot()["drive_epoch"]
+    controls.plan.apply({"keyboard_drive": {"vx": 1.0, "yaw": 0.5}, "drive_epoch": epoch})
+    assert controls.plan.apply({"toggle_pause": True})["paused"] is True
+    with pytest.raises(ValueError, match="已清杆"):
+        controls.plan.apply({"keyboard_drive": {"vx": 1.0, "yaw": 0.5}, "drive_epoch": epoch})
+    controls.fault("离开有限RM地图")
+    controls.plan.apply({"height_step_cm": 1})
+    controls.plan.apply({"reset": True})
+
+    def step(_):
+        assert not controls.reset_requested and (controls.vx, controls.yaw) == (0, 0)
+        plant.execution.tick += 1
+
+    def reset():
+        assert controls.paused and controls.height == 0.34
+        assert controls.plan.snapshot()["error"] is None
+        plant.execution.tick = 0
+        controls.plan.apply({"toggle_pause": True})
+        controls.next_read = 0
+
+    plant.physics_dt = 0
+    plant.execution.tick = 40
+    plant.step, plant.reset = step, reset
+    playback.run_loop(plant, controls, steps=1)
+    assert plant.execution.tick == 1
 
 
 @pytest.mark.parametrize(
@@ -186,6 +228,10 @@ def test_keyboard_clear_cancels_ramp_without_replaying_old_target(command):
         {"keyboard_drive": {"vx": 1.0}},
         {"keyboard_drive": {"vx": 1.0, "yaw": float("inf")}},
         {"keyboard_drive": {"vx": 1.0, "yaw": 0.0}, "vx": 2.0},
+        {"height_step_cm": True},
+        {"height_step_cm": 2},
+        {"height_step_cm": 1, "height": 0.34},
+        {"toggle_pause": True, "paused": False},
     ],
 )
 def test_invalid_commands_are_atomic(payload):

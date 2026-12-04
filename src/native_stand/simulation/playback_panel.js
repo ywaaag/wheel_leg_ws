@@ -4,9 +4,9 @@
  */
 'use strict';
 const $ = id => document.getElementById(id);
-const state = {enabled:false, connected:false, paused:true, held:new Set(), pending:null,
-  sending:false, resets:null, lastTime:null, scenes:'', stopping:false, driveEpoch:null,
-  pointer:null, motionEnabled:true, commandHeight:null};
+const state = {enabled:false, connected:false, paused:true, held:new Set(), pending:[],
+  sending:false, resets:null, lastTime:null, scenes:'', driveEpoch:null,
+  pointer:null, motionEnabled:true, commandHeight:null, requests:-1};
 const history = [];
 const aliases = {KeyW:'forward',ArrowUp:'forward',KeyS:'backward',ArrowDown:'backward',
   KeyA:'left',ArrowLeft:'left',KeyD:'right',ArrowRight:'right'};
@@ -20,36 +20,41 @@ async function post(payload, keepalive=false) {
   const response=await fetch('/command',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(payload),keepalive});
   const data=await response.json();
-  if(!response.ok)throw Error(data.error || response.status);
+  if(!response.ok)throw Object.assign(Error(data.error || response.status),{rejected:response.status===400});
   return data;
 }
-// Serialize changes and coalesce unstarted requests, so key-up never overtakes
-// key-down and stale commands do not accumulate behind a slow connection.
+// Coalesce only consecutive direction updates. Each discrete key press is a
+// separate request, including two quick taps before the next telemetry poll.
 async function drain() {
   if(state.sending)return;
   state.sending=true;
   try {
-    while(state.pending!==null) {
-      const payload=state.pending;state.pending=null;
+    while(state.pending.length) {
+      const {payload,epoch}=state.pending.shift();
+      if(epoch!==null&&epoch!==state.driveEpoch)continue;
       try {
-        const data=await post(payload);
-        report(data.applied?.jump_accepted===false?'跳跃请求已忽略，请等到可触发再按':'命令已接收；实际采用值见反馈');
+        const data=await post(withEpoch(payload));
+        render(data);
+        report(data.applied?.jump_accepted===false?'跳跃请求已忽略，请等到可触发再按':
+          payload.height_step_cm?'高度目标 '+fmt(data.applied.height,2)+' m':'命令已接收；实际采用值见反馈');
       }
-      catch(error){report('发送失败：'+error.message);state.pending=null;state.held.clear();state.connected=false;paintKeys();}
+      catch(error){
+        report('发送失败：'+error.message);
+        if(!error.rejected){state.pending=[];state.held.clear();resetStick();state.connected=false;paintKeys();}
+      }
     }
   } finally {state.sending=false;}
 }
 function withEpoch(payload) {
   return state.driveEpoch===null?payload:{...payload,drive_epoch:state.driveEpoch};
 }
-function enqueue(payload) {
-  const pending=state.pending??{};
-  if('keyboard_drive' in payload){
-    delete pending.vx;delete pending.yaw;
-  } else if('vx' in payload||'yaw' in payload||payload.stop){
-    delete pending.keyboard_drive;
-  }
-  state.pending={...pending,...withEpoch(payload)};void drain();
+function enqueue(payload, continuous=false) {
+  const usesDrive=['vx','yaw','height','height_step_cm','keyboard_drive','jump','raise_height']
+    .some(k=>k in payload);
+  const change={payload,continuous,epoch:usesDrive?state.driveEpoch:null};
+  if(continuous&&state.pending.at(-1)?.continuous)state.pending[state.pending.length-1]=change;
+  else state.pending.push(change);
+  void drain();
 }
 function editable(element) {
   return !!element && (element.isContentEditable || ['INPUT','SELECT','TEXTAREA'].includes(element.tagName));
@@ -75,18 +80,23 @@ function movement() {
   return {vx:vx?vx*positive('key-speed'):0, yaw:yaw?yaw*positive('key-yaw'):0};
 }
 function sendHeld() {
-  try {enqueue({keyboard_drive:movement()});}
-  catch(error){state.held.clear();enqueue({keyboard_drive:{vx:0,yaw:0}});report(error.message);}
+  try {enqueue({keyboard_drive:movement()},true);}
+  catch(error){state.held.clear();enqueue({keyboard_drive:{vx:0,yaw:0}},true);report(error.message);}
   paintKeys();
 }
 function releaseKeys() {
   const stick=state.pointer!==null, held=state.held.size>0;
   state.held.clear();resetStick();
-  if(stick)enqueue({vx:0,yaw:0});
-  else if(held)enqueue({keyboard_drive:{vx:0,yaw:0}});
+  if(stick)enqueue({vx:0,yaw:0},true);
+  else if(held)enqueue({keyboard_drive:{vx:0,yaw:0}},true);
   paintKeys();
 }
-function command(payload) {state.held.clear();resetStick();paintKeys();enqueue(payload);}
+function command(payload) {
+  state.held.clear();resetStick();paintKeys();
+  if(payload.reset||'scene' in payload||payload.quit)state.pending=[];
+  else state.pending=state.pending.filter(row=>!row.continuous&&!row.payload.jump);
+  enqueue(payload);
+}
 function resetStick() {
   state.pointer=null;$('stick-knob').style.transform='';
 }
@@ -96,8 +106,8 @@ function moveStick(event) {
   const scale=Math.max(1,Math.hypot(x,y));
   const turn=x/scale, speed=-y/scale;
   $('stick-knob').style.transform='translate('+(turn*(r-20))+'px,'+(-speed*(r-20))+'px)';
-  try {enqueue({vx:speed*positive('key-speed'),yaw:-turn*positive('key-yaw')});}
-  catch(error){resetStick();enqueue({vx:0,yaw:0});report(error.message);}
+  try {enqueue({vx:speed*positive('key-speed'),yaw:-turn*positive('key-yaw')},true);}
+  catch(error){resetStick();enqueue({vx:0,yaw:0},true);report(error.message);}
 }
 $('stick').addEventListener('pointerdown',event=>{
   if(state.paused||state.pointer!==null||!state.connected||event.button!==0)return;
@@ -107,31 +117,43 @@ $('stick').addEventListener('pointerdown',event=>{
 $('stick').addEventListener('pointermove',event=>{if(state.pointer===event.pointerId)moveStick(event);});
 for(const type of ['pointerup','pointercancel','lostpointercapture']){
   $('stick').addEventListener(type,event=>{
-    if(state.pointer===event.pointerId){resetStick();enqueue({vx:0,yaw:0});}
+    if(state.pointer===event.pointerId){resetStick();enqueue({vx:0,yaw:0},true);}
   });
 }
 $('raise').addEventListener('click',()=>enqueue({raise_height:true}));
 const modelButtons={Motion:'model-motion',Stair:'model-stair',Recovery:'model-recovery',Auto:'model-auto'};
+function selectModel(model) {
+  const button=$(modelButtons[model]);
+  if(!$('model-control').hidden&&!button.hidden&&!button.disabled)
+    command({model_selection:model,stop:true});
+}
+function stepHeight(delta) {
+  if(!$('height').disabled)enqueue({height_step_cm:delta});
+  else report($('height-hint').textContent);
+}
+$('height-down').onclick=()=>stepHeight(-1);
+$('height-up').onclick=()=>stepHeight(1);
 for(const [model,id] of Object.entries(modelButtons)){
-  $(id).addEventListener('click',()=>command({model_selection:model,stop:true}));
+  $(id).addEventListener('click',()=>selectModel(model));
 }
 $('keyboard').addEventListener('click',()=>{
   state.enabled=!state.enabled;releaseKeys();$('keyboard').blur();
 });
 document.addEventListener('keydown',event=>{
   if(!state.enabled||!state.connected||event.isComposing||event.ctrlKey||event.metaKey||event.altKey||editable(event.target))return;
-  if(event.code==='KeyJ') {event.preventDefault();if(!event.repeat)requestJump();return;}
-  if(event.code==='KeyH' && state.driveEpoch!==null){
-    event.preventDefault();if(!event.repeat&&!$('raise').disabled)enqueue({raise_height:true});return;
-  }
+  const action=shortcuts[event.code];
+  if(action){event.preventDefault();if(!event.repeat)action();return;}
   if(aliases[event.code]) {
     event.preventDefault();if(state.paused||!state.motionEnabled||event.repeat||state.held.has(event.code)||state.pointer!==null)return;
     state.held.add(event.code);sendHeld();
-  } else if(event.code==='Space'||event.code==='Escape'||event.code==='KeyR') {
-    event.preventDefault();if(event.repeat)return;
-    command(event.code==='Space'?{stop:true}:event.code==='Escape'?{stop:true,paused:true}:{stop:true,reset:true});
   }
 });
+const shortcuts={
+  Space:()=>command({toggle_pause:true}),Escape:()=>command({paused:true,stop:true}),
+  KeyR:()=>command({reset:true}),KeyQ:()=>stepHeight(-1),KeyE:()=>stepHeight(1),
+  KeyM:()=>selectModel('Motion'),KeyJ:requestJump,KeyT:()=>selectModel('Stair'),
+  KeyH:()=>{if(!$('stair-pad').hidden&&!$('raise').disabled)enqueue({raise_height:true});}
+};
 document.addEventListener('keyup',event=>{
   if(!state.held.has(event.code))return;
   event.preventDefault();state.held.delete(event.code);sendHeld();
@@ -153,7 +175,7 @@ for(const [id,payload] of Object.entries({pause:{paused:true,stop:true},resume:{
   stop:{stop:true},'pad-stop':{stop:true},reset:{reset:true,stop:true},quit:{quit:true,stop:true}})) {
   $(id).addEventListener('click',()=>command(payload));
 }
-$('spawn').addEventListener('click',()=>command({scene:$('scene').value,vx:0,yaw:0}));
+$('spawn').addEventListener('click',()=>command({scene:$('scene').value}));
 document.querySelectorAll('[data-drive]').forEach(button=>button.addEventListener('click',()=>{
   if(state.paused||!state.connected)return;
   try {const dir=button.dataset.drive;command({keyboard_drive:{
@@ -182,20 +204,18 @@ function curves(){for(const [field,index]of [['vx',0],['yaw',1],['height',2]])dr
   {get:p=>p[field],color:'#68adff'},{get:p=>p.command?.[index],color:'#ffc477',dash:true}]);
   draw('posture-chart',[{get:p=>p.roll,color:'#68adff'},{get:p=>p.pitch,color:'#53d6a0'}]);}
 function render(data) {
+  if(state.connected&&(data.requests<state.requests||(state.driveEpoch!==null&&data.drive_epoch<state.driveEpoch)))return;
   const t=data.telemetry||{};
+  state.requests=data.requests;
+  if(state.driveEpoch!==null&&state.driveEpoch!==data.drive_epoch){
+    resetStick();state.held.clear();
+    state.pending=state.pending.filter(row=>row.epoch===null||row.epoch===data.drive_epoch);
+    $('vx').value='0';$('yaw').value='0';
+  }
+  if(data.stair_manual&&state.driveEpoch===null){$('key-speed').value='1.60';$('key-yaw').value='0.35';}
+  state.driveEpoch=data.drive_epoch;
   state.paused=!!data.paused;state.connected=true;
   if(data.stair_manual){
-    if(state.driveEpoch===null){$('key-speed').value='1.60';$('key-yaw').value='0.35';}
-    else if(state.driveEpoch!==data.drive_epoch){
-      resetStick();state.held.clear();
-      // A clear at a real handoff invalidates input already queued in the browser.
-      if(state.pending!==null){
-        for(const key of ['vx','yaw','height','keyboard_drive','drive_epoch'])delete state.pending[key];
-        if(!Object.keys(state.pending).length)state.pending=null;
-      }
-      $('vx').value='0';$('yaw').value='0';paintKeys();
-    }
-    state.driveEpoch=data.drive_epoch;
     $('stair-pad').hidden=false;
     $('model-control').hidden=false;
     $('model-badge').hidden=false;
@@ -215,7 +235,6 @@ function render(data) {
       (data.paused?'选模已排队，点击继续后生效':'等待 V4 采用新目标') :
       (locked?'手动锁定 '+selected+'，不自动交接':'自动接力；可随时直接指定模型');
     $('raise').disabled=state.paused||t.raise_block!==null;
-    $('height').disabled=t.owner==='Stair'||(!locked&&(t.passed_steps??0)>0);
     $('stair-hint').textContent=locked?(t.owner==='Stair'?'Stair 采用固定 0.25 m 合同':'Motion 由飞手操控'):
       t.rise_remaining_ms>0?'抬升剩余 '+t.rise_remaining_ms+' ms':
       t.second_armed?'二阶已待触发：保持前推至主轮触阶':
@@ -232,11 +251,8 @@ function render(data) {
   $('model-control').hidden=!mixed&&!data.stair_manual;
   $('model-auto').hidden=mixed&&!data.stair_c_variant;
   $('model-recovery').hidden=!mixed;
-  $('jump').disabled=!data.jump_supported||state.paused||t.jump_ready!==true;
-  if($('jump').disabled&&state.pending?.jump){
-    delete state.pending.jump;
-    if(!Object.keys(state.pending).length)state.pending=null;
-  }
+  $('jump').disabled=!data.jump_supported||state.paused||data.jump_ready!==true;
+  if($('jump').disabled)state.pending=state.pending.filter(row=>!row.payload.jump);
   if(data.jump_supported){
     $('model-badge').hidden=false;
     $('active-model').textContent=jumpOwner??'等待首包';
@@ -244,34 +260,28 @@ function render(data) {
     $('title-actor').textContent='Jump 接力';
     document.title='Jump 接力 · '+data.backend;
     $('panel-subtitle').textContent='Motion → Jump → Motion · '+data.backend;
-    if(!stairAuto||state.commandHeight!==data.height)$('height').value=String(data.height);
-    state.commandHeight=data.height;
-    $('height').disabled=true;
     const hint=t.jump_block==='jump'?'Jump 接管剩余 '+t.jump_remaining_ms+' ms':
       t.jump_block==='return_blend'?'Motion 已接回 · 插值剩余 '+t.return_blend_remaining_ms+' ms':
       t.jump_block==='history'?'等待真实历史 '+t.jump_history_frames+'/5':
       t.jump_block==='select_motion'?'先切回 Motion，再等待五帧历史':
       t.jump_block==='stair_auto'?'退出 Stair C 自动并切回 Motion 后可跳跃':
       t.jump_block==='pending'?'等待下一个策略周期':
-      t.jump_ready===true?'可触发：点击跳跃，或启用键盘后按 J':'等待播放器读回';
+      data.jump_ready?'可触发：点击跳跃，或启用键盘后按 J':'等待播放器读回';
     $('jump-hint').textContent=state.paused
-      ?(t.jump_ready===true?'已暂停 · 继续后可触发':'已暂停 · '+hint):hint;
+      ?(data.jump_ready?'已暂停 · 继续后可触发':'已暂停 · '+hint):hint;
   } else $('jump-hint').textContent='当前模型未启用接力跳跃';
   if(data.stair_c_variant){
-    if(state.driveEpoch!==null&&state.driveEpoch!==data.drive_epoch){
-      state.held.clear();resetStick();paintKeys();
-      if(state.pending!==null){
-        for(const k of ['vx','yaw','height','keyboard_drive'])delete state.pending[k];
-        if(Object.keys(state.pending).every(k=>k==='drive_epoch'))state.pending=null;
-      }
-      $('vx').value='0';$('yaw').value='0';
-    }
-    state.driveEpoch=data.drive_epoch;
     $('model-auto').textContent='Stair C 自动';
   }
   state.motionEnabled=!mixed||(desired==='Motion'&&(t.policy_owner==='motion'||t.policy_owner==='jump'))
     ||(stairAuto&&!t.model_switch_block&&t.owner==='motion'&&!!t.stair_c);
-  if(stairAuto)$('height').disabled=!state.motionEnabled;
+  const height=$('height'), bound=data.height_bounds;
+  if(state.commandHeight!==data.height&&document.activeElement!==height){
+    height.value=String(data.height);state.commandHeight=data.height;
+  }
+  height.min=bound[0];height.max=bound[1];
+  height.disabled=$('height-up').disabled=$('height-down').disabled=!!data.height_block;
+  $('height-hint').textContent=data.height_block??'指令范围 '+fmt(bound[0],2)+'–'+fmt(bound[1],2)+' m';
   for(const id of ['vx','yaw','send'])$(id).disabled=!state.motionEnabled;
   document.querySelectorAll('[data-drive]').forEach(b=>{b.disabled=!state.motionEnabled;});
   if(mixed){
@@ -306,7 +316,6 @@ function render(data) {
     if(data.scenes.includes(t.spawn))$('scene').value=t.spawn;
     state.scenes=sceneKey;
   }
-  if(Array.isArray(data.height_bounds)){ $('height').min=data.height_bounds[0];$('height').max=data.height_bounds[1]; }
   if(data.keyboard_ramp)$('keyboard-ramp').textContent=
     '仿真加减速：前进 '+data.keyboard_ramp.vx_accel_m_s2+' m/s²，转向 '+data.keyboard_ramp.yaw_accel_rad_s2+' rad/s²';
   const rows=[['指令目标 vx / yaw / height',[data.target.vx,data.target.yaw,data.height]],['策略实际采用命令',t.adopted_command],
@@ -332,8 +341,8 @@ function render(data) {
   $('detail').textContent=JSON.stringify(Object.fromEntries(['q','dq','raw','requested','adopted','motor','NET'].map(k=>[k,t[k]??null])),null,2);
   if(state.resets!==t.resets || (state.lastTime!==null&&t.simulation_time_s<state.lastTime)){history.length=0;state.lastTime=null;}
   state.resets=t.resets;
-  if(Number.isFinite(t.simulation_time_s)&&state.lastTime!==t.simulation_time_s){history.push({...t,time:t.simulation_time_s,command:t.adopted_command});state.lastTime=t.simulation_time_s;while(history.length>300||history[0].time<t.simulation_time_s-30)history.shift();}
-  paintKeys();curves();
+  if(Number.isFinite(t.simulation_time_s)&&state.lastTime!==t.simulation_time_s){history.push({...t,time:t.simulation_time_s,command:t.adopted_command});state.lastTime=t.simulation_time_s;while(history.length>300||history[0].time<t.simulation_time_s-30)history.shift();curves();}
+  paintKeys();
 }
 async function poll(){try{const response=await fetch('/telemetry',{cache:'no-store'});if(!response.ok)throw Error(response.status);render(await response.json());}
   catch(error){if(state.connected)releaseKeys();state.connected=false;$('jump').disabled=$('model-jump').disabled=true;$('mode').textContent='连接断开';if(!$('model-badge').hidden){$('active-model').textContent='读回断开';$('model-badge').dataset.owner='';}report('连接断开；最后命令可能仍被保持：'+error.message);}setTimeout(poll,200);}

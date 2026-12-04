@@ -12,9 +12,11 @@ from native_stand.artifacts.io import file_sha256, read_json
 COLLISION_MODES = ("original", "static-cache")
 STATIC_CACHE_RUNTIMES = ("3.8.0+wheelleg.rm1", "3.8.0+wheelleg.rm2", "3.8.0+wheelleg.rm3")
 _CACHE_MARKER = "wheel_leg_rm_static_flex_v1"
+_PLAYBACK_BORDER = dict(width_m=3.0, surface_z_m=0.110)
+_BORDER_NAMES = ("rm_border_west", "rm_border_east", "rm_border_south", "rm_border_north")
 
 
-def scene_config(directory=None, *, collision="original", relay=False):
+def scene_config(directory=None, *, collision="original", relay=False, playback_border=False):
     if collision not in COLLISION_MODES:
         raise ValueError("未知RM碰撞模式")
     config = read_json(Path(__file__).with_suffix(".json"))
@@ -44,6 +46,8 @@ def scene_config(directory=None, *, collision="original", relay=False):
     for name, sha in config["files"].items():
         if (mjcf_sha if name == mjcf else file_sha256(folder / name)) != sha:
             raise ValueError("RM地图资产SHA不同: " + name)
+    if playback_border:
+        result["border"] = dict(_PLAYBACK_BORDER)
     return result
 
 
@@ -70,6 +74,12 @@ class Arena:
             raise ValueError("RM地图需要原始world固定三角flex")
         vertices = np.fromstring(flex.get("vertex"), sep=" ").reshape(-1, 3)
         self.low, self.high = vertices.min(axis=0), vertices.max(axis=0)
+        self.original_low, self.original_high = self.low[:2].copy(), self.high[:2].copy()
+        self.border = config.get("border")
+        self.border_ids = frozenset()
+        if self.border:
+            self.low[:2] -= self.border["width_m"]
+            self.high[:2] += self.border["width_m"]
         self.ray_top = float(self.high[2] + 1)
         self.ray_down = np.array([0.0, 0.0, -1.0])
         self.ray_groups = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
@@ -97,6 +107,8 @@ class Arena:
             "group", "5"
         )  # Hide duplicate surface, including initial frame.
         xml.append(deformable)
+        if self.border:
+            self._author_border(asset, world)
         ET.SubElement(world, "light", pos="2 2 8", dir="0 0 -1", directional="true")
         if self.collision_mode == "static-cache":
             custom = xml.find("custom")
@@ -104,10 +116,46 @@ class Arena:
                 custom = ET.SubElement(xml, "custom")
             ET.SubElement(custom, "numeric", name=_CACHE_MARKER, data="1")
 
+    def _author_border(self, asset, world):
+        x0, y0 = self.original_low
+        x1, y1 = self.original_high
+        xl, yl = self.low[:2]
+        xh, yh = self.high[:2]
+        z = self.border["surface_z_m"]
+        # Flat finite heightfields provide a one-sided driving surface. Long
+        # boxes can emit an opposing cylinder contact from MuJoCo's multi-CCD.
+        strips = ((xl, x0, yl, yh), (x1, xh, yl, yh), (x0, x1, yl, y0), (x0, x1, y1, yh))
+        for name, (xa, xb, ya, yb) in zip(_BORDER_NAMES, strips, strict=True):
+            ET.SubElement(
+                asset,
+                "hfield",
+                name=name,
+                nrow="2",
+                ncol="2",
+                size=f"{(xb-xa)/2} {(yb-ya)/2} .1 .2",
+            )
+            ET.SubElement(
+                world,
+                "geom",
+                name=name,
+                type="hfield",
+                hfield=name,
+                group="0",
+                contype="2",
+                conaffinity="0",
+                pos=f"{(xa+xb)/2} {(ya+yb)/2} {z}",
+                friction=".5 .005 .0001",
+                rgba=".36 .38 .39 1",
+            )
+
     def install(self, model):
         import mujoco
 
         self.ground_ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "arena_visual")]
+        if self.border:
+            ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, n) for n in _BORDER_NAMES]
+            self.ground_ids.extend(ids)
+            self.border_ids = frozenset(ids)
         self.flex_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, "arena_collision")
         if min(*self.ground_ids, self.flex_id) < 0:
             raise ValueError("RM地图缺少实际碰撞或同源射线几何")
@@ -127,7 +175,7 @@ class Arena:
             and model.geom_bodyid[ground] == 0
             and model.geom_type[ground] == mujoco.mjtGeom.mjGEOM_MESH
             and alpha != 0
-            and np.flatnonzero(model.geom_group <= 0).tolist() == [ground]
+            and np.flatnonzero(model.geom_group == 0).tolist() == sorted(self.ground_ids)
         ):
             # Same triangle traversal as mj_ray, without scanning the other geoms.
             self._ray_mesh = ground
@@ -139,6 +187,10 @@ class Arena:
             triangles=int(model.flex_elemnum[self.flex_id]),
             scene_sha256=self.config["files"]["rmuc_2027.mjcf.xml"],
         )
+        if self.border:
+            self.collision_record.update(
+                border=self.border, xy_bounds_m=[self.low[:2].tolist(), self.high[:2].tolist()]
+            )
 
     def height(self, xy):
         import mujoco
@@ -148,12 +200,15 @@ class Arena:
         if self.model is None:
             raise ValueError("RM地图尚未安装碰撞模型")
         origin = np.array([0.0, 0.0, self.ray_top])
-        geom = np.empty(1, dtype=np.int32) if self._ray_mesh is None else None
         points = xy.reshape(-1, 2)
+        mesh_only = self._ray_mesh is not None
+        if mesh_only and self.border:
+            mesh_only = ((self.original_low < points) & (points < self.original_high)).all()
+        geom = None if mesh_only else np.empty(1, dtype=np.int32)
         values = np.empty(len(points))
         for i, point in enumerate(points):
             origin[:2] = point
-            if self._ray_mesh is None:
+            if not mesh_only:
                 distance = mujoco.mj_ray(
                     self.model, self.data, origin, self.ray_down, self.ray_groups, True, -1, geom
                 )
@@ -171,16 +226,25 @@ class Arena:
     def check_bounds(self, xy):
         xy = np.asarray(xy)
         if not np.isfinite(xy).all() or (xy < self.low[:2]).any() or (xy > self.high[:2]).any():
-            raise ValueError("离开有限RM地图；请重置")
+            raise ValueError("离开有限RM地图；请按 R 重生")
 
     def region(self, xy):
+        if self.border and ((xy < self.original_low) | (xy > self.original_high)).any():
+            return self.config["version"] + " · 外围"
         return self.config["version"]
 
     def robot_geom(self, contact):
-        for side in (0, 1):
-            if contact.flex[side] == self.flex_id and contact.geom[1 - side] >= 0:
-                return int(contact.geom[1 - side])
-        return None
+        a, b = contact.geom
+        fa, fb = contact.flex
+        geom = self.contact_geom(a, b, fa, fb)
+        return geom if geom >= 0 else None
+
+    def contact_geom(self, a, b, fa, fb):
+        if fa == self.flex_id or a in self.border_ids:
+            return b
+        if fb == self.flex_id or b in self.border_ids:
+            return a
+        return -1
 
 
 def _require_static_cache(mj, model, flex):

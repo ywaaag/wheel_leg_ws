@@ -227,7 +227,7 @@ def prepare(
             from .rmuc_scene import scene_config
 
             assets["arena_scene"] = scene_config(
-                arena_directory, collision=rm_collision, relay=True
+                arena_directory, collision=rm_collision, relay=True, playback_border=True
             )
     if not arena:
         assets["relay_diagnostic_readback"] = READBACK
@@ -343,6 +343,7 @@ class RelayPlayer:
         jump.actor.to(world.device)
         self.recording = False
         self.terrain = getattr(world, "terrain", None)
+        self.motion_height_bounds = getattr(world, "motion_height_bounds", None)
         self.spawn = self.terrain.default_spawn if self.terrain is not None else "flat"
         self.resets = 0
         self.pose_rows = []
@@ -392,6 +393,14 @@ class RelayPlayer:
         else:
             e._begin(nominal=True, spawn=self.spawn)
         e.drive.command = e.command
+        if self.motion_height_bounds is not None:
+            # op5 validates a legacy 0.30–0.40 m command snapshot. Its PD and
+            # spring math use measured state and physical targets, not height.
+            # Keep nominal metadata there; the 050 Actor and decoder use its
+            # own height (including 0.20–0.29 m) and the same V4 execution.
+            e.drive.command = e.command.new_tensor([[0.0, 0.0, relay.HEIGHT]])
+            self._submitted_commands = deque()
+            self._adopted_command = None
         e.drive.jump_owned = False
         self.stair_auto = False
         if self.stair_c is not None:
@@ -447,7 +456,14 @@ class RelayPlayer:
                 return
             if not self.stair_auto:
                 v = self.execution
-                self.stair_c.reset(t, v.adopted[0].numpy(), float(self.env.command[0, 2]))
+                height = (
+                    self._adopted_command[2]
+                    if self.motion_height_bounds is not None and self._adopted_command is not None
+                    else float(self.env.command[0, 2])
+                )
+                self.stair_c.reset(t, v.adopted[0].numpy(), height)
+                if self.motion_height_bounds is not None:
+                    self._submitted_commands.clear()
                 # The host publishes t+5 itself; the separate V4 motor/sensor queues stay live.
                 v.target_delay.zero_()
                 self.stair_auto = True
@@ -464,7 +480,17 @@ class RelayPlayer:
                 self.handover.history.clear()
                 self.handover.count = 0
             self.handover.select_manual(role, t)
-        controls.clear_motion(height=relay.HEIGHT if self.stair_c is not None else None)
+        controls.clear_motion(
+            height=relay.HEIGHT
+            if self.motion_height_bounds is not None or self.stair_c is not None
+            else None
+        )
+
+    def _set_command(self, command):
+        e = self.env
+        e.command[:] = e.command.new_tensor(command)
+        if self.motion_height_bounds is not None:
+            self.execution.command[:, :2].copy_(e.command[:, :2])
 
     def _step_stair_c(self, t, controls):
         from .stair_live_firmware import HOLD_COMMAND
@@ -482,7 +508,7 @@ class RelayPlayer:
             controls.clear_motion(height=HOLD_COMMAND[2])
         # This PD helper consumes physical targets; its .34 m metadata is kept.
         # Live commands and input height for the Actor come from the Stair C host.
-        e.command[:] = e.command.new_tensor((0.0, 0.0, relay.HEIGHT))
+        self._set_command((0.0, 0.0, relay.HEIGHT))
         e.sensor = None
         v.submit(target, fault_mask=e.control_fault)
         if bool(e.control_fault.any()) or not torch.equal(v.requested, target):
@@ -492,6 +518,8 @@ class RelayPlayer:
             firmware.publish(observation, e.motion, self.manual_models["stair"])
         if frame.adopted_now:
             _, owner, _ = firmware.packet
+            if self.motion_height_bounds is not None:
+                self._adopted_command = firmware.packet[2]
             if owner != self.active_owner:
                 self.active_owner = owner
                 self.model_events.append(dict(tick=t, owner=owner))
@@ -526,17 +554,21 @@ class RelayPlayer:
             self.handover.key_edge(key)
             c_target = self._step_stair_c(t, controls)
         elif policy_tick:
-            if controls.height not in (None, 0.34):
-                raise ValueError("Relay only supports the frozen .34m command")
             if not np.isfinite([controls.vx, controls.yaw]).all():
                 raise ValueError("Nonfinite relay command")
-            command = (controls.vx, controls.yaw, relay.HEIGHT)
+            height = relay.HEIGHT if controls.height is None else controls.height
+            if self.motion_height_bounds is None:
+                if height != relay.HEIGHT:
+                    raise ValueError("Relay only supports the frozen .34m command")
+            elif not self.motion_height_bounds[0] <= height <= self.motion_height_bounds[1]:
+                raise ValueError("RM Motion 高度超出模型合同")
+            command = (controls.vx, controls.yaw, height)
             if self.handover.owner in self.manual_models:
                 # C op5 validates Motion command metadata. Its PD uses the
                 # adopted physical target, not this height. Stair's own 0.25 m
                 # command is encoded by its Actor adapter below.
                 command = (0.0, 0.0, relay.HEIGHT)
-            e.command[:] = e.command.new_tensor(command)
+            self._set_command(command)
             e.sensor = None
             observation, _ = e._motion_obs()
             switched = self.handover.observe(
@@ -547,9 +579,15 @@ class RelayPlayer:
                 self.handover.events[-1]["actual_forward_m_s"] = float(e.sample["COMv"][0, 1])
             owner = self.handover.owner
             if owner == "jump":
-                observation = self.handover.jump_observation(e.command, t)
+                # The frozen Jump input/reference stays nominal. This does
+                # not gate the trigger or change Motion's live height target.
+                jump_command = e.command
+                if height != relay.HEIGHT:
+                    command = (controls.vx, controls.yaw, relay.HEIGHT)
+                    jump_command = e.command.new_tensor([command])
+                observation = self.handover.jump_observation(jump_command, t)
                 raw = self.jump.mean(observation)
-                reference = relay.jump_reference(e.leg_center, e.command[:, 0])
+                reference = relay.jump_reference(e.leg_center, jump_command[:, 0])
                 target = relay.jump_target(raw, reference, e.action_scale, e.action_cap)
             elif owner in self.manual_models:
                 from .relay_manual_models import actor_input
@@ -562,6 +600,12 @@ class RelayPlayer:
                 target = e._motion_target()
             v.jump_owned = owner == "jump"
             v.submit(self.handover.target(target, t), fault_mask=e.control_fault)
+            if self.motion_height_bounds is not None:
+                if owner in self.manual_models:
+                    from .relay_manual_models import STATIONARY_HEIGHT_M
+
+                    command = (0.0, 0.0, STATIONARY_HEIGHT_M[owner])
+                self._submitted_commands.append((t, command))
             if self.manual_models:
                 if bool(e.control_fault.any()):
                     raise FloatingPointError("RM model did not produce a finite physical target")
@@ -574,6 +618,12 @@ class RelayPlayer:
         if "gravity" not in sample:
             sample = {**sample, "gravity": e.scene.inverse(sample["root"][:, 3:7], e.gravity)}
         motor, net, extra = v.step_relay(q, dq, sample)
+        if self.motion_height_bounds is not None and self._submitted_commands and t % 5 == 0:
+            origin = int(v.adopted_origin[0])
+            while self._submitted_commands and self._submitted_commands[0][0] <= origin:
+                tick, command = self._submitted_commands.popleft()
+                if tick == origin:
+                    self._adopted_command = command
         if c_target is not None and not torch.equal(c_target, v.adopted):
             raise ValueError("Stair C 采用与 V4 实际目标不同")
         if not bool(torch.isfinite(motor).all()) or bool(v.fault.any()) or not bool(v.pd_ok.all()):
@@ -654,6 +704,8 @@ class RelayPlayer:
             from .relay_manual_models import STATIONARY_HEIGHT_M
 
             command = [0.0, 0.0, STATIONARY_HEIGHT_M[handover.owner]]
+        if self.motion_height_bounds is not None:
+            command = list(self._adopted_command) if self._adopted_command is not None else None
         result = dict(
             simulation_time_s=self.execution.tick * 0.001,
             steps=self.execution.tick,
@@ -671,7 +723,9 @@ class RelayPlayer:
             pitch=float(m["tilt"][0, 1]),
             contact_geometric_left=bool(m["normal"][0, 1] > 2),
             contact_geometric_right=bool(m["normal"][0, 0] > 2),
-            terrain=self.terrain.config["version"] if self.terrain is not None else "flat",
+            terrain=self.terrain.region(r[:2].cpu().numpy())
+            if self.terrain is not None
+            else "flat",
             spawn=self.spawn,
             owner="jump" if v.jump_owned else "motion",
             jump_ready=block is None,
