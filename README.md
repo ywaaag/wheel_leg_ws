@@ -325,7 +325,9 @@ Jump 从 Motion 发起，需五帧历史；点击「Jump · J」或启用网页�
 
 要改用显式的小模型组合，可将旧 `--stair-pin` 换为 `--relay-models LOCAL_MODELS.json`；Jump 权重和原配对仍由 `--checkpoint`、`--relay-inputs` 指定。清单版本为 `rm_mujoco_relay_models_v1`，`motion` 和 `stair` 各含 `path`、完整 `sha256`、`run: {path, sha256}`，Stair 另填整数 `update`。Motion 必须是相同 31D / 050 解码和 V4 时序的 Actor；dry-run 同时列出实际 Motion 和 Jump 冻结时的 Motion。两者行为不同，原配对成绩不能转给新组合。
 
-清单若含 `stair_c: {path, sha256, variant}`，其中 `path` 是归档的 B2 候选清单，网页增加「Stair C 自动」。可选 `bstar`、`b2-low`、`b2-combined`。启动仍为 Motion 和暂停模式。点击继续，选「Stair C 自动」，让 Motion 抬到 0.40 m，再主动给超过 1.20 m/s 的前进指令。C 使用 IMU、编码器和 V4 电机反馈代理，场景接触只显示。自动交回沿用 C 的 160/150 ms 支撑窗与原保护，清杆并以 `[0, 0, 0.25]` 接回；保护退出时暂停并提示重置。自动 Stair 与 Jump 互斥；切回 Motion 后重新积累五帧再按 J。这个入口沿用 RM 的机器人和碰撞模型；0.80 m 两级 vM1 的 B*／B2 评分属于独立的 sim2sim 验证。
+清单若含 `stair_c: {path, sha256, variant}`，网页启动和 R 重生默认选「Stair C 自动」，启动时仍暂停。平时由同一个 Motion Actor 驾驶；高度设 0.40 m 并主动给超过 1.20 m/s 的前进指令后，C 可用 IMU、编码器和 V4 电机反馈检测触阶。Stair 接管后，C 自动交回仍用原 160/150 ms 支撑窗，保持 `[0, 0, 0.25]` 清杆首包。场景接触只用于显示。可选 `bstar`、`b2-low`、`b2-combined`，归档候选清单由 `path` 指定。
+
+点击「纯 Motion · M」可随时退出 Stair C，包括 Stair 正在接管或回切时。手动回切的首个 Motion 命令为零前速、零转速，目标高度取切换当刻的机体离地高度；超出 Actor 合同则取最近的合法高度，页面并列显示两者。C 因姿态退出时自动走同样的回切，仿真继续，需再点「Stair C 自动」才能重新启用触阶切换。非有限状态、执行故障与越出地图仍会保护。C 自动与 Jump 互斥；切回纯 Motion 后积累五帧再按 J。此入口用于人工播放；两级 vM1 的 B*／B2 评分属于独立 sim2sim 验证。
 
 仅验证组合的定时 Jump 时，可去掉网页参数，使用 `--headless --steps 1500 --jump-at-ms 300 --no-save`；此命令不启动 Stair C 自动。
 

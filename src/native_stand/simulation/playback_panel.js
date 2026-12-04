@@ -259,7 +259,7 @@ function render(data) {
     $('model-badge').dataset.owner=jumpOwner??'';
     $('title-actor').textContent='Jump 接力';
     document.title='Jump 接力 · '+data.backend;
-    $('panel-subtitle').textContent='Motion → Jump → Motion · '+data.backend;
+    $('panel-subtitle').textContent=(stairAuto?'Motion → Stair → Motion':'Motion → Jump → Motion')+' · '+data.backend;
     const hint=t.jump_block==='jump'?'Jump 接管剩余 '+t.jump_remaining_ms+' ms':
       t.jump_block==='return_blend'?'Motion 已接回 · 插值剩余 '+t.return_blend_remaining_ms+' ms':
       t.jump_block==='history'?'等待真实历史 '+t.jump_history_frames+'/5':
@@ -271,6 +271,7 @@ function render(data) {
       ?(data.jump_ready?'已暂停 · 继续后可触发':'已暂停 · '+hint):hint;
   } else $('jump-hint').textContent='当前模型未启用接力跳跃';
   if(data.stair_c_variant){
+    $('model-motion').textContent='纯 Motion · M';
     $('model-auto').textContent='Stair C 自动';
   }
   state.motionEnabled=!mixed||(desired==='Motion'&&(t.policy_owner==='motion'||t.policy_owner==='jump'))
@@ -290,14 +291,16 @@ function render(data) {
     for(const [model,id] of Object.entries(modelButtons)){
       const b=$(id);
       b.hidden=!data.model_selections.includes(model);
-      b.disabled=switchingBlocked||(data.available_models&&!data.available_models.includes(model));
+      b.disabled=data.available_models?!data.available_models.includes(model):switchingBlocked;
       b.setAttribute('aria-pressed',String(model==='Auto'?stairAuto:!stairAuto&&jumpOwner===model));
     }
-    $('model-switch-note').textContent=t.model_switch_block==='stair_c_fault'?'Stair C 已退出，请重置':
-      t.model_switch_block==='stair_c_busy'?'Stair C 正在接管或交回，请等待':
+    $('model-switch-note').textContent=t.model_switch_block==='stair_c_fault'?'Stair C 保护暂停：可切回纯 Motion，或重生':
+      t.model_switch_block==='stair_c_busy'?'Stair C 正在接管或交回；可用 M 切回纯 Motion':
       switchingBlocked?'等待 Jump 自动交回与插值完成':
       stairAuto?'Stair C '+data.stair_c_variant+' · 高度设 0.40 m 后前推超过 1.20 m/s；接回会清杆':
-      desired!==jumpOwner?(data.paused?'已选 '+desired+'；继续后采用':'等待 V4 采用 '+desired+' 首包'):
+      desired!==jumpOwner||t.stair_c_auto&&desired==='Motion'
+        ?(data.paused?'已选 '+desired+'；继续后采用':'等待 V4 采用 '+desired+' 首包'):
+      desired==='Motion'?'纯 Motion；不会自动触阶切换。切回时速度归零，高度取实测值':
       '在同一场地切换，速度指令归零；Stair / Recovery 使用固定指令';
   }
   $('mode').textContent=data.paused?'已暂停 · 点击继续':'运行中';
@@ -328,6 +331,13 @@ function render(data) {
   if(mixed)rows.push(['最近采用模型',t.model_events?.slice(-4).map(e=>
     relayModels[e.owner]+' @ '+fmt(e.tick/1000)+' s').join(' → ')||'等待首包']);
   if(t.active_actor_sha256)rows.push(['实际 Actor SHA',t.active_actor_sha256.slice(0,12)]);
+  if(data.stair_c_variant)rows.push(['自动切换',t.stair_c_auto?'Stair C 已启用':
+    stairAuto?'等待开始':'已关闭']);
+  if(t.motion_handoff)rows.push(['切回 Motion 高度（实测 / 指令）',
+    [t.motion_handoff.measured_height_m,t.motion_handoff.commanded_height_m]]);
+  if(t.stair_c_exit)rows.push(['Stair C 最近退出',
+    (t.stair_c_exit.reason==='stair_pose'?'Stair 姿态保护':'Motion 姿态未满足 C 准入')
+      +' · 退回纯 Motion，仿真继续']);
   if(t.stair_c)rows.push(
     ['Stair C · 版本 / 阶段',t.stair_c.variant+' / '+(['待进入','Stair','交回'][t.stair_c.phase]??'退出')],
     ['Stair C · 准入 / 估算承重 ms',[t.stair_c.can_enter?'可进入':'未满足',t.stair_c.loaded_ms]],

@@ -67,9 +67,9 @@ class PlaybackCommands(Plan):
             self.model_selections = ()
         self._drive_epoch = 0
         self._raise_pending = False
-        self._default_model = "Motion" if self.relay_manual else "Auto"
+        self._default_model = "Auto" if self.stair_c or not self.relay_manual else "Motion"
         self._model_selection = self._default_model
-        self._model_selection_pending = None
+        self._model_selection_pending = self._default_model if self.stair_c else None
         self._model_switch_ready = True
         self._available_models = self.model_selections
         self.recording = plant.recording or (
@@ -185,12 +185,16 @@ class PlaybackCommands(Plan):
                     raise ValueError("请在重生或切模后单独调整高度")
                 if block := self._height_block():
                     raise ValueError(block)
-            if "model_selection" in payload and not self._model_switch_ready:
-                if self.stair_c and self._model_selection == "Auto":
-                    raise ValueError("Stair C 接管、回切或保护暂停，当前不能选模")
-                raise ValueError("Jump 接管或回切尚未完成")
-            if "model_selection" in payload and selection not in self._available_models:
-                raise ValueError("先切回 Motion 再启用 Stair C 自动")
+            if "model_selection" in payload:
+                motion_override = (
+                    self.stair_c and selection == "Motion" and self._available_models == ("Motion",)
+                )
+                if not self._model_switch_ready and not motion_override:
+                    if self.stair_c and self._model_selection == "Auto":
+                        raise ValueError("Stair C 正在接管或回切，可直接切回 Motion")
+                    raise ValueError("Jump 接管或回切尚未完成")
+                if selection not in self._available_models:
+                    raise ValueError("先切回 Motion 再启用 Stair C 自动")
             if (
                 self.stair_c
                 and selection == "Auto"
@@ -250,9 +254,13 @@ class PlaybackCommands(Plan):
                 self._height = self._default_height
                 self._raise_pending = False
                 self._model_selection = self._default_model
-                self._model_selection_pending = None
+                self._model_selection_pending = self._default_model if self.stair_c else None
                 self._jump_ready = False
-            elif self.relay_manual and "model_selection" in payload:
+            elif (
+                self.relay_manual
+                and "model_selection" in payload
+                and selection not in ("Motion", "Auto")
+            ):
                 self._height = self._default_height
             if payload.get("quit"):
                 self._quit = True
@@ -344,11 +352,17 @@ class PlaybackCommands(Plan):
                     result["available_models"] = self._available_models
         return result
 
-    def clear_motion(self, *, height=None):
+    def clear_motion(self, *, height=None, selected_model=None):
         with self._lock:
+            if self._pending["reset"]:
+                return
             self._zero_motion()
             if height is not None:
                 self._height = height
+            if selected_model is not None:
+                self._model_selection = selected_model
+                self._model_selection_pending = None
+                self._jump_pending = False
             self._drive_epoch += 1
 
     def consume(self):
@@ -391,10 +405,10 @@ class WebControls(Controls):
         # GLFW keyboard never competes with the web command owner.
         pass
 
-    def clear_motion(self, *, height=None):
+    def clear_motion(self, *, height=None, selected_model=None):
         self._keyboard_ramp = None
-        super().clear_motion(height=height)
-        self.plan.clear_motion(height=height)
+        super().clear_motion(height=height, selected_model=selected_model)
+        self.plan.clear_motion(height=height, selected_model=selected_model)
         self.next_publish = 0.0
 
     def fault(self, error):
@@ -445,7 +459,7 @@ class WebControls(Controls):
             self.reset_requested |= row["reset"]
             if row["reset"]:
                 self.raise_requested = False
-                self.model_selection = None
+                self.model_selection = row["model_selection"]
                 with self.plan._lock:
                     self.plan.error = None
                 self.next_publish = 0.0

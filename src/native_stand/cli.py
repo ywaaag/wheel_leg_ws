@@ -1213,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument(
         "--relay-models",
         type=Path,
-        help="MuJoCo RM 接力的 SHA 清单：替换在线 Motion、选择 Stair Actor 和可选 Stair C；保留 Jump 原配对",
+        help="MuJoCo RM 接力的 SHA 清单：替换在线 Motion、选择 Stair Actor；绑定 Stair C 时网页默认自动，M 切回纯 Motion",
     )
     play.add_argument(
         "--engine", choices=("isaac", "mujoco"), help="默认mujoco；isaac为显式接力参考"

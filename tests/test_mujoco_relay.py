@@ -76,8 +76,10 @@ def test_cached_rm_loads_only_solved_main_wheel_contacts_in_order():
     np.testing.assert_array_equal(world.normal, [10.0, 8.0])
 
 
-def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path):
+@pytest.mark.parametrize("exit_path", ["normal", "manual", "pose", "invalid"])
+def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path, exit_path):
     from native_stand.simulation.playback import Controls, run_loop
+    from native_stand.simulation.stair_live_firmware import StairProtectionExit
 
     drive = RelayDrive(
         fit(),
@@ -97,16 +99,19 @@ def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path
         omega=torch.zeros(1, 3),
         gravity=torch.tensor([[0.0, -1.0, 0.0]]),
         root=torch.zeros(1, 13),
+        ground_z=torch.tensor([0.11]),
         COMv=torch.zeros(1, 3),
         tilt=torch.zeros(1, 2),
         normal=torch.zeros(1, 2),
         clearance=torch.zeros(1, 2),
     )
+    sample["root"][0, 2] = 0.43
     world = SimpleNamespace(
         device="cpu",
         drive=drive,
         jump_ms=850,
         command=torch.tensor([[0.0, 0.0, 0.34]]),
+        motion_height_bounds=(0.20, 0.40),
         control_fault=torch.zeros(1, dtype=torch.bool),
         _begin=lambda *, nominal: drive.fresh_episode(q, dq, torch.ones(1, 1)),
         _binding_packet=lambda: (q, dq),
@@ -146,6 +151,11 @@ def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path
                 assert command == (2, 0, 0.40)
             if tick >= 15:
                 assert command == (0, 0, 0.25)
+            if tick == 25 and exit_path == "pose":
+                pose_exit = SimpleNamespace(owner=3, phase=4, fault=2, control_fault=0)
+                raise StairProtectionExit(pose_exit, "stair_pose")
+            if tick == 25 and exit_path == "invalid":
+                raise ValueError("Invalid Stair firmware PD feedback")
             owner = "stair" if 15 <= tick < 35 else "motion"
             self.packet = (tick, owner, (0, 0, 0.25))
             self.frame = SimpleNamespace(
@@ -177,15 +187,43 @@ def test_stair_c_handoff_uses_real_v4_adoption_and_resumes_jump_history(tmp_path
     run_loop(p, controls, steps=1)
     assert p.active_owner == "stair"
     torch.testing.assert_close(dict(physical)[15], target)
-    run_loop(p, controls, steps=20)
-    assert p.active_owner == "motion" and controls.vx == 0 and controls.height == 0.25
-    assert [x["tick"] for x in p.model_events] == [5, 15, 35]
-    torch.testing.assert_close(dict(published)[30], target)
-    controls.model_selection = "Motion"
-    run_loop(p, controls, steps=5)
+    assert p.selectable_models() == ("Motion",)
+    if exit_path == "invalid":
+        with pytest.raises(ValueError, match="Invalid Stair"):
+            run_loop(p, controls, steps=10)
+        assert drive.tick == 25
+        return
+    if exit_path == "normal":
+        run_loop(p, controls, steps=20)
+        assert p.active_owner == "motion" and controls.vx == 0 and controls.height == 0.25
+        assert [x["tick"] for x in p.model_events] == [5, 15, 35]
+        torch.testing.assert_close(dict(published)[30], target)
+        controls.model_selection = "Motion"
+        switch_tick, policy_tick, expected_height = 40, 40, 0.32
+    elif exit_path == "manual":
+        controls.model_selection = "Motion"
+        controls.vx, controls.yaw = 2, -1
+        switch_tick, policy_tick, expected_height = 20, 20, 0.32
+    else:
+        sample["root"][0, 2] = 0.26
+        switch_tick, policy_tick, expected_height = 25, 30, 0.20
+    first_adoption = policy_tick + 5
+    run_loop(p, controls, steps=first_adoption - drive.tick)
     assert drive.target_delay.item() == 5 and p.handover.count == 1
-    torch.testing.assert_close(dict(physical)[40], target)
-    run_loop(p, controls, steps=44)
+    torch.testing.assert_close(dict(physical)[switch_tick], target)
+    assert (controls.vx, controls.yaw, controls.height) == pytest.approx((0, 0, expected_height))
+    assert p.motion_handoff["tick"] == switch_tick
+    assert p.motion_handoff["measured_height_m"] == pytest.approx(
+        0.15 if exit_path == "pose" else 0.32
+    )
+    if exit_path == "pose":
+        assert p.stair_exit["reason"] == "stair_pose"
+    run_loop(p, controls, steps=1)
+    assert p.active_owner == "motion" and p._adopted_command == pytest.approx(
+        (0, 0, expected_height)
+    )
+    assert not controls.paused and p.resets == 1
+    run_loop(p, controls, steps=43)
     assert p.jump_block() is None
     assert all(
         a is b for a, b in zip(rings, (drive.targets, drive.packet, drive.leg.queue), strict=True)
@@ -324,6 +362,7 @@ def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_
         clearance=torch.zeros(1, 2),
     )
     world = MujocoWorld.__new__(MujocoWorld)
+    sample["root"][0, 2] = 0.34
     world.__dict__.update(
         device="cpu",
         drive=drive,
@@ -446,7 +485,7 @@ def test_rm_models_switch_on_v4_adoption_without_resetting_world_or_history(tmp_
     assert p.active_owner == "motion" and p.jump_block() is None
     key.plan.apply({"height": 0.25})
     advance(75)
-    assert p.telemetry()["adopted_command"][2] == 0.34
+    assert p.telemetry()["adopted_command"][2] == pytest.approx(0.34)
     assert motion_seen[-1][0, 24].item() == pytest.approx(0.50)
     advance(76)
     assert p.telemetry()["adopted_command"][2] == 0.25

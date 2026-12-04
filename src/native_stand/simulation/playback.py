@@ -95,6 +95,8 @@ class PlaybackPlan:
                 path=live["checkpoint"], sha256=live["sha256"], input_dim=31, output_dim=6
             )
             result["relay_models"] = models
+            if self.assets.get("relay_stair_c"):
+                result["panel_default_model_selection"] = "Auto"
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -427,10 +429,12 @@ class Controls:
     model_selection: str | None = None
     teacher_supported: bool = True
 
-    def clear_motion(self, *, height=None):
+    def clear_motion(self, *, height=None, selected_model=None):
         self.vx = self.yaw = 0.0
         if height is not None:
             self.height = height
+        if selected_model is not None:
+            self.model_selection = None
 
     def key(self, keycode):
         if keycode == 32:

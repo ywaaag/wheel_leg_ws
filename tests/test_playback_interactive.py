@@ -118,6 +118,10 @@ def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
     }
     panel = PlaybackCommands(p)
     assert panel.snapshot()["model_selections"] == ("Motion", "Stair", "Auto")
+    assert panel.snapshot()["requested_model_selection"] == "Auto"
+    assert panel.consume()["model_selection"] == "Auto"
+    panel.apply({"model_selection": "Motion"})
+    assert panel.consume()["model_selection"] == "Motion"
     epoch = panel.snapshot()["drive_epoch"]
     panel.apply({"height": 0.20, "drive_epoch": epoch})
     for step, expected in [(1, 0.21), (1, 0.22), (-1, 0.21), (-1, 0.20), (-1, 0.20)]:
@@ -136,18 +140,23 @@ def test_rm_stair_c_panel_height_owner_gate_and_stale_input():
     assert panel.consume()["model_selection"] == "Auto"
     panel.apply({"height": 0.40, "vx": 1.7, "drive_epoch": epoch})
     assert panel.snapshot()["height"] == 0.40 and not panel.apply({"jump": True})["jump_accepted"]
-    panel.set_relay_gates(False, False)
+    panel.set_relay_gates(False, False, ("Motion",))
     with pytest.raises(ValueError, match="回切期间"):
         panel.apply({"height_step_cm": -1, "drive_epoch": epoch})
     with pytest.raises(ValueError, match="Stair C 接管"):
         panel.apply({"vx": 1.7, "drive_epoch": epoch})
-    panel.clear_motion(height=0.25)
+    with pytest.raises(ValueError, match="可直接切回 Motion"):
+        panel.apply({"model_selection": "Stair"})
+    panel.apply({"model_selection": "Motion", "stop": True})
+    assert panel.consume()["model_selection"] == "Motion"
+    panel.clear_motion(height=0.25, selected_model="Motion")
     panel.set_relay_gates(False, True)
     with pytest.raises(ValueError, match="已清杆"):
         panel.apply({"vx": 1.7, "drive_epoch": epoch})
     assert panel.snapshot()["height"] == 0.25 and panel.snapshot()["target"]["vx"] == 0
     panel.apply({"reset": True})
-    assert panel.snapshot()["requested_model_selection"] == "Motion"
+    assert panel.snapshot()["requested_model_selection"] == "Auto"
+    assert panel.consume()["model_selection"] == "Auto"
 
 
 def test_space_toggles_server_pause_and_respawn_clears_fault_and_commands():

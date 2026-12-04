@@ -12,9 +12,24 @@ from native_stand.tasks.motion.encoding import LEGS, WHEELS
 
 from . import stair_firmware as fw
 
-ACTIVE, RETURN, STOPPED = 1, 2, 4
+IDLE, ACTIVE, RETURN, STOPPED = 0, 1, 2, 4
+LQR_OWNER, POSE_FAULT = 0, 2
 HOLD_COMMAND = (0.0, 0.0, 0.25)
 PREVIOUS_COLUMNS = (*LEGS, *WHEELS)
+
+
+class StairProtectionExit(ValueError):
+    """C deliberately released ownership on a valid pose/eligibility readback."""
+
+    def __init__(self, frame, reason):
+        self.readback = dict(
+            reason=reason,
+            owner=int(frame.owner),
+            phase=int(frame.phase),
+            fault=int(frame.fault),
+            control_fault=int(frame.control_fault),
+        )
+        super().__init__(f"Stair C 姿态保护退出：{reason}")
 
 
 def verified_path(ref):
@@ -160,6 +175,11 @@ class Firmware:
         f.command[:] = command
         self.frame = a = self.c.pd(0, f)
         if self.faulted:
+            if not a.control_fault:
+                if (a.owner, a.phase, a.fault) == (LQR_OWNER, IDLE, 0):
+                    raise StairProtectionExit(a, "motion_ineligible")
+                if (a.owner, a.phase, a.fault) == (fw.INHIBITED, STOPPED, POSE_FAULT):
+                    raise StairProtectionExit(a, "stair_pose")
             raise ValueError(
                 f"Stair C 暂停：owner={a.owner}, phase={a.phase}, fault={a.fault}, "
                 f"control_fault={a.control_fault}；请重置"

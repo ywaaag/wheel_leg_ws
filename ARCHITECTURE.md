@@ -477,7 +477,7 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 
 `--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算。rm3 在同一原始碰撞树中复用运动包围盒投影，保持相交判定、遍历顺序和三角窄相；缓存场景关闭 BVH 节点调试着色。场内仅原场地网格能命中时直接调用 `mj_rayMesh`；边界和外围使用 `mj_ray` 查询可见的实际表面。原生库自 rm2 起复用射线的局部坐标与方向倒数。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
 
-RM 的 `--relay-models` 经 `relay_manual_models` 核验分别绑定在线 Motion 与 Stair，保留 Jump 配对中的冻结来源、资源和执行合同。`stair_live_firmware` 在同一 RelayPlayer 中用现有 Stair host ABI 适配 MuJoCo 的反馈；C 负责自动检测、首包采用、插值、回切和保护。C 模式使用一次 5 ms 发布运输；V4 继续执行同一实际物理目标、传感历史与电机运输。回切时首个 Motion 包使用零杆低姿，网页以实际采用读回标注归属。手动模型和定时 Jump 不共用 C 状态机，训练与独立两级验证不读 RM 模型清单。
+RM 的 `--relay-models` 经 `relay_manual_models` 核验分别绑定在线 Motion 与 Stair，保留 Jump 配对中的冻结来源、资源和执行合同。`stair_live_firmware` 在同一 RelayPlayer 中用现有 Stair host ABI 适配 MuJoCo 的反馈；有绑定时网页默认选择该路径，C 负责自动检测、首包采用、插值、回切和保护。C 模式使用一次 5 ms 发布运输；V4 继续执行同一实际物理目标、传感历史与电机运输。C 自动交回使用固定零杆低姿。手动退出 C 或 C 报告姿态保护退出时由普通 Motion 接管，零杆首包的高度来自同一碰撞面测量，限制在冻结合同内；保留最后采用的目标和 V4 队列。只有 C 的明确姿态退出转成通知，其余错误继续走原故障入口。网页以实际采用读回标注归属。定时 Jump、训练与独立两级验证不使用此网页默认模式。
 
 RM 的 Motion 高度进入 31D 命令和同一 Actor 输出中心；网页按 V4 实际采用的包读回高度。旧 C op5 仅以名义高度通过快照检查，其 PD 消费实际物理目标。Jump 保留冻结的输入高度和动作中心，按 J 时从当前实际目标交棒，Motion 接回继续用原命令。
 
