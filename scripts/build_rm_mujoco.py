@@ -58,7 +58,7 @@ LICENSE_FILES = {
     "qhull": "COPYING.txt",
 }
 LIBRARY = "libmujoco.so.3.8.0"
-VERSION = "3.8.0+wheelleg.rm2"
+VERSION = "3.8.0+wheelleg.rm3"
 
 
 def unpack(name, staging, archives):
@@ -97,7 +97,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     patches = [
         Path(__file__).with_name("patches") / f"mujoco-3.8.0-rm-{name}.patch"
-        for name in ("static-flex", "ray-traversal")
+        for name in ("static-flex", "ray-traversal", "world-box")
     ]
     with tempfile.TemporaryDirectory(prefix="wheel-leg-mujoco-build-") as temporary:
         staging = Path(temporary)

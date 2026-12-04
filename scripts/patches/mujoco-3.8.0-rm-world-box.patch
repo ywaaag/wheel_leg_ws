@@ -1,0 +1,111 @@
+--- a/src/engine/engine_collision_driver.c
++++ b/src/engine/engine_collision_driver.c
+@@ -705,6 +705,15 @@
+ }
+
+
++// Project one cached box onto one of the prepared axes.
++static inline void projectBox(const mjtNum aabb[6], const mjtNum product[3],
++                              mjtNum offset, mjtNum* center, mjtNum* radius) {
++  *center = aabb[0] * product[0] + aabb[1] * product[1] + aabb[2] * product[2] + offset;
++  *radius = mju_abs(aabb[3] * product[0]) + mju_abs(aabb[4] * product[1]) +
++            mju_abs(aabb[5] * product[2]);
++}
++
++
+ // oriented bounding boxes collision (see Gottschalk et al.)
+ int mj_collideOBB(const mjtNum aabb1[6], const mjtNum aabb2[6],
+                   const mjtNum xpos1[3], const mjtNum xmat1[9],
+@@ -783,13 +792,7 @@
+                       mju_abs(aabb[i][5]*mju_dot3(normal[i][2], normal[j][k]));
+         } else {
+           int adr = 18*i + 9*j + 3*k;
+-          proj[i] = aabb[i][0] * product[adr + 0] +
+-                    aabb[i][1] * product[adr + 1] +
+-                    aabb[i][2] * product[adr + 2] +
+-                    offset[6*i + 3*j + k];
+-          radius[i] = mju_abs(aabb[i][3]*product[adr + 0]) +
+-                      mju_abs(aabb[i][4]*product[adr + 1]) +
+-                      mju_abs(aabb[i][5]*product[adr + 2]);
++          projectBox(aabb[i], product + adr, offset[6*i + 3*j + k], proj+i, radius+i);
+         }
+       }
+
+@@ -799,6 +802,39 @@
+     }
+   }
+
++  return 1;
++}
++
++
++// Fixed RM flex: use the same prepared OBB axes and predicates, but
++// project the robot node just once while walking its partner's static tree.
++typedef struct {
++  int node;
++  mjtNum center[6], radius[6];
++} wlBoxProjection;
++
++static int collideWorldBox(const mjtNum moving[6], const mjtNum fixed[6],
++                           const mjtNum pos[3], const mjtNum rot[9], mjtNum margin,
++                           mjtNum product[36], mjtNum offset[12], mjtByte* initialize,
++                           wlBoxProjection* projection, int node) {
++  if (*initialize || moving[3] >= mjMAXVAL || moving[4] >= mjMAXVAL ||
++      moving[5] >= mjMAXVAL || fixed[3] >= mjMAXVAL || fixed[4] >= mjMAXVAL ||
++      fixed[5] >= mjMAXVAL) {
++    return mj_collideOBB(moving, fixed, pos, rot, NULL, NULL, margin, product, offset, initialize);
++  }
++  if (node != projection->node) {
++    projection->node = node;
++    for (int k=0; k < 6; ++k) {
++      projectBox(moving, product + 3*k, offset[k], projection->center+k, projection->radius+k);
++    }
++  }
++  for (int k=0; k < 6; ++k) {
++    mjtNum center, radius;
++    projectBox(fixed, product + 18 + 3*k, offset[6+k], &center, &radius);
++    if (projection->radius[k]+radius+margin < mju_abs(center-projection->center[k])) {
++      return 0;
++    }
++  }
+   return 1;
+ }
+
+@@ -857,6 +893,10 @@
+       }
+     }
+   }
++
++  int world_flex = isbody1 && !isbody2 && wl_flex_ready(m, d);
++  wlBoxProjection projection;
++  projection.node = -1;
+
+   // collide trees
+   while (nstack) {
+@@ -940,10 +980,15 @@
+
+       // if no intersection at intermediate levels, stop
+       mjtNum margin = mj_assignMargin(m, m->body_margin[bf1] + m->flex_margin[f2]);
+-      if (!mj_collideOBB(bvh1 + 6*node1, bvh2 + 6*node2,
+-                         d->xipos + 3*bf1, d->ximat + 9*bf1,
+-                         NULL, NULL,
+-                         margin, product, offset, &initialize)) {
++      const mjtNum* moving = bvh1 + 6*node1;
++      const mjtNum* fixed = bvh2 + 6*node2;
++      const mjtNum* pos = d->xipos + 3*bf1;
++      const mjtNum* rot = d->ximat + 9*bf1;
++      int overlap = world_flex ?
++          collideWorldBox(moving, fixed, pos, rot, margin, product, offset,
++                          &initialize, &projection, node1) :
++          mj_collideOBB(moving, fixed, pos, rot, NULL, NULL, margin, product, offset, &initialize);
++      if (!overlap) {
+         continue;
+       }
+     }
+--- a/src/engine/engine_support.c
++++ b/src/engine/engine_support.c
+@@ -815,3 +815,3 @@
+ const char* mj_versionString(void) {
+-  return "3.8.0+wheelleg.rm2";
++  return "3.8.0+wheelleg.rm3";
+ }

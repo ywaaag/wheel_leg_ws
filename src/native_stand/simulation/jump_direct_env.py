@@ -65,8 +65,9 @@ class EngineeringPlant(JumpProbePlant):
             for s in ("left", "right")
         ]
         self.mass = float(self.model.body_mass.sum())
+        surfaces = terrain.ground_ids if terrain is not None else self.ground
         self.solver = solver_profile(
-            self.model, dict(ground=self.ground, wheels=self.wheel_bodies), solver
+            self.model, dict(ground=surfaces, wheels=self.wheel_bodies), solver
         )
         self.solved_ground_Fz_N = 0.0
         self.solved_ground_contact = np.zeros(2, dtype=bool)

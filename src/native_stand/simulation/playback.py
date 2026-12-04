@@ -52,6 +52,8 @@ class PlaybackPlan:
             spawn = scene["default_spawn"]
             result["spawn"] = dict(name=spawn, xy_m=scene["spawns"][spawn])
             result["rm_collision"] = scene["collision"]
+            if scene.get("border"):
+                result["rm_border"] = scene["border"]
             if scene["collision"] == "static-cache":
                 from .rmuc_scene import STATIC_CACHE_RUNTIMES
 
@@ -86,6 +88,15 @@ class PlaybackPlan:
                 role: dict(checkpoint=row["checkpoint"], sha256=row["sha256"])
                 for role, row in models.items()
             }
+        if models := self.assets.get("relay_models"):
+            live = self.assets["relay_live_motion"]
+            result["relay_pair"]["motion_frozen_for_jump"] = result["relay_pair"]["motion"]
+            result["relay_pair"]["motion"] = dict(
+                path=live["checkpoint"], sha256=live["sha256"], input_dim=31, output_dim=6
+            )
+            result["relay_models"] = models
+            if self.assets.get("relay_stair_c"):
+                result["panel_default_model_selection"] = "Auto"
         if self.job.task == "jump":
             from native_stand.tasks.jump.outcome import controller_record, enabled
 
@@ -123,6 +134,7 @@ def plan(
     checkpoint_sha256=None,
     terrain_map=False,
     relay_inputs=None,
+    relay_models=None,
     stair_pin=None,
     recovery_checkpoint=None,
     recovery_sha256=None,
@@ -136,7 +148,11 @@ def plan(
 ):
     from .rmuc_scene import COLLISION_MODES
 
-    manual_relay = relay_inputs is not None and (stair_pin is not None or recovery_checkpoint)
+    if relay_models is not None and (relay_inputs is None or stair_pin is not None):
+        raise ValueError("--relay-models 需要 --relay-inputs，且不与旧 --stair-pin 混用")
+    manual_relay = relay_inputs is not None and (
+        stair_pin is not None or recovery_checkpoint or relay_models is not None
+    )
     if recovery_sha256 is not None and recovery_checkpoint is None:
         raise ValueError("--recovery-sha256 需要 --recovery-checkpoint")
     if recovery_checkpoint is not None and relay_inputs is None:
@@ -196,6 +212,7 @@ def plan(
                 stair_pin=stair_pin,
                 recovery_checkpoint=recovery_checkpoint,
                 recovery_sha256=recovery_sha256,
+                relay_models=relay_models,
             )
         return prepared
     if engine not in (None, "mujoco"):
@@ -251,7 +268,9 @@ def plan(
     if arena:
         from .rmuc_scene import scene_config
 
-        model_assets["arena_scene"] = scene_config(arena_directory, collision=rm_collision)
+        model_assets["arena_scene"] = scene_config(
+            arena_directory, collision=rm_collision, playback_border=True
+        )
     if terrain_map:
         if job.task != "motion":
             raise ValueError("H1交互地图只支持Motion")
@@ -410,10 +429,12 @@ class Controls:
     model_selection: str | None = None
     teacher_supported: bool = True
 
-    def clear_motion(self, *, height=None):
+    def clear_motion(self, *, height=None, selected_model=None):
         self.vx = self.yaw = 0.0
         if height is not None:
             self.height = height
+        if selected_model is not None:
+            self.model_selection = None
 
     def key(self, keycode):
         if keycode == 32:
@@ -624,8 +645,17 @@ def run(
     manual = prepared.assets.get("stair_manual")
     if manual and (panel_port is None or vx or yaw or jump_at_ms is not None):
         raise ValueError("Stair 手动播放须用网页控杆且从零杆暂停启动")
-    if prepared.assets.get("relay_manual_models") and (
-        panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None
+    fixed_rm_run = (
+        prepared.assets.get("relay_models")
+        and headless
+        and panel_port is None
+        and steps is not None
+        and steps > 0
+    )
+    if (
+        prepared.assets.get("relay_manual_models")
+        and not fixed_rm_run
+        and (panel_port is None or vx or yaw or jump_at_ms is not None or capture_dir is not None)
     ):
         raise ValueError("RM 手动选模须用网页并从零杆暂停启动")
     if telemetry_dir is not None:

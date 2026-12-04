@@ -291,7 +291,7 @@ RM 手动选模通过 `relay_manual_models` 绑定 Stair pin、Motion 导出来�
 本机路径映射留数据根，不提交机器运行配置；源码示例只指向已核验的数据材料。
 
 网页展示与键盘适配位于`simulation/playback_panel.html/.js`，由现有`start()`内联加载为同一页面；
-JS作为package data打包。键盘、数值和按钮经同一个串行队列接既有HTTP owner。
+JS作为package data打包。键盘、数值和按钮经同一个串行队列接既有HTTP owner；方向更新可合并，相对高度与暂停边沿逐条处理。清杆、切模和重生会递增命令版本，作废旧输入。
 仅键盘和页面方向按钮发送 `keyboard_drive` 目标，`WebControls` 按仿真 tick 在策略输入前做双轴线性斜坡。指令清杆时废弃斜坡；数值和控杆保持直接写入。物理、策略、V4 及 sim2sim 的时序不受影响。
 
 
@@ -475,9 +475,13 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 
 可选`iteration.teacher_selection`仍由原owner/worker及DiagnosticPool执行：单Teacher同条件开发对照→显式路由候选闭环→纯Teacher评分选定→既有BC/DAgger。任务层`teacher_domain`的v3域组合安静C0、低速/纯自转vM1与扩展u2200，只读取当前31D；候选域必须互补。任务层`replication_selection`显式支持`teacher_qualified_only_v1`：所有矩阵行保留，来源失败不进入Student义务，覆盖下限和合格项保真共同决定阶段/最终通过。原全矩阵默认语义保持；资格回执、选择身份和物理消耗沿用原产物/预算协议，部署包绑定有限验收范围与原始证据，不新增trainer、进程管理器或索引。
 
-播放器的默认RM场景由 `cli play` 传入 `playback.plan`，`rmuc_scene` 负责SHA绑定资产、三角flex场景拼接、出生点和同源几何高度查询。网页选择出生点走原reset，Jump接力在MuJoCo初态中应用坐标并重建执行历史，场景几何保持不变。Motion／Recovery复用原terrain接口；Jump通过原make_plant与模型factory的可选terrain参数接入，同一run_loop、推理与C/V4时钟不变。flex接触按contact.flex定位，不能把-1 geom索引当作机器人几何。公共plan默认仍沿来源，诊断与sim2sim不暗换参考地图；交互CLI明确显示有效scene。USD为Isaac原生资产，不在MuJoCo中用视觉凸包代替碰撞。
+播放器的默认RM场景由 `cli play` 传入 `playback.plan`，`rmuc_scene` 负责SHA绑定资产、三角flex场景拼接、出生点和同源几何高度查询。播放时只在原场地矩形外拼接四块实体平地；接触分别用原flex或外围geom标识，测高从同一场景发射射线。网页选择出生点走原reset，Jump接力在MuJoCo初态中应用坐标并重建执行历史，场景几何保持不变。Motion／Recovery复用原terrain接口；Jump通过原make_plant与模型factory的可选terrain参数接入，同一run_loop、推理与C/V4时钟不变。公共plan默认仍沿来源，诊断与sim2sim不暗换参考地图；交互CLI明确显示有效scene。USD为Isaac原生资产，不在MuJoCo中用视觉凸包代替碰撞。
 
-`--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算；接触仍由原 BVH 和三角窄相决定。高度查询使用场地同源 OBJ 的精确网格射线。只有确认场地网格是唯一可查询的几何时才直接调用 `mj_rayMesh`，其余仍走 `mj_ray`。rm2 在整条射线中复用局部坐标与方向倒数，保留原包围盒判断与三角求交。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
+`--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算。rm3 在同一原始碰撞树中复用运动包围盒投影，保持相交判定、遍历顺序和三角窄相；缓存场景关闭 BVH 节点调试着色。场内仅原场地网格能命中时直接调用 `mj_rayMesh`；边界和外围使用 `mj_ray` 查询可见的实际表面。原生库自 rm2 起复用射线的局部坐标与方向倒数。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
+
+RM 的 `--relay-models` 经 `relay_manual_models` 核验分别绑定在线 Motion 与 Stair，保留 Jump 配对中的冻结来源、资源和执行合同。`stair_live_firmware` 在同一 RelayPlayer 中用现有 Stair host ABI 适配 MuJoCo 的反馈；有绑定时网页默认选择该路径，C 负责自动检测、首包采用、插值、回切和保护。C 模式使用一次 5 ms 发布运输；V4 继续执行同一实际物理目标、传感历史与电机运输。C 自动交回使用固定零杆低姿。手动退出 C 或 C 报告姿态保护退出时由普通 Motion 接管，零杆首包的高度来自同一碰撞面测量，限制在冻结合同内；保留最后采用的目标和 V4 队列。只有 C 的明确姿态退出转成通知，其余错误继续走原故障入口。网页以实际采用读回标注归属。定时 Jump、训练与独立两级验证不使用此网页默认模式。
+
+RM 的 Motion 高度进入 31D 命令和同一 Actor 输出中心；网页按 V4 实际采用的包读回高度。旧 C op5 仅以名义高度通过快照检查，其 PD 消费实际物理目标。Jump 保留冻结的输入高度和动作中心，按 J 时从当前实际目标交棒，Motion 接回继续用原命令。
 
 115D实时接力消费者由`playback.plan`按显式handoff与`jump_motion22_history5_time115_v1`接入`simulation.relay_playback`，经公共InferenceSpec/load_model、原IsaacRelay/IsaacScene/RelayDrive创建单一世界，再回到公共run_loop；不创建owner、PPO或第二播放循环。`tasks.jump.relay_playback.Handover`只持有真实历史、按键边沿和绑定合同的接管／过渡时钟，复用relay/relay_history数学，不读取接触。GUI及网页各用原控制归属，ScheduledControls在同一物理时钟注入有界回归的单次J。RuntimePaths/source_release构造只读本机依赖视图，不改原远端run。record只渲染本次显式capture的真实位姿，不作为实时策略的替代。MuJoCo115D接力经`mujoco_relay.MujocoWorld`复用USD模型工厂、几何止挡和求解器profile；`MujocoPlayer`与IsaacPlayer共用RelayPlayer.step，只替换测量／effort I/O。RelayDrive以显式control_factory接HostControl（同一C op5），Isaac默认仍为CudaControl；电机与等效弹簧分别运输和施加，不额外叠补偿。普通Motion/Recovery/ABI4播放保留现有适配。
 

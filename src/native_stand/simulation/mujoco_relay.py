@@ -18,6 +18,7 @@ from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.encoding import encode_frame, encode_task
 
 from .jump_cuda_control import CudaControl
+from .jump_relay_execution import RelayDrive
 from .jump_shared_c import Frame, Input
 from .playback import Controls
 from .relay_diagnostic import FLAT_CONTACT_SOLVER, FLAT_RECONTACT_SOLVER, FLAT_RELAY_SOLVERS
@@ -53,9 +54,56 @@ class HostControl:
             )
 
 
+class HostRelayDrive(RelayDrive):
+    """Keep the shared V4 algorithm; use fixed, contiguous six-channel CPU gathers."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._paired_columns = self.columns.flatten().contiguous()
+
+    def pair(self, v):
+        return v.index_select(1, self._paired_columns).reshape(-1, 2) * self.sign
+
+    def unpair(self, v):
+        paired = (v * self.sign).reshape(self.n, 4)
+        return v.new_zeros(self.n, 6).index_copy_(1, self._paired_columns, paired)
+
+
 def _contact_geoms(model, bodies):
     enabled = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
     return np.flatnonzero(enabled & np.isin(model.geom_bodyid, bodies))
+
+
+def _pack_measurement(qpos, velocity, comv, gravity, omega, length, normal, clearance, ground):
+    # Every sample owns its memory. The views can safely feed asynchronous readback
+    # or survive the next engine tick without retaining a view of mjData.
+    frame = np.empty((1, 31), dtype=np.float32)
+    row = frame[0]
+    row[0] = ground
+    row[1:4] = qpos[:3]
+    row[4:8] = qpos[[4, 5, 6, 3]]
+    row[8:11] = velocity[3:]
+    row[11:14] = velocity[:3]
+    row[14:17], row[17:20], row[20:23] = comv, gravity, omega
+    row[23:25] = (
+        np.arctan2(gravity[2], -gravity[1]),
+        np.arctan2(gravity[0], -gravity[1]),
+    )
+    row[25:27], row[27:29], row[29:31] = length, normal, clearance
+    ground_z, root, comv, gravity, omega, tilt, length, normal, clearance = torch.from_numpy(
+        frame
+    ).split((1, 13, 3, 3, 3, 2, 2, 2, 2), dim=1)
+    return dict(
+        ground_z=ground_z[:, 0],
+        root=root,
+        COMv=comv,
+        gravity=gravity,
+        omega=omega,
+        tilt=tilt,
+        length=length,
+        normal=normal,
+        clearance=clearance,
+    )
 
 
 def _relay_contact_solver(m, refs, profile, guides, knees):
@@ -108,7 +156,6 @@ class MujocoWorld:
         import mujoco
 
         from .jump_build import build
-        from .jump_relay_execution import RelayDrive
         from .mujoco_model import model_from_description
         from .scenes import SceneConfig
 
@@ -131,6 +178,7 @@ class MujocoWorld:
             from .rmuc_scene import Arena
 
             self.terrain = Arena(prepared.assets["arena_scene"])
+            self.motion_height_bounds = self.decoder.center.height_range_m
         self.model, self.refs = model_from_description(
             description,
             physical_probe=True,
@@ -243,7 +291,7 @@ class MujocoWorld:
             "ground/wheel geom parameters; authored RM flex contact retained separately"
         )
         self.board = build(folder / "jump_abi4.so")
-        self.drive = RelayDrive(
+        self.drive = HostRelayDrive(
             fit,
             self.board,
             folder / "host_firmware",
@@ -343,9 +391,9 @@ class MujocoWorld:
         self.sensor = None
 
     def _binding_packet(self):
-        return torch.tensor(self.data.qpos[self.qids][None], dtype=torch.float32), torch.tensor(
-            self.data.qvel[self.vids][None], dtype=torch.float32
-        )
+        return torch.from_numpy(
+            self.data.qpos[self.qids].astype(np.float32)[None]
+        ), torch.from_numpy(self.data.qvel[self.vids].astype(np.float32)[None])
 
     def _motion_obs(self):
         v = self.drive
@@ -370,7 +418,10 @@ class MujocoWorld:
         obs, _ = self._motion_obs()
         with torch.inference_mode():
             raw = self.motion.mean(obs)
-        target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
+        if self.terrain is not None and not torch.equal(self.command[:, 2], self.height):
+            target = self.decoder.decode(raw, self.command[:, 2])["requested_target"]
+        else:
+            target = self.motion_center + self.motion_scale * raw.clamp(-1.0, 1.0)
         return (target, raw) if return_mean else target
 
     def apply_effort(self, motor, NET):
@@ -408,13 +459,13 @@ class MujocoWorld:
         if not d.ncon:
             return
         contacts = d.contact
-        flex = self.terrain.flex_id
+        ground_geom = self.terrain.contact_geom
         rows = zip(contacts.geom, contacts.flex, contacts.efc_address, strict=True)
         # Read the columns as views without constructing a Python MjContact per row.
         for index, ((a, b), (fa, fb), address) in enumerate(rows):
             if address < 0:
                 continue
-            geom = b if fa == flex and b >= 0 else a if fb == flex else -1
+            geom = ground_geom(a, b, fa, fb)
             if geom >= 0 and (slot := self._wheel_slot_by_geom[geom]) >= 0:
                 mj.mj_contactForce(m, d, index, self._contact_force)
                 self.normal[slot] += max(0.0, float(self._contact_force[0]))
@@ -448,11 +499,9 @@ class MujocoWorld:
         rot = d.xmat[self.root].reshape(3, 3)
         velocity = np.zeros(6)
         mj.mj_objectVelocity(m, d, mj.mjtObj.mjOBJ_BODY, self.root, velocity, 0)
-        root = np.r_[d.qpos[:3], d.qpos[[4, 5, 6, 3]], velocity[3:], velocity[:3]]
         gravity = rot.T @ np.array([0.0, 0.0, -1.0])
         omega = rot.T @ velocity[:3]
         mj.mj_subtreeVel(m, d)
-        comv = d.subtree_linvel[self.root].copy()
         surfaces = (
             [0.0, 0.0, 0.0]
             if self.terrain is None
@@ -473,16 +522,16 @@ class MujocoWorld:
         def row(x):
             return torch.tensor(np.asarray(x)[None], dtype=torch.float32)
 
-        result = dict(
-            ground_z=torch.tensor([surfaces[2]], dtype=torch.float32),
-            root=row(root),
-            COMv=row(comv),
-            gravity=row(gravity),
-            omega=row(omega),
-            tilt=row([np.arctan2(gravity[2], -gravity[1]), np.arctan2(gravity[0], -gravity[1])]),
-            length=row(lengths),
-            normal=row(self.normal),
-            clearance=row(clearance),
+        result = _pack_measurement(
+            d.qpos,
+            velocity,
+            d.subtree_linvel[self.root],
+            gravity,
+            omega,
+            lengths,
+            self.normal,
+            clearance,
+            surfaces[2],
         )
         if self.diagnostic:
             spring = []
@@ -521,7 +570,12 @@ class MujocoPlayer(RelayPlayer):
     def __init__(self, prepared, jump, motion, folder, *, manual_models=None):
         world = MujocoWorld(prepared, motion, folder)
         self.model, self.data = world.model, world.data
-        self._initialize(prepared, jump, world, manual_models=manual_models)
+        firmware = None
+        if binding := prepared.assets.get("relay_stair_c"):
+            from .stair_live_firmware import Firmware
+
+            firmware = Firmware(binding, world.decoder)
+        self._initialize(prepared, jump, world, manual_models=manual_models, stair_c=firmware)
 
     def bind_controls(self, controls):
         pass  # Existing MuJoCo viewer callback / NativeControls own input.
