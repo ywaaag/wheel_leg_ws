@@ -18,6 +18,7 @@ from native_stand.tasks.motion.action_contract import ActionDecoder
 from native_stand.tasks.motion.encoding import encode_frame, encode_task
 
 from .jump_cuda_control import CudaControl
+from .jump_relay_execution import RelayDrive
 from .jump_shared_c import Frame, Input
 from .playback import Controls
 from .relay_diagnostic import FLAT_CONTACT_SOLVER, FLAT_RECONTACT_SOLVER, FLAT_RELAY_SOLVERS
@@ -53,9 +54,56 @@ class HostControl:
             )
 
 
+class HostRelayDrive(RelayDrive):
+    """Keep the shared V4 algorithm; use fixed, contiguous six-channel CPU gathers."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._paired_columns = self.columns.flatten().contiguous()
+
+    def pair(self, v):
+        return v.index_select(1, self._paired_columns).reshape(-1, 2) * self.sign
+
+    def unpair(self, v):
+        paired = (v * self.sign).reshape(self.n, 4)
+        return v.new_zeros(self.n, 6).index_copy_(1, self._paired_columns, paired)
+
+
 def _contact_geoms(model, bodies):
     enabled = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
     return np.flatnonzero(enabled & np.isin(model.geom_bodyid, bodies))
+
+
+def _pack_measurement(qpos, velocity, comv, gravity, omega, length, normal, clearance, ground):
+    # Every sample owns its memory. The views can safely feed asynchronous readback
+    # or survive the next engine tick without retaining a view of mjData.
+    frame = np.empty((1, 31), dtype=np.float32)
+    row = frame[0]
+    row[0] = ground
+    row[1:4] = qpos[:3]
+    row[4:8] = qpos[[4, 5, 6, 3]]
+    row[8:11] = velocity[3:]
+    row[11:14] = velocity[:3]
+    row[14:17], row[17:20], row[20:23] = comv, gravity, omega
+    row[23:25] = (
+        np.arctan2(gravity[2], -gravity[1]),
+        np.arctan2(gravity[0], -gravity[1]),
+    )
+    row[25:27], row[27:29], row[29:31] = length, normal, clearance
+    ground_z, root, comv, gravity, omega, tilt, length, normal, clearance = torch.from_numpy(
+        frame
+    ).split((1, 13, 3, 3, 3, 2, 2, 2, 2), dim=1)
+    return dict(
+        ground_z=ground_z[:, 0],
+        root=root,
+        COMv=comv,
+        gravity=gravity,
+        omega=omega,
+        tilt=tilt,
+        length=length,
+        normal=normal,
+        clearance=clearance,
+    )
 
 
 def _relay_contact_solver(m, refs, profile, guides, knees):
@@ -108,7 +156,6 @@ class MujocoWorld:
         import mujoco
 
         from .jump_build import build
-        from .jump_relay_execution import RelayDrive
         from .mujoco_model import model_from_description
         from .scenes import SceneConfig
 
@@ -243,7 +290,7 @@ class MujocoWorld:
             "ground/wheel geom parameters; authored RM flex contact retained separately"
         )
         self.board = build(folder / "jump_abi4.so")
-        self.drive = RelayDrive(
+        self.drive = HostRelayDrive(
             fit,
             self.board,
             folder / "host_firmware",
@@ -343,9 +390,9 @@ class MujocoWorld:
         self.sensor = None
 
     def _binding_packet(self):
-        return torch.tensor(self.data.qpos[self.qids][None], dtype=torch.float32), torch.tensor(
-            self.data.qvel[self.vids][None], dtype=torch.float32
-        )
+        return torch.from_numpy(
+            self.data.qpos[self.qids].astype(np.float32)[None]
+        ), torch.from_numpy(self.data.qvel[self.vids].astype(np.float32)[None])
 
     def _motion_obs(self):
         v = self.drive
@@ -448,11 +495,9 @@ class MujocoWorld:
         rot = d.xmat[self.root].reshape(3, 3)
         velocity = np.zeros(6)
         mj.mj_objectVelocity(m, d, mj.mjtObj.mjOBJ_BODY, self.root, velocity, 0)
-        root = np.r_[d.qpos[:3], d.qpos[[4, 5, 6, 3]], velocity[3:], velocity[:3]]
         gravity = rot.T @ np.array([0.0, 0.0, -1.0])
         omega = rot.T @ velocity[:3]
         mj.mj_subtreeVel(m, d)
-        comv = d.subtree_linvel[self.root].copy()
         surfaces = (
             [0.0, 0.0, 0.0]
             if self.terrain is None
@@ -473,16 +518,16 @@ class MujocoWorld:
         def row(x):
             return torch.tensor(np.asarray(x)[None], dtype=torch.float32)
 
-        result = dict(
-            ground_z=torch.tensor([surfaces[2]], dtype=torch.float32),
-            root=row(root),
-            COMv=row(comv),
-            gravity=row(gravity),
-            omega=row(omega),
-            tilt=row([np.arctan2(gravity[2], -gravity[1]), np.arctan2(gravity[0], -gravity[1])]),
-            length=row(lengths),
-            normal=row(self.normal),
-            clearance=row(clearance),
+        result = _pack_measurement(
+            d.qpos,
+            velocity,
+            d.subtree_linvel[self.root],
+            gravity,
+            omega,
+            lengths,
+            self.normal,
+            clearance,
+            surfaces[2],
         )
         if self.diagnostic:
             spring = []

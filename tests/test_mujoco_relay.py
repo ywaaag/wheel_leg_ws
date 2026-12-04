@@ -10,12 +10,42 @@ import torch
 from native_stand.simulation.jump_build import build
 from native_stand.simulation.jump_relay_execution import RelayDrive
 from native_stand.simulation.jump_shared_c import Frame
-from native_stand.simulation.mujoco_relay import HostControl, MujocoWorld, NativeControls
+from native_stand.simulation.mujoco_relay import (
+    HostControl,
+    HostRelayDrive,
+    MujocoWorld,
+    NativeControls,
+    _pack_measurement,
+)
 from native_stand.simulation.playback_panel import WebControls
 from native_stand.simulation.relay_playback import RelayPlayer
 from native_stand.tasks.motion.encoding import encode_task
 
 FROZEN_TEST_SCOPE = "PORTABLE"
+
+
+def test_measurement_snapshot_keeps_cpu_values_and_owns_readback():
+    qpos = np.arange(7.0)
+    velocity = np.arange(11.0, 17.0)
+    force = np.array([27.0, 35.0])
+    sample = _pack_measurement(
+        qpos,
+        velocity,
+        np.array([0.1, 0.2, 0.3]),
+        np.array([0.0, -1.0, 0.0]),
+        np.array([-0.1, 0.6, 0.1]),
+        [0.29, 0.30],
+        force,
+        [0.001, 0.002],
+        0.11,
+    )
+    qpos.fill(np.nan)
+    velocity.fill(np.nan)
+    force.fill(np.nan)
+    assert sample["root"].tolist() == [[0, 1, 2, 4, 5, 6, 3, 14, 15, 16, 11, 12, 13]]
+    assert sample["normal"].tolist() == [[27, 35]]
+    assert sample["ground_z"].tolist() == pytest.approx([0.11])
+    assert all(value.dtype == torch.float32 and value.is_contiguous() for value in sample.values())
 
 
 def test_cached_rm_loads_only_solved_main_wheel_contacts_in_order():
@@ -175,9 +205,10 @@ def fit():
     return dict(parameter_names=names, sides={"L": row, "R": row})
 
 
-def test_host_motor_abi_and_continuous_v4_across_both_owners(tmp_path):
+@pytest.mark.parametrize("drive_class", [RelayDrive, HostRelayDrive])
+def test_host_motor_abi_and_continuous_v4_across_both_owners(tmp_path, drive_class):
     binding = build(tmp_path / "control.so")
-    drive = RelayDrive(
+    drive = drive_class(
         fit(),
         binding,
         tmp_path / "unused",

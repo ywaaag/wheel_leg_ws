@@ -303,9 +303,11 @@ MuJoCo接力默认 `--robot-visuals collision`，使用轻量机器人外形；`
 
 MuJoCo保留原始固定三角flex碰撞与几何，替换默认地面，不叠加无限平面；使用原XY坐标，出生高度依据同源三角面射线计算。全RM的115D Jump接力默认从「平台下坡」（13.66, 9.20）m、台面Z约0.720m出生，车头沿场地+Y，向前即可下坡。网页可选择「平地」（1.0, 3.5）m并点击「重置到此区域」回到原起点。其余RM播放器仍从平地出生。机器人与控制时钟沿原合同，不采用地图XML中的2ms时钟。Isaac USD供原生Isaac场景加载；两引擎接触求解不宣称等价，摩擦0.5为地图原占位值。机器人全场通行与跳跃能力尚未验收。
 
-两种 RM 地图都可加 `--rm-collision static-cache`。它保留全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面）；GUI 只同步积分状态。此模式只支持 MuJoCo 的 RM 场景。Linux 使用 3.8.0 Python 绑定和专用原生库 `3.8.0+wheelleg.rm2`。旧库 `3.8.0+wheelleg.rm1` 仍可用于相同命令，只有 rm2 加速高度射线的碰撞树遍历。缺库时启动会报错；dry-run 只检查计划。
+两种 RM 地图都可加 `--rm-collision static-cache`。它保留全部三角面和碰撞参数（水平版 376,996 面、原始版 378,634 面）；GUI 只同步积分状态。此模式只支持 MuJoCo 的 RM 场景。Linux 使用 3.8.0 Python 绑定和专用原生库 `3.8.0+wheelleg.rm3`，复用固定场地碰撞树中的机器人包围盒投影。旧库 rm1／rm2 仍可用于相同命令。缺库时启动会报错；dry-run 只检查计划。
 
-本机 rm2 路径为 `$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v2/lib`（数据根未设时用 `$HOME/wheel_leg_training_data`）。把对应目录作为本次命令的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击「继续」后计时和控制才推进。可将路径切回 `mujoco-3.8.0-rm-static-v1/lib` 使用原缓存库；完全关闭缓存时去掉专用库环境参数并使用 `--rm-collision original`。
+本机 rm3 路径为 `$WHEEL_LEG_DATA_ROOT/assets/runtimes/mujoco-3.8.0-rm-static-v3/lib`（数据根未设时用 `$HOME/wheel_leg_training_data`）。把对应目录作为本次命令的 `LD_LIBRARY_PATH`，并加 `--rm-collision static-cache`。网页会话初始暂停，点击「继续」后计时和控制才推进。可将路径切回 `mujoco-3.8.0-rm-static-v2/lib` 使用旧缓存库；完全关闭缓存时去掉专用库环境参数并使用 `--rm-collision original`。
+
+本机用单车小模型时，可在同一启动命令中设置 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`，避免小批量推理与物理线程争抢 CPU。保留 30 Hz 优先保障流速；连接带宽和 CPU 有余量时可用 `--viewer-fps 60` 让物理状态更频繁更新到窗口。用网页实时倍率比较：平台或密集几何附近可能比平地区域慢，NoMachine 的实际帧率还取决于连接。
 
 在同一张 RM 全场地图手动选模，可在 Jump／Motion 配对后加 `--stair-pin` 和 `--recovery-checkpoint`：
 

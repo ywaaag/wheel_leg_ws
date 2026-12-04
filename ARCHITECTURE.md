@@ -475,7 +475,7 @@ H1验证复用`playback_terrain`资产SHA/实际mj_ray高度查询和原MotionPl
 
 播放器的默认RM场景由 `cli play` 传入 `playback.plan`，`rmuc_scene` 负责SHA绑定资产、三角flex场景拼接、出生点和同源几何高度查询。网页选择出生点走原reset，Jump接力在MuJoCo初态中应用坐标并重建执行历史，场景几何保持不变。Motion／Recovery复用原terrain接口；Jump通过原make_plant与模型factory的可选terrain参数接入，同一run_loop、推理与C/V4时钟不变。flex接触按contact.flex定位，不能把-1 geom索引当作机器人几何。公共plan默认仍沿来源，诊断与sim2sim不暗换参考地图；交互CLI明确显示有效scene。USD为Isaac原生资产，不在MuJoCo中用视觉凸包代替碰撞。
 
-`--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算；接触仍由原 BVH 和三角窄相决定。高度查询使用场地同源 OBJ 的精确网格射线。只有确认场地网格是唯一可查询的几何时才直接调用 `mj_rayMesh`，其余仍走 `mj_ray`。rm2 在整条射线中复用局部坐标与方向倒数，保留原包围盒判断与三角求交。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
+`--rm-collision static-cache` 仅给经核对的固定三角 flex 打标。专用 MuJoCo 库在每个 `mjData` 中复用静态顶点、逐面 AABB 和 BVH，reset 后从原几何重算。rm3 在同一原始碰撞树中复用运动包围盒投影，保持相交判定、遍历顺序和三角窄相；缓存场景关闭 BVH 节点调试着色。高度查询使用场地同源 OBJ 的精确网格射线。只有确认场地网格是唯一可查询的几何时才直接调用 `mj_rayMesh`，其余仍走 `mj_ray`。原生库自 rm2 起复用射线的局部坐标与方向倒数。RM 接力在 `mj_step` 后读取同一步的主轮解算力，随后刷新已积分状态的运动学；下一步照常完整求解。GUI 使用原 passive viewer 的 `sync(state_only=True)`，同步频率与 `run_loop` 的物理步进分开。训练、sim2sim 参考和求解器 profile 均不随该选项切换。
 
 RM 的 `--relay-models` 经 `relay_manual_models` 核验分别绑定在线 Motion 与 Stair，保留 Jump 配对中的冻结来源、资源和执行合同。`stair_live_firmware` 在同一 RelayPlayer 中用现有 Stair host ABI 适配 MuJoCo 的反馈；C 负责自动检测、首包采用、插值、回切和保护。C 模式使用一次 5 ms 发布运输；V4 继续执行同一实际物理目标、传感历史与电机运输。回切时首个 Motion 包使用零杆低姿，网页以实际采用读回标注归属。手动模型和定时 Jump 不共用 C 状态机，训练与独立两级验证不读 RM 模型清单。
 

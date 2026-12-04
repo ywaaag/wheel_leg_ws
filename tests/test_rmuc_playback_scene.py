@@ -109,7 +109,7 @@ def test_arena_rejects_changed_assets_and_identifies_flex_contact(tmp_path):
         rmuc_scene.Arena(config)
 
 
-@pytest.mark.parametrize("runtime_version", ["3.8.0+wheelleg.rm1", "3.8.0+wheelleg.rm2"])
+@pytest.mark.parametrize("runtime_version", rmuc_scene.STATIC_CACHE_RUNTIMES)
 def test_cache_marks_same_geometry_and_retains_custom_numerics(
     tmp_path, monkeypatch, runtime_version
 ):

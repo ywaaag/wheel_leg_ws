@@ -10,7 +10,7 @@ import numpy as np
 from native_stand.artifacts.io import file_sha256, read_json
 
 COLLISION_MODES = ("original", "static-cache")
-STATIC_CACHE_RUNTIMES = ("3.8.0+wheelleg.rm1", "3.8.0+wheelleg.rm2")
+STATIC_CACHE_RUNTIMES = ("3.8.0+wheelleg.rm1", "3.8.0+wheelleg.rm2", "3.8.0+wheelleg.rm3")
 _CACHE_MARKER = "wheel_leg_rm_static_flex_v1"
 
 
@@ -113,6 +113,9 @@ class Arena:
             raise ValueError("RM地图缺少实际碰撞或同源射线几何")
         if self.collision_mode == "static-cache":
             _require_static_cache(mujoco, model, self.flex_id)
+            # Active-node coloring is a debug overlay. Leaving it on clears and
+            # writes to the full scene-sized BVH bitmap every collision step.
+            model.vis.global_.bvactive = False
         self.model = model
         model.geom_group[model.geom_bodyid != 0] = 1
         ground = self.ground_ids[0]
