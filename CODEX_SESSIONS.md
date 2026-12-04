@@ -66,8 +66,9 @@ See session "Motion／Spin 领域与训练" (/sessions/efdb6e8c-3b9f-4924-af78-0
 | Motion 目标与能力证据边界 | [Motion 能力矩阵](docs/MOTION_CAPABILITY_MATRIX.md) |
 | Isaac／MuJoCo／实机执行合同 | [Motion 执行口径](docs/MOTION_EXECUTION_ALIGNMENT.md) |
 | 蒸馏与最佳 Student、恢复状态的用途 | [Motion 蒸馏工作流](docs/MOTION_DISTILLATION_WORKFLOW.md) |
-| 最近交付的 Motion PPO／Stair run 定位 | `/home/kellen/wheel_leg_training_data/motion040_stair020_contact_tuck_reset_local_v11` |
-| 该 run 绑定的不可变源码 | 由该 run 的 `run.json` 中 `source.root` 和 `config.assets.source_release` 定位；日常开发继续用 `dev/motion` |
+| Motion v10 PPO 后继 run | `/home/kellen/wheel_leg_training_data/motion050_core_maneuver_v10_f102afc1_formal_8435_r2` |
+| Stair v11 接续入口 | `/home/kellen/wheel_leg_training_data/motion040_stair020_contact_tuck_reset_local_v11` |
+| 各 run 绑定的不可变源码 | 由各自 `run.json` 中 `source.root` 和 `config.assets.source_release` 定位；日常开发继续用 `dev/motion` |
 
 run 定位会随任务切换而更新；实际状态、累计消耗、checkpoint 与冻结依赖分别核对原 run 的 `state.json`、`budget.json`、`run.json` 及恢复身份记录。本索引不复制训练进度，不授予模型能力通过结论。
 
