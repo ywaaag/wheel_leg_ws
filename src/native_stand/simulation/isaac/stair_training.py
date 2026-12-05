@@ -746,7 +746,7 @@ class StairAdapter(GenericPPOAdapter):
             metrics["stair_training_window"] = review
         if env.skill.level != course.level:
             env.skill.set_level(course.level)
-        if context.updates_used in (100, 300):
+        if context.updates_used in phase2.CHECKPOINT_REVIEWS:
             # Fixed-checkpoint review is an explicit gate, not an implicit
             # permission to spend the rest of the authorized ceiling.
             context.limit_reason = f"phase2a_checkpoint_review_u{context.updates_used}"

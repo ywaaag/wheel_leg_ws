@@ -222,7 +222,7 @@
     "stair_phase2a_teacher": {
       "version": "stair_phase2a_physical022_v1",
       "engineering_updates": 3,
-      "block_ceiling_updates": 500,
+      "block_ceiling_updates": 1000,
       "checkpoint_reviews": [
         100,
         300,

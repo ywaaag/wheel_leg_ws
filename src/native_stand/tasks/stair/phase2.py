@@ -100,8 +100,9 @@ TERM_WEIGHTS = {
 }
 WEIGHTS = tuple(TERM_WEIGHTS.values())
 REWARD_MARGIN = 0.50
-APPROVED_UPDATES = 500
+APPROVED_UPDATES = 1000
 ENGINEERING_UPDATES = 3
+CHECKPOINT_REVIEWS = (100, 300, 500)
 
 
 def reward_fields():
@@ -139,7 +140,7 @@ def asset_contract():
         "version": ACTION,
         "engineering_updates": ENGINEERING_UPDATES,
         "block_ceiling_updates": APPROVED_UPDATES,
-        "checkpoint_reviews": [100, 300, 500],
+        "checkpoint_reviews": list(CHECKPOINT_REVIEWS),
         "contact_reference": CONTACT_REFERENCE,
         "terrain": "20cm_wide_single_step",
     }

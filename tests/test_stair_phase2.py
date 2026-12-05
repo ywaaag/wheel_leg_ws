@@ -646,3 +646,31 @@ def test_first_adopted_packet_uses_existing_v4_interpolation_and_projected_targe
         state.stair_ticks[0] = ticks
         request, _ = skill.actions(core, raw)
         torch.testing.assert_close(request * skill.bridge_scale, adopted.lerp(desired, mix))
+
+
+def test_phase2_budget_only_enables_the_authorized_block_and_keeps_review_boundaries():
+    preparation = load_job_config(PREPARED)
+    p.validate_job(preparation)
+    assert preparation.limits.formal_updates == 0
+    assert preparation.assets[p.ASSET]["block_ceiling_updates"] == 1000
+    job = replace(
+        preparation,
+        assets={k: v for k, v in preparation.assets.items() if k != "preparation_only"},
+        limits=replace(preparation.limits, formal_updates=1000),
+    )
+    p.validate_job(job)
+    with pytest.raises(ValueError, match="2A"):
+        p.validate_job(replace(job, limits=replace(job.limits, formal_updates=1001)))
+    with pytest.raises(ValueError, match="2A"):
+        p.validate_job(replace(job, limits=replace(job.limits, chain_wall_s=3600.0)))
+    adapter = StairAdapter(NS())
+    adapter.first_optimization_verified = True
+    adapter.ppo = NS(mask_summary={})
+    course = Course(p.COURSE)
+    adapter.env = NS(course=course, skill=NS(progress=new_state(1), level=0))
+    rows = [[0] * len(course.fields) for _ in course.levels]
+    for update in (100, 300, 500, 999):
+        context = NS(updates_used=update, limit_reason=None)
+        adapter._after_phase2a(context, {}, rows)
+        expected = f"phase2a_checkpoint_review_u{update}" if update < 999 else None
+        assert context.limit_reason == expected
