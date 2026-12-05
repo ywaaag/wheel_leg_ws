@@ -16,6 +16,7 @@
 | 当前任务、负责人、证据 | `STATUS.md` |
 | 模块职责、扩展位置与集成门槛 | `ARCHITECTURE.md` |
 | Motion目标、场景约束、课程解锁与能力证据 | `docs/MOTION_CAPABILITY_MATRIX.md` |
+| Jump目标、Motion接力前置门、能力验收与部署证据 | [Jump能力矩阵](docs/JUMP_CAPABILITY_MATRIX.md) |
 | Motion的Isaac／MuJoCo／实机执行、V4与弹簧补偿口径 | `docs/MOTION_EXECUTION_ALIGNMENT.md` |
 | Motion自动迭代蒸馏、最佳学生选优、停止恢复与部署候选 | `docs/MOTION_DISTILLATION_WORKFLOW.md` |
 | 已结项重构范围与冻结证据 | `docs/MIGRATION_20261105.md` |
