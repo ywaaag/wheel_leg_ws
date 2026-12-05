@@ -215,3 +215,35 @@ def build_banks(asset_path, asset_sha, normal_pose, hip_points):
         dict(**common, version=RECEIVE_BANK, levels=receive),
         dict(**common, version=DROP_BANK, levels=drops),
     )
+
+
+def build_m09_bank(asset_path, asset_sha, drop_bank):
+    """Keep the closed linkage and recompute the actual main-wheel release plane for each tilt."""
+    from scipy.spatial.transform import Rotation
+
+    from native_stand.recovery.asset_poses import AssetPoses
+    from native_stand.tasks.motion.drop_receive import ATTITUDES, POSE_VERSION
+
+    if drop_bank["asset_sha256"] != asset_sha:
+        raise ValueError("M09 seed bank USD identity differs")
+    asset = AssetPoses(asset_path)
+    names = drop_bank["joint_names"]
+    joints = {j["name"]: j for j in asset.joints}
+    seed = drop_bank["levels"][0][5]  # upright, 0.275 m solved hip-wheel length
+    q = dict(zip(names, seed["q"], strict=True))
+    nominal = Rotation.from_quat(seed["quaternion"])
+    levels = []
+    for pitch, roll in ATTITUDES:
+        rot, world = _orientation(nominal, np.deg2rad(roll), np.deg2rad(pitch))
+        bottom = min(
+            row["lowest_z_root"]
+            for row in asset.support(q, world)
+            if row["body"] in ("left_wheel", "right_wheel")
+        )
+        levels.append(
+            {
+                **_pose_evidence(asset, names, joints, q, rot, world, -bottom, (0, 0, 0), moving=0),
+                "pitch_roll_deg": [pitch, roll],
+            }
+        )
+    return dict(version=POSE_VERSION, asset_sha256=asset_sha, joint_names=names, levels=[levels])

@@ -8,6 +8,7 @@ from pathlib import Path
 from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.tasks.motion import complete_matrix as matrix
+from native_stand.tasks.motion import drop_receive
 from native_stand.tasks.motion import unified_level as u
 
 DEFAULT = "source_motion_tgs"
@@ -111,6 +112,40 @@ def read_banks(job, *, expected_asset_sha256):
         banks.append(bank)
     if banks[0]["joint_names"] != banks[1]["joint_names"]:
         raise ValueError("Motion v3 release banks must bind the same articulation order")
+    m09 = job.curriculum.version == drop_receive.COURSE
+    reference = job.assets.get(drop_receive.POSE_ASSET)
+    if m09 != bool(reference):
+        raise ValueError("The M09 course and its release bank must be selected together")
+    if m09:
+        if file_sha256(paths.resolve(reference["path"])) != reference["sha256"]:
+            raise ValueError("M09 closed-chain release bank SHA differs")
+        bank = paths.read(reference["path"])
+        expected = [list(angles) for angles in drop_receive.ATTITUDES]
+        if (
+            bank["version"] != drop_receive.POSE_VERSION
+            or bank["asset_sha256"] != expected_asset_sha256
+            or bank["joint_names"] != banks[1]["joint_names"]
+            or len(bank["levels"]) != 1
+            or [row["pitch_roll_deg"] for row in bank["levels"][0]] != expected
+        ):
+            raise ValueError("M09 closed-chain release bank scope differs")
+        for row in bank["levels"][0]:
+            if (
+                not 0 <= row["closure_m"] <= 1e-4
+                or not abs(min(row["wheel_gaps_m"])) <= 1e-5
+                or not row["chassis_gap_m"] >= 0.02
+                or not row["min_gap_m"] >= -1e-5
+                or not math.isfinite(row["height_m"])
+                or len(row["q"]) != len(bank["joint_names"])
+                or not all(math.isfinite(x) for x in row["q"])
+                or len(row["dq"]) != len(bank["joint_names"])
+                or any(row["dq"])
+                or row["angular_w"] != [0, 0, 0]
+                or abs(sum(x * x for x in row["quaternion"]) - 1) > 1e-6
+                or not all(0 < abs(x) * 3.6 < 80 for x in row["wheel_gain"])
+            ):
+                raise ValueError("M09 release bank geometry or wheel initial state differs")
+        banks.append(bank)
     return banks
 
 

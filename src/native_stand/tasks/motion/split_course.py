@@ -7,6 +7,7 @@ import math
 
 from native_stand.artifacts.io import json_digest
 
+from . import drop_receive
 from . import unified_level as unified
 from .maneuver_program import (
     RELAY_AXES,
@@ -302,6 +303,8 @@ class SplitCourse:
                     for r in chosen
                 ],
             )
+            if self.VERSION == drop_receive.COURSE and axis == "drop_catch":
+                condition["receiver_drop_cases"] = [r.get("drop_case") for r in chosen]
             if axis == unified.DOWNHILL_AXIS:
                 risers, speed = unified.descent_stage(self.VERSION, state["levels"][axis])
                 condition["descending_risers"] = risers
@@ -329,7 +332,7 @@ class SplitCourse:
             raise ValueError("分支课程身份或环境数无效")
         amplitude = cfg["DR_amplitudes"][state["general_DR_frontier"]]
         rows = []
-        maneuver = self.VERSION == unified.matrix.MANEUVER_COURSE
+        maneuver = self.VERSION in unified.matrix.MANEUVER_COURSES
 
         def add(
             count,
@@ -342,6 +345,7 @@ class SplitCourse:
             sign=0,
             terrain=None,
             descent_start_tread=0,
+            drop_case=None,
         ):
             vx, yaw, h = target
             rows.append(
@@ -360,6 +364,7 @@ class SplitCourse:
                     descent_start_tread=descent_start_tread,
                     amplitude=amplitude if profile >= 0 else 0.0,
                     dq_amplitude=amplitude if profile in (0, 10, 11, 12) else 0.0,
+                    **({"drop_case": drop_case} if drop_case is not None else {}),
                 )
             )
 
@@ -455,6 +460,9 @@ class SplitCourse:
                         variants = unified.variants(
                             axis, target, outcome=outcome, complete=complete, maneuver=maneuver
                         )
+                        receiver = self.VERSION == drop_receive.COURSE and axis == "drop_catch"
+                        if receiver:
+                            variants = drop_receive.variants(level)
                         transition = (
                             self.VERSION in unified.PROGRESSIVE_COURSES
                             and axis == unified.DOWNHILL_AXIS
@@ -475,7 +483,8 @@ class SplitCourse:
                         )
                         for i in order[: n - sum(count)]:
                             count[i] += 1
-                        for size, (tag, cmd, _) in zip(count, variants, strict=True):
+                        for size, variant in zip(count, variants, strict=True):
+                            tag, cmd, _ = variant[:3]
                             terrain = (
                                 unified.ROUGH_FAMILIES[tag.split("_")[0]]
                                 if axis == "rough_h1"
@@ -493,12 +502,19 @@ class SplitCourse:
                                 descent_start_tread=int(tag.rsplit("_", 1)[-1])
                                 if transition
                                 else 0,
+                                drop_case=variant[3] if receiver else None,
                             )
                     else:
                         add(n, target, p, f"focus_{axis}_{level}_{p}", axis=axis)
             else:
                 raise ValueError("未知分支采样类别: " + name)
-        capacity = 192 if self.VERSION in unified.matrix.COURSES else 128
+        capacity = (
+            224
+            if self.VERSION == drop_receive.COURSE
+            else 192
+            if self.VERSION in unified.matrix.COURSES
+            else 128
+        )
         if sum(r["count"] for r in rows) != envs or len(rows) > capacity:
             raise ValueError("分支cohort容量或配额错误")
         return rows
@@ -524,6 +540,15 @@ class SplitCourse:
             ]
         if self.VERSION in unified.COURSE_REWARDS:
             result["unified_levels"] = [state["levels"].get(r["axis"], -1) for r in rows]
+        if self.VERSION == drop_receive.COURSE:
+            result["receiver_drop_cases"] = [
+                list(r["drop_case"]) if "drop_case" in r else None for r in rows
+            ]
+            # Unchanged legacy rehearsal cells retain one legal v10 drop level.
+            result["unified_levels"] = [
+                0 if row["axis"] == "drop_catch" else level
+                for row, level in zip(rows, result["unified_levels"], strict=True)
+            ]
         if self.VERSION in unified.DOWNHILL_COURSES:
             result["downhill_risers"] = [
                 unified.descent_stage(self.VERSION, state["levels"][r["axis"]])[0]

@@ -120,7 +120,7 @@ class Runtime:
         self.native_hit = self.fresh_tick.bool()
         self.road_contact = None
         self.road_body_hit = self.road_contact_invalid = None
-        if e.stage_spec.get("outcome_scoring_version") == u.AUDITED_OUTCOME_VERSION:
+        if e.stage_spec.get("outcome_scoring_version") in u.AUDITED_OUTCOME_VERSIONS:
             self.road_body_hit = self.native_hit.clone()
             self.road_contact_invalid = self.native_hit.clone()
             rough = (unified.axis == u.ROUGH).nonzero().flatten().tolist()

@@ -8,6 +8,7 @@ from native_stand.artifacts.io import json_digest
 
 from .complete_matrix import SCENE
 from .course_strategy import resolve
+from .drop_receive import POSE_ASSET
 
 
 def confirmation_execution_identity(job):
@@ -80,6 +81,11 @@ def confirmation_execution_identity(job):
                 else {}
             ),
             **({SCENE: record["assets"][SCENE]} if SCENE in record["assets"] else {}),
+            **(
+                {POSE_ASSET: semantic(record["assets"][POSE_ASSET])}
+                if POSE_ASSET in record["assets"]
+                else {}
+            ),
             **(
                 {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),

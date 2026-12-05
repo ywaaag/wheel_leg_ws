@@ -75,9 +75,13 @@ def episode_class(base_class, *, version=VERSION):
             self.matrix = program in matrix.PROGRAMS
             self.zero_speed = program in matrix.ZERO_SPEED_PROGRAMS
             self.maneuver = program == matrix.MANEUVER_PROGRAM
-            self.audited = (
-                env.stage_spec.get("outcome_scoring_version") == unified.AUDITED_OUTCOME_VERSION
-            )
+            from . import drop_receive
+
+            scoring = env.stage_spec.get("outcome_scoring_version")
+            self.audited = scoring in unified.AUDITED_OUTCOME_VERSIONS
+            self.receiver = scoring == drop_receive.SCORING
+            if self.receiver:
+                self.receiver_groups = torch.zeros(k, len(drop_receive.METRICS), device=device)
             if self.audited:
                 self.parking_count = self.n.clone()
                 self.parking_peak = self.n.clone()
@@ -160,6 +164,8 @@ def episode_class(base_class, *, version=VERSION):
                 names.append("low_stand_window")
             if self.audited:
                 names.append("parking_groups")
+            if self.receiver:
+                names.append("receiver_groups")
             result = dict(
                 keys=self.env.stage_spec["cohort_keys"],
                 version=version,
@@ -605,6 +611,12 @@ def episode_class(base_class, *, version=VERSION):
                 full = torch.where(transient, real_finish, full)
                 quality = torch.where(transient, real_finish & qualified, stable)
                 passed = torch.where(transient, real_finish & qualified, stable_pass)
+                if self.receiver:
+                    selected = u.receiver_rows[ids]
+                    accepted, stats = u.receiver_window.outcomes(ids, early_pass=passed)
+                    self.receiver_groups.index_add_(0, index, (stats & selected[:, None]).float())
+                    quality &= ~selected | accepted
+                    passed &= ~selected | accepted
                 if self.downhill:
                     descending = axis == unified.DOWNHILL
                     finished, descended, down_stats = u.downhill.outcomes(
@@ -762,6 +774,7 @@ def episode_class(base_class, *, version=VERSION):
             drift_values = self.stand_drift_groups.cpu().tolist() if self.maneuver else None
             drift_peak = self.stand_drift_peak.cpu().tolist() if self.maneuver else None
             parking_values = self.parking_groups.cpu().tolist() if self.audited else None
+            receiver_values = self.receiver_groups.cpu().tolist() if self.receiver else None
             if self.relay_receive:
                 from .relay_receive import report as relay_report
 
@@ -884,9 +897,30 @@ def episode_class(base_class, *, version=VERSION):
                         )
                         rows[-1]["unified_level"] = stage["unified_levels"][i]
                     if axis == "drop_catch":
-                        rows[-1]["equivalent_drop_range_m"] = list(
-                            unified.DROP_LEVELS[stage["unified_levels"][i]][:2]
-                        )
+                        release = stage["receiver_drop_cases"][i] if self.receiver else None
+                        if release is None:
+                            rows[-1]["equivalent_drop_range_m"] = list(
+                                unified.DROP_LEVELS[stage["unified_levels"][i]][:2]
+                            )
+                        else:
+                            from . import drop_receive
+
+                            depth, attitude = release
+                            rows[-1].update(
+                                equivalent_drop_range_m=[depth * 0.01] * 2,
+                                receiver_initial_pitch_roll_deg=(
+                                    list(drop_receive.ATTITUDES[attitude])
+                                    if attitude >= 0
+                                    else "mixed"
+                                ),
+                                receiver=dict(
+                                    zip(
+                                        drop_receive.METRICS,
+                                        map(int, receiver_values[i]),
+                                        strict=True,
+                                    )
+                                ),
+                            )
                         rows[-1]["drop_forward_speed_mps"] = stage["commands"][i][0]
                     if self.downhill and axis == downhill.AXIS:
                         rows[-1]["unified_level"] = stage["unified_levels"][i]
@@ -979,6 +1013,8 @@ def episode_class(base_class, *, version=VERSION):
                 self.matrix_groups.zero_()
             if self.audited:
                 self.parking_groups.zero_()
+            if self.receiver:
+                self.receiver_groups.zero_()
             if self.maneuver:
                 self.stand_drift_groups.zero_()
                 self.stand_drift_peak.zero_()

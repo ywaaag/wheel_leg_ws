@@ -72,7 +72,7 @@ def setup(env, config, *, separate_families=()):
     env.DR_static_ground_normal[rough] = ids.new_tensor([0, 0, 1]).float()
     env.scene.env_origins[rough, 2] = 0
     road_origins = env.scene.env_origins
-    from native_stand.tasks.motion.unified_level import AUDITED_OUTCOME_VERSION, OUTCOME_PROGRAMS
+    from native_stand.tasks.motion.unified_level import AUDITED_OUTCOME_VERSIONS, OUTCOME_PROGRAMS
 
     if env.stage_spec.get("command_program_version") in OUTCOME_PROGRAMS:
         # A reverse row starts the same distance inside the far end of the
@@ -90,7 +90,7 @@ def setup(env, config, *, separate_families=()):
         for prim in stage.Traverse()
         if prim.IsA(UsdPhysics.CollisionGroup) and "plane_" in str(prim.GetPath())
     ]
-    audited = env.stage_spec.get("outcome_scoring_version") == AUDITED_OUTCOME_VERSION
+    audited = env.stage_spec.get("outcome_scoring_version") in AUDITED_OUTCOME_VERSIONS
     contact_filters = {}
     offsets = tile_offsets(config)
     for i, family in enumerate(ids.cpu().tolist()):
@@ -176,12 +176,13 @@ def setup(env, config, *, separate_families=()):
 
 
 class RoadBodyContacts:
-    """Read only nonwheel body forces against the owning H1 lane's actual meshes."""
+    """Native body forces filtered to the ground that owns each row."""
 
-    def __init__(self, env, body_columns):
+    def __init__(self, env, body_columns, *, filters=None):
         from isaaclab_physx.physics import PhysxManager
 
-        filters = env.motion_road_contact_filters
+        if filters is None:
+            filters = env.motion_road_contact_filters
         rows = sorted(filters)
         names = tuple(env.sensor.body_names[i] for i in body_columns.tolist())
         paths = {}
@@ -207,7 +208,10 @@ class RoadBodyContacts:
             self.view.sensor_count != len(paths)
             or self.view.filter_count != next(iter(widths))
             or set(actual) != paths.keys()
-            or [tuple(entries) for entries in self.view.filter_paths]
+            or [
+                (entries,) if isinstance(entries, str) else tuple(entries)
+                for entries in self.view.filter_paths
+            ]
             != [filters[paths[p][0]] for p in actual]
         ):
             raise RuntimeError("PhysX H1 contact view is not isolated by lane")
@@ -217,12 +221,38 @@ class RoadBodyContacts:
         self.dt = env.physics_dt
 
     def read(self):
+        forces, invalid = self.forces()
+        # Magnitudes are added only across tiles of the same body. No net-force
+        # cancellation between separate tiles and no robot self-contact.
+        peak = forces.norm(dim=-1).sum(dim=-1).amax(dim=-1)
+        return peak, invalid
+
+    def forces(self):
         from .contact_materials import physics_tensor
 
         pairs = physics_tensor(self.view.get_contact_force_matrix(dt=self.dt))
         forces = pairs.reshape(self.view.sensor_count, self.view.filter_count, 3)[self.body]
         invalid = ~torch.isfinite(forces).all(dim=(1, 2, 3))
-        # Magnitudes are added only across tiles of the same body. No net-force
-        # cancellation between separate tiles and no robot self-contact.
-        peak = forces.norm(dim=-1).sum(dim=-1).amax(dim=-1)
-        return peak, invalid
+        return forces, invalid
+
+
+def flat_plane_filters(env, rows):
+    """Resolve the sole native ground in each selected row's collision group."""
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    stage = env.sim.stage
+    filters = {}
+    for row in rows:
+        group = UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/env_{row}")
+        members = group.GetFilteredGroupsRel().GetTargets()
+        (plane,) = [p for p in members if p.name.startswith("plane_")]
+        collider_group = UsdPhysics.CollisionGroup.Get(stage, plane)
+        (prim,) = (
+            Usd.CollectionAPI.Get(collider_group.GetPrim(), "colliders")
+            .GetIncludesRel()
+            .GetTargets()
+        )
+        if not UsdGeom.Plane.Get(stage, prim) or len(members) != 2:
+            raise RuntimeError("M09 must read contact against its assigned native flat plane")
+        filters[row] = (str(prim),)
+    return filters

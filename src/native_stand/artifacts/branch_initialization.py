@@ -21,6 +21,7 @@ TRAINING_COURSE_RECORDS = (*NEW_COURSE_GRANTS, CONTINUED_COURSE, TRANSFERRED_MOT
 COURSE_RECORDS = (PREPARATION, *TRAINING_COURSE_RECORDS)
 FULL_MATRIX_TRANSITION = "motion_v6_to_full_matrix_v8_v1"
 RUNOUT_TRANSITION = "motion_v6_to_runout_v7_v1"
+M09_TRANSITION = "motion_v10_to_m09_v11"
 
 
 def _matches_checkpoint(reference, update, path, sha):
@@ -187,6 +188,24 @@ def _read_preparation(record, paths):
     ):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
     _check_selected_stair_checkpoint(record, paths, state, selected)
+    if "m09_transition" in record and (
+        record["version"] != CONTINUED_COURSE
+        or record["m09_transition"].get("version") != M09_TRANSITION
+        or state["status"] != "STOPPED_BOUNDED"
+        or state["failure"] is not None
+        or not budget["authorized"]
+        or budget["used"]["smoke"] != 0
+        or selected["model_local_update"] != used
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or any(a["status"] in ("SUBMITTED", "RUNNING") for a in budget["attempts"].values())
+        or record.get("preserve_course") is not False
+        or any(
+            Path(paths.resolve(record[key]["path"])).resolve().parent
+            != Path(paths.resolve(record["source_run"]["path"])).resolve().parent
+            for key in ("observed_budget", "observed_state")
+        )
+    ):
+        raise ValueError("M09 requires its latest complete, normally settled Motion v10 source")
     if "material_failure" in record:
         _verify_material_failure(record, paths, run, state, budget, selected)
     if record["version"] == TRANSFERRED_MOTION_COURSE:
@@ -487,6 +506,9 @@ def validate_source(job, loaded):
                     "Motion downhill must explicitly bind its source, geometry and course transition"
                 )
         preserve_course = record.get("preserve_course") is True
+        m09 = record.get("m09_transition")
+        if m09 is not None:
+            _check_m09_source(m09, original, current, source["motion_course_state"])
         if preserve_course and (
             record["version"] not in (PREPARATION, CONTINUED_COURSE)
             or stair_continuation
@@ -503,6 +525,7 @@ def validate_source(job, loaded):
             preserve_course
             or reselection
             or downhill is not None
+            or m09 is not None
             or record["version"] == TRANSFERRED_MOTION_COURSE
         ) and (
             (
@@ -519,6 +542,8 @@ def validate_source(job, loaded):
         ):
             raise ValueError("完整接续的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
+            if key == "reward" and m09 is not None:
+                continue
             if key == "reward" and downhill is not None:
                 expected = copy.deepcopy(original["reward"])
                 expected["version"] = current["reward"]["version"]
@@ -617,7 +642,7 @@ def validate_source(job, loaded):
             "framework_dependency",
             *(
                 ("frozen_source_root", "frozen_bundle", "modal_basis", "stair_scene")
-                if stair_continuation or preserve_course or downhill is not None
+                if stair_continuation or preserve_course or downhill is not None or m09 is not None
                 else ()
             ),
         ):
@@ -656,6 +681,53 @@ def validate_source(job, loaded):
     if set(source["optimizer"]) != {"version", "actor", "critic"}:
         raise ValueError("分支来源必须包含两个Adam的完整状态")
     return record
+
+
+def _check_m09_source(transition, original, current, previous):
+    """Bind new curriculum and scoring while carrying the original plant and learner."""
+    old_course, new_course = (c["assets"]["branch_course"] for c in (original, current))
+    scene = "motion_full_matrix_scene"
+    expected = {
+        "version": M09_TRANSITION,
+        "source_course_sha256": json_digest(old_course),
+        "target_course_sha256": json_digest(new_course),
+        "source_reward_sha256": json_digest(original["reward"]),
+        "target_reward_sha256": json_digest(current["reward"]),
+        "source_scene_sha256": json_digest(original["assets"][scene]),
+        "target_scene_sha256": json_digest(current["assets"][scene]),
+    }
+    expected_reward = copy.deepcopy(original["reward"])
+    expected_reward["fields"]["outcome_scoring"] = current["reward"]["fields"]["outcome_scoring"]
+    expected_course = copy.deepcopy(old_course)
+    for key in ("version", "confirmation_execution_sha256", "basis"):
+        expected_course[key] = new_course[key]
+    expected_course["targets"]["drop_catch"] = new_course["targets"]["drop_catch"]
+    expected_course["initial_levels"] = {**previous["levels"], "drop_catch": 0}
+    retained_assets = (
+        "motion_unified_level",
+        "prefix_onnx",
+        "prefix_sha256",
+        "prefix_output_contract",
+        "prefix_output_contract_sha256",
+        "motion_model_property_reset",
+        "motion_execution_optimization",
+        "wheel_contact_dr",
+        "terrain_scene",
+    )
+    if (
+        expected != transition
+        or old_course["version"] != "motion050_core_maneuver_branch_v10"
+        or new_course["version"] != "motion050_core_maneuver_m09_branch_v11"
+        or previous["configuration"] != old_course
+        or expected_course != new_course
+        or expected_reward != current["reward"]
+        or any(original["assets"].get(k) != current["assets"].get(k) for k in retained_assets)
+        or any(
+            original["runtime"][k] != current["runtime"][k]
+            for k in ("envs", "steps_per_env", "seed", "device", "headless")
+        )
+    ):
+        raise ValueError("M09 may only change the receiver course, scoring and declared grid")
 
 
 def require_allocated(job):
@@ -841,6 +913,16 @@ def require_allocated(job):
         raise ValueError("Transferred Motion credit is bound to one notified and unrefreshed run")
     if "material_failure" in record:
         _require_material_restart(job, record, paths, entries, entry, available)
+    if "m09_transition" in record and (
+        len(entries) != 1
+        or entry["smoke_updates"] != 0
+        or entry["formal_updates"] != available
+        or job.limits.chain_wall_s is not None
+        or job.limits.sample_limit is not None
+        or not Path(entry.get("run_path", "")).is_absolute()
+        or Path(entry["run_path"]).name != job.name
+    ):
+        raise ValueError("M09 is bound to one unrefreshed formal budget")
     if (
         job.limits.smoke_updates != entry["smoke_updates"]
         or job.limits.formal_updates != entry["formal_updates"]

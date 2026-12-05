@@ -58,7 +58,7 @@ def validate_job(job):
             or type(optimization["compile_tensor_tick"]) is not bool
         ):
             raise ValueError("未知V4执行加速合同")
-    from native_stand.tasks.motion import complete_matrix, downhill
+    from native_stand.tasks.motion import complete_matrix, downhill, drop_receive
     from native_stand.tasks.motion.spec import build_task
 
     # The worker consumes this exact Task, not just the decoder JSON.
@@ -70,7 +70,8 @@ def validate_job(job):
     outcome = job.curriculum.version in unified.OUTCOME_COURSES
     full_matrix = job.curriculum.version in complete_matrix.COURSES
     zero_speed = job.curriculum.version in complete_matrix.ZERO_SPEED_COURSES
-    maneuver = job.curriculum.version == complete_matrix.MANEUVER_COURSE
+    maneuver = job.curriculum.version in complete_matrix.MANEUVER_COURSES
+    m09 = job.curriculum.version == drop_receive.COURSE
     matrix_scene = job.assets.get(complete_matrix.SCENE)
     valid_scenes = (
         (complete_matrix.maneuver_scene(), complete_matrix.maneuver_scene(compact_grid=True))
@@ -83,6 +84,8 @@ def validate_job(job):
         raise ValueError("Motion v10 requires H1 and cannot inherit v8 matrix evidence")
     if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
+    if m09 and matrix_scene != complete_matrix.maneuver_scene(compact_grid=True):
+        raise ValueError("Motion M09 requires the verified compact grid")
     if (grid := (matrix_scene or {}).get("origin_grid")) is not None and (
         max(job.runtime.envs, job.evaluation.envs) > grid["max_envs"]
     ):
@@ -116,10 +119,10 @@ def validate_job(job):
     ):
         raise ValueError("Downhill is only supported by the explicit Motion v4 course")
     outcomes = job.reward.fields.get("outcome_scoring")
-    audited = maneuver and (outcomes or {}).get("version") == unified.AUDITED_OUTCOME_VERSION
+    audited = maneuver and (outcomes or {}).get("version") in unified.AUDITED_OUTCOME_VERSIONS
     expected = (
         unified.outcome_scoring_configuration(
-            zero_speed=zero_speed, maneuver=maneuver, audited=audited
+            zero_speed=zero_speed, maneuver=maneuver, audited=audited, m09=m09
         )
         if outcome
         else None
@@ -146,6 +149,8 @@ def validate_job(job):
             branch = read_branch(job.assets)
             if branch is None or branch["branch"] != configuration["branch"]:
                 raise ValueError("新目标分支必须显式绑定选择与停止结算")
+            if m09 != ("m09_transition" in branch):
+                raise ValueError("The M09 course needs its explicit full-source transition")
             from native_stand.artifacts.branch_initialization import (
                 CONTINUED_COURSE,
                 COURSE_RECORDS,
@@ -198,7 +203,10 @@ def validate_job(job):
             from native_stand.artifacts.motion_actor_admission import PREPARED, WARM_START
 
             material_restart = (
-                maneuver and branch["version"] == CONTINUED_COURSE and "material_failure" in branch
+                maneuver
+                and not m09
+                and branch["version"] == CONTINUED_COURSE
+                and "material_failure" in branch
             )
             if descending and branch["version"] != PREPARED:
                 from native_stand.experiments.config import job_from_record
@@ -247,7 +255,7 @@ def validate_job(job):
             if (
                 zero_speed
                 and branch["version"] not in ((PREPARED, WARM_START) if maneuver else (PREPARED,))
-                and not material_restart
+                and not (material_restart or m09)
             ):
                 raise ValueError(
                     "Motion zero-speed preparation does not have an authorized Actor allocation yet"
@@ -262,7 +270,7 @@ def validate_job(job):
                         from .motion_unified_assets import require_matrix_evidence
 
                         require_matrix_evidence(job, donor=parent if grade_contact_repair else None)
-                elif branch["version"] != WARM_START and not material_restart:
+                elif branch["version"] != WARM_START and not (material_restart or m09):
                     require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
@@ -888,6 +896,8 @@ class MotionProductionAdapter:
         branch = self.source.get("branch_initialization_record")
         if self.job.assets.get("motion_relay_receive_bank"):
             references["motion_relay_receive_bank"] = self.job.assets["motion_relay_receive_bank"]
+        if self.job.assets.get("motion_m09_poses"):
+            references["motion_m09_poses"] = self.job.assets["motion_m09_poses"]
         unified_assets = self.job.assets.get("motion_unified_level")
         if unified_assets:
             for key in ("receive", "drop", "physical_evidence"):

@@ -7,6 +7,7 @@ import math
 import torch
 
 from . import complete_matrix as matrix
+from . import drop_receive
 from .downhill import AXIS as DOWNHILL_AXIS
 from .downhill import HEIGHT_M, OUTCOME_STAGES, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
@@ -68,6 +69,7 @@ PROGRAM_REWARDS = dict(
         (PROGRAM, *DOWNHILL_PROGRAMS, matrix.MANEUVER_PROGRAM), COURSE_REWARDS.values(), strict=True
     )
 )
+COURSE_REWARDS[drop_receive.COURSE] = matrix.MANEUVER_REWARD
 PROGRAMS = tuple(PROGRAM_REWARDS)
 
 AXES = (
@@ -111,6 +113,7 @@ MIRROR_RMS = 0.06
 DEADBAND = 0.03
 ZERO_SPEED_MPS = 0.30
 AUDITED_OUTCOME_VERSION = "motion050_segmented_outcomes_v5"
+AUDITED_OUTCOME_VERSIONS = (AUDITED_OUTCOME_VERSION, drop_receive.SCORING)
 SLOPE_PARK_START_STEP, SLOPE_PARK_END_STEP = 1300, SHORT_FOCUS_STEPS
 ROUGH_BODY_CONTACT_N = 2.0
 RECEIVE_HEIGHTS = (0.20, 0.22, 0.24, 0.25, 0.26, 0.28)
@@ -193,7 +196,7 @@ def short_focus(axis):
     )
 
 
-def outcome_scoring_configuration(*, zero_speed=False, maneuver=False, audited=False):
+def outcome_scoring_configuration(*, zero_speed=False, maneuver=False, audited=False, m09=False):
     config = {
         "version": "motion050_segmented_outcomes_v2",
         "short_focus_steps": SHORT_FOCUS_STEPS,
@@ -254,6 +257,10 @@ def outcome_scoring_configuration(*, zero_speed=False, maneuver=False, audited=F
                 sample_dt_s=0.001,
             ),
         )
+    if m09:
+        if not audited:
+            raise ValueError("Motion M09 requires audited core maneuver outcomes")
+        config.update(version=drop_receive.SCORING, drop_receive=drop_receive.configuration())
     return config
 
 
@@ -262,13 +269,15 @@ def validate_course(config):
     targets = DOWNHILL_TARGETS if downhill else TARGETS
     weights = {**WEIGHTS, "drop_catch": 0.12, DOWNHILL_AXIS: 0.14} if downhill else WEIGHTS
     program = DOWNHILL_PROGRAM if downhill else PROGRAM
-    maneuver = config["version"] == matrix.MANEUVER_COURSE
+    maneuver = config["version"] in matrix.MANEUVER_COURSES
     if maneuver:
         targets, weights, program = (
             MANEUVER_TARGETS,
             matrix.MANEUVER_WEIGHTS,
             matrix.MANEUVER_PROGRAM,
         )
+        if config["version"] == drop_receive.COURSE:
+            targets = {**targets, "drop_catch": drop_receive.TARGETS}
     elif config["version"] == MIXED_COURSE:
         targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
     elif config["version"] in PROGRESSIVE_COURSES:

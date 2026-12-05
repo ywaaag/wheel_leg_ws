@@ -1,5 +1,7 @@
 """Motion v5 target cohorts used by the full Motion job."""
 
+from .drop_receive import COURSE as M09_COURSE
+
 COURSE = "motion050_full_matrix_branch_v8"
 PROGRAM = "motion050_full_matrix_schedule_v8"
 REWARD = "motion050_full_matrix_reward_v8"
@@ -11,9 +13,10 @@ MANEUVER_PROGRAM = "motion050_core_maneuver_schedule_v10"
 MANEUVER_REWARD = "motion050_core_maneuver_reward_v10"
 DESCENT_COURSES = (COURSE, ZERO_COURSE)
 DESCENT_PROGRAMS = (PROGRAM, ZERO_PROGRAM)
-COURSES = (*DESCENT_COURSES, MANEUVER_COURSE)
+MANEUVER_COURSES = (MANEUVER_COURSE, M09_COURSE)
+COURSES = (*DESCENT_COURSES, *MANEUVER_COURSES)
 PROGRAMS = (*DESCENT_PROGRAMS, MANEUVER_PROGRAM)
-ZERO_SPEED_COURSES = (ZERO_COURSE, MANEUVER_COURSE)
+ZERO_SPEED_COURSES = (ZERO_COURSE, *MANEUVER_COURSES)
 ZERO_SPEED_PROGRAMS = (ZERO_PROGRAM, MANEUVER_PROGRAM)
 SCENE = "motion_full_matrix_scene"
 EVIDENCE = "motion_full_matrix_physical_evidence"
