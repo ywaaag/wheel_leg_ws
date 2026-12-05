@@ -201,7 +201,11 @@ def build_task(job):
         )
         contract.validate_job(job)
         return StairTask(job)
-    from . import firmware_relay, motion_receive, short_tread
+    from . import firmware_relay, motion_receive, phase2, short_tread
+
+    if job.action.version == phase2.ACTION or job.reward.version == phase2.REWARD:
+        phase2.validate_job(job)
+        return StairTask(job)
 
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True

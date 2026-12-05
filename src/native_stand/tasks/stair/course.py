@@ -1,6 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from . import firmware_relay, handoff_hold, motion_receive
+from . import firmware_relay, handoff_hold, motion_receive, phase2
 from .continuous_support import (
     BODY_LOAD_FIELDS,
     EDGE_CATCH_FIELDS,
@@ -96,7 +96,15 @@ PURE_SUPPORT_FIELDS = (
     *motion_receive.EARLY_FIELDS,
     *motion_receive.landing_settle.FIELDS,
 )
+PHASE2_FIELDS = (
+    *FIELDS,
+    *(f"{bucket}_{name}" for bucket in phase2.SPEED_KEYS for name in phase2.BUCKET_FIELDS),
+    *(f"{group}_{suffix}" for group in phase2.RETURN_GROUPS for suffix in ("count", "return_sum")),
+    *phase2.HIST_FIELDS,
+)
+
 COURSES = {
+    phase2.COURSE: (phase2.LEVELS, PHASE2_FIELDS),
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
     RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
@@ -244,6 +252,16 @@ class Course:
                 if enough
                 else "UNKNOWN"
             )
+        elif self.version == phase2.COURSE:
+            report = phase2_summary(row)
+            enough &= report["covered"]
+            decision = (
+                "PASSED"
+                if enough and phase2_passes(level, report)
+                else "FAILED"
+                if enough
+                else "UNKNOWN"
+            )
         elif self.version == firmware_relay.COURSE:
             decision = self._validate_firmware_row(row, level=level)
             coverage = (
@@ -280,6 +298,8 @@ class Course:
             "target_confirmed_in_training": self.confirmed,
             "rows": results,
         }
+        if self.version == phase2.COURSE:
+            review["phase2a_summary"] = report
         if self.version == SHORT_TREAD_STOP_COURSE:
             review["short_tread_summary"] = self._short_tread_summary(row)
         if receive_summary is not None:
@@ -406,6 +426,9 @@ class Course:
         if self.version == firmware_relay.COURSE:
             for row in rows:
                 self._validate_firmware_row(dict(zip(self.fields, row, strict=True)))
+        if self.version == phase2.COURSE:
+            for row in rows:
+                validate_phase2_counts(dict(zip(self.fields, row, strict=True)))
         for row in (
             rows
             if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)
@@ -615,3 +638,115 @@ class Course:
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]
         self.window = [row.copy() for row in rows]
+
+
+def phase2_summary(row):
+    buckets = {}
+    for swarm in phase2.SPEED_KEYS:
+        values = {k: row[f"{swarm}_{k}"] for k in phase2.BUCKET_FIELDS}
+        n = values["impact"]
+        buckets[swarm] = dict(
+            counts=values,
+            **{
+                f"{key}_rate": values[key] / n if n else None
+                for key in ("crossed", "guard", "stood", "joint_pass", "load10", "load25", "load50")
+            },
+        )
+    hist = {}
+    for name, (resolution, bins) in phase2.METRICS.items():
+        counts = [row[f"{name}_hist_{i}"] for i in range(bins)]
+        n = int(sum(counts))
+        percentiles = {}
+        for label, frac in (("p50", 0.50), ("p90", 0.90)):
+            c = 0
+            for i, value in enumerate(counts):
+                c += value
+                if c >= n * frac and n:
+                    percentiles[label] = round(i * resolution, 6)
+                    break
+            else:
+                percentiles[label] = None
+        hist[name] = dict(count=n, bin_size=resolution, overflow_count=counts[-1], **percentiles)
+    returns = {}
+    for group in phase2.RETURN_GROUPS:
+        n = int(row[f"{group}_count"])
+        returns[group] = dict(count=n, mean_return=row[f"{group}_return_sum"] / n if n else None)
+    return dict(
+        covered=all(
+            b["counts"]["impact"] >= phase2.MIN_BUCKET_HITS
+            and all(
+                b["counts"][side] >= phase2.MIN_SIDE_HITS for side in ("left", "right", "together")
+            )
+            for b in buckets.values()
+        ),
+        buckets=buckets,
+        observations=hist,
+        returns=returns,
+        no_impact=int(row["ended"] - row["impact"]),
+        outside_speed_bins=int(
+            row["impact"] - sum(b["counts"]["impact"] for b in buckets.values())
+        ),
+    )
+
+
+def phase2_passes(level, report):
+    crossed, guard, stood, joint = phase2.REVIEW_THRESHOLDS[level]
+    return report["covered"] and all(
+        b["crossed_rate"] >= crossed
+        and b["guard_rate"] <= guard
+        and b["stood_rate"] >= stood
+        and b["joint_pass_rate"] >= joint
+        for b in report["buckets"].values()
+    )
+
+
+def validate_phase2_counts(row):
+    import math
+
+    if any(
+        not math.isfinite(n) or (not k.endswith("_return_sum") and (n < 0 or int(n) != n))
+        for k, n in row.items()
+        if k not in FIELDS
+    ):
+        raise ValueError("Stair 2A course contains invalid counts")
+    if (
+        sum(row[f"{k}_count"] for k in phase2.RETURN_GROUPS) != row["impact"]
+        or sum(row[f"{k}_impact"] for k in phase2.SPEED_KEYS) > row["impact"]
+    ):
+        raise ValueError("Stair 2A course lost episode accounting")
+    for k in phase2.SPEED_KEYS:
+        b = {name: row[f"{k}_{name}"] for name in phase2.BUCKET_FIELDS}
+        if not (
+            0
+            <= b["joint_pass"]
+            <= b["stood"]
+            <= b["load50"]
+            <= b["load25"]
+            <= b["load10"]
+            <= b["crossed"]
+            <= b["impact"]
+            and b["guard"] <= b["impact"]
+            and b["left"] + b["right"] + b["together"] <= b["impact"]
+        ):
+            raise ValueError("Stair 2A course event ordering differs")
+
+
+def phase2_smoke_review(report):
+    """A lack of comparable finished attempts cannot pass the engineering gate."""
+    groups = report["returns"]
+    stalled = [groups["blocked"], groups["tucked_only"]]
+    crossing = groups["clear_without_hold"]
+    comparisons = [
+        crossing["mean_return"] - group["mean_return"]
+        for group in stalled
+        if crossing["count"] and group["count"]
+    ]
+    enough = crossing["count"] >= 8 and all(group["count"] >= 8 for group in stalled)
+    margin = min(comparisons) if comparisons else None
+    return dict(
+        status=("PASSED" if margin >= phase2.REWARD_MARGIN else "FAILED") if enough else "UNKNOWN",
+        passed=enough and margin >= phase2.REWARD_MARGIN,
+        worst_group_return_margin=margin,
+        minimum_required_margin=phase2.REWARD_MARGIN,
+        groups=groups,
+    )

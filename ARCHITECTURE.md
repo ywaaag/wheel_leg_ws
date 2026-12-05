@@ -339,6 +339,8 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 `stair_atomic_physical025_v1`复用同一 `StairSkill` 与受控PPO。任务层沿用MCU 31D布局，单个 `StairAtomicActor` 根据本体和固定台面指令输出物理目标，不使用历史帧或阶段状态。台面真实支撑只用于课程、统计与奖励，Motion撞阶交接是唯一外部控制权变化。Actor-only初始化可复用公共监督流程的SHA绑定预计算物理标签，形成一份独立权重；完整PPO恢复仍由原owner链校验。`tasks.stair.motion_receive` 在原物理采样内分别计算训练承重和严格接回；v9 用已有机身系读数评估接重后的对称和末态 EMA。`StairSkill` 用现有 V4 包来源核对首次采用。窗口直方图和启动学习检查随课程保存，适配器用 driver 的更新边界结算提前结束。固定权重的有界对照可以注入同一个环境，不创建训练生命周期、不消费额度。
 
+2A 因果 Teacher 使用独立的 `stair_phase2a_physical022_v1`，从零初始化。任务层 `phase2*` 定义 47D／84D、双曲柄目标包络、奖励和上阶保稳窗；`StairPhase2Skill` 复用 V4 实际采用与 1 ms 接触采样，按传感源时间授权本次已撞棱边。首次原始实载 50 ms 加后缘门只锁存，继续数完 350–450 ms；结算是训练成功，不是 Motion 交回。策略复用公共受控 PPO 的可选 KL 回退，仍由 `StairAdapter`、owner 和 ModelIndex 保存与恢复。准备配方 `configs/jobs/stair_phase2a_teacher_prepared.json` 只能走零更新 dry-run；独立物理和低姿接回尚需验收。见 [Stair 二阶段矩阵](docs/STAIR_PHASE2_CAPABILITY_MATRIX.md)。
+
 短踏面合同由 `tasks.stair.firmware_relay` 声明几何档位、计分和外部抬升放行，复用 `tasks.stair.course.Course` 的结束回合窗口。`simulation.stair_firmware` 按固定提交取固件 C 及适配源生成主机和设备构建；每环境隔离 C 控制、IMU/轮速估算及因果包状态，接口不接受接触力、世界速度或台阶距离。正式 `FirmwareStairSkill` 将 CUDA C 实际采用的动作接到原 V4 动力学。`learning.ppo.paired.PairedRollout` 将同一次物理步送入两套既有受控 PPO，按动作包采用记录保留各自样本。原 `driver` 按真实完成的 learner 记录预算；两套完整状态写进同一 checkpoint。地形晋级只在同步保存后重建原应用的场景。见[单世界 Motion 与 Stair 双策略训练](docs/MOTION_EXECUTION_ALIGNMENT.md#单世界-motion-与-stair-双策略训练)。
 
 `simulation.stair_cuda_control` 提供同一 C ABI 的设备张量视图；`simulation.isaac.stair_relay_feedback` 将现有 V4 编码器、理想安装位置 IMU 和电机报告代理转换为该 ABI。`FirmwareStairProbe` 只用于最多四环境的零 PPO 工程验证，仍经原环境和物理时钟。独立 Motion 的抬升和起步档位沿 `SplitCourse`、`maneuver_program`、原 Motion 装配和普通 PPO 窗口消费，不建立第二个生命周期。两条任务使用同一指令斜坡定义，Motion 的独立平地课程没有 Stair 接管。

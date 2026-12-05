@@ -627,9 +627,10 @@ def environment_class(base):
     class StairEnvironment(base):
         def close(self):
             runtime = getattr(self, "stair_runtime", None)
-            release = getattr(runtime, "close_second_contact_view", None)
-            if release is not None:
-                release()
+            for name in ("close_second_contact_view", "close_approach_contact_view"):
+                release = getattr(runtime, name, None)
+                if release is not None:
+                    release()
             if runtime is not None and runtime.contact_pairs is not None:
                 runtime.contact_pairs.close()
                 runtime.contact_pairs = None

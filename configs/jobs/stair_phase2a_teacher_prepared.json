@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "name": "stair_phase2a_teacher_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "stair",
+  "model": {
+    "interface": "stair_phase2a_causal47_v1",
+    "actor_input": 47,
+    "critic_input": 84,
+    "actor_hidden_dims": [
+      256,
+      256,
+      128
+    ],
+    "critic_hidden_dims": [
+      512,
+      256,
+      128
+    ],
+    "critic_privileged_version": "stair_phase2a_causal84_v1",
+    "action_version": "stair_phase2a_physical022_v1"
+  },
+  "observation": {
+    "actor_dim": 47,
+    "critic_dim": 84
+  },
+  "action": {
+    "version": "stair_phase2a_physical022_v1",
+    "leg_scale_rad": 0.15,
+    "wheel_scale_rad_s": 100.0
+  },
+  "control": {
+    "height_command_m": 0.22
+  },
+  "reward": {
+    "version": "stair020_phase2a_vertical_catch_v1",
+    "weights": [
+      2.6,
+      0.65,
+      -3.0,
+      -2.0,
+      -2.2,
+      -0.8,
+      -0.6,
+      -0.25,
+      -0.7,
+      3.0,
+      -5.0,
+      -0.15,
+      -2.0,
+      -1.0,
+      -1.6,
+      -0.55,
+      -0.8,
+      -2.0,
+      -0.8,
+      -0.5,
+      2.5,
+      -1.2,
+      -0.4,
+      -0.4,
+      4.0,
+      1.0,
+      -4.0,
+      -2.0
+    ],
+    "fields": {
+      "term_names": [
+        "lift_highwater",
+        "clear_highwater",
+        "rear_sweep",
+        "active_extension",
+        "tip_rate",
+        "pitch",
+        "roll",
+        "asymmetry",
+        "time",
+        "build_support",
+        "net_air",
+        "net_air_event",
+        "com_motion",
+        "nonmain_load",
+        "forward_speed",
+        "forward_accel",
+        "front_peak",
+        "rear_reserve",
+        "rear_speed",
+        "front_excess",
+        "hold_quality",
+        "support_loss",
+        "yaw_drift",
+        "lateral_speed",
+        "load_milestones",
+        "terminal_success",
+        "terminal_guard",
+        "terminal_missed"
+      ],
+      "true_hit_min_N": 5.0,
+      "first_adoption_ms": [
+        15,
+        40
+      ],
+      "load_dwell_ms": [
+        10,
+        25,
+        50
+      ],
+      "load_thresholds": [
+        2.0,
+        0.6,
+        0.7
+      ],
+      "rear_margin_m": 0.05,
+      "hold_ms": [
+        350,
+        400,
+        450
+      ],
+      "hold_height_m": [
+        0.2,
+        0.23
+      ],
+      "net_air_m": 0.005,
+      "deadlines_ms": [
+        650,
+        1000
+      ],
+      "reward_order_margin": 0.5,
+      "firmware_c": false
+    }
+  },
+  "curriculum": {
+    "version": "stair020_phase2a_wide_course_v1",
+    "stage": 0,
+    "stages": [
+      {
+        "spawn_edge_distance_m": [
+          0.7,
+          2.55
+        ],
+        "max_dr_strength": 0.0,
+        "true_impacts_per_speed": 96,
+        "impacts_per_side_per_speed": 12,
+        "thresholds": {
+          "crossed": 0.95,
+          "guard_max": 0.05,
+          "stood": 0.65,
+          "joint_pass": 0.55
+        }
+      },
+      {
+        "spawn_edge_distance_m": [
+          0.7,
+          2.55
+        ],
+        "max_dr_strength": 0.1,
+        "true_impacts_per_speed": 96,
+        "impacts_per_side_per_speed": 12,
+        "thresholds": {
+          "crossed": 0.98,
+          "guard_max": 0.02,
+          "stood": 0.8,
+          "joint_pass": 0.7
+        }
+      },
+      {
+        "spawn_edge_distance_m": [
+          0.7,
+          2.65
+        ],
+        "max_dr_strength": 0.25,
+        "true_impacts_per_speed": 96,
+        "impacts_per_side_per_speed": 12,
+        "thresholds": {
+          "crossed": 0.98,
+          "guard_max": 0.02,
+          "stood": 0.85,
+          "joint_pass": 0.8
+        }
+      }
+    ]
+  },
+  "evaluation": {
+    "protocol_version": "stair_training_only_v1",
+    "seconds": 5.0,
+    "conditions": []
+  },
+  "runtime": {
+    "envs": 2048,
+    "steps_per_env": 64,
+    "seed": 2026120501
+  },
+  "ppo": {
+    "learning_rate": 9e-05,
+    "critic_learning_rate": 0.0003,
+    "gamma": 0.995,
+    "lam": 0.97,
+    "clip": 0.15,
+    "kl_limit": 0.02,
+    "critic_warmup_updates": 0,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.08,
+    "exploration_wheel_rad_s": 6.0
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null,
+    "evaluation_wall_s": null
+  },
+  "storage": {
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 2,
+    "background_checkpoints": true,
+    "tensorboard": false,
+    "save_traces": false,
+    "metrics_every_updates": 1
+  },
+  "assets": {
+    "preparation_only": true,
+    "stair_phase2a_teacher": {
+      "version": "stair_phase2a_physical022_v1",
+      "engineering_updates": 3,
+      "block_ceiling_updates": 500,
+      "checkpoint_reviews": [
+        100,
+        300,
+        500
+      ],
+      "contact_reference": "phase2a_isaac_wheel_net_gap_v1",
+      "terrain": "20cm_wide_single_step"
+    },
+    "stair_impact_solver": {
+      "version": "stair_impact_tgs64_v1",
+      "position_iterations": 64,
+      "velocity_iterations": 6
+    },
+    "stair_execution_optimization": "stair_pipelined_geometry_v2",
+    "motion_model_property_reset": "motion_physx_property_reset_v1"
+  }
+}

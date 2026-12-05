@@ -38,6 +38,11 @@ TASKS: dict[str, dict] = {
                 "symbol": "build_policy",
                 "interface": "stair_causal49_v1",
             },
+            "stair_phase2a_physical022_v1": {
+                "module": "native_stand.learning.ppo.stair_phase2",
+                "symbol": "build_policy",
+                "interface": "stair_phase2a_causal47_v1",
+            },
             "stair_atomic_physical025_v1": {
                 "module": "native_stand.learning.ppo.stair_atomic",
                 "symbol": "build_policy",
@@ -46,6 +51,10 @@ TASKS: dict[str, dict] = {
         },
         "execution_contracts": {
             "stair_new_continuous_physical_v1": {
+                "module": "native_stand.simulation.isaac.stair_backend",
+                "backends": ("isaac",),
+            },
+            "stair_phase2a_physical022_v1": {
                 "module": "native_stand.simulation.isaac.stair_backend",
                 "backends": ("isaac",),
             },

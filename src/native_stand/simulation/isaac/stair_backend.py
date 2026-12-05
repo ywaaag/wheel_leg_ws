@@ -190,6 +190,7 @@ def validate_job(job):
 
     from native_stand.tasks.motion.delayed_execution import validate_configuration
     from native_stand.tasks.motion.execution_limits import validate as motor_limits
+    from native_stand.tasks.stair import phase2
     from native_stand.tasks.stair.course import REVIEW_EVERY
     from native_stand.tasks.stair.firmware_relay import (
         ASSET as FIRMWARE_RELAY,
@@ -214,17 +215,18 @@ def validate_job(job):
             "Stair preparation must have zero updates; execution needs positive limits"
         )
     serial = job.assets.get(SERIAL_EXECUTION_KEY)
+    teacher = job.action.version == phase2.ACTION
     relay = FIRMWARE_RELAY in job.assets or SHORT_TREAD in job.assets
     short_stop = job.reward.version == SHORT_TREAD_STOP_REWARD
     receive = job.reward.version in MOTION_RECEIVE_REWARDS
     if serial is not None and (
         serial not in ROLLING_EXECUTIONS
-        or (job.reward.version not in PIPELINED_REWARDS and not relay)
+        or (job.reward.version not in PIPELINED_REWARDS and not relay and not teacher)
     ):
         raise ValueError("Unknown Stair execution optimization or unsupported recipe")
     if job.storage.background_checkpoints != (serial == PIPELINED_EXECUTION):
         raise ValueError("Stair pipe requires its explicit background checkpoint configuration")
-    if receive and (
+    if (receive or teacher) and (
         serial != PIPELINED_EXECUTION
         or job.assets.get(PROPERTY_RESET_KEY) != PROPERTY_RESET
         or job.limits.chain_wall_s is not None
@@ -268,7 +270,7 @@ def validate_job(job):
         )
     solver = (
         STAIR_IMPACT_SOLVER
-        if job.reward.version in (RECENTER_REWARD, *CONTINUOUS_REWARDS) or relay
+        if job.reward.version in (RECENTER_REWARD, *CONTINUOUS_REWARDS) or relay or teacher
         else None
     )
     if job.assets.get("stair_impact_solver") != solver:
@@ -280,6 +282,7 @@ def validate_job(job):
         PROPERTY_RESET_KEY,
         FIRMWARE_RELAY,
         SHORT_TREAD,
+        phase2.ASSET,
     }:
         return
     missing = set(BINDINGS) - job.assets.keys()
@@ -1251,6 +1254,7 @@ def make_measured_env(
     import signal
 
     from native_stand.artifacts.checkpoint import load_actor_source
+    from native_stand.tasks.stair import phase2
     from native_stand.tasks.stair.firmware_relay import RUNTIME
 
     from .legacy_support import activate_view
@@ -1335,6 +1339,12 @@ def make_measured_env(
                 binding=references["stair_cuda_firmware"],
                 paired_settings=job.assets[RUNTIME]["paired"],
             )
+    if job.action.version == phase2.ACTION:
+        if skill_factory is not None:
+            raise ValueError("Stair 2A uses its versioned factory")
+        from .stair_phase2 import StairPhase2Skill
+
+        skill_factory = StairPhase2Skill
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys
 
