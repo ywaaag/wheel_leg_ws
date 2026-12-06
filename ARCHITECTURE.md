@@ -341,7 +341,7 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 2A 因果 Teacher 使用独立的 `stair_phase2a_physical022_v1`，从零初始化。任务层 `phase2*` 定义 47D／84D、双曲柄目标包络、奖励和上阶保稳窗；`StairPhase2Skill` 复用 V4 实际采用与 1 ms 接触采样，按传感源时间授权本次已撞棱边。首次原始实载 50 ms 加后缘门只锁存，继续数完 350–450 ms；结算是训练成功，不是 Motion 交回。策略复用公共受控 PPO 的可选 KL 回退，仍由 `StairAdapter`、owner 和 ModelIndex 保存与恢复。准备配方 `configs/jobs/stair_phase2a_teacher_prepared.json` 只能走零更新 dry-run；独立物理和低姿接回尚需验收。见 [Stair 二阶段矩阵](docs/STAIR_PHASE2_CAPABILITY_MATRIX.md)。
 
-`stair020_phase2a_productive_lift_v2` 按已实测收腿和前翻幅度给提轮分，增加接近棱边时的向前落轮分；按非主轮支撑占比和线性冲击项计费，避免单拍冲击的平方项淹没进展。随机初始化只按实测候选设置输出偏置，不加载旧权重、也不增加运行时控制器。动作、观测、保护和回报顺序门保持原合同；准备配方为 `configs/jobs/stair_phase2a_productive_lift_prepared.json`，写入新 run 前由 `stair_phase2_admission` 绑定原正常结算的账本和精确余额。
+`stair020_phase2a_productive_lift_v2` 按已实测收腿和前翻幅度给提轮分，增加接近棱边时的向前落轮分。非主轮负担按支撑占比和线性冲击项计费，伸腿代价要求目标和实腿共同伸长；前冲代价在首次 50 ms 实载进展中逐步达到全额。随机初始化只按实测候选设置输出偏置，不加载旧权重、也不增加运行时控制器。动作、观测、保护和回报顺序门保持原合同；准备配方为 `configs/jobs/stair_phase2a_productive_lift_prepared.json`，写入新 run 前由 `stair_phase2_admission` 绑定原正常结算的账本和精确余额。
 
 短踏面合同由 `tasks.stair.firmware_relay` 声明几何档位、计分和外部抬升放行，复用 `tasks.stair.course.Course` 的结束回合窗口。`simulation.stair_firmware` 按固定提交取固件 C 及适配源生成主机和设备构建；每环境隔离 C 控制、IMU/轮速估算及因果包状态，接口不接受接触力、世界速度或台阶距离。正式 `FirmwareStairSkill` 将 CUDA C 实际采用的动作接到原 V4 动力学。`learning.ppo.paired.PairedRollout` 将同一次物理步送入两套既有受控 PPO，按动作包采用记录保留各自样本。原 `driver` 按真实完成的 learner 记录预算；两套完整状态写进同一 checkpoint。地形晋级只在同步保存后重建原应用的场景。见[单世界 Motion 与 Stair 双策略训练](docs/MOTION_EXECUTION_ALIGNMENT.md#单世界-motion-与-stair-双策略训练)。
 

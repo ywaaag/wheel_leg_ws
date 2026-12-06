@@ -5,7 +5,13 @@ from dataclasses import dataclass
 import torch
 
 from . import phase2 as p
-from .phase2_lift import forward_placement, nonmain_load_cost, productive_lift
+from .phase2_lift import (
+    executed_extension_cost,
+    forward_cost_fraction,
+    forward_placement,
+    nonmain_load_cost,
+    productive_lift,
+)
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,7 @@ class Phase2Progress:
             hit_bottom=f.new_zeros(n, 2),
             hit_length=f.new_zeros(n, 2),
             target_min=f.new_zeros(n, 2),
+            measured_min=f.new_zeros(n, 2),
             first_by_wheel=torch.zeros(n, 2, dtype=torch.long, device=device),
             com_history=f.new_zeros(30, n),
             recent_pose=torch.zeros(100, n, dtype=torch.bool, device=device),
@@ -311,6 +318,17 @@ class Phase2Progress:
             torch.where(before[:, None] & extends, self.extension_ticks + 1, 0)
         )
         self.extension |= (self.extension_ticks >= 20).any(-1)
+        if self.productive_placement:
+            measured = torch.where(initial_target[:, None], s.length, self.measured_min)
+            measured = measured.minimum(s.length)
+            self.measured_min.copy_(torch.where(before[:, None], measured, self.measured_min))
+            extension_cost = executed_extension_cost(goal_extension, s.length - measured)
+            forward_weight = forward_cost_fraction(self.load_peak)
+        else:
+            extension_cost = excess(goal_extension, 0.005, 0.005) + driven_extension * excess(
+                s.target_length - s.length, 0.008, 0.008
+            )
+            forward_weight = 1.0
         self.tucked |= before & ((self.hit_length - s.length).amin(-1) >= 0.025)
 
         com_delta = s.com_height - self.com_ref
@@ -350,12 +368,7 @@ class Phase2Progress:
             lift_highwater=lift_gain,
             clear_highwater=cross_gain,
             rear_sweep=0.001 * before * excess(sweep, 0.20, 0.05),
-            active_extension=0.001
-            * before
-            * (
-                excess(goal_extension, 0.005, 0.005)
-                + driven_extension * excess(s.target_length - s.length, 0.008, 0.008)
-            ).mean(-1),
+            active_extension=0.001 * before * extension_cost.mean(-1),
             tip_rate=0.001
             * (before * (1 + 0.5 * (s.wheel_bottom.amin(-1) >= -0.030)) + 0.55 * after * ~supported)
             * excess(tip, 1.50, 1.50),
@@ -388,9 +401,9 @@ class Phase2Progress:
                 if self.productive_placement
                 else excess((s.up_total - load_sum) / s.weight, 0.15, 0.15)
             ),
-            forward_speed=0.001 * after * (forward / 0.60).square(),
-            forward_accel=after * accel / 0.20,
-            front_peak=after * front_gain / 0.10,
+            forward_speed=0.001 * after * forward_weight * (forward / 0.60).square(),
+            forward_accel=after * forward_weight * accel / 0.20,
+            front_peak=after * forward_weight * front_gain / 0.10,
             rear_reserve=0.001 * after * excess(-rear, -p.REAR_MARGIN, 0.05),
             rear_speed=0.001 * after * excess(-s.vx, 0.20, 0.20),
             front_excess=0.001 * after * excess(s.front, 0.50, 0.20),

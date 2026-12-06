@@ -106,7 +106,7 @@ TERM_WEIGHTS = {
     "terminal_missed": -2.0,
 }
 WEIGHTS = tuple(TERM_WEIGHTS.values())
-PLACEMENT_WEIGHTS = tuple({**TERM_WEIGHTS, "clear_highwater": 2.6}.values())
+PLACEMENT_WEIGHTS = tuple({**TERM_WEIGHTS, "clear_highwater": 3.75}.values())
 REWARD_MARGIN = 0.50
 APPROVED_UPDATES = 1000
 ENGINEERING_UPDATES = 3
@@ -138,6 +138,9 @@ def reward_fields(version=REWARD):
             nonmain_load_share=phase2_lift.NONMAIN_LOAD_SHARE,
             nonmain_load_scale=phase2_lift.NONMAIN_LOAD_SCALE,
             nonmain_impulse_linear_coefficient=phase2_lift.NONMAIN_IMPULSE_COEFFICIENT,
+            executed_extension_tolerance_m=phase2_lift.EXTENSION_TOLERANCE_M,
+            executed_extension_scale_m=phase2_lift.EXTENSION_SCALE_M,
+            early_forward_cost_fraction=phase2_lift.EARLY_FORWARD_COST_FRACTION,
         )
     return fields
 

@@ -8,6 +8,9 @@ REAR_START_M, REAR_RANGE_M = -0.125, 0.120
 NONMAIN_LOAD_SHARE = 0.15
 NONMAIN_LOAD_SCALE = 0.35
 NONMAIN_IMPULSE_COEFFICIENT = 0.10
+EXTENSION_TOLERANCE_M = 0.006
+EXTENSION_SCALE_M = 0.012
+EARLY_FORWARD_COST_FRACTION = 0.20
 
 
 def productive_lift(rise, hit_length, length, pitch, forward_tip_rate):
@@ -34,3 +37,20 @@ def nonmain_load_cost(up_total, main_load, weight):
     support = ((share - NONMAIN_LOAD_SHARE).clamp_min(0) / NONMAIN_LOAD_SCALE).square()
     impulse = (other / weight - 1.0).clamp_min(0)
     return support + NONMAIN_IMPULSE_COEFFICIENT * impulse
+
+
+def executed_extension_cost(goal_increase, actual_increase):
+    # A single short exploration packet lowers the commanded reference. That
+    # alone cannot turn the next several hundred ms of actual tucking into an
+    # extension. Require both command and executed length to have increased.
+    increase = goal_increase.minimum(actual_increase)
+    x = (increase - EXTENSION_TOLERANCE_M).clamp_min(0) / EXTENSION_SCALE_M
+    return 2 * ((1 + x.square()).sqrt() - 1)
+
+
+def forward_cost_fraction(load_peak):
+    # Penalize post-clear surge immediately; reach the full settle penalty
+    # as real dual-wheel support grows and retain it through any later loss.
+    return EARLY_FORWARD_COST_FRACTION + (1 - EARLY_FORWARD_COST_FRACTION) * (load_peak / 50).clamp(
+        0, 1
+    )

@@ -429,6 +429,29 @@ def test_productive_lift_cannot_be_earned_just_by_tipping_or_while_touching_rise
     torch.testing.assert_close(state.components[:, :2], before[:, :2])
 
 
+def test_productive_lift_does_not_charge_exploration_as_executed_extension():
+    state = Phase2Progress(1, "cpu", PHASE2_FIELDS, productive_placement=True)
+    sample = stance(
+        1,
+        length=torch.full((1, 2), 0.33),
+        wheel_bottom=torch.full((1, 2), -0.20),
+        wheel_rear=torch.full((1, 2), -0.12),
+        wheel_load=torch.zeros(1, 2),
+    )
+    advance(state, 0, sample, initialize=True)
+    sample.length.fill_(0.29)
+    sample.target_length.fill_(0.150)
+    advance(state, 18, sample)
+    sample.length.fill_(0.27)
+    sample.target_length.fill_(0.210)
+    advance(state, 19, sample)
+    i = list(p.TERM_WEIGHTS).index("active_extension")
+    assert state.components[0, i] == 0
+    sample.length.fill_(0.29)
+    advance(state, 20, sample)
+    assert state.components[0, i] < 0
+
+
 def test_registry_checkpoint_and_restore_cpu(tmp_path):
     job = load_job_config(PREPARED)
     validate_job(job)

@@ -36,7 +36,7 @@
     "version": "stair020_phase2a_productive_lift_v2",
     "weights": [
       2.6,
-      2.6,
+      3.75,
       -3.0,
       -2.0,
       -2.2,
@@ -134,7 +134,10 @@
       "placement_start_rear_m": -0.125,
       "nonmain_load_share": 0.15,
       "nonmain_load_scale": 0.35,
-      "nonmain_impulse_linear_coefficient": 0.1
+      "nonmain_impulse_linear_coefficient": 0.1,
+      "executed_extension_tolerance_m": 0.006,
+      "executed_extension_scale_m": 0.012,
+      "early_forward_cost_fraction": 0.2
     }
   },
   "curriculum": {
