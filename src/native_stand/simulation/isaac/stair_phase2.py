@@ -31,7 +31,12 @@ class StairPhase2Skill(StairSkill):
     compile_progress = False
 
     def make_progress(self, env):
-        return Phase2Progress(env.num_envs, env.device, PHASE2_FIELDS)
+        return Phase2Progress(
+            env.num_envs,
+            env.device,
+            PHASE2_FIELDS,
+            productive_placement=self.reward_version == p.PLACEMENT_REWARD,
+        )
 
     def initialize(self, env, info):
         super().initialize(env, info)
@@ -59,7 +64,7 @@ class StairPhase2Skill(StairSkill):
     def receiver_readback(self, env):
         env.motion_stair_readback["phase2a"] = dict(
             output_contract=p.output_contract(),
-            reward=p.reward_fields(),
+            reward=p.reward_fields(self.reward_version),
             course=p.curriculum_stages(),
             command_range=list(p.COMMAND_SPEED_RANGE),
             contact_reference=p.CONTACT_REFERENCE,

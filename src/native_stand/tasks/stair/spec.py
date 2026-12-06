@@ -203,7 +203,10 @@ def build_task(job):
         return StairTask(job)
     from . import firmware_relay, motion_receive, phase2, short_tread
 
-    if job.action.version == phase2.ACTION or job.reward.version == phase2.REWARD:
+    if job.action.version == phase2.ACTION or job.reward.version in (
+        phase2.REWARD,
+        phase2.PLACEMENT_REWARD,
+    ):
         phase2.validate_job(job)
         return StairTask(job)
 

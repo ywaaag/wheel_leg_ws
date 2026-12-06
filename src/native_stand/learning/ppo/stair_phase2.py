@@ -1,5 +1,7 @@
 """Fresh physical-Gaussian 2A actor, using the common controlled PPO."""
 
+from math import atanh
+
 import torch
 
 from native_stand.artifacts.io import identified_digest
@@ -38,6 +40,27 @@ def validate_inference(spec):
         raise ValueError("Stair 2A inference fields, center or trajectory envelope differ")
 
 
+def placement_initial_logits():
+    """Invert the existing output map for a measured physical start target."""
+    centers = dict(zip(LEGS, phase2.CENTER, strict=True))
+    logits = []
+    for i, target in enumerate(phase2.PLACEMENT_START_TARGET):
+        if i not in centers:
+            logits.append(atanh(target / 100))
+            continue
+        delta = target - centers[i]
+        reach = 1.5 - centers[i] if delta >= 0 else 1.5 + centers[i]
+        lo, hi = 0.0, 1.0
+        for _ in range(32):
+            mid = (lo + hi) / 2
+            if 0.15 * mid + (reach - 0.15) * mid**3 < abs(delta):
+                lo = mid
+            else:
+                hi = mid
+        logits.append(atanh((lo + hi) / 2) * (-1 if delta < 0 else 1))
+    return logits
+
+
 def build_policy(job, observation_sample, *, device="cpu", source=None):
     spec = inference_spec(job)
     actor = Phase2Actor(spec)
@@ -48,6 +71,8 @@ def build_policy(job, observation_sample, *, device="cpu", source=None):
         # The mean starts near the certified low center; PPO noise is physical.
         actor.mlp[-1].weight.mul_(0.05)
         actor.mlp[-1].bias.zero_()
+        if job.reward.version == phase2.PLACEMENT_REWARD:
+            actor.mlp[-1].bias.copy_(actor.log_std.new_tensor(placement_initial_logits()))
     if source is not None:
         payload = source.payload
         if (

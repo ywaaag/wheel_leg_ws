@@ -1,0 +1,36 @@
+"""Credit shortening and forward wheel placement, not lift caused by pitching."""
+
+SHORTEN_M = 0.09
+PITCH_RAD = 0.45
+TIP_RAD_S = 3.5
+BOTTOM_START_M, BOTTOM_RANGE_M = -0.04, 0.03
+REAR_START_M, REAR_RANGE_M = -0.125, 0.120
+NONMAIN_LOAD_SHARE = 0.15
+NONMAIN_LOAD_SCALE = 0.35
+NONMAIN_IMPULSE_COEFFICIENT = 0.10
+
+
+def productive_lift(rise, hit_length, length, pitch, forward_tip_rate):
+    shorten = ((hit_length - length).amin(-1) / SHORTEN_M).clamp(0, 1)
+    upright = (1 + (pitch / PITCH_RAD).square()).reciprocal()
+    quiet = (1 + (forward_tip_rate / TIP_RAD_S).square()).reciprocal()
+    return rise.amin(-1).clamp(0, 1) * (0.15 + 0.85 * shorten) * (0.25 + 0.75 * upright * quiet)
+
+
+def forward_placement(rear, wheel_bottom):
+    # Dense credit begins when the worse wheel is near the crest. The full
+    # load milestones and crossing boolean still use the strict physical gates.
+    height = ((wheel_bottom.amin(-1) - BOTTOM_START_M) / BOTTOM_RANGE_M).clamp(0, 1)
+    along = ((rear - REAR_START_M) / REAR_RANGE_M).clamp(0, 1)
+    return height * along
+
+
+def nonmain_load_cost(up_total, main_load, weight):
+    # Score who supports the robot. A 1 ms impact spike is not 1 ms of
+    # equivalent sustained body-weight squared. Keep an unbounded linear
+    # tail for impacts while the original chassis protection stays strict.
+    other = (up_total - main_load).clamp_min(0)
+    share = other / up_total.maximum(0.60 * weight)
+    support = ((share - NONMAIN_LOAD_SHARE).clamp_min(0) / NONMAIN_LOAD_SCALE).square()
+    impulse = (other / weight - 1.0).clamp_min(0)
+    return support + NONMAIN_IMPULSE_COEFFICIENT * impulse

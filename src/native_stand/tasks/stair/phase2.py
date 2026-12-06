@@ -4,16 +4,23 @@ from math import pi
 
 from native_stand.tasks.motion.execution_limits import MotorLimits
 
+from . import phase2_lift
+
 ACTION = "stair_phase2a_physical022_v1"
 ACTOR = "stair_phase2a_causal47_v1"
 CRITIC = "stair_phase2a_causal84_v1"
 KIND = "stair_phase2a_physical"
 REWARD = "stair020_phase2a_vertical_catch_v1"
+PLACEMENT_REWARD = "stair020_phase2a_productive_lift_v2"
 COURSE = "stair020_phase2a_wide_course_v1"
 ASSET = "stair_phase2a_teacher"
+BALANCE = "stair_phase2a_settled_balance_v1"
 ACTOR_DIM, CRITIC_DIM = 47, 84
 STAND_HEIGHT = 0.22
 CENTER = (0.641, 0.641, -0.641, 0.641)
+# 20 cm fixed-weight feasibility control: wheel-centre target rear 81 mm,
+# down 168 mm, mirrored on both sides, nominal wheel request -30 rad/s.
+PLACEMENT_START_TARGET = (0.98722024, 0.08861808, -30.0, -0.98722024, 0.08861808, -30.0)
 MEAN_RANGE = (-0.10, 0.707)
 DIFFERENCE_RANGE = (-0.50, 0.50)
 TORQUE_LIMITS = MotorLimits().caps
@@ -99,14 +106,15 @@ TERM_WEIGHTS = {
     "terminal_missed": -2.0,
 }
 WEIGHTS = tuple(TERM_WEIGHTS.values())
+PLACEMENT_WEIGHTS = tuple({**TERM_WEIGHTS, "clear_highwater": 2.6}.values())
 REWARD_MARGIN = 0.50
 APPROVED_UPDATES = 1000
 ENGINEERING_UPDATES = 3
 CHECKPOINT_REVIEWS = (100, 300, 500)
 
 
-def reward_fields():
-    return {
+def reward_fields(version=REWARD):
+    fields = {
         "term_names": list(TERM_WEIGHTS),
         "true_hit_min_N": 5.0,
         "first_adoption_ms": [15, 40],
@@ -120,6 +128,18 @@ def reward_fields():
         "reward_order_margin": REWARD_MARGIN,
         "firmware_c": False,
     }
+    if version == PLACEMENT_REWARD:
+        fields.update(
+            productive_shorten_m=phase2_lift.SHORTEN_M,
+            upright_pitch_scale_rad=phase2_lift.PITCH_RAD,
+            forward_tip_scale_rad_s=phase2_lift.TIP_RAD_S,
+            placement_start_bottom_m=phase2_lift.BOTTOM_START_M,
+            placement_start_rear_m=phase2_lift.REAR_START_M,
+            nonmain_load_share=phase2_lift.NONMAIN_LOAD_SHARE,
+            nonmain_load_scale=phase2_lift.NONMAIN_LOAD_SCALE,
+            nonmain_impulse_linear_coefficient=phase2_lift.NONMAIN_IMPULSE_COEFFICIENT,
+        )
+    return fields
 
 
 def curriculum_stages():
@@ -135,8 +155,8 @@ def curriculum_stages():
     )
 
 
-def asset_contract():
-    return {
+def asset_contract(version=REWARD):
+    fields = {
         "version": ACTION,
         "engineering_updates": ENGINEERING_UPDATES,
         "block_ceiling_updates": APPROVED_UPDATES,
@@ -144,6 +164,9 @@ def asset_contract():
         "contact_reference": CONTACT_REFERENCE,
         "terrain": "20cm_wide_single_step",
     }
+    if version == PLACEMENT_REWARD:
+        fields["scratch_output_bias_physical"] = list(PLACEMENT_START_TARGET)
+    return fields
 
 
 def output_contract():
@@ -208,6 +231,10 @@ def validate_job(job):
     from native_stand.tasks.motion.encoding import CHANNELS
 
     prepared = job.assets.get("preparation_only") is True
+    placement = job.reward.version == PLACEMENT_REWARD
+    reward_version = PLACEMENT_REWARD if placement else REWARD
+    balance = job.assets.get(BALANCE)
+    limit = job.limits.formal_updates
     if (
         (job.task, job.algorithm, job.backend, job.model.kind) != ("stair", "ppo", "isaac", "mlp")
         or (
@@ -247,7 +274,11 @@ def validate_job(job):
         != (0.001, 0.005, 0.010, 40.0, 2.0, 0.2, STAND_HEIGHT)
         or job.control.effort_limits_nm != TORQUE_LIMITS
         or (job.reward.version, job.reward.weights, job.reward.fields)
-        != (REWARD, WEIGHTS, reward_fields())
+        != (
+            reward_version,
+            PLACEMENT_WEIGHTS if placement else WEIGHTS,
+            reward_fields(reward_version),
+        )
         or (job.curriculum.version, job.curriculum.stage, tuple(job.curriculum.stages))
         != (COURSE, 0, curriculum_stages())
         or job.evaluation.protocol_version != "stair_training_only_v1"
@@ -267,8 +298,13 @@ def validate_job(job):
             job.ppo.boundary_coefficient,
         )
         != (3e-4, 0.02, 0.08, 6.0, 0.995, 0.97, 0.15, 0, 0)
-        or job.assets.get(ASSET) != asset_contract()
-        or job.limits.formal_updates != (0 if prepared else APPROVED_UPDATES)
+        or job.assets.get(ASSET) != asset_contract(reward_version)
+        or (balance is not None) != (placement and not prepared)
+        or (
+            not 0 < limit < APPROVED_UPDATES
+            if placement and not prepared
+            else limit != (0 if prepared else APPROVED_UPDATES)
+        )
         or job.limits.smoke_updates
         or job.limits.chain_wall_s is not None
     ):

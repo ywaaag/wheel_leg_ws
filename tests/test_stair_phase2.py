@@ -10,6 +10,8 @@ import torch
 from tensordict import TensorDict
 
 from native_stand.artifacts.checkpoint import load_source, save_full
+from native_stand.artifacts.io import file_sha256
+from native_stand.artifacts.metrics import MetricsWriter
 from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.learning import inference
 from native_stand.learning.policies.factory import build_policy
@@ -17,6 +19,7 @@ from native_stand.learning.ppo import assembly
 from native_stand.simulation.dispatch import execution_service
 from native_stand.simulation.isaac.stair_backend import validate_job
 from native_stand.simulation.isaac.stair_phase2 import StairPhase2Skill, without_unseen_step
+from native_stand.simulation.isaac.stair_phase2_admission import balance_references
 from native_stand.simulation.isaac.stair_training import StairAdapter, TrainingEnvironment
 from native_stand.tasks.stair import phase2 as p
 from native_stand.tasks.stair.course import (
@@ -311,7 +314,7 @@ def test_protection_wins_on_same_tick_as_good_hold_deadline(domain_guard):
     assert terms["terminal_guard"] == -4 and terms["terminal_success"] == 0
 
 
-def reward_order_fixture():
+def reward_order_fixture(*, productive_placement=False):
     """Compare the *same reward and terminal consumer*, with SI histories and finite deadlines."""
     cases = (
         "wall_stall",
@@ -322,7 +325,7 @@ def reward_order_fixture():
         "bounce_duplicate",
     )
     n = len(cases)
-    state = new_state(n)
+    state = Phase2Progress(n, "cpu", PHASE2_FIELDS, productive_placement=productive_placement)
     discount_sum = torch.zeros(n)
     duration = torch.zeros(n, dtype=torch.long)
     for t in range(1001):
@@ -370,8 +373,11 @@ def reward_order_fixture():
     }
 
 
-def test_reward_scale_wins_against_wall_stall_and_never_repeats_load_highwater_awards():
-    data = reward_order_fixture()
+@pytest.mark.parametrize("productive_placement", [False, True])
+def test_reward_scale_wins_against_wall_stall_and_never_repeats_load_highwater_awards(
+    productive_placement,
+):
+    data = reward_order_fixture(productive_placement=productive_placement)
     worst_stall = max(data[x]["total"] for x in ("wall_stall", "only_tuck"))
     assert data["only_tuck"]["crossed"] is False
     for key in ("straight_clear_unloaded", "straight_clear_guarded"):
@@ -388,6 +394,39 @@ def test_reward_scale_wins_against_wall_stall_and_never_repeats_load_highwater_a
         < data["bounce_duplicate"]["terms"]["load_milestones"]
         <= (data["straight_clear_then_hold"]["terms"]["load_milestones"])
     )
+
+
+def test_productive_lift_cannot_be_earned_just_by_tipping_or_while_touching_riser():
+    state = Phase2Progress(2, "cpu", PHASE2_FIELDS, productive_placement=True)
+    approach = stance(
+        2,
+        length=torch.full((2, 2), 0.33),
+        wheel_bottom=torch.full((2, 2), -0.20),
+        wheel_rear=torch.full((2, 2), -0.12),
+        wheel_load=torch.zeros(2, 2),
+    )
+    lifted = stance(
+        2,
+        length=torch.tensor([[0.23, 0.23], [0.33, 0.33]]),
+        pitch=torch.tensor([-0.12, -0.70]),
+        pitch_rate=torch.tensor([-1.0, -6.0]),
+        wheel_bottom=torch.full((2, 2), -0.01),
+        wheel_rear=torch.tensor([[-0.055, -0.055], [-0.12, -0.12]]),
+        wheel_center=torch.zeros(2, 2),
+        wheel_load=torch.full((2, 2), 100.0),
+    )
+    advance(state, 0, approach, initialize=True)
+    advance(state, 17, lifted)
+    assert not state.lift_peak.any()
+    assert not state.cross_peak.any()
+    advance(state, 18, lifted)
+    assert state.lift_peak[0] > 4 * state.lift_peak[1]
+    assert state.cross_peak[0] > 8 * state.cross_peak[1]
+    assert not state.crossed.any()
+    assert not state.load_peak.any()
+    before = state.components.clone()
+    advance(state, 19, lifted)
+    torch.testing.assert_close(state.components[:, :2], before[:, :2])
 
 
 def test_registry_checkpoint_and_restore_cpu(tmp_path):
@@ -453,6 +492,109 @@ def test_registry_checkpoint_and_restore_cpu(tmp_path):
     assert course.state_dict() == state["course"]
 
 
+def test_placement_recipe_has_no_standalone_update_grant():
+    prepared = PREPARED.with_name("stair_phase2a_productive_lift_prepared.json")
+    job = load_job_config(prepared)
+    validate_job(job)
+    assert job.reward.version == p.PLACEMENT_REWARD
+    assert job.limits.formal_updates == 0
+    with pytest.raises(ValueError, match="2A"):
+        validate_job(
+            replace(
+                job,
+                limits=replace(job.limits, formal_updates=997),
+                assets={
+                    key: value for key, value in job.assets.items() if key != "preparation_only"
+                },
+            )
+        )
+
+
+def test_repaired_scratch_bias_and_single_sample_load_spike():
+    from native_stand.tasks.stair.phase2_lift import nonmain_load_cost
+
+    job = load_job_config(PREPARED.with_name("stair_phase2a_productive_lift_prepared.json"))
+    obs = TensorDict(
+        {
+            assembly.ACTOR_KEY: torch.zeros(2, 47),
+            assembly.CRITIC_KEY: torch.zeros(2, 84),
+            assembly.CONTROL_KEY: torch.ones(2, 1, dtype=torch.bool),
+        },
+        batch_size=[2],
+    )
+    actor = build_policy(job, obs, device="cpu")["ppo"].actor
+    from native_stand.learning.ppo.recovery_cubic import cubic_targets
+
+    neutral = cubic_targets(actor.mlp[-1].bias.tanh(), actor.center, actor.lower, actor.upper)
+    torch.testing.assert_close(p.project_targets(neutral), torch.tensor(p.PLACEMENT_START_TARGET))
+    # A one-tick impulse must not outweigh a later 100 ms of non-main support.
+    up = torch.tensor([100.0, 100.0, 3000.0, 6000.0])
+    cost = nonmain_load_cost(up, torch.tensor([95.0, 0.0, 0.0, 0.0]), torch.full_like(up, 100.0))
+    assert cost[0] == 0 and 0 < cost[1] < cost[2] < cost[3] < 100 * cost[1]
+
+
+def test_placement_revision_keeps_settled_balance_and_respects_prior_attempt(tmp_path):
+    source = tmp_path / "original"
+    checkpoint = source / "checkpoints" / "model_update_3.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"checkpoint identity fixture")
+    reference = {
+        "checkpoint": str(checkpoint),
+        "sha256": file_sha256(checkpoint),
+        "update": 3,
+        "stage": "formal",
+    }
+    old = load_job_config(PREPARED).as_run_record()
+    old["limits"]["formal_updates"] = 1000
+    rows = {
+        "run": dict(run_id="original", logical_run_id="logical", limits=old["limits"], config=old),
+        "state": dict(
+            run_id="original",
+            attempt_id="smoke",
+            stage="formal",
+            status="STOPPED_BOUNDED",
+            failure=None,
+            updates_used=3,
+            latest_model=reference,
+            continuation_model=reference,
+        ),
+        "budget": dict(
+            limits=dict(smoke=0, formal=1000),
+            used=dict(smoke=0, formal=3),
+            authorized=True,
+            attempts={
+                "smoke": dict(
+                    status="STOPPED_BOUNDED",
+                    exit_code=0,
+                    reason="phase2a_engineering_return_order_unknown",
+                    updates=3,
+                )
+            },
+        ),
+    }
+    table = {"target_run": str(tmp_path / "repair")}
+    for key, body in rows.items():
+        path = source / f"{key}.json"
+        path.write_text(json.dumps(body))
+        table[key] = dict(path=str(path), sha256=file_sha256(path))
+    made = load_job_config(PREPARED.with_name("stair_phase2a_productive_lift_prepared.json"))
+    job = replace(
+        made,
+        name="repair",
+        limits=replace(made.limits, formal_updates=997),
+        assets={p.ASSET: p.asset_contract(), p.BALANCE: table},
+    )
+    assert (
+        balance_references(job, ())["phase2a_predecessor_checkpoint"]["sha256"]
+        == reference["sha256"]
+    )
+    with pytest.raises(ValueError, match="settled prior balance"):
+        balance_references(replace(job, limits=replace(job.limits, formal_updates=1000)), ())
+    (source / "budget.json").write_text("{}")
+    with pytest.raises(ValueError, match="predecessor identity differs"):
+        balance_references(job, ())
+
+
 def promote_fixture(count=96):
     row = {key: 0 for key in PHASE2_FIELDS}
     row.update(ended=count * 3, impact=count * 3)
@@ -479,7 +621,7 @@ def promote_fixture(count=96):
     return [row[key] for key in PHASE2_FIELDS]
 
 
-def test_course_and_u3_guard_are_consumers_of_finished_rows_only():
+def test_course_and_u3_guard_are_consumers_of_finished_rows_only(tmp_path):
     good = promote_fixture()
     course = Course(p.COURSE)
     zero = [0] * len(course.fields)
@@ -510,6 +652,10 @@ def test_course_and_u3_guard_are_consumers_of_finished_rows_only():
     adapter._after_phase2a(context, metrics, [zero] * 3)
     assert context.limit_reason == "phase2a_engineering_return_order_unknown"
     assert metrics["stair_phase2a"]["engineering_return_order"]["status"] == "UNKNOWN"
+    path = tmp_path / "metrics.jsonl"
+    writer = MetricsWriter(path, every_updates=1, tensorboard=False)
+    assert writer.write({"update": 3, **metrics})
+    assert json.loads(path.read_text())["stair_phase2a"] == metrics["stair_phase2a"]
 
 
 def test_isaac_sample_consumer_stamps_ground_force_geometry_and_true_joint_velocity(monkeypatch):

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from . import phase2 as p
+from .phase2_lift import forward_placement, nonmain_load_cost, productive_lift
 
 
 @dataclass(frozen=True)
@@ -63,13 +64,14 @@ class Phase2Progress:
     continuous = recenter = None
     course_version = p.COURSE
 
-    def __init__(self, n, device, fields):
+    def __init__(self, n, device, fields, *, productive_placement=False):
         f = torch.zeros(n, device=device)
         self.reward = f.clone()
         self.zero = f.clone()
         self.anchor_load = f.new_zeros(n, 2)  # Shape for the shared contact buffers.
         self.components = f.new_zeros(n, len(p.TERM_WEIGHTS))
-        self.weights = f.new_tensor(p.WEIGHTS)
+        self.productive_placement = productive_placement
+        self.weights = f.new_tensor(p.PLACEMENT_WEIGHTS if productive_placement else p.WEIGHTS)
         self.ended = torch.zeros(len(p.LEVELS), len(fields), device=device, dtype=torch.float64)
         self.fields = fields
         self.components_ended = self.ended.new_zeros(len(p.TERM_WEIGHTS))
@@ -274,19 +276,27 @@ class Phase2Progress:
         )
 
         # The same executed geometry supplies both progress and anti-cheat costs.
+        tip = (-s.pitch_rate).clamp_min(0)
         rise = (s.wheel_bottom - self.hit_bottom) / (-self.hit_bottom).clamp_min(0.05)
         near_face = ((s.wheel_center >= -0.20) & (s.wheel_center <= 0.08)).all(-1)
-        lift = torch.where(before & near_face, rise.amin(-1).clamp(0, 1), self.lift_peak)
+        if self.productive_placement:
+            lift_score = productive_lift(rise, self.hit_length, s.length, s.pitch, tip)
+            cross_score = forward_placement(rear, s.wheel_bottom)
+            cross = torch.where(before, cross_score, self.cross_peak)
+        else:
+            lift_score = rise.amin(-1).clamp(0, 1)
+            elevated = s.wheel_bottom.amin(-1) >= -0.018
+            cross = torch.where(
+                before & elevated, ((rear + 0.08) / 0.075).clamp(0, 1), self.cross_peak
+            )
+        lift = torch.where(before & near_face, lift_score, self.lift_peak)
         lift_gain = (lift - self.lift_peak).clamp_min(0)
         torch.maximum(self.lift_peak, lift, out=self.lift_peak)
-        elevated = s.wheel_bottom.amin(-1) >= -0.018
-        cross = torch.where(before & elevated, ((rear + 0.08) / 0.075).clamp(0, 1), self.cross_peak)
         cross_gain = (cross - self.cross_peak).clamp_min(0)
         torch.maximum(self.cross_peak, cross, out=self.cross_peak)
 
         sweep = (-s.wheel_fore).amax(-1).clamp_min(0)
         self.rear_peak.copy_(torch.maximum(self.rear_peak, torch.where(preclear, sweep, 0.0)))
-        tip = (-s.pitch_rate).clamp_min(0)
         self.tip_peak.copy_(torch.maximum(self.tip_peak, torch.where(preclear, tip, 0.0)))
         # A negative initial minimum is not a valid target. Reinitialize it on
         # the first physical adopted step; the previous Motion target isn't taught.
@@ -371,7 +381,13 @@ class Phase2Progress:
                 + 0.25 * excess(com_delta - self.com_low, 0.045, 0.045)
                 + 0.15 * excess(s.com_vz, 0.35, 0.35)
             ),
-            nonmain_load=0.001 * after * excess((s.up_total - load_sum) / s.weight, 0.15, 0.15),
+            nonmain_load=0.001
+            * after
+            * (
+                nonmain_load_cost(s.up_total, load_sum, s.weight)
+                if self.productive_placement
+                else excess((s.up_total - load_sum) / s.weight, 0.15, 0.15)
+            ),
             forward_speed=0.001 * after * (forward / 0.60).square(),
             forward_accel=after * accel / 0.20,
             front_peak=after * front_gain / 0.10,

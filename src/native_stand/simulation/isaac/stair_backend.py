@@ -315,12 +315,30 @@ def validate_job(job):
     from native_stand.simulation.stair_scene import load_scene
 
     load_scene(job.assets["stair_scene"])
+    if phase2.BALANCE in job.assets:
+        phase2_balance_dependencies(job)
     if job.reward.version in MOTION_RECEIVE_PURE_SUPPORT_REWARDS and runnable:
         atomic_dependencies(job)
     if relay and not prepared:
         from .stair_relay_admission import validate_runtime
 
         validate_runtime(job)
+
+
+def phase2_balance_dependencies(job):
+    from .stair_phase2_admission import balance_references
+
+    return balance_references(
+        job,
+        (
+            *BINDINGS,
+            "motion_execution_optimization",
+            "stair_impact_solver",
+            SERIAL_EXECUTION_KEY,
+            PROPERTY_RESET_KEY,
+            "model_index",
+        ),
+    )
 
 
 def new_stair_dependencies(job):
@@ -1044,6 +1062,7 @@ def _inputs(job):
         "V4": {"path": response["contract"], "sha256": response["contract_sha256"]},
         **new_stair_dependencies(job),
         **atomic_dependencies(job),
+        **phase2_balance_dependencies(job),
     }
     from native_stand.tasks.stair.firmware_relay import RUNTIME
 
@@ -1105,8 +1124,14 @@ def preflight(job):
 
 
 def validate_submission_target(job, runs_root, run_id):
+    from native_stand.tasks.stair import phase2
     from native_stand.tasks.stair.firmware_relay import RUNTIME
 
+    balance = job.assets.get(phase2.BALANCE)
+    if balance is not None and (
+        not run_id or (Path(runs_root) / run_id).resolve() != Path(balance["target_run"]).resolve()
+    ):
+        raise ValueError("Stair 2A balance is bound to this exact --run-id and --runs-root")
     if RUNTIME in job.assets and (
         not run_id
         or (Path(runs_root) / run_id).resolve()
@@ -1262,6 +1287,7 @@ def make_measured_env(
     validate_job(job)
     if job.assets.get("preparation_only"):
         raise ValueError("Prepared Stair config cannot open PhysX")
+    teacher = job.action.version == phase2.ACTION
     if probe_flat_rows is not None and (
         RUNTIME not in job.assets
         or skill_factory is None
@@ -1290,11 +1316,11 @@ def make_measured_env(
             else 32
             if paired_version in (PAIRED_FLAT_GUARD, PAIRED_REHEARSAL_PLANE, PAIRED_FLAT_DETECTION)
             else 128
-            if job.reward.version in MOTION_RECEIVE_REWARDS
+            if job.reward.version in MOTION_RECEIVE_REWARDS or teacher
             else 4
         )
         if (
-            (skill_factory is None and RUNTIME not in job.assets)
+            (skill_factory is None and RUNTIME not in job.assets and not teacher)
             or type(probe_envs) is not int
             or not (2 if RUNTIME in job.assets else 1) <= probe_envs <= probe_limit
         ):
@@ -1339,12 +1365,13 @@ def make_measured_env(
                 binding=references["stair_cuda_firmware"],
                 paired_settings=job.assets[RUNTIME]["paired"],
             )
-    if job.action.version == phase2.ACTION:
-        if skill_factory is not None:
-            raise ValueError("Stair 2A uses its versioned factory")
+    if teacher:
         from .stair_phase2 import StairPhase2Skill
 
-        skill_factory = StairPhase2Skill
+        if skill_factory is None:
+            skill_factory = StairPhase2Skill
+        elif probe_envs is None or not issubclass(skill_factory, StairPhase2Skill):
+            raise ValueError("Stair 2A diagnostic factory must extend the versioned skill")
     activate_view(job.assets["frozen_source_root"], job.assets["frozen_bundle"])
     import sys
 
@@ -1363,7 +1390,8 @@ def make_measured_env(
                 multi_gpu=False,
                 fast_shutdown=probe_flat_rows is not None
                 or (
-                    job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS and probe_envs is not None
+                    (teacher or job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS)
+                    and probe_envs is not None
                 ),
             )
         ).app
