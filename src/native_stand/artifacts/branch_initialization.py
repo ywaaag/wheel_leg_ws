@@ -22,6 +22,8 @@ COURSE_RECORDS = (PREPARATION, *TRAINING_COURSE_RECORDS)
 FULL_MATRIX_TRANSITION = "motion_v6_to_full_matrix_v8_v1"
 RUNOUT_TRANSITION = "motion_v6_to_runout_v7_v1"
 M09_TRANSITION = "motion_v10_to_m09_v11"
+M09_CONTINUATION = "motion_m09_v11_same_course_v1"
+_M09_COURSE = "motion050_core_maneuver_m09_branch_v11"
 
 
 def _matches_checkpoint(reference, update, path, sha):
@@ -143,6 +145,42 @@ def _verify_material_failure(record, paths, run, state, budget, selected):
         raise ValueError("Motion material restart requires its settled latest v10 checkpoint")
 
 
+def _verify_m09_settlement(record, paths, state, budget, selected, used):
+    mode = record["m09_transition"].get("version")
+    same_course = mode == M09_CONTINUATION
+    directory = Path(paths.resolve(record["source_run"]["path"])).resolve().parent
+    normally_stopped = state["status"] == "STOPPED_BOUNDED" and state["failure"] is None
+    if (
+        record["version"] != CONTINUED_COURSE
+        or mode not in (M09_TRANSITION, M09_CONTINUATION)
+        or not (
+            normally_stopped or (same_course and state["status"] == "FAILED" and state["failure"])
+        )
+        or not budget["authorized"]
+        or budget["used"]["smoke"] != 0
+        or selected["model_local_update"] != used
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or any(a["status"] in ("SUBMITTED", "RUNNING") for a in budget["attempts"].values())
+        or record.get("preserve_course") is not same_course
+        or any(
+            Path(paths.resolve(record[key]["path"])).resolve().parent != directory
+            for key in ("observed_budget", "observed_state")
+        )
+    ):
+        raise ValueError("M09 requires its latest complete, settled source with no update gap")
+    if same_course:
+        attempt = budget["attempts"].get(state.get("attempt_id"), {})
+        if (
+            state.get("stage") != "formal"
+            or attempt.get("stage") != "formal"
+            or attempt.get("status") != state["status"]
+            or attempt.get("finished_unix_s") is None
+            or (not normally_stopped and attempt.get("reason") != state["failure"])
+            or Path(selected["path"]).resolve().parent != directory / "checkpoints"
+        ):
+            raise ValueError("M09 same-course continuation requires the settled formal attempt")
+
+
 def _read_preparation(record, paths):
     """Bind preparation, a new grant or an explicit remaining-budget course continuation."""
     if (
@@ -188,24 +226,8 @@ def _read_preparation(record, paths):
     ):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
     _check_selected_stair_checkpoint(record, paths, state, selected)
-    if "m09_transition" in record and (
-        record["version"] != CONTINUED_COURSE
-        or record["m09_transition"].get("version") != M09_TRANSITION
-        or state["status"] != "STOPPED_BOUNDED"
-        or state["failure"] is not None
-        or not budget["authorized"]
-        or budget["used"]["smoke"] != 0
-        or selected["model_local_update"] != used
-        or sum(a["updates"] for a in budget["attempts"].values()) != used
-        or any(a["status"] in ("SUBMITTED", "RUNNING") for a in budget["attempts"].values())
-        or record.get("preserve_course") is not False
-        or any(
-            Path(paths.resolve(record[key]["path"])).resolve().parent
-            != Path(paths.resolve(record["source_run"]["path"])).resolve().parent
-            for key in ("observed_budget", "observed_state")
-        )
-    ):
-        raise ValueError("M09 requires its latest complete, normally settled Motion v10 source")
+    if "m09_transition" in record:
+        _verify_m09_settlement(record, paths, state, budget, selected, used)
     if "material_failure" in record:
         _verify_material_failure(record, paths, run, state, budget, selected)
     if record["version"] == TRANSFERRED_MOTION_COURSE:
@@ -506,9 +528,11 @@ def validate_source(job, loaded):
                     "Motion downhill must explicitly bind its source, geometry and course transition"
                 )
         preserve_course = record.get("preserve_course") is True
-        m09 = record.get("m09_transition")
-        if m09 is not None:
-            _check_m09_source(m09, original, current, source["motion_course_state"])
+        m09 = record.get("m09_transition", {}).get("version") == M09_TRANSITION
+        if m09:
+            _check_m09_source(
+                record["m09_transition"], original, current, source["motion_course_state"]
+            )
         if preserve_course and (
             record["version"] not in (PREPARATION, CONTINUED_COURSE)
             or stair_continuation
@@ -525,7 +549,7 @@ def validate_source(job, loaded):
             preserve_course
             or reselection
             or downhill is not None
-            or m09 is not None
+            or m09
             or record["version"] == TRANSFERRED_MOTION_COURSE
         ) and (
             (
@@ -542,7 +566,7 @@ def validate_source(job, loaded):
         ):
             raise ValueError("完整接续的实际逻辑run或模型进度不同")
         for key in ("model", "observation", "action", "control", "reward", "ppo"):
-            if key == "reward" and m09 is not None:
+            if key == "reward" and m09:
                 continue
             if key == "reward" and downhill is not None:
                 expected = copy.deepcopy(original["reward"])
@@ -642,7 +666,7 @@ def validate_source(job, loaded):
             "framework_dependency",
             *(
                 ("frozen_source_root", "frozen_bundle", "modal_basis", "stair_scene")
-                if stair_continuation or preserve_course or downhill is not None or m09 is not None
+                if stair_continuation or preserve_course or downhill is not None or m09
                 else ()
             ),
         ):
@@ -717,7 +741,7 @@ def _check_m09_source(transition, original, current, previous):
     if (
         expected != transition
         or old_course["version"] != "motion050_core_maneuver_branch_v10"
-        or new_course["version"] != "motion050_core_maneuver_m09_branch_v11"
+        or new_course["version"] != _M09_COURSE
         or previous["configuration"] != old_course
         or expected_course != new_course
         or expected_reward != current["reward"]
@@ -923,6 +947,8 @@ def require_allocated(job):
         or Path(entry["run_path"]).name != job.name
     ):
         raise ValueError("M09 is bound to one unrefreshed formal budget")
+    if record.get("m09_transition", {}).get("version") == M09_CONTINUATION:
+        _require_same_m09_course(job, record, paths, entry)
     if (
         job.limits.smoke_updates != entry["smoke_updates"]
         or job.limits.formal_updates != entry["formal_updates"]
@@ -933,6 +959,38 @@ def require_allocated(job):
     ):
         raise ValueError("正式配方与有界分配不一致")
     return entry
+
+
+def _require_same_m09_course(job, record, paths, entry):
+    source_run = Path(paths.resolve(record["source_run"]["path"])).resolve().parent
+    old = paths.read(record["source_run"]["path"])["config"]
+    current = job.as_run_record()
+    run = Path(entry["run_path"]).resolve()
+    new_run_fields = {
+        "name",
+        "config_path",
+        "config_sha256",
+        "source_root",
+        "initialization",
+        "limits",
+        "assets",
+    }
+    lineage_assets = {"branch_initialization", "source_release", "historical_online_updates"}
+    if (
+        old["curriculum"]["version"] != _M09_COURSE
+        or run == source_run
+        or run.parent != source_run.parent
+        or job.initialization.mode != "full"
+        or job.initialization.sha256 != record["selected"]["sha256"]
+        or paths.resolve(job.initialization.checkpoint) != record["selected"]["path"]
+        or {k: v for k, v in old.items() if k not in new_run_fields}
+        != {k: v for k, v in current.items() if k not in new_run_fields}
+        or {k: v for k, v in old["assets"].items() if k not in lineage_assets}
+        != {k: v for k, v in current["assets"].items() if k not in lineage_assets}
+        or current["limits"] != {**old["limits"], "formal_updates": entry["formal_updates"]}
+        or job.assets["historical_online_updates"] != record["authorization_spent_updates"]
+    ):
+        raise ValueError("M09 same-course continuation must preserve the full execution contract")
 
 
 def _require_material_restart(job, record, paths, entries, entry, available):

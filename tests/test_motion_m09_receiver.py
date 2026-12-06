@@ -1,13 +1,21 @@
 """M09 progression, receiver clocks and finished-episode consumer."""
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
+from test_motion_production_integration import make_job
 from test_motion_window_accounting import environment
 
-from native_stand.artifacts.io import read_json
+from native_stand.artifacts.branch_initialization import (
+    CONTINUED_COURSE,
+    M09_CONTINUATION,
+    require_allocated,
+)
+from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
 from native_stand.simulation.isaac.motion_unified_runtime import UnifiedRuntime
 from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import drop_receive as rx
@@ -28,6 +36,135 @@ def configuration():
     v11["initial_levels"]["drop_catch"] = 0
     v11["targets"]["drop_catch"] = rx.TARGETS
     return v10, v11
+
+
+@pytest.mark.parametrize("change", [None, "checkpoint_gap", "reward", "repeat_source_run"])
+def test_same_course_allocation_consumes_only_settled_credit(tmp_path, change):
+    def ref(path, value):
+        write_json(path, value)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    job, _ = make_job(tmp_path)
+    old = tmp_path / "old"
+    new = old if change == "repeat_source_run" else tmp_path / "new"
+    _, course = configuration()
+    cp = ref(old / "checkpoints/model_update_1000.pt", {"fixture": "complete"})
+    update, used, historical, allocated = 1000, 1000, 2078, 7922
+    if change == "checkpoint_gap":
+        used += 1
+    spent, left = historical + used, allocated - used
+    error = "fixture rollout failure"
+    job = replace(
+        job,
+        name=new.name,
+        curriculum=replace(job.curriculum, version=rx.COURSE, stages=(course,)),
+        initialization=replace(
+            job.initialization, checkpoint=Path(cp["path"]), sha256=cp["sha256"]
+        ),
+        assets=dict(
+            job.assets,
+            branch_course=course,
+            historical_online_updates=spent,
+            original_online_limit=historical + allocated,
+            new_independent_authorization=False,
+            preparation_only=False,
+        ),
+        limits=replace(
+            job.limits, smoke_updates=0, formal_updates=left, chain_wall_s=None, sample_limit=None
+        ),
+    )
+    cfg = job.as_run_record()
+    cfg["name"] = old.name
+    cfg["assets"]["historical_online_updates"] = historical
+    cfg["limits"]["formal_updates"] = allocated
+    run = ref(old / "run.json", dict(run_id=old.name, config=cfg))
+    state = ref(
+        old / "state.json",
+        dict(
+            run_id=old.name,
+            status="FAILED",
+            stage="formal",
+            failure=error,
+            attempt_id="only",
+            updates_used=used,
+            latest_model=dict(checkpoint=cp["path"], sha256=cp["sha256"], update=update),
+        ),
+    )
+    budget = ref(
+        old / "budget.json",
+        dict(
+            authorized=True,
+            limits=dict(smoke=0, formal=allocated),
+            used=dict(smoke=0, formal=used),
+            attempts={
+                "only": dict(
+                    stage="formal", status="FAILED", updates=used, reason=error, finished_unix_s=2
+                )
+            },
+        ),
+    )
+    settlement = ref(
+        tmp_path / "settlement.json",
+        dict(
+            state=state,
+            budget=budget,
+            consumed_total=spent,
+            retired_remaining_updates=0,
+        ),
+    )
+    row = dict(
+        branch="motion",
+        run_id=job.name,
+        run_path=str(new),
+        smoke_updates=0,
+        formal_updates=left,
+        source_sha256=cp["sha256"],
+        output_contract_sha256=job.assets["output_contract_sha256"],
+        execution_sha256=course["confirmation_execution_sha256"],
+    )
+    allocation = ref(
+        tmp_path / "allocation.json",
+        dict(
+            version="selected_branch_shared_allocations_v1",
+            settlement_sha256=settlement["sha256"],
+            already_consumed_updates=spent,
+            remaining_before_allocation=left,
+            allocations=[row],
+        ),
+    )
+    contract = job.assets["output_contract"]
+    job.assets["branch_initialization"] = ref(
+        tmp_path / "branch.json",
+        dict(
+            version=CONTINUED_COURSE,
+            branch="motion",
+            branch_updates=0,
+            budget_status="MOTION_TRAINING",
+            source=dict(cp, model_local_update=update, full_checkpoint=True),
+            source_run=run,
+            observed_state=state,
+            observed_budget=budget,
+            output_contract=dict(path=contract, sha256=file_sha256(contract)),
+            center_binding=ref(tmp_path / "center.json", {}),
+            source_model_online_updates=historical + update,
+            authorization_spent_updates=spent,
+            shared_remaining_updates=left,
+            rolled_back_updates_not_refunded=True,
+            preserve_course=True,
+            target_course_sha256=json_digest(course),
+            settlement=settlement,
+            allocation=allocation,
+            m09_transition={"version": M09_CONTINUATION},
+        ),
+    )
+    if change == "reward":
+        job = replace(job, reward=replace(job.reward, dt=0.02))
+    if change:
+        error = "no update gap" if change == "checkpoint_gap" else "full execution contract"
+        with pytest.raises(ValueError, match=error):
+            require_allocated(job)
+    else:
+        assert require_allocated(job) == row and row["formal_updates"] == 6922
 
 
 def test_receiver_stages_keep_low_speed_and_base_rehearsal():

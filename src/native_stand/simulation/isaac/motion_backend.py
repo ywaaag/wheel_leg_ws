@@ -150,7 +150,7 @@ def validate_job(job):
             if branch is None or branch["branch"] != configuration["branch"]:
                 raise ValueError("新目标分支必须显式绑定选择与停止结算")
             if m09 != ("m09_transition" in branch):
-                raise ValueError("The M09 course needs its explicit full-source transition")
+                raise ValueError("The M09 course needs its explicit full-checkpoint binding")
             from native_stand.artifacts.branch_initialization import (
                 CONTINUED_COURSE,
                 COURSE_RECORDS,
@@ -1005,13 +1005,32 @@ class MotionProductionAdapter:
         self._write_restoration()
         self.fixed_std = self.algorithm.actor.log_std.detach().clone()
         if self.job.assets.get("terrain_scene"):
-            import torch
+            self._bind_smoke_samples(self.source if self.same_run else None)
 
-            self.smoke_sums = torch.zeros(
-                len(self.env.stage_spec["commands"]), 9, device=self.env.device
-            )
-            if self.same_run and self.source.get("smoke_actual_sums") is not None:
-                self.smoke_sums.copy_(self.source["smoke_actual_sums"].to(self.env.device))
+    def _bind_smoke_samples(self, source=None):
+        """Per-layout diagnostics; only a matching same-run snapshot may carry over."""
+        import torch
+
+        stage = self.env.stage_spec
+        self.smoke_sums = torch.zeros(len(stage["commands"]), 9, device=self.env.device)
+        self.smoke_sample_scope = dict(
+            stage_revision=stage["id"],
+            keys=copy.deepcopy(stage["cohort_keys"]),
+            start_update=self.context.updates_used + 1,
+        )
+        if source is None or source.get("motion_sample_accounting_revision_boundary"):
+            return
+        saved = source.get("smoke_actual_sums")
+        scope = source.get("smoke_actual_scope")
+        if (
+            scope is not None
+            and scope["stage_revision"] == self.smoke_sample_scope["stage_revision"]
+            and scope["keys"] == self.smoke_sample_scope["keys"]
+            and saved is not None
+            and saved.shape == self.smoke_sums.shape
+        ):
+            self.smoke_sums.copy_(saved)
+            self.smoke_sample_scope["start_update"] = scope["start_update"]
 
     def _open_environment(self):
         import signal
@@ -1131,6 +1150,8 @@ class MotionProductionAdapter:
             self.env, self.obs = self._make_env()
             if sample_state is not None:
                 self.env.onpolicy_episodes.inherit_sample_totals(sample_state)
+            if hasattr(self, "smoke_sums"):
+                self._bind_smoke_samples()
             self._bind_sample_window()
         finally:
             self._construction_reason = "initial_build"
@@ -1458,6 +1479,7 @@ class MotionProductionAdapter:
             write_json(
                 context.run_dir / "source/smoke_actual_samples.json",
                 dict(
+                    **self.smoke_sample_scope,
                     through_updates=completed,
                     samples=self.smoke_sums.cpu().tolist(),
                     fields=[
@@ -1471,7 +1493,6 @@ class MotionProductionAdapter:
                         "dual_support_steps",
                         "vx_sum",
                     ],
-                    keys=self.env.stage_spec["cohort_keys"],
                     terrain_families=self.env.stage_spec["terrain_families"],
                     independent_certificate=False,
                     extra_physics_steps=0,
@@ -1664,6 +1685,7 @@ class MotionProductionAdapter:
             data["training_candidates"] = copy.deepcopy(self.candidates)
         if hasattr(self, "smoke_sums"):
             data["smoke_actual_sums"] = self.smoke_sums.detach().cpu().clone()
+            data["smoke_actual_scope"] = copy.deepcopy(self.smoke_sample_scope)
             data["output_contract_extension_receipt"] = self.source.get(
                 "output_contract_extension_receipt"
             )

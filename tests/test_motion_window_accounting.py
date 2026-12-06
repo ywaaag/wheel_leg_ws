@@ -260,22 +260,37 @@ def test_candidate_small_sample_keeps_quality_and_task_unknown():
     assert all(r["status"] == "UNKNOWN" for r in result["objective_evidence"].values())
 
 
-def test_real_adapter_capture_save_load_preserves_window_origin(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_revision_boundary", [False, True])
+def test_real_adapter_capture_save_load_preserves_window_origin(
+    tmp_path, monkeypatch, legacy_revision_boundary
+):
     from test_motion_spin_branches import equal_tree, fixture
     from test_phase3_fixes import _production_context
 
     from native_stand.artifacts.checkpoint import load_complete_state
     from native_stand.simulation.isaac.motion_backend import MotionProductionAdapter
     from native_stand.students.resume import rng_state
+    from native_stand.tasks.motion.branch_state import confirmation_execution_identity
 
     job, source, obs = fixture(tmp_path)
+    job.assets["terrain_scene"] = dict(
+        assets=[], length_m=6, width_m=3, cell_m=0.02, spawn_x_m=2, boundary_margin_m=1
+    )
+    job.assets["branch_course"]["confirmation_execution_sha256"] = confirmation_execution_identity(
+        job
+    )
     context = _production_context(tmp_path / "run", job, smoke=1)
 
     def physical_boundary(adapter):
+        stage = copy.deepcopy(adapter.spec["curriculum"]["stages"][0])
+        if adapter.source.get("motion_sample_accounting_revision_boundary"):
+            stage["id"] += 1
+            stage["commands"].append([0, 0])
+            stage["cohort_keys"].append(["new"])
         adapter.env = NS(
             num_envs=4,
             device="cpu",
-            stage_spec=adapter.spec["curriculum"]["stages"][0],
+            stage_spec=stage,
             identified_dr=NS(episodes=torch.ones(4, dtype=torch.long)),
         )
         adapter.env.onpolicy_episodes = episode_class(object, version=RESPONSE_VERSION)(adapter.env)
@@ -289,19 +304,31 @@ def test_real_adapter_capture_save_load_preserves_window_origin(tmp_path, monkey
     first.env.onpolicy_episodes.sample_accounting.observe(
         torch.zeros(4, dtype=torch.long), torch.tensor([True, False, True, False])
     )
+    first.smoke_sums[0, 0] = 2
+    first._needs_rebuild = legacy_revision_boundary
     saved = first.capture(context, {})
+    if legacy_revision_boundary:
+        saved.pop("smoke_actual_scope")
     reference = context.save(saved, update=0, stage="smoke")
     second = MotionProductionAdapter()
     second.build(context, "smoke", load_complete_state(reference["checkpoint"]))
     try:
+        current = second.env.onpolicy_episodes.sample_accounting
+        equal_tree(source["optimizer"], second.algorithm.optimizer.state_dict())
+        summary = current.summary()
+        assert summary["cumulative_student_policy_samples"] == 2
+        assert summary["cumulative_all_transitions"] == 4
+        if legacy_revision_boundary:
+            assert summary["student_policy_samples"] == summary["all_transitions"] == 0
+            assert second.smoke_sums.shape[0] == first.smoke_sums.shape[0] + 1
+            assert not second.smoke_sums.any()
+            return
         equal_tree(
             saved["motion_sample_accounting"],
-            second.env.onpolicy_episodes.sample_accounting.state_dict(),
+            current.state_dict(),
         )
-        equal_tree(source["optimizer"], second.algorithm.optimizer.state_dict())
-        assert (
-            second.env.onpolicy_episodes.sample_accounting.summary()["student_policy_samples"] == 2
-        )
-        assert second.env.onpolicy_episodes.sample_accounting.summary()["all_transitions"] == 4
+        assert summary["student_policy_samples"] == 2 and summary["all_transitions"] == 4
+        assert torch.equal(second.smoke_sums, saved["smoke_actual_sums"])
+        assert second.smoke_sample_scope == saved["smoke_actual_scope"]
     finally:
         context.metrics.close()
