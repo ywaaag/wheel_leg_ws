@@ -270,6 +270,18 @@ def articulation_solver(env, row, *, override=None):
     return values
 
 
+def grade_box(grade):
+    """Explicit finite slab: exact sloped top and the original XY top extent."""
+    angle = math.radians(grade)
+    half_depth = 0.10
+    return {
+        "shape": "native_box_v1",
+        "local_center_m": (0.0, half_depth * math.sin(angle), -half_depth * math.cos(angle)),
+        "half_dimensions_m": (m.ROAD_HALF, m.ROAD_HALF / math.cos(angle), half_depth),
+        "rotation_x_deg": grade,
+    }
+
+
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
@@ -314,8 +326,11 @@ def setup(env, config):
     ]
     binding = UsdShade.Material.Get(stage, env.cfg.ground_material_path)
     keys = list(zip(family.tolist(), grades.tolist(), strict=True))
+    grade_collider = config.get("regular_grade_collider", "triangle_mesh")
     geometry = {
-        (f, g): mesh(
+        (f, g): grade_box(g)
+        if f == 1 and grade_collider == "native_box_v1"
+        else mesh(
             m.FAMILIES[f - 1],
             grade=g if f < 3 else 0,
             rise=g / 1000.0 if f >= 3 and g > 0 else m.CURB_RISE,
@@ -337,17 +352,38 @@ def setup(env, config):
         for plane in planes:
             plane.GetFilteredGroupsRel().RemoveTarget(group_path)
             group.GetFilteredGroupsRel().RemoveTarget(plane.GetPath())
-        points, indices = geometry[f, g]
-        usdm = UsdGeom.Mesh.Define(stage, path)
-        vertices = [Gf.Vec3f(*p) for p in points]
-        usdm.CreatePointsAttr(vertices)
-        usdm.CreateFaceVertexCountsAttr([3] * (len(indices) // 3))
-        usdm.CreateFaceVertexIndicesAttr(indices)
-        usdm.CreateSubdivisionSchemeAttr("none")
-        usdm.AddTranslateOp().Set(Gf.Vec3d(*o))
-        prim = usdm.GetPrim()
+        shape = geometry[f, g]
+        if f == 1 and grade_collider == "native_box_v1":
+            solid = UsdGeom.Cube.Define(stage, path)
+            center = Gf.Vec3d(*(a + b for a, b in zip(o, shape["local_center_m"], strict=True)))
+            dimensions = Gf.Vec3d(*shape["half_dimensions_m"])
+            solid.CreateSizeAttr(2.0)
+            translate = solid.AddTranslateOp()
+            rotation = solid.AddRotateXOp()
+            scale = solid.AddScaleOp(UsdGeom.XformOp.PrecisionDouble)
+            translate.Set(center)
+            rotation.Set(g)
+            scale.Set(dimensions)
+            if translate.Get() != center or rotation.Get() != g or scale.Get() != dimensions:
+                raise RuntimeError("Motion native grade slab readback differs")
+            prim = solid.GetPrim()
+        else:
+            points, indices = shape
+            usdm = UsdGeom.Mesh.Define(stage, path)
+            vertices = [Gf.Vec3f(*p) for p in points]
+            usdm.CreatePointsAttr(vertices)
+            usdm.CreateFaceVertexCountsAttr([3] * (len(indices) // 3))
+            usdm.CreateFaceVertexIndicesAttr(indices)
+            usdm.CreateSubdivisionSchemeAttr("none")
+            usdm.AddTranslateOp().Set(Gf.Vec3d(*o))
+            prim = usdm.GetPrim()
+            UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("none")
+            if (
+                list(usdm.GetPointsAttr().Get()) != vertices
+                or list(usdm.GetFaceVertexIndicesAttr().Get()) != indices
+            ):
+                raise RuntimeError("Motion matrix mesh readback differs")
         UsdPhysics.CollisionAPI.Apply(prim)
-        UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("none")
         UsdShade.MaterialBindingAPI.Apply(prim).Bind(binding, materialPurpose="physics")
         pair = UsdPhysics.CollisionGroup.Define(stage, path + "_group")
         Usd.CollectionAPI.Apply(pair.GetPrim(), "colliders").CreateIncludesRel().AddTarget(
@@ -355,11 +391,8 @@ def setup(env, config):
         )
         pair.CreateFilteredGroupsRel().AddTarget(group_path)
         group.CreateFilteredGroupsRel().AddTarget(pair.GetPath())
-        if (
-            list(usdm.GetPointsAttr().Get()) != vertices
-            or list(usdm.GetFaceVertexIndicesAttr().Get()) != indices
-            or set(group.GetFilteredGroupsRel().GetTargets()) != {group_path, pair.GetPath()}
-            or any(group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes)
+        if set(group.GetFilteredGroupsRel().GetTargets()) != {group_path, pair.GetPath()} or any(
+            group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes
         ):
             raise RuntimeError("Motion matrix collision readback differs")
     env.motion_surface = Surface(
@@ -380,8 +413,8 @@ def setup(env, config):
         geometry_sha256={
             f"{m.FAMILIES[f - 1]}/{g}": json_digest(v) for (f, g), v in geometry.items()
         },
-        isolated_meshes=True,
-        triangle_height_same_source=True,
+        isolated_meshes=grade_collider == "triangle_mesh",
+        triangle_height_same_source=grade_collider == "triangle_mesh",
         solver_scope=dict(
             inherited=baseline,
             terrain=list(matrix_iterations),
@@ -397,4 +430,10 @@ def setup(env, config):
         env.motion_matrix_readback["solver_scope"].update(
             regular_grade=list(grade_iterations),
             regular_grade_count=sum(f == 1 for f, _ in keys),
+        )
+    if grade_collider != "triangle_mesh":
+        env.motion_matrix_readback.update(
+            regular_grade_collider=grade_collider,
+            isolated_colliders=True,
+            grade_top_matches_height_query=True,
         )

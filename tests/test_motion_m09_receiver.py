@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from math import cos, radians, sin
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +21,7 @@ from native_stand.artifacts.branch_initialization import (
 from native_stand.artifacts.checkpoint import save_full
 from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
 from native_stand.simulation.isaac.motion_backend import _resolve_source
+from native_stand.simulation.isaac.motion_matrix_scene import grade_box, grid
 from native_stand.simulation.isaac.motion_unified_runtime import UnifiedRuntime
 from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import drop_receive as rx
@@ -41,6 +43,19 @@ def configuration():
     v11["initial_levels"]["drop_catch"] = 0
     v11["targets"]["drop_catch"] = rx.TARGETS
     return v10, v11
+
+
+@pytest.mark.parametrize("angle", matrix.MANEUVER_GRADES)
+def test_native_grade_slab_top_matches_the_existing_finite_height_query(angle):
+    shape = grade_box(angle)
+    x, y, z = shape["half_dimensions_m"]
+    cx, cy, cz = shape["local_center_m"]
+    co, si = cos(radians(angle)), sin(radians(angle))
+    expected_x, expected_y, heights = grid("grade", angle)
+    assert [cx - x, cx + x] == pytest.approx(expected_x)
+    for i, local_y in enumerate((-y, y)):
+        assert cy + co * local_y - si * z == pytest.approx(expected_y[i])
+        assert cz + si * local_y + co * z == pytest.approx(heights[i][0])
 
 
 @pytest.mark.parametrize("change", [None, "checkpoint_gap", "reward", "repeat_source_run"])
@@ -337,22 +352,21 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
     probe = ref(
         tmp_path / "probe.json",
         dict(
-            version="motion_m09_grade_impact_ab_v1",
-            condition="candidate128",
+            version="motion_m09_native_grade_recontact_v1",
             source_sha256=last["sha256"],
+            source_fault_sha256=fault["sha256"],
             scene_sha256=json_digest(repaired),
             ppo_updates=0,
-            native_tick_s=0.001,
-            native_ticks=15020,
+            impact_native_ticks=480,
+            parking_native_ticks=2020,
             solver_iterations=[128, 8],
-            hard_penetration_m=0.005,
-            main_wheel_rest_offset_m=0.0,
-            fault_rows=[],
-            any_invalid_contact_stream=False,
-            lower_gap_m=-0.003,
-            parking_rows=76,
-            double_wheel_support_rows=76,
-            grade_rows=76,
+            regular_grade_collider="native_box_v1",
+            impact_rows=24,
+            parking_complete_rows=24,
+            reference_fault_rows=4,
+            repaired_fault_rows=0,
+            parking_fault_rows=0,
+            minimum_geometry_gap_m=-0.003,
         ),
     )
     transition = dict(
@@ -438,9 +452,9 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
     assert not any(after["streaks"].values()) and not any(after["regressions"].values())
     assert after["configuration"] == new_course and "completed_episode_statistics" not in restored
     assert torch.equal(restored["actor"]["w"], model) and restored["model_online_updates"] == 1816
-    with pytest.raises(ValueError, match="scoped TGS"):
+    with pytest.raises(ValueError, match="scoped native slab"):
         require_allocated(replace(job, assets={**job.assets, matrix.SCENE: assets[matrix.SCENE]}))
-    with pytest.raises(ValueError, match="scoped TGS"):
+    with pytest.raises(ValueError, match="scoped native slab"):
         require_allocated(replace(job, storage=replace(job.storage, checkpoint_every_updates=10)))
     with pytest.raises(ValueError, match="有界分配不一致|full execution contract"):
         require_allocated(replace(job, limits=replace(job.limits, formal_updates=16830)))

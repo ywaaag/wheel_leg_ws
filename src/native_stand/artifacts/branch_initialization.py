@@ -1122,8 +1122,9 @@ def _require_m09_grade_repair(job, record, paths, old, current, entry):
         or new_scene
         != {
             **old_scene,
-            "version": "motion050_regular_grade_compact_grid_v2",
+            "version": "motion050_regular_grade_compact_native_box_v1",
             "grade_impact_iterations": [128, 8],
+            "regular_grade_collider": "native_box_v1",
         }
         or course != expected_course
         or current["curriculum"] != {**old["curriculum"], "stages": [expected_course]}
@@ -1136,24 +1137,24 @@ def _require_m09_grade_repair(job, record, paths, old, current, entry):
         or job.storage.checkpoint_every_updates != 100
         or not job.notifications.enabled
         or job.notifications.when != "terminal"
-        or probe["version"] != "motion_m09_grade_impact_ab_v1"
-        or probe["condition"] != "candidate128"
+        or probe["version"] != "motion_m09_native_grade_recontact_v1"
         or probe["source_sha256"] != record["selected"]["sha256"]
+        or probe["source_fault_sha256"] != record["m09_transition"]["fault"]["sha256"]
         or probe["scene_sha256"] != json_digest(new_scene)
         or probe["ppo_updates"] != 0
-        or probe["native_tick_s"] != 0.001
-        or probe["native_ticks"] < 15000
+        or probe["impact_native_ticks"] < 480
+        or probe["parking_native_ticks"] < 2000
         or probe["solver_iterations"] != [128, 8]
-        or probe["hard_penetration_m"] != 0.005
-        or probe["main_wheel_rest_offset_m"] != 0.0
-        or probe["fault_rows"] != []
-        or probe["any_invalid_contact_stream"] is not False
-        or not -0.005 <= probe["lower_gap_m"] <= 0
-        or probe["parking_rows"] <= 0
-        or probe["double_wheel_support_rows"] != probe["grade_rows"]
+        or probe["regular_grade_collider"] != "native_box_v1"
+        or probe["impact_rows"] < 24
+        or probe["parking_complete_rows"] != probe["impact_rows"]
+        or probe["reference_fault_rows"] < 1
+        or probe["repaired_fault_rows"] != 0
+        or probe["parking_fault_rows"] != 0
+        or not -0.005 <= probe["minimum_geometry_gap_m"] <= 0
     ):
         raise ValueError(
-            "Motion grade repair requires the scoped TGS change and loaded zero-PPO evidence"
+            "Motion grade repair requires the scoped native slab and zero-PPO evidence"
         )
 
 

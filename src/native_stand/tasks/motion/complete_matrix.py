@@ -282,8 +282,9 @@ def maneuver_scene(*, compact_grid=False, grade_impact_repair=False):
         )
     if grade_impact_repair:
         result.update(
-            version="motion050_regular_grade_compact_grid_v2",
+            version="motion050_regular_grade_compact_native_box_v1",
             grade_impact_iterations=list(GRADE_IMPACT_ITERATIONS),
+            regular_grade_collider="native_box_v1",
         )
     return result
 
