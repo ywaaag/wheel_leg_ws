@@ -11,6 +11,11 @@ NONMAIN_IMPULSE_COEFFICIENT = 0.10
 EXTENSION_TOLERANCE_M = 0.006
 EXTENSION_SCALE_M = 0.012
 EARLY_FORWARD_COST_FRACTION = 0.20
+SUPPORT_FORWARD_COST_FRACTION = 0.40
+PARTIAL_SUPPORT_CREDIT = 0.18
+SUPPORT_TIMING_FLOOR = 0.80
+SUPPORT_TIMING_MS = 500
+UNCLEARED_MISS_MULTIPLIER = 3.5
 
 
 def productive_lift(rise, hit_length, length, pitch, forward_tip_rate):
@@ -53,4 +58,23 @@ def forward_cost_fraction(load_peak):
     # as real dual-wheel support grows and retain it through any later loss.
     return EARLY_FORWARD_COST_FRACTION + (1 - EARLY_FORWARD_COST_FRACTION) * (load_peak / 50).clamp(
         0, 1
+    )
+
+
+def support_credit(min_load, main_load, main_share, weight, *, over, supported):
+    """Partial support stays useful without making a below-gate stance profitable."""
+    balance = (min_load / (0.30 * weight)).clamp(0, 1)
+    total = (main_load / (0.60 * weight)).clamp(0, 1)
+    share = (main_share / 0.70).clamp(0, 1)
+    evidence = balance.minimum(total).minimum(share)
+    partial = PARTIAL_SUPPORT_CREDIT * evidence.pow(3)
+    qualified = 0.65 + 0.35 * evidence
+    return over * (partial + supported * (qualified - partial))
+
+
+def support_milestone_timing(clear_age_ms):
+    """Keep most of the support credit; time is a preference within one tier."""
+    return (
+        SUPPORT_TIMING_FLOOR
+        + (1 - SUPPORT_TIMING_FLOOR) * (-clear_age_ms.clamp_min(0) / SUPPORT_TIMING_MS).exp()
     )

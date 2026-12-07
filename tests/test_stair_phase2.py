@@ -10,7 +10,7 @@ import torch
 from tensordict import TensorDict
 
 from native_stand.artifacts.checkpoint import load_source, save_full
-from native_stand.artifacts.io import file_sha256
+from native_stand.artifacts.io import file_sha256, json_digest
 from native_stand.artifacts.metrics import MetricsWriter
 from native_stand.experiments.config import job_from_record, load_job_config
 from native_stand.learning import inference
@@ -19,7 +19,10 @@ from native_stand.learning.ppo import assembly
 from native_stand.simulation.dispatch import execution_service
 from native_stand.simulation.isaac.stair_backend import validate_job
 from native_stand.simulation.isaac.stair_phase2 import StairPhase2Skill, without_unseen_step
-from native_stand.simulation.isaac.stair_phase2_admission import balance_references
+from native_stand.simulation.isaac.stair_phase2_admission import (
+    balance_references,
+    support_grant_references,
+)
 from native_stand.simulation.isaac.stair_training import StairAdapter, TrainingEnvironment
 from native_stand.tasks.stair import phase2 as p
 from native_stand.tasks.stair.course import (
@@ -314,7 +317,7 @@ def test_protection_wins_on_same_tick_as_good_hold_deadline(domain_guard):
     assert terms["terminal_guard"] == -4 and terms["terminal_success"] == 0
 
 
-def reward_order_fixture(*, productive_placement=False):
+def reward_order_fixture(*, reward_version=p.REWARD):
     """Compare the *same reward and terminal consumer*, with SI histories and finite deadlines."""
     cases = (
         "wall_stall",
@@ -323,9 +326,11 @@ def reward_order_fixture(*, productive_placement=False):
         "straight_clear_guarded",
         "straight_clear_then_hold",
         "bounce_duplicate",
+        "straight_clear_load10",
+        "straight_clear_load50",
     )
     n = len(cases)
-    state = Phase2Progress(n, "cpu", PHASE2_FIELDS, productive_placement=productive_placement)
+    state = Phase2Progress(n, "cpu", PHASE2_FIELDS, reward_version=reward_version)
     discount_sum = torch.zeros(n)
     duration = torch.zeros(n, dtype=torch.long)
     for t in range(1001):
@@ -351,6 +356,9 @@ def reward_order_fixture(*, productive_placement=False):
             if i == 5 and t in (305, 334, 363):
                 a.wheel_load[i] = 0
                 a.net_gap[i] = 0.006
+            if (i == 6 and t >= 255) or (i == 7 and t >= 295):
+                a.wheel_load[i] = 0
+                a.wheel_rear[i] = 0.045
         a.up_total.copy_(a.wheel_load.sum(-1))
         d, _ = advance(state, t, a, initialize=t == 0)
         duration[d] = t
@@ -367,17 +375,17 @@ def reward_order_fixture(*, productive_placement=False):
             stood=bool(state.stood[i]),
             crossed=bool(state.crossed[i]),
             guard=bool(state.guard[i]),
-            terms=dict(zip(p.TERM_WEIGHTS, components[i], strict=True)),
+            terms=dict(zip(state.term_names, components[i], strict=True)),
         )
         for i, label in enumerate(cases)
     }
 
 
-@pytest.mark.parametrize("productive_placement", [False, True])
+@pytest.mark.parametrize("reward_version", [p.REWARD, p.PLACEMENT_REWARD])
 def test_reward_scale_wins_against_wall_stall_and_never_repeats_load_highwater_awards(
-    productive_placement,
+    reward_version,
 ):
-    data = reward_order_fixture(productive_placement=productive_placement)
+    data = reward_order_fixture(reward_version=reward_version)
     worst_stall = max(data[x]["total"] for x in ("wall_stall", "only_tuck"))
     assert data["only_tuck"]["crossed"] is False
     for key in ("straight_clear_unloaded", "straight_clear_guarded"):
@@ -396,8 +404,57 @@ def test_reward_scale_wins_against_wall_stall_and_never_repeats_load_highwater_a
     )
 
 
-def test_productive_lift_cannot_be_earned_just_by_tipping_or_while_touching_riser():
-    state = Phase2Progress(2, "cpu", PHASE2_FIELDS, productive_placement=True)
+def test_support_priority_rewards_full_dwell_above_partial_or_unloaded_clear():
+    data = reward_order_fixture(reward_version=p.SUPPORT_REWARD)
+    clear = data["straight_clear_unloaded"]
+    tiers = [
+        max(
+            (data[k] for k in ("wall_stall", "only_tuck", "straight_clear_guarded")),
+            key=lambda row: row["total"],
+        ),
+        clear,
+        data["straight_clear_load10"],
+        data["straight_clear_load50"],
+        data["straight_clear_then_hold"],
+    ]
+    assert clear["crossed"] and clear["total"] <= 0
+    assert [row["load_highwater_ms"] for row in tiers[1:4]] == [0, 10, 50]
+    assert tiers[-1]["stood"]
+    assert tiers[3]["terms"]["load_milestones"] >= 6.0 * 0.80
+    holder = tiers[-1]["terms"]
+    assert holder["terminal_success"] > holder["load_milestones"]
+    assert 0 < data["bounce_duplicate"]["terms"]["load_milestones"] <= holder["load_milestones"]
+    for key in ("discounted", "total"):
+        assert all(
+            b[key] - a[key] >= p.REWARD_MARGIN for a, b in zip(tiers[:-1], tiers[1:], strict=True)
+        )
+
+
+def test_support_priority_does_not_charge_forward_motion_more_after_load50():
+    state = Phase2Progress(2, "cpu", PHASE2_FIELDS, reward_version=p.SUPPORT_REWARD)
+    wall = stance(2, wheel_bottom=torch.full((2, 2), -0.20), wheel_load=torch.zeros(2, 2))
+    advance(state, 0, wall, initialize=True)
+    sample = stance(2)
+    sample.wheel_load[0] = 0
+    for t in range(18, 68):
+        advance(state, t, sample)
+    assert state.load_peak.tolist() == [0, 50]
+    assert state.hold_tick.tolist() == [-1, 67]
+    names = state.term_names
+    before = state.components.clone()
+    sample.vx.fill_(0.6)
+    sample.front.add_(0.1)
+    advance(state, 68, sample)
+    costs = (state.components - before)[
+        :, [names.index(k) for k in ("forward_speed", "forward_accel", "front_peak")]
+    ]
+    assert (costs < 0).all()
+    torch.testing.assert_close(costs[0], costs[1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("version", [p.PLACEMENT_REWARD, p.SUPPORT_REWARD])
+def test_productive_lift_cannot_be_earned_just_by_tipping_or_while_touching_riser(version):
+    state = Phase2Progress(2, "cpu", PHASE2_FIELDS, reward_version=version)
     approach = stance(
         2,
         length=torch.full((2, 2), 0.33),
@@ -429,8 +486,9 @@ def test_productive_lift_cannot_be_earned_just_by_tipping_or_while_touching_rise
     torch.testing.assert_close(state.components[:, :2], before[:, :2])
 
 
-def test_productive_lift_does_not_charge_exploration_as_executed_extension():
-    state = Phase2Progress(1, "cpu", PHASE2_FIELDS, productive_placement=True)
+@pytest.mark.parametrize("version", [p.PLACEMENT_REWARD, p.SUPPORT_REWARD])
+def test_productive_lift_does_not_charge_exploration_as_executed_extension(version):
+    state = Phase2Progress(1, "cpu", PHASE2_FIELDS, reward_version=version)
     sample = stance(
         1,
         length=torch.full((1, 2), 0.33),
@@ -531,6 +589,41 @@ def test_placement_recipe_has_no_standalone_update_grant():
                 },
             )
         )
+
+
+def test_support_priority_uses_one_fresh_grant_and_frozen_reward_receipt(tmp_path):
+    prepared = PREPARED.with_name("stair_phase2a_support_priority_prepared.json")
+    job = load_job_config(prepared)
+    p.validate_job(job)
+    assert job.limits.formal_updates == 0 and job.initialization.mode == "scratch"
+    assets = {k: v for k, v in job.assets.items() if k != "preparation_only"}
+    job = replace(job, limits=replace(job.limits, formal_updates=p.SUPPORT_UPDATES), assets=assets)
+    with pytest.raises(ValueError, match="2A"):
+        p.validate_job(job)
+    path = tmp_path / "reward_order.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": p.SUPPORT_REWARD,
+                "reward_contract_sha256": json_digest(job.as_run_record()["reward"]),
+                "passed": True,
+                "old_score_reconstructed": True,
+                "u200_fixed_cases": 6,
+                "u200_guide_timeout_cases": 1,
+            }
+        )
+    )
+    ref = dict(path=str(path), sha256=file_sha256(path))
+    assets[p.SUPPORT_GRANT] = {"target_run": str(tmp_path / job.name), "reward_order": ref}
+    p.validate_job(job)
+    assert p.advisory_reviews(job) and not p.from_settled_placement(job)
+    assert support_grant_references(job) == {"phase2a_reward_order": ref}
+    for total in (994, 997, 1000, 10001):
+        with pytest.raises(ValueError, match="2A"):
+            p.validate_job(replace(job, limits=replace(job.limits, formal_updates=total)))
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="grant identity differs"):
+        support_grant_references(job)
 
 
 def test_repaired_scratch_bias_and_single_sample_load_spike():

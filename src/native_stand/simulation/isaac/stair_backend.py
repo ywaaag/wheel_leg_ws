@@ -317,6 +317,10 @@ def validate_job(job):
     load_scene(job.assets["stair_scene"])
     if phase2.BALANCE in job.assets:
         phase2_balance_dependencies(job)
+    if phase2.SUPPORT_GRANT in job.assets:
+        from .stair_phase2_admission import support_grant_references
+
+        support_grant_references(job)
     if job.reward.version in MOTION_RECEIVE_PURE_SUPPORT_REWARDS and runnable:
         atomic_dependencies(job)
     if relay and not prepared:
@@ -1036,6 +1040,8 @@ def validate_tread_source(continuation, payload, dependencies):
 
 
 def _inputs(job):
+    from .stair_phase2_admission import support_grant_references
+
     assets = job.assets
     paths = RuntimePaths.from_assets(assets)
     if file_sha256(assets["runtime_template"]["path"]) != assets["runtime_template"]["sha256"]:
@@ -1063,6 +1069,7 @@ def _inputs(job):
         **new_stair_dependencies(job),
         **atomic_dependencies(job),
         **phase2_balance_dependencies(job),
+        **support_grant_references(job),
     }
     from native_stand.tasks.stair.firmware_relay import RUNTIME
 
@@ -1135,11 +1142,13 @@ def validate_submission_target(job, runs_root, run_id):
     from native_stand.tasks.stair import phase2
     from native_stand.tasks.stair.firmware_relay import RUNTIME
 
-    balance = job.assets.get(phase2.BALANCE)
-    if balance is not None and (
-        not run_id or (Path(runs_root) / run_id).resolve() != Path(balance["target_run"]).resolve()
-    ):
-        raise ValueError("Stair 2A balance is bound to this exact --run-id and --runs-root")
+    for key in (phase2.BALANCE, phase2.SUPPORT_GRANT):
+        allocation = job.assets.get(key)
+        if allocation is not None and (
+            not run_id
+            or (Path(runs_root) / run_id).resolve() != Path(allocation["target_run"]).resolve()
+        ):
+            raise ValueError("Stair 2A allocation is bound to this exact --run-id and --runs-root")
     if RUNTIME in job.assets and (
         not run_id
         or (Path(runs_root) / run_id).resolve()

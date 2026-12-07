@@ -35,7 +35,7 @@ class StairPhase2Skill(StairSkill):
             env.num_envs,
             env.device,
             PHASE2_FIELDS,
-            productive_placement=self.reward_version == p.PLACEMENT_REWARD,
+            reward_version=self.reward_version,
         )
 
     def initialize(self, env, info):

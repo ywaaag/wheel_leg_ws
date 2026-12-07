@@ -6,11 +6,15 @@ import torch
 
 from . import phase2 as p
 from .phase2_lift import (
+    SUPPORT_FORWARD_COST_FRACTION,
+    UNCLEARED_MISS_MULTIPLIER,
     executed_extension_cost,
     forward_cost_fraction,
     forward_placement,
     nonmain_load_cost,
     productive_lift,
+    support_credit,
+    support_milestone_timing,
 )
 
 
@@ -70,17 +74,19 @@ class Phase2Progress:
     continuous = recenter = None
     course_version = p.COURSE
 
-    def __init__(self, n, device, fields, *, productive_placement=False):
+    def __init__(self, n, device, fields, *, reward_version=p.REWARD):
         f = torch.zeros(n, device=device)
         self.reward = f.clone()
         self.zero = f.clone()
         self.anchor_load = f.new_zeros(n, 2)  # Shape for the shared contact buffers.
-        self.components = f.new_zeros(n, len(p.TERM_WEIGHTS))
-        self.productive_placement = productive_placement
-        self.weights = f.new_tensor(p.PLACEMENT_WEIGHTS if productive_placement else p.WEIGHTS)
+        self.support_priority = reward_version == p.SUPPORT_REWARD
+        self.productive_placement = reward_version in (p.PLACEMENT_REWARD, p.SUPPORT_REWARD)
+        self.term_names = tuple(p.reward_fields(reward_version)["term_names"])
+        self.components = f.new_zeros(n, len(self.term_names))
+        self.weights = f.new_tensor(p.reward_weights(reward_version))
         self.ended = torch.zeros(len(p.LEVELS), len(fields), device=device, dtype=torch.float64)
         self.fields = fields
-        self.components_ended = self.ended.new_zeros(len(p.TERM_WEIGHTS))
+        self.components_ended = self.ended.new_zeros(len(self.term_names))
         self.tick = 0
         self._unset = {
             key: torch.full_like(f, -1, dtype=torch.long)
@@ -323,7 +329,11 @@ class Phase2Progress:
             measured = measured.minimum(s.length)
             self.measured_min.copy_(torch.where(before[:, None], measured, self.measured_min))
             extension_cost = executed_extension_cost(goal_extension, s.length - measured)
-            forward_weight = forward_cost_fraction(self.load_peak)
+            forward_weight = (
+                SUPPORT_FORWARD_COST_FRACTION
+                if self.support_priority
+                else forward_cost_fraction(self.load_peak)
+            )
         else:
             extension_cost = excess(goal_extension, 0.005, 0.005) + driven_extension * excess(
                 s.target_length - s.length, 0.008, 0.008
@@ -353,7 +363,36 @@ class Phase2Progress:
         heading = q(yaw, 0.174533)
         velocity = q(s.vx, 0.20) * q(s.vy, 0.16)
         posture = q(s.pitch, 0.14) * q(s.roll, 0.14) * q(s.omega, 1.0)
-        hold_quality = load * (
+        if self.support_priority:
+            credit = support_credit(
+                min_load, load_sum, share, s.weight, over=over, supported=supported
+            )
+            build_support = (
+                0.001
+                * after
+                * ~holding
+                * credit
+                * (0.45 + 0.35 * under + 0.15 * com + 0.05 * low_h)
+            )
+            hold_load = credit * supported
+        else:
+            build_support = (
+                0.001 * after * ~holding * load * (0.45 + 0.25 * under + 0.20 * com + 0.10 * low_h)
+            )
+            hold_load = load
+        milestones = sum(
+            fraction * (live & (old_peak < dwell) & (self.load_peak >= dwell))
+            for dwell, fraction in zip(p.MILESTONES_MS, p.MILESTONE_FRACTIONS, strict=True)
+        )
+        if self.support_priority:
+            milestones = milestones * support_milestone_timing(tick - self.clear_tick)
+        else:
+            milestones = (
+                milestones
+                * (-(self.clear_tick - self.hit_tick).clamp_min(0) / 550).exp()
+                * (-(tick - self.clear_tick).clamp_min(0) / 300).exp()
+            )
+        hold_quality = hold_load * (
             0.35
             + 0.20 * under
             + 0.15 * (0.60 * com + 0.40 * low_h)
@@ -379,11 +418,8 @@ class Phase2Progress:
             * q(s.wheel_fore[:, 0] - s.wheel_fore[:, 1], 0.08)
             * ((s.length[:, 0] - s.length[:, 1]) / 0.08).square(),
             time=0.001 * before,
-            build_support=0.001
-            * after
-            * ~holding
-            * load
-            * (0.45 + 0.25 * under + 0.20 * com + 0.10 * low_h),
+            build_support=build_support,
+            support_deficit=0.001 * after * ~supported if self.support_priority else self.zero,
             net_air=0.001 * after * true_air * (net_air / p.GAP_LIMIT).square(),
             net_air_event=hard_air & ~self.was_air,
             com_motion=0.001
@@ -414,12 +450,7 @@ class Phase2Progress:
             * ((s.net_gap.amax(-1) > 0.0005) | (s.wheel_load.amax(-1) > 0.5)),
             yaw_drift=0.001 * holding * (yaw / 0.174533).square(),
             lateral_speed=0.001 * holding * (s.vy / 0.20).square(),
-            load_milestones=sum(
-                fraction * (live & (old_peak < dwell) & (self.load_peak >= dwell))
-                for dwell, fraction in zip(p.MILESTONES_MS, p.MILESTONE_FRACTIONS, strict=True)
-            )
-            * (-(self.clear_tick - self.hit_tick).clamp_min(0) / 550).exp()
-            * (-(tick - self.clear_tick).clamp_min(0) / 300).exp(),
+            load_milestones=milestones,
         )
         self.was_air.copy_(hard_air)
 
@@ -467,8 +498,7 @@ class Phase2Progress:
 
     def _add_reward(self, **terms):
         # Pass only named, dimensionless per-tick terms; unused terminal terms are zero.
-        names = tuple(p.TERM_WEIGHTS)
-        by_name = torch.stack(tuple(terms.get(name, self.zero) for name in names), dim=-1)
+        by_name = torch.stack(tuple(terms.get(name, self.zero) for name in self.term_names), dim=-1)
         scaled = by_name * self.weights
         self.components.add_(scaled)
         amount = scaled.sum(-1)
@@ -493,6 +523,9 @@ class Phase2Progress:
         ended = d.ended & ~self.finalized
         self.finalized |= ended
         d = Outcome(ended, d.success & ended, d.guard)
+        missed = d.ended & self.impact & ~d.guard & ~d.success
+        if self.support_priority:
+            missed = missed * (1.0 + (UNCLEARED_MISS_MULTIPLIER - 1.0) * ~self.crossed)
         self._add_reward(
             terminal_success=d.ended
             * d.success
@@ -503,7 +536,7 @@ class Phase2Progress:
                 * (self.held_load_ticks / (self.tick - self.hold_tick).clamp_min(1)).clamp(0, 1)
             ),
             terminal_guard=d.ended & d.guard,
-            terminal_missed=d.ended & self.impact & ~d.guard & ~d.success,
+            terminal_missed=missed,
         )
         self._count(d)
         return d.ended, d.success
@@ -587,6 +620,6 @@ class Phase2Progress:
         return values
 
     def drain_components(self):
-        values = dict(zip(p.TERM_WEIGHTS, self.components_ended.tolist(), strict=True))
+        values = dict(zip(self.term_names, self.components_ended.tolist(), strict=True))
         self.components_ended.zero_()
         return values

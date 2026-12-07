@@ -206,6 +206,7 @@ def build_task(job):
     if job.action.version == phase2.ACTION or job.reward.version in (
         phase2.REWARD,
         phase2.PLACEMENT_REWARD,
+        phase2.SUPPORT_REWARD,
     ):
         phase2.validate_job(job)
         return StairTask(job)

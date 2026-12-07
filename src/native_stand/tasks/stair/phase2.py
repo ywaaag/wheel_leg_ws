@@ -12,9 +12,11 @@ CRITIC = "stair_phase2a_causal84_v1"
 KIND = "stair_phase2a_physical"
 REWARD = "stair020_phase2a_vertical_catch_v1"
 PLACEMENT_REWARD = "stair020_phase2a_productive_lift_v2"
+SUPPORT_REWARD = "stair020_phase2a_support_priority_v3"
 COURSE = "stair020_phase2a_wide_course_v1"
 ASSET = "stair_phase2a_teacher"
 BALANCE = "stair_phase2a_settled_balance_v1"
+SUPPORT_GRANT = "stair_phase2a_support_priority_grant_v1"
 REVIEW_ONLY = "stair_phase2a_advisory_reviews_v1"
 ACTOR_DIM, CRITIC_DIM = 47, 84
 STAND_HEIGHT = 0.22
@@ -108,15 +110,34 @@ TERM_WEIGHTS = {
 }
 WEIGHTS = tuple(TERM_WEIGHTS.values())
 PLACEMENT_WEIGHTS = tuple({**TERM_WEIGHTS, "clear_highwater": 3.75}.values())
+SUPPORT_TERM_WEIGHTS = {
+    **TERM_WEIGHTS,
+    "clear_highwater": 1.35,
+    "build_support": 8.0,
+    "nonmain_load": -2.0,
+    "hold_quality": 12.0,
+    "load_milestones": 6.0,
+    "terminal_success": 6.0,
+    "terminal_guard": -13.0,
+    "terminal_missed": -3.0,
+    "support_deficit": -2.25,
+}
 REWARD_MARGIN = 0.50
 APPROVED_UPDATES = 1000
+SUPPORT_UPDATES = 10_000
 ENGINEERING_UPDATES = 3
 CHECKPOINT_REVIEWS = (100, 300, 500)
 
 
+def reward_weights(version):
+    if version == SUPPORT_REWARD:
+        return tuple(SUPPORT_TERM_WEIGHTS.values())
+    return PLACEMENT_WEIGHTS if version == PLACEMENT_REWARD else WEIGHTS
+
+
 def reward_fields(version=REWARD):
     fields = {
-        "term_names": list(TERM_WEIGHTS),
+        "term_names": list(SUPPORT_TERM_WEIGHTS if version == SUPPORT_REWARD else TERM_WEIGHTS),
         "true_hit_min_N": 5.0,
         "first_adoption_ms": [15, 40],
         "load_dwell_ms": list(MILESTONES_MS),
@@ -129,7 +150,7 @@ def reward_fields(version=REWARD):
         "reward_order_margin": REWARD_MARGIN,
         "firmware_c": False,
     }
-    if version == PLACEMENT_REWARD:
+    if version in (PLACEMENT_REWARD, SUPPORT_REWARD):
         fields.update(
             productive_shorten_m=phase2_lift.SHORTEN_M,
             upright_pitch_scale_rad=phase2_lift.PITCH_RAD,
@@ -141,7 +162,16 @@ def reward_fields(version=REWARD):
             nonmain_impulse_linear_coefficient=phase2_lift.NONMAIN_IMPULSE_COEFFICIENT,
             executed_extension_tolerance_m=phase2_lift.EXTENSION_TOLERANCE_M,
             executed_extension_scale_m=phase2_lift.EXTENSION_SCALE_M,
-            early_forward_cost_fraction=phase2_lift.EARLY_FORWARD_COST_FRACTION,
+        )
+    if version == PLACEMENT_REWARD:
+        fields["early_forward_cost_fraction"] = phase2_lift.EARLY_FORWARD_COST_FRACTION
+    if version == SUPPORT_REWARD:
+        fields.update(
+            post_clear_forward_cost_fraction=phase2_lift.SUPPORT_FORWARD_COST_FRACTION,
+            support_credit_partial_cap=phase2_lift.PARTIAL_SUPPORT_CREDIT,
+            milestone_time_floor=phase2_lift.SUPPORT_TIMING_FLOOR,
+            milestone_after_clear_scale_ms=phase2_lift.SUPPORT_TIMING_MS,
+            uncleared_missed_multiplier=phase2_lift.UNCLEARED_MISS_MULTIPLIER,
         )
     return fields
 
@@ -163,20 +193,24 @@ def asset_contract(version=REWARD, *, advisory=False):
     fields = {
         "version": ACTION,
         "engineering_updates": ENGINEERING_UPDATES,
-        "block_ceiling_updates": APPROVED_UPDATES,
+        "block_ceiling_updates": SUPPORT_UPDATES if version == SUPPORT_REWARD else APPROVED_UPDATES,
         "checkpoint_reviews": list(CHECKPOINT_REVIEWS),
         "contact_reference": CONTACT_REFERENCE,
         "terrain": "20cm_wide_single_step",
     }
-    if version == PLACEMENT_REWARD:
+    if version in (PLACEMENT_REWARD, SUPPORT_REWARD):
         fields["scratch_output_bias_physical"] = list(PLACEMENT_START_TARGET)
-    if advisory:
+    if advisory or version == SUPPORT_REWARD:
         fields["review_policy"] = REVIEW_ONLY
     return fields
 
 
 def advisory_reviews(job):
     return job is not None and job.assets.get(ASSET, {}).get("review_policy") == REVIEW_ONLY
+
+
+def from_settled_placement(job):
+    return advisory_reviews(job) and job.reward.version == PLACEMENT_REWARD
 
 
 def output_contract():
@@ -242,8 +276,9 @@ def validate_job(job):
 
     prepared = job.assets.get("preparation_only") is True
     placement = job.reward.version == PLACEMENT_REWARD
-    advisory = advisory_reviews(job)
-    reward_version = PLACEMENT_REWARD if placement else REWARD
+    support = job.reward.version == SUPPORT_REWARD
+    continuation = from_settled_placement(job)
+    reward_version = job.reward.version
     balance = job.assets.get(BALANCE)
     limit = job.limits.formal_updates
     if (
@@ -284,18 +319,15 @@ def validate_job(job):
         )
         != (0.001, 0.005, 0.010, 40.0, 2.0, 0.2, STAND_HEIGHT)
         or job.control.effort_limits_nm != TORQUE_LIMITS
-        or (job.reward.version, job.reward.weights, job.reward.fields)
-        != (
-            reward_version,
-            PLACEMENT_WEIGHTS if placement else WEIGHTS,
-            reward_fields(reward_version),
-        )
+        or reward_version not in (REWARD, PLACEMENT_REWARD, SUPPORT_REWARD)
+        or (job.reward.weights, job.reward.fields)
+        != (reward_weights(reward_version), reward_fields(reward_version))
         or (job.curriculum.version, job.curriculum.stage, tuple(job.curriculum.stages))
         != (COURSE, 0, curriculum_stages())
         or job.evaluation.protocol_version != "stair_training_only_v1"
         or job.evaluation.conditions
-        or job.initialization.mode != ("full" if advisory else "scratch")
-        or (advisory and (prepared or not placement))
+        or job.initialization.mode != ("full" if continuation else "scratch")
+        or (continuation and prepared)
         or job.ppo.critic_warmup_updates != 0
         or not 8e-5 <= job.ppo.learning_rate <= 1e-4
         or (
@@ -310,12 +342,13 @@ def validate_job(job):
             job.ppo.boundary_coefficient,
         )
         != (3e-4, 0.02, 0.08, 6.0, 0.995, 0.97, 0.15, 0, 0)
-        or job.assets.get(ASSET) != asset_contract(reward_version, advisory=advisory)
+        or job.assets.get(ASSET) != asset_contract(reward_version, advisory=continuation)
         or (balance is not None) != (placement and not prepared)
+        or (SUPPORT_GRANT in job.assets) != (support and not prepared)
         or (
             not 0 < limit < APPROVED_UPDATES
             if placement and not prepared
-            else limit != (0 if prepared else APPROVED_UPDATES)
+            else limit != (0 if prepared else SUPPORT_UPDATES if support else APPROVED_UPDATES)
         )
         or job.limits.smoke_updates
         or job.limits.chain_wall_s is not None

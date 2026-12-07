@@ -71,7 +71,7 @@ def build_policy(job, observation_sample, *, device="cpu", source=None):
         # The mean starts near the certified low center; PPO noise is physical.
         actor.mlp[-1].weight.mul_(0.05)
         actor.mlp[-1].bias.zero_()
-        if job.reward.version == phase2.PLACEMENT_REWARD:
+        if job.reward.version in (phase2.PLACEMENT_REWARD, phase2.SUPPORT_REWARD):
             actor.mlp[-1].bias.copy_(actor.log_std.new_tensor(placement_initial_logits()))
     if source is not None:
         payload = source.payload

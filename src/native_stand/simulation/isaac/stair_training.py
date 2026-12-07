@@ -57,7 +57,7 @@ class TrainingEnvironment:
         self.paired = getattr(skill, "paired", False)
         self.course = Course(getattr(skill, "course_version", skill.progress.course_version))
         self.phase2a = skill.action_version == phase2.ACTION
-        self.phase2a_continuation = self.phase2a and phase2.advisory_reviews(job)
+        self.phase2a_continuation = self.phase2a and phase2.from_settled_placement(job)
         if self.paired:
             self.course.level = skill.scene_level
             self._retention = torch.full(
@@ -306,6 +306,7 @@ class TrainingEnvironment:
 
 class StairAdapter(GenericPPOAdapter):
     phase2a_source_updates = 0
+    phase2a_advisory = False
 
     def checkpoint_publication(self, context, state):
         # Stair reviews ended episodes independently of saving. Reuse the
@@ -410,11 +411,12 @@ class StairAdapter(GenericPPOAdapter):
         refs = self.env.references
         ancestry = {}
         if teacher_critic:
-            advisory = phase2.advisory_reviews(context.job)
-            if advisory:
+            continuation_2a = phase2.from_settled_placement(context.job)
+            self.phase2a_advisory = phase2.advisory_reviews(context.job)
+            if continuation_2a:
                 self.phase2a_source_updates = phase2.ENGINEERING_UPDATES
             if (
-                not advisory
+                not self.phase2a_advisory
                 and context.updates_used == phase2.ENGINEERING_UPDATES
                 and resume_from is not None
             ):
@@ -423,13 +425,13 @@ class StairAdapter(GenericPPOAdapter):
                 if not phase2_smoke_review(phase2_summary(row))["passed"]:
                     raise ValueError("Stair 2A engineering return ordering has not passed")
             ancestry = {
-                "initialization": "full" if advisory else "scratch",
+                "initialization": "full" if continuation_2a else "scratch",
                 "stand_height_command_m": phase2.STAND_HEIGHT,
                 "actor_phase_or_clock_input": False,
                 "contact_reference": phase2.CONTACT_REFERENCE,
                 "engineering_gate": phase2.ENGINEERING_UPDATES,
             }
-            if advisory:
+            if continuation_2a:
                 if resume_from is None:
                     source = self._loaded_payload
                     source_binding = {
@@ -450,6 +452,15 @@ class StairAdapter(GenericPPOAdapter):
                     source_learner_updates=self.phase2a_source_updates,
                     earlier_charged_updates=2 * phase2.ENGINEERING_UPDATES,
                     course_restored=True,
+                    allocated_updates=context.job.limits.formal_updates,
+                )
+            elif self.phase2a_advisory:
+                grant = context.job.assets[phase2.SUPPORT_GRANT]
+                if Path(grant["target_run"]).resolve() != context.run_dir.resolve():
+                    raise ValueError("Stair 2A support grant is assigned to a different run")
+                ancestry.update(
+                    review_policy=phase2.REVIEW_ONLY,
+                    reward_order=refs["phase2a_reward_order"],
                     allocated_updates=context.job.limits.formal_updates,
                 )
         elif self.env.skill.action_version == ATOMIC_ACTION:
@@ -763,14 +774,14 @@ class StairAdapter(GenericPPOAdapter):
         course = env.course
         course.record(rows)
         update = context.updates_used + self.phase2a_source_updates
-        advisory = self.phase2a_source_updates > 0
+        advisory = self.phase2a_advisory or self.phase2a_source_updates > 0
         metrics["stair_phase2a"] = {
             "reward_terms_ended_sum": env.skill.progress.drain_components(),
             "updates": context.updates_used,
             "rollout": phase2_summary(dict(zip(course.fields, rows[course.level], strict=True))),
             **{k: v for k, v in self.ppo.mask_summary.items() if "KL" in k},
         }
-        if advisory:
+        if self.phase2a_source_updates:
             metrics["stair_phase2a"].update(
                 learner_updates=update,
                 training_chain_updates=update + phase2.ENGINEERING_UPDATES,
@@ -781,8 +792,10 @@ class StairAdapter(GenericPPOAdapter):
         if update == phase2.ENGINEERING_UPDATES:
             row = dict(zip(course.fields, course.window[0], strict=True))
             gate = phase2_smoke_review(phase2_summary(row))
+            if advisory:
+                gate["stops_training"] = False
             metrics["stair_phase2a"]["engineering_return_order"] = gate
-            if not gate["passed"]:
+            if not advisory and not gate["passed"]:
                 context.limit_reason = "phase2a_engineering_return_order_" + gate["status"].lower()
         review = course.review(update)
         if review is not None:

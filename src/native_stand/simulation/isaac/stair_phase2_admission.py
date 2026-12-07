@@ -6,6 +6,36 @@ from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.tasks.stair import phase2
 
 
+def support_grant_references(job):
+    grant = job.assets.get(phase2.SUPPORT_GRANT)
+    if grant is None:
+        return {}
+    if set(grant) != {"target_run", "reward_order"}:
+        raise ValueError("Stair 2A support grant requires one run and a reward-order receipt")
+    target = Path(grant["target_run"])
+    ref = grant["reward_order"]
+    path = Path(ref["path"])
+    if (
+        not target.is_absolute()
+        or target.name != job.name
+        or set(ref) != {"path", "sha256"}
+        or not path.is_absolute()
+        or file_sha256(path) != ref["sha256"]
+    ):
+        raise ValueError("Stair 2A support grant identity differs")
+    report = read_json(path)
+    if (
+        report.get("version") != phase2.SUPPORT_REWARD
+        or report.get("reward_contract_sha256") != json_digest(job.as_run_record()["reward"])
+        or report.get("passed") is not True
+        or report.get("old_score_reconstructed") is not True
+        or not 3 <= report.get("u200_fixed_cases", 0) <= 6
+        or report.get("u200_guide_timeout_cases", 0) < 1
+    ):
+        raise ValueError("Stair 2A support grant lacks a passing physical reward-order receipt")
+    return {"phase2a_reward_order": ref}
+
+
 def balance_references(job, frozen_assets):
     table = job.assets.get(phase2.BALANCE)
     if table is None:
@@ -31,7 +61,7 @@ def balance_references(job, frozen_assets):
     target = Path(table["target_run"])
     old = run["config"]
     current = job.as_run_record()
-    advisory = phase2.advisory_reviews(job)
+    advisory = phase2.from_settled_placement(job)
     source_reward = phase2.PLACEMENT_REWARD if advisory else phase2.REWARD
     source_limit = phase2.APPROVED_UPDATES - (phase2.ENGINEERING_UPDATES if advisory else 0)
     if (

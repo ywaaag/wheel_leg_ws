@@ -345,6 +345,8 @@ Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重
 
 2A 同配方完整接续可显式使用 `stair_phase2a_advisory_reviews_v1`，承接已停存的修订版 u3 与原账本余额。Actor、Critic、Adam、RNG、课程和重置计数完整载入；新 run 计费与模型累计步分列。工程回报和阶段复核仅记录，课程晋级标准与物理保护不变。正式 `train --wait-first-update` 与 `resume --wait-first-update` 使用同一有界的 owner 握手等待实际更新。
 
+`stair020_phase2a_support_priority_v3` 固定越棱后三项前冲代价的比例，将高额奖励留给双主轮实载和段尾站稳，并连续惩罚非主轮托重与断载。它沿用 2A 的观测、动作、课程和 350–450 ms 保稳窗。准备配方 `configs/jobs/stair_phase2a_support_priority_prepared.json` 为零额度；新授权由 `stair_phase2_admission` 绑定单个 run 与冻结的物理轨迹回报重算收据。从零初始化，工程试跑后在同一账本完整恢复，窗口复核只记录。
+
 短踏面合同由 `tasks.stair.firmware_relay` 声明几何档位、计分和外部抬升放行，复用 `tasks.stair.course.Course` 的结束回合窗口。`simulation.stair_firmware` 按固定提交取固件 C 及适配源生成主机和设备构建；每环境隔离 C 控制、IMU/轮速估算及因果包状态，接口不接受接触力、世界速度或台阶距离。正式 `FirmwareStairSkill` 将 CUDA C 实际采用的动作接到原 V4 动力学。`learning.ppo.paired.PairedRollout` 将同一次物理步送入两套既有受控 PPO，按动作包采用记录保留各自样本。原 `driver` 按真实完成的 learner 记录预算；两套完整状态写进同一 checkpoint。地形晋级只在同步保存后重建原应用的场景。见[单世界 Motion 与 Stair 双策略训练](docs/MOTION_EXECUTION_ALIGNMENT.md#单世界-motion-与-stair-双策略训练)。
 
 `simulation.stair_cuda_control` 提供同一 C ABI 的设备张量视图；`simulation.isaac.stair_relay_feedback` 将现有 V4 编码器、理想安装位置 IMU 和电机报告代理转换为该 ABI。`FirmwareStairProbe` 只用于最多四环境的零 PPO 工程验证，仍经原环境和物理时钟。独立 Motion 的抬升和起步档位沿 `SplitCourse`、`maneuver_program`、原 Motion 装配和普通 PPO 窗口消费，不建立第二个生命周期。两条任务使用同一指令斜坡定义，Motion 的独立平地课程没有 Stair 接管。
