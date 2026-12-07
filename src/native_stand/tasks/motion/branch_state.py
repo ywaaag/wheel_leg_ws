@@ -99,7 +99,7 @@ def confirmation_execution_identity(job):
 
 
 def prepare_branch_source(source, job, record):
-    from native_stand.artifacts.branch_initialization import COURSE_RECORDS, M09_GRADE_REPAIR
+    from native_stand.artifacts.branch_initialization import COURSE_RECORDS, M09_GRADE_REPAIRS
 
     if record["version"] not in COURSE_RECORDS:
         from .height_extension import extend_source
@@ -117,7 +117,7 @@ def prepare_branch_source(source, job, record):
     strategy = resolve(job.curriculum.version)
     if record.get("preserve_course") is True:
         state = copy.deepcopy(source["motion_course_state"])
-        if record.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR:
+        if record.get("m09_transition", {}).get("version") in M09_GRADE_REPAIRS:
             if state["configuration"] != {
                 **configuration,
                 "confirmation_execution_sha256": state["configuration"][

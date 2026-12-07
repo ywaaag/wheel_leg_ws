@@ -215,6 +215,9 @@ class Surface:
             h[ids] = torch.where(
                 first, a + u * (b - a) + v * (c - a), d + (1 - u) * (c - d) + (1 - v) * (b - d)
             )
+            if name == "grade":
+                origin_z = self.origins[ids, 2]
+                h[ids] += origin_z.reshape((len(ids),) + (1,) * (xy.ndim - 2))
             slope[ids] = torch.stack(
                 (torch.where(first, b - a, d - c) / dx, torch.where(first, c - a, d - b) / dy), -1
             )
@@ -282,6 +285,18 @@ def grade_box(grade):
     }
 
 
+def shared_grade_frames(origins, keys):
+    """Place each regular grade row on z = y tan(grade), without moving other rows."""
+    if any(f not in (0, 1) for f, _ in keys):
+        raise ValueError("Motion shared grade planes only support regular slopes")
+    rows = {i: g for i, (f, g) in enumerate(keys) if f == 1}
+    if rows:
+        ids = torch.tensor(tuple(rows), device=origins.device)
+        angles = origins.new_tensor(tuple(rows.values())).deg2rad()
+        origins[ids, 2] = origins[ids, 1] * angles.tan()
+    return {i: f"/World/MotionMatrix/shared_grade_{g}/terrain" for i, g in rows.items()}
+
+
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
@@ -290,6 +305,7 @@ def setup(env, config):
         m.maneuver_scene(),
         m.maneuver_scene(compact_grid=True),
         m.maneuver_scene(compact_grid=True, grade_impact_repair=True),
+        m.maneuver_scene(compact_grid=True, shared_grade_plane=True),
     ):
         raise ValueError("Motion matrix collision declaration differs")
     grade_contact = config.get("grade_contact")
@@ -327,8 +343,12 @@ def setup(env, config):
     binding = UsdShade.Material.Get(stage, env.cfg.ground_material_path)
     keys = list(zip(family.tolist(), grades.tolist(), strict=True))
     grade_collider = config.get("regular_grade_collider", "triangle_mesh")
+    using_planes = grade_collider == "shared_plane_v1"
+    row_colliders = shared_grade_frames(origins, keys) if using_planes else {}
     geometry = {
-        (f, g): grade_box(g)
+        (f, g): {"shape": grade_collider, "axis": "Z", "rotation_x_deg": g}
+        if using_planes
+        else grade_box(g)
         if f == 1 and grade_collider == "native_box_v1"
         else mesh(
             m.FAMILIES[f - 1],
@@ -342,6 +362,7 @@ def setup(env, config):
     baseline = articulation_solver(env, reference)
     matrix_iterations = (config["solver_position_iterations"], config["solver_velocity_iterations"])
     grade_iterations = tuple(config.get("grade_impact_iterations", matrix_iterations))
+    grade_planes = {}
     for row, ((f, g), o) in enumerate(zip(keys, origins.tolist(), strict=True)):
         if not f:
             continue
@@ -352,6 +373,36 @@ def setup(env, config):
         for plane in planes:
             plane.GetFilteredGroupsRel().RemoveTarget(group_path)
             group.GetFilteredGroupsRel().RemoveTarget(plane.GetPath())
+        if using_planes:
+            path = row_colliders[row]
+            if g not in grade_planes:
+                shape = geometry[f, g]
+                surface = UsdGeom.Plane.Define(stage, path)
+                surface.CreateAxisAttr(shape["axis"])
+                surface.CreateWidthAttr(500.0)
+                surface.CreateLengthAttr(500.0)
+                angle = shape["rotation_x_deg"]
+                rotation = surface.AddRotateXOp()
+                rotation.Set(angle)
+                if rotation.Get() != angle or surface.GetAxisAttr().Get() != shape["axis"]:
+                    raise RuntimeError("Motion shared grade plane angle readback differs")
+                prim = surface.GetPrim()
+                UsdPhysics.CollisionAPI.Apply(prim)
+                UsdShade.MaterialBindingAPI.Apply(prim).Bind(binding, materialPurpose="physics")
+                pair = UsdPhysics.CollisionGroup.Define(stage, path + "_group")
+                Usd.CollectionAPI.Apply(pair.GetPrim(), "colliders").CreateIncludesRel().AddTarget(
+                    Sdf.Path(path)
+                )
+                grade_planes[g] = pair
+            pair = grade_planes[g]
+            pair.CreateFilteredGroupsRel().AddTarget(group_path)
+            group.CreateFilteredGroupsRel().AddTarget(pair.GetPath())
+            if set(group.GetFilteredGroupsRel().GetTargets()) != {
+                group_path,
+                pair.GetPath(),
+            } or any(group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes):
+                raise RuntimeError("Motion shared plane collision readback differs")
+            continue
         shape = geometry[f, g]
         if f == 1 and grade_collider == "native_box_v1":
             solid = UsdGeom.Cube.Define(stage, path)
@@ -402,6 +453,8 @@ def setup(env, config):
     env.motion_terrain_ids = env.motion_surface.family_ids
     env.motion_matrix_families = family
     env.motion_matrix_grades = grades
+    if using_planes:
+        env.motion_matrix_contact_paths = row_colliders
     env.motion_matrix_grade_contact = grade_contact
     env.motion_matrix_wheel_material_write = config.get("wheel_material_write")
     env.motion_matrix_single_side_witness = config.get("single_side_witness")
@@ -437,3 +490,5 @@ def setup(env, config):
             isolated_colliders=True,
             grade_top_matches_height_query=True,
         )
+    if using_planes:
+        env.motion_matrix_readback["shared_grade_planes"] = len(grade_planes)

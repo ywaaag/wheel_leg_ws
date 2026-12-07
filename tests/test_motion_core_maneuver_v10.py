@@ -386,24 +386,28 @@ def test_explicit_not_accepted_warm_start_verifies_all_five_files(tmp_path):
         _check_frozen_holdout(record, paths)
 
 
-@pytest.mark.parametrize("descent_fields_present", [False, True])
+@pytest.mark.parametrize(
+    "descent_fields_present, shared", [(False, False), (True, False), (False, True)]
+)
 def test_slope_contact_pairs_reduce_raw_loads_without_downhill_geometry(
-    monkeypatch, descent_fields_present
+    monkeypatch, descent_fields_present, shared
 ):
     import sys
 
     wp = pytest.importorskip("warp")
 
-    from native_stand.simulation.isaac.motion_downhill_contacts import ContactPairs
+    from native_stand.simulation.isaac.motion_matrix_runtime import Runtime
+    from native_stand.simulation.isaac.motion_matrix_scene import collider, shared_grade_frames
 
     wp.init()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: None)
     monkeypatch.setattr(wp, "stream_from_torch", lambda _stream: None)
     names = ["wheel_a", "wheel_b", "chassis"]
     prims = [f"/World/envs/env_1/Robot/{name}" for name in names]
+    path = "/World/MotionMatrix/shared_grade_8/terrain" if shared else collider(1)
     view = SimpleNamespace(
         sensor_paths=prims,
-        filter_paths=[["/World/envs/env_1/grade"]] * len(prims),
+        filter_paths=[[path]] * len(prims),
         sensor_count=len(prims),
         filter_count=1,
         max_contact_data_count=48,
@@ -425,7 +429,13 @@ def test_slope_contact_pairs_reduce_raw_loads_without_downhill_geometry(
         )
 
     view.get_contact_data = contact_data
-    factory = SimpleNamespace(create_rigid_contact_view=lambda *_a, **_kw: view)
+
+    def create_rigid_contact_view(sensor_paths, *, filter_patterns, max_contact_data_count):
+        assert sensor_paths == prims and filter_patterns == [[path]] * len(prims)
+        assert max_contact_data_count == view.max_contact_data_count
+        return view
+
+    factory = SimpleNamespace(create_rigid_contact_view=create_rigid_contact_view)
     monkeypatch.setitem(
         sys.modules,
         "isaaclab_physx.physics",
@@ -441,9 +451,13 @@ def test_slope_contact_pairs_reduce_raw_loads_without_downhill_geometry(
     )
     if descent_fields_present:
         env.motion_downhill_risers = torch.tensor([1, 3])
-    pairs = ContactPairs(
-        env, torch.tensor([1]), custom_collider=lambda slot: f"/World/envs/env_{slot}/grade"
-    )
+    if shared:
+        env.motion_matrix_contact_paths = shared_grade_frames(
+            env.scene.env_origins, [(0, 0), (1, 8)]
+        )
+    runtime = Runtime.__new__(Runtime)
+    runtime.env, runtime.ids, runtime.contact = env, torch.tensor([1]), None
+    pairs = runtime.open()
     tread_loads, body, guide, invalid = pairs.read()
     assert not tread_loads.any() and not invalid.any() and not guide.any()
     torch.testing.assert_close(pairs.main_raw, torch.tensor([[25.0, 30.0]]))

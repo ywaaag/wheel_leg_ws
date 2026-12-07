@@ -186,7 +186,10 @@ class Runtime:
         if self.contact is None and len(self.ids):
             from .motion_downhill_contacts import ContactPairs
 
-            self.contact = ContactPairs(self.env, self.ids, custom_collider=collider)
+            paths = getattr(self.env, "motion_matrix_contact_paths", None)
+            self.contact = ContactPairs(
+                self.env, self.ids, custom_collider=collider if paths is None else paths.__getitem__
+            )
         return self.contact
 
     def open_road_contacts(self):

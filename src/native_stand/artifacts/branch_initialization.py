@@ -24,6 +24,8 @@ RUNOUT_TRANSITION = "motion_v6_to_runout_v7_v1"
 M09_TRANSITION = "motion_v10_to_m09_v11"
 M09_CONTINUATION = "motion_m09_v11_same_course_v1"
 M09_GRADE_REPAIR = "motion_m09_v11_grade_impact_v1"
+M09_SHARED_GRADE = "motion_m09_v11_shared_grade_repair_v1"
+M09_GRADE_REPAIRS = (M09_GRADE_REPAIR, M09_SHARED_GRADE)
 _M09_COURSE = "motion050_core_maneuver_m09_branch_v11"
 _MATRIX_SCENE = "motion_full_matrix_scene"
 
@@ -216,7 +218,7 @@ def _verify_m09_grade_fault(record, paths, run, state, budget, selected, used):
 
 def _verify_m09_settlement(record, paths, run, state, budget, selected, used):
     mode = record["m09_transition"].get("version")
-    if mode == M09_GRADE_REPAIR:
+    if mode in M09_GRADE_REPAIRS:
         _verify_m09_grade_fault(record, paths, run, state, budget, selected, used)
         return
     same_course = mode == M09_CONTINUATION
@@ -390,7 +392,7 @@ def _read_preparation(record, paths):
             )
             or settlement.get("material_failure") != record.get("material_failure")
             or (
-                record.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR
+                record.get("m09_transition", {}).get("version") in M09_GRADE_REPAIRS
                 and settlement.get("m09_transition") != record["m09_transition"]
             )
         ):
@@ -606,7 +608,7 @@ def validate_source(job, loaded):
         preserve_course = record.get("preserve_course") is True
         m09_mode = record.get("m09_transition", {}).get("version")
         m09 = m09_mode == M09_TRANSITION
-        m09_grade = m09_mode == M09_GRADE_REPAIR
+        m09_grade = m09_mode in M09_GRADE_REPAIRS
         if m09:
             _check_m09_source(
                 record["m09_transition"], original, current, source["motion_course_state"]
@@ -909,7 +911,8 @@ def require_allocated(job):
         raise ValueError("前置smoke消耗不能退款或漏计")
     available = record["shared_remaining_updates"] - charged
     grant_ref = record.get("new_authorization")
-    m09_grade = record.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR
+    m09_mode = record.get("m09_transition", {}).get("version")
+    m09_grade = m09_mode in M09_GRADE_REPAIRS
     if grant_ref:
         if not training or file_sha256(paths.resolve(grant_ref["path"])) != grant_ref["sha256"]:
             raise ValueError("独立新授权身份不同")
@@ -1029,6 +1032,8 @@ def require_allocated(job):
         raise ValueError("M09 is bound to one unrefreshed formal budget")
     if m09_grade or record.get("m09_transition", {}).get("version") == M09_CONTINUATION:
         _require_m09_continuation(job, record, paths, entry, grade_repair=m09_grade)
+    if m09_mode == M09_SHARED_GRADE:
+        _require_m09_zero_update_replacement(record, paths, plan, entry)
     if (
         job.limits.smoke_updates != entry["smoke_updates"]
         or job.limits.formal_updates != entry["formal_updates"]
@@ -1117,14 +1122,21 @@ def _require_m09_grade_repair(job, record, paths, old, current, entry):
     if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
         raise ValueError("Motion grade repair native probe SHA differs")
     probe = paths.read(ref["path"])
+    shared = record["m09_transition"]["version"] == M09_SHARED_GRADE
+    collider = "shared_plane_v1" if shared else "native_box_v1"
+    scene_version = (
+        "motion050_regular_grade_compact_shared_plane_v1"
+        if shared
+        else "motion050_regular_grade_compact_native_box_v1"
+    )
     if (
         old_scene["version"] != "motion050_regular_grade_compact_grid_v1"
         or new_scene
         != {
             **old_scene,
-            "version": "motion050_regular_grade_compact_native_box_v1",
+            "version": scene_version,
             "grade_impact_iterations": [128, 8],
-            "regular_grade_collider": "native_box_v1",
+            "regular_grade_collider": collider,
         }
         or course != expected_course
         or current["curriculum"] != {**old["curriculum"], "stages": [expected_course]}
@@ -1145,17 +1157,80 @@ def _require_m09_grade_repair(job, record, paths, old, current, entry):
         or probe["impact_native_ticks"] < 480
         or probe["parking_native_ticks"] < 2000
         or probe["solver_iterations"] != [128, 8]
-        or probe["regular_grade_collider"] != "native_box_v1"
+        or probe["regular_grade_collider"] != collider
         or probe["impact_rows"] < 24
         or probe["parking_complete_rows"] != probe["impact_rows"]
         or probe["reference_fault_rows"] < 1
         or probe["repaired_fault_rows"] != 0
         or probe["parking_fault_rows"] != 0
         or not -0.005 <= probe["minimum_geometry_gap_m"] <= 0
+        or (
+            shared
+            and (
+                probe["startup_envs"] != job.runtime.envs
+                or probe["startup_policy_steps"] < job.runtime.steps_per_env
+                or probe["startup_fault"] is not None
+                or probe["startup_invalid_count"] != 0
+                or not 0 < probe["startup_slope_rows"] <= job.runtime.envs
+                or probe["startup_loaded_slope_rows"] != probe["startup_slope_rows"]
+                or not -0.005 <= probe["startup_min_geometry_gap_m"] <= 0
+            )
+        )
     ):
         raise ValueError(
-            "Motion grade repair requires the scoped native slab and zero-PPO evidence"
+            "Motion grade repair requires the scoped native collider and zero-PPO evidence"
         )
+
+
+def _require_m09_zero_update_replacement(record, paths, plan, entry):
+    """Carry the single user's grant forward from the failed slab startup."""
+    from .motion_relay_transfer import checked_record
+
+    transition = record["m09_transition"]
+    previous = transition["zero_update_startup"]
+    run, state, budget = (checked_record(paths, previous[k]) for k in ("run", "state", "budget"))
+    root = Path(paths.resolve(previous["run"]["path"])).resolve().parent
+    source = run["config"]
+    earlier = read_branch(source["assets"])
+    allocation = checked_record(paths, earlier["allocation"])
+    old_grant = checked_record(paths, earlier["new_authorization"])
+    grant = checked_record(paths, record["new_authorization"])
+    earlier_entry = {
+        **entry,
+        "run_id": root.name,
+        "run_path": str(root),
+        "execution_sha256": source["assets"]["branch_course"]["confirmation_execution_sha256"],
+    }
+    if (
+        any(
+            Path(paths.resolve(previous[k]["path"])).resolve() != root / f"{k}.json"
+            for k in ("run", "state", "budget")
+        )
+        or root.name != run["run_id"]
+        or run["run_id"] != state["run_id"]
+        or source["name"] != root.name
+        or root.parent != Path(entry["run_path"]).resolve().parent
+        or earlier["branch"] != record["branch"]
+        or earlier["m09_transition"]["version"] != M09_GRADE_REPAIR
+        or earlier["selected"] != record["selected"]
+        or earlier["observed_budget"] != record["observed_budget"]
+        or source["assets"][_MATRIX_SCENE]["regular_grade_collider"] != "native_box_v1"
+        or state["status"] != "FAILED"
+        or state.get("latest_model") is not None
+        or state.get("actor_parameters_changed") is not False
+        or budget["limits"] != {"smoke": 0, "formal": entry["formal_updates"]}
+        or not budget["authorized"]
+        or not budget["attempts"]
+        or any(
+            a["status"] != "FAILED" or a["finished_unix_s"] is None
+            for a in budget["attempts"].values()
+        )
+        or allocation["allocations"] != [earlier_entry]
+        or grant
+        != {**old_grant, "run_id": entry["run_id"], "replaces_grant": earlier["new_authorization"]}
+        or plan.get("retired_unstarted_runs") != [{k: previous[k] for k in ("state", "budget")}]
+    ):
+        raise ValueError("Motion shared grade must replace the same settled zero-update grant")
 
 
 def _require_material_restart(job, record, paths, entries, entry, available):

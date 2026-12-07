@@ -263,9 +263,11 @@ def configuration(
     return result
 
 
-def maneuver_scene(*, compact_grid=False, grade_impact_repair=False):
-    if grade_impact_repair and not compact_grid:
+def maneuver_scene(*, compact_grid=False, grade_impact_repair=False, shared_grade_plane=False):
+    if (grade_impact_repair or shared_grade_plane) and not compact_grid:
         raise ValueError("Motion grade impact repair requires the compact grid")
+    if grade_impact_repair and shared_grade_plane:
+        raise ValueError("Motion grade collision choices are mutually exclusive")
     result = configuration(grade_contact_repair=True)
     for key in ("curb_rise_m", "threshold_depth_m", "curb_runout_y_m", "single_side_max_cell_m"):
         del result[key]
@@ -285,6 +287,12 @@ def maneuver_scene(*, compact_grid=False, grade_impact_repair=False):
             version="motion050_regular_grade_compact_native_box_v1",
             grade_impact_iterations=list(GRADE_IMPACT_ITERATIONS),
             regular_grade_collider="native_box_v1",
+        )
+    if shared_grade_plane:
+        result.update(
+            version="motion050_regular_grade_compact_shared_plane_v1",
+            grade_impact_iterations=list(GRADE_IMPACT_ITERATIONS),
+            regular_grade_collider="shared_plane_v1",
         )
     return result
 

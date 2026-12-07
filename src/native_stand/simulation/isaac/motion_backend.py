@@ -75,8 +75,13 @@ def validate_job(job):
     matrix_scene = job.assets.get(complete_matrix.SCENE)
     compact_scene = complete_matrix.maneuver_scene(compact_grid=True)
     repaired_scene = complete_matrix.maneuver_scene(compact_grid=True, grade_impact_repair=True)
+    shared_grade_scene = complete_matrix.maneuver_scene(compact_grid=True, shared_grade_plane=True)
     valid_scenes = (
-        (complete_matrix.maneuver_scene(), compact_scene, *((repaired_scene,) if m09 else ()))
+        (
+            complete_matrix.maneuver_scene(),
+            compact_scene,
+            *((repaired_scene, shared_grade_scene) if m09 else ()),
+        )
         if maneuver
         else complete_matrix.scene_configurations()
         if full_matrix
@@ -86,7 +91,7 @@ def validate_job(job):
         raise ValueError("Motion v10 requires H1 and cannot inherit v8 matrix evidence")
     if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
-    if m09 and matrix_scene not in (compact_scene, repaired_scene):
+    if m09 and matrix_scene not in (compact_scene, repaired_scene, shared_grade_scene):
         raise ValueError("Motion M09 requires the verified compact grid")
     if (grid := (matrix_scene or {}).get("origin_grid")) is not None and (
         max(job.runtime.envs, job.evaluation.envs) > grid["max_envs"]
@@ -146,7 +151,11 @@ def validate_job(job):
                 job
             ):
                 raise ValueError("分支连续确认执行合同与实际作业不一致")
-            from native_stand.artifacts.branch_initialization import M09_GRADE_REPAIR, read_branch
+            from native_stand.artifacts.branch_initialization import (
+                M09_GRADE_REPAIR,
+                M09_SHARED_GRADE,
+                read_branch,
+            )
 
             branch = read_branch(job.assets)
             if branch is None or branch["branch"] != configuration["branch"]:
@@ -155,6 +164,8 @@ def validate_job(job):
                 raise ValueError("The M09 course needs its explicit full-checkpoint binding")
             if (matrix_scene == repaired_scene) != (
                 branch.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR
+            ) or (matrix_scene == shared_grade_scene) != (
+                branch.get("m09_transition", {}).get("version") == M09_SHARED_GRADE
             ):
                 raise ValueError(
                     "Motion M09 grade repair requires its explicit source and evidence"
@@ -925,7 +936,7 @@ class MotionProductionAdapter:
             )
             from native_stand.artifacts.branch_initialization import (
                 COURSE_RECORDS,
-                M09_GRADE_REPAIR,
+                M09_GRADE_REPAIRS,
                 TRAINING_COURSE_RECORDS,
             )
             from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
@@ -978,9 +989,11 @@ class MotionProductionAdapter:
                         original["assets"]["wide_actor_admission"]
                     )
                 grade = branch.get("m09_transition", {})
-                if grade.get("version") == M09_GRADE_REPAIR:
+                if grade.get("version") in M09_GRADE_REPAIRS:
                     for key in ("engine_failure", "fault", "probe"):
                         references["branch_m09_grade_" + key] = paths.view(grade[key])
+                    for key, ref in grade.get("zero_update_startup", {}).items():
+                        references["branch_m09_startup_" + key] = paths.view(ref)
             else:
                 for key in ("selection", "settlement"):
                     references["branch_" + key] = paths.view(branch[key])

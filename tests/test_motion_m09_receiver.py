@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from math import cos, radians, sin
+from math import cos, radians, sin, tan
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,12 +16,18 @@ from native_stand.artifacts.branch_initialization import (
     CONTINUED_COURSE,
     M09_CONTINUATION,
     M09_GRADE_REPAIR,
+    M09_SHARED_GRADE,
     require_allocated,
 )
 from native_stand.artifacts.checkpoint import save_full
 from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
 from native_stand.simulation.isaac.motion_backend import _resolve_source
-from native_stand.simulation.isaac.motion_matrix_scene import grade_box, grid
+from native_stand.simulation.isaac.motion_matrix_scene import (
+    Surface,
+    grade_box,
+    grid,
+    shared_grade_frames,
+)
 from native_stand.simulation.isaac.motion_unified_runtime import UnifiedRuntime
 from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import drop_receive as rx
@@ -56,6 +62,45 @@ def test_native_grade_slab_top_matches_the_existing_finite_height_query(angle):
     for i, local_y in enumerate((-y, y)):
         assert cy + co * local_y - si * z == pytest.approx(expected_y[i])
         assert cz + si * local_y + co * z == pytest.approx(heights[i][0])
+
+
+def test_shared_plane_keeps_local_bounds_and_matches_world_height_at_both_grid_edges():
+    keys = [(0, 0), (1, 10), (1, 10), (1, 5), (1, 8)]
+    origins = torch.tensor(
+        [
+            [1.0, 2.0, 0.1],
+            [-6.0, -64.0, 0.0],
+            [20.0, 80.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, -10.0, 0.0],
+        ]
+    )
+    before = origins.clone()
+    paths = shared_grade_frames(origins, keys)
+    assert set(paths) == {1, 2, 3, 4} and paths[1] == paths[2] and len(set(paths.values())) == 3
+    torch.testing.assert_close(origins[:, :2], before[:, :2])
+    torch.testing.assert_close(origins[0], before[0])
+    grades = torch.tensor([g for _, g in keys])
+    family = torch.tensor([f for f, _ in keys])
+    slope_y = torch.tensor([tan(radians(g)) for _, g in keys])
+    torch.testing.assert_close(origins[1:, 2], origins[1:, 1] * slope_y[1:])
+    base = SimpleNamespace(
+        family_ids=torch.zeros(len(keys), dtype=torch.long),
+        contains=lambda xy, **_: torch.ones(xy.shape[:-1], dtype=torch.bool),
+        sample=lambda xy, **_: (torch.zeros_like(xy[..., 0]), torch.zeros_like(xy)),
+    )
+    surface = Surface(base, origins, family, grades, available_grades=matrix.MANEUVER_GRADES)
+    xy = origins[:, None, :2] + torch.tensor([[0.0, 0.0], [0.2, -0.5], [-0.5, 1.0]])
+    height, slope = surface.sample(xy)
+    torch.testing.assert_close(height, xy[..., 1] * slope_y[:, None], atol=2e-6, rtol=0)
+    torch.testing.assert_close(slope[..., 1], slope_y[:, None].expand_as(height))
+    torch.testing.assert_close(surface.sample(xy[:, 0])[0][1:], origins[1:, 2])
+    xy[2, 1, 1] += matrix.ROAD_HALF + 1.0
+    assert not surface.contains(xy)[2, 1]
+    with pytest.raises(ValueError, match="outside actual terrain"):
+        surface.sample(xy)
+    with pytest.raises(ValueError, match="only support regular slopes"):
+        shared_grade_frames(origins, [*keys[:-1], (2, 8)])
 
 
 @pytest.mark.parametrize("change", [None, "checkpoint_gap", "reward", "repeat_source_run"])
@@ -187,12 +232,17 @@ def test_same_course_allocation_consumes_only_settled_credit(tmp_path, change):
         assert require_allocated(job) == row and row["formal_updates"] == 6922
 
 
-def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_path):
+@pytest.mark.parametrize(
+    "variant",
+    ["slab", "plane", "changed_grant", "charged_startup", "wrong_run_sha", "no_slope_witness"],
+)
+def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_path, variant):
     def ref(path, payload=None):
         if payload is not None:
             write_json(path, payload)
         return dict(path=str(path), sha256=file_sha256(path))
 
+    shared = variant != "slab"
     job, output = make_job(tmp_path)
     donor, target = tmp_path / "old", tmp_path / "repaired"
     _, course = configuration()
@@ -316,7 +366,9 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
         ),
     )
     new_course = deepcopy(course)
-    repaired = matrix.maneuver_scene(compact_grid=True, grade_impact_repair=True)
+    repaired = matrix.maneuver_scene(
+        compact_grid=True, grade_impact_repair=not shared, shared_grade_plane=shared
+    )
     stair_run = tmp_path / "stair"
     stair = ref(
         stair_run / "run.json",
@@ -349,6 +401,19 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
         },
     )
     new_course["confirmation_execution_sha256"] = confirmation_execution_identity(job)
+    startup = (
+        dict(
+            startup_envs=4096,
+            startup_policy_steps=64,
+            startup_fault=None,
+            startup_invalid_count=0,
+            startup_loaded_slope_rows=0 if variant == "no_slope_witness" else 146,
+            startup_slope_rows=0 if variant == "no_slope_witness" else 146,
+            startup_min_geometry_gap_m=-0.001,
+        )
+        if shared
+        else {}
+    )
     probe = ref(
         tmp_path / "probe.json",
         dict(
@@ -360,42 +425,30 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
             impact_native_ticks=480,
             parking_native_ticks=2020,
             solver_iterations=[128, 8],
-            regular_grade_collider="native_box_v1",
+            regular_grade_collider=repaired["regular_grade_collider"],
             impact_rows=24,
             parking_complete_rows=24,
             reference_fault_rows=4,
             repaired_fault_rows=0,
             parking_fault_rows=0,
             minimum_geometry_gap_m=-0.003,
+            **startup,
         ),
     )
     transition = dict(
-        version=M09_GRADE_REPAIR,
+        version=M09_SHARED_GRADE if shared else M09_GRADE_REPAIR,
         engine_failure=engine,
         fault=fault,
         probe=probe,
         charged_without_checkpoint=89,
     )
-    grant = ref(
-        tmp_path / "grant.json",
-        dict(
-            status="APPROVED",
-            run_id=target.name,
-            branch="motion",
-            updates=10000,
-            preserved_consumption=3170,
-            retired_remaining_updates=6830,
-        ),
-    )
-    settlement = ref(
-        tmp_path / "settlement.json",
-        dict(
-            state=stop,
-            budget=ledger,
-            consumed_total=3170,
-            retired_remaining_updates=6830,
-            m09_transition=transition,
-        ),
+    grant_values = dict(
+        status="APPROVED",
+        run_id=target.name,
+        branch="motion",
+        updates=10000,
+        preserved_consumption=3170,
+        retired_remaining_updates=6830,
     )
     row = dict(
         branch="motion",
@@ -407,43 +460,129 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
         output_contract_sha256=job.assets["output_contract_sha256"],
         execution_sha256=new_course["confirmation_execution_sha256"],
     )
-    allocation = ref(
-        tmp_path / "allocation.json",
-        dict(
-            version="selected_branch_shared_allocations_v1",
-            settlement_sha256=settlement["sha256"],
-            already_consumed_updates=3170,
-            remaining_before_allocation=10000,
-            allocations=[row],
-        ),
+    branch = dict(
+        version=ALLOCATED_COURSE,
+        branch="motion",
+        branch_updates=0,
+        budget_status="MOTION_TRAINING",
+        source=dict(last, model_local_update=3, full_checkpoint=True),
+        source_run=old,
+        observed_state=stop,
+        observed_budget=ledger,
+        output_contract=ref(job.assets["output_contract"]),
+        center_binding=center,
+        source_model_online_updates=3081,
+        source_model_progress_updates=1816,
+        authorization_spent_updates=3170,
+        shared_remaining_updates=6830,
+        retired_remaining_updates=6830,
+        rolled_back_updates_not_refunded=True,
+        preserve_course=True,
     )
-    job.assets["branch_initialization"] = ref(
-        tmp_path / "branch.json",
-        dict(
-            version=ALLOCATED_COURSE,
-            branch="motion",
-            branch_updates=0,
-            budget_status="MOTION_TRAINING",
-            source=dict(last, model_local_update=3, full_checkpoint=True),
-            source_run=old,
-            observed_state=stop,
-            observed_budget=ledger,
-            output_contract=ref(job.assets["output_contract"]),
-            center_binding=center,
-            source_model_online_updates=3081,
-            source_model_progress_updates=1816,
-            authorization_spent_updates=3170,
-            shared_remaining_updates=6830,
-            retired_remaining_updates=6830,
-            rolled_back_updates_not_refunded=True,
-            preserve_course=True,
-            target_course_sha256=json_digest(new_course),
-            settlement=settlement,
-            allocation=allocation,
-            new_authorization=grant,
-            m09_transition=transition,
-        ),
+
+    def binding(folder, configuration, transition, grant, row, plan_fields):
+        settlement = ref(
+            folder / "settlement.json",
+            dict(
+                state=stop,
+                budget=ledger,
+                consumed_total=3170,
+                retired_remaining_updates=6830,
+                m09_transition=transition,
+            ),
+        )
+        allocation = ref(
+            folder / "allocation.json",
+            dict(
+                version="selected_branch_shared_allocations_v1",
+                settlement_sha256=settlement["sha256"],
+                already_consumed_updates=3170,
+                remaining_before_allocation=10000,
+                allocations=[row],
+                **plan_fields,
+            ),
+        )
+        return ref(
+            folder / "branch.json",
+            dict(
+                **branch,
+                target_course_sha256=json_digest(configuration),
+                settlement=settlement,
+                allocation=allocation,
+                new_authorization=grant,
+                m09_transition=transition,
+            ),
+        )
+
+    plan_fields = {}
+    if shared:
+        slab = tmp_path / "slab"
+        slab_scene = matrix.maneuver_scene(compact_grid=True, grade_impact_repair=True)
+        slab_config = job.as_run_record()
+        slab_course = {**new_course, "confirmation_execution_sha256": "c" * 64}
+        slab_config.update(
+            name=slab.name, curriculum={**slab_config["curriculum"], "stages": [slab_course]}
+        )
+        slab_config["assets"].update({matrix.SCENE: slab_scene, "branch_course": slab_course})
+        prior_grant = ref(slab / "grant.json", {**grant_values, "run_id": slab.name})
+        prior_row = {
+            **row,
+            "run_id": slab.name,
+            "run_path": str(slab),
+            "execution_sha256": "c" * 64,
+        }
+        slab_config["assets"]["branch_initialization"] = binding(
+            slab,
+            slab_course,
+            {**transition, "version": M09_GRADE_REPAIR},
+            prior_grant,
+            prior_row,
+            {},
+        )
+        slab_run = ref(slab / "run.json", dict(run_id=slab.name, config=slab_config))
+        slab_state = ref(
+            slab / "state.json",
+            dict(
+                run_id=slab.name,
+                status="FAILED",
+                updates_used=0,
+                samples_used=0,
+                latest_model=None,
+                actor_parameters_changed=False,
+            ),
+        )
+        charged = int(variant == "charged_startup")
+        slab_budget = ref(
+            slab / "budget.json",
+            dict(
+                authorized=True,
+                used=dict(formal=charged, smoke=0),
+                limits=dict(formal=10000, smoke=0),
+                attempts={"only": dict(status="FAILED", updates=charged, finished_unix_s=2)},
+            ),
+        )
+        if variant == "wrong_run_sha":
+            slab_run["sha256"] = "0" * 64
+        transition["zero_update_startup"] = dict(run=slab_run, state=slab_state, budget=slab_budget)
+        grant_values["replaces_grant"] = prior_grant
+        if variant == "changed_grant":
+            grant_values["scope"] = "new"
+        plan_fields["retired_unstarted_runs"] = [dict(state=slab_state, budget=slab_budget)]
+
+    grant = ref(tmp_path / "grant.json", grant_values)
+    job.assets["branch_initialization"] = binding(
+        tmp_path, new_course, transition, grant, row, plan_fields
     )
+    expected_failures = dict(
+        changed_grant="same settled zero-update grant",
+        charged_startup="零已完成更新",
+        wrong_run_sha="SHA differs",
+        no_slope_witness="scoped native collider",
+    )
+    if variant in expected_failures:
+        with pytest.raises(ValueError, match=expected_failures[variant]):
+            require_allocated(job)
+        return
     assert require_allocated(job) == row
     restored = _resolve_source(job, None).payload
     assert restored["course_updates"] == 1003
@@ -452,9 +591,9 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
     assert not any(after["streaks"].values()) and not any(after["regressions"].values())
     assert after["configuration"] == new_course and "completed_episode_statistics" not in restored
     assert torch.equal(restored["actor"]["w"], model) and restored["model_online_updates"] == 1816
-    with pytest.raises(ValueError, match="scoped native slab"):
+    with pytest.raises(ValueError, match="scoped native collider"):
         require_allocated(replace(job, assets={**job.assets, matrix.SCENE: assets[matrix.SCENE]}))
-    with pytest.raises(ValueError, match="scoped native slab"):
+    with pytest.raises(ValueError, match="scoped native collider"):
         require_allocated(replace(job, storage=replace(job.storage, checkpoint_every_updates=10)))
     with pytest.raises(ValueError, match="有界分配不一致|full execution contract"):
         require_allocated(replace(job, limits=replace(job.limits, formal_updates=16830)))
