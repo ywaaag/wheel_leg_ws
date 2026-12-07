@@ -1107,7 +1107,7 @@ def preflight(job):
         from native_stand.simulation.engine import initialization_payload
 
         validate_training_source(job, continuation, initialization_payload(job).payload, references)
-    if phase2.advisory_reviews(job):
+    if phase2.from_settled_placement(job):
         from native_stand.simulation.engine import initialization_payload
 
         from .stair_phase2_admission import validate_full_source
