@@ -184,6 +184,13 @@ def _relay_scalars(record):
                 "landing_bounce_m_s",
                 "failure_discounted_return",
                 "process_debit",
+                "jump_side_speed_peak_m_s",
+                "landing_side_speed_m_s",
+                "landing_roll_deg",
+                "final_approach_to_ground_roll_peak_deg",
+                "handoff_side_speed_m_s",
+                "handoff_roll_deg",
+                "first_touch_ms",
             ):
                 item = scope.get(key) or {}
                 for statistic in ("mean", "max"):
@@ -197,6 +204,13 @@ def _relay_scalars(record):
                         yield (
                             f"jump_relay/field/{key}/{row[axis]}/catch_rate",
                             (row["caught"] / row["attempted"]),
+                        )
+            for kind, row in robust.get("exact_2mps_by_entry_conditions", {}).items():
+                if row["attempted"]:
+                    for metric in ("entry_ready", "return_lateral_le_0p15", "touch_after_850ms"):
+                        yield (
+                            f"jump_relay/field/exact_2mps/{kind}/{metric}_rate",
+                            row[metric] / row["attempted"],
                         )
     course = record.get("jump_relay_course")
     if isinstance(course, Mapping):

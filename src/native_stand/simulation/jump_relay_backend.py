@@ -50,7 +50,12 @@ def validate_job(job):
     verify_geometry(job.assets)
     r = job.assets["jump_isaac"]
     grant = allocation(job)
-    validate_repaired_source(job, grant)
+    if relay.hardening(job):
+        from .jump_relay_robust_binding import validate_hardening_source
+
+        validate_hardening_source(job, grant, initialization_payload(job), learner_binding)
+    else:
+        validate_repaired_source(job, grant)
     if relay.tuck_course(job) and job.initialization.mode == "scratch":
         raise ValueError("Jump tuck training requires a same-contract Actor or a complete learner")
     if job.initialization.mode == "actor_only":
@@ -119,7 +124,16 @@ def validate_job(job):
     if relay.robust(job):
         from .jump_relay_robust_binding import validate_motion
 
-        validate_motion(job, refs, gate, export, geometry)
+        validate_motion(
+            job,
+            refs,
+            gate,
+            export,
+            geometry,
+            gate_seed_sha256=grant.get("qualification_seed_sha256")
+            if relay.hardening(job)
+            else None,
+        )
     elif whole:
         evidence = read_json(refs["motion_gate_evidence"]["path"])
         if (
@@ -170,6 +184,19 @@ def allocation(job):
         state, budget = (_read_binding(prior[key]) for key in ("state", "budget"))
         remainder = prior["total_PPO_updates"] - prior["used_PPO_updates"]
         debit = record["total_PPO_updates"]
+        if relay.hardening(job):
+            parent = _read_binding(record["source_allocation"])
+            carried = parent["retained_PPO_updates"]
+            if (
+                state["status"] != "COMPLETED"
+                or state.get("failure") is not None
+                or parent["run_id"] != prior["run_id"]
+                or parent["total_PPO_updates"] != prior["total_PPO_updates"]
+                or carried != parent["remaining_before_allocation"] - parent["total_PPO_updates"]
+                or record["qualification_seed_sha256"] != parent["actor_initialization"]["sha256"]
+            ):
+                raise ValueError("Jump targeted hardening requires the completed v9 allocation")
+            remainder += carried
         split = (
             record.get("remaining_before_allocation") == remainder
             and record.get("retained_PPO_updates") == remainder - debit >= 0
@@ -196,6 +223,13 @@ def allocation(job):
         or record.get("actor_initialization") != _bootstrap_ref(job)
     ):
         raise ValueError("Jump relay Actor and predecessor must share one allocation")
+    if relay.hardening(job) and (
+        "prior_allocation" not in record
+        or record.get("project_balance_version") != "jump_v9_carried_balance_v1"
+        or record.get("full_initialization") != _bootstrap_ref(job)
+        or not 250 <= record["total_PPO_updates"] <= 300
+    ):
+        raise ValueError("Jump targeted hardening needs one bounded continuation allocation")
     return record
 
 
@@ -319,6 +353,14 @@ def learner_binding(job):
             course=job.curriculum.version,
             gamma=job.ppo.gamma,
             num_envs=job.runtime.envs,
+            **(
+                {
+                    "training_start": job.assets["jump_relay_start"],
+                    "reward_version": job.reward.version,
+                }
+                if relay.hardening(job)
+                else {}
+            ),
         )
     )
 
@@ -395,6 +437,14 @@ def available(job):
         and job.backend == "isaac",
         "Explicit Isaac relay required",
     )
+
+
+def validate_submission_target(job, runs_root, run_id):
+    if relay.hardening(job):
+        grant = allocation(job)
+        root = Path(runs_root).resolve()
+        if run_id != grant["run_id"] or root != Path(grant["runs_root"]).resolve():
+            raise ValueError("Jump targeted hardening budget belongs to one named run and root")
 
 
 def preflight(job):
@@ -501,7 +551,7 @@ class RelayAdapter(GenericPPOAdapter):
                     reason="Frozen Motion050; training never optimizes it",
                 )
             ]
-            if job.initialization.mode == "actor_only":
+            if job.initialization.mode in ("actor_only", "full"):
                 src = _bootstrap_ref(job)
                 refs_to_register.append(
                     ModelReference(
@@ -509,7 +559,11 @@ class RelayAdapter(GenericPPOAdapter):
                         src["path"],
                         ("initialization",),
                         context.run_dir.name,
-                        reason="Only the Jump Actor mean initializes the new PPO learner",
+                        reason=(
+                            "Complete source learner, fresh physical cohort"
+                            if job.initialization.mode == "full"
+                            else "Only the Jump Actor mean initializes the new PPO learner"
+                        ),
                     )
                 )
             context.refs.register_many(refs_to_register)
@@ -524,6 +578,11 @@ class RelayAdapter(GenericPPOAdapter):
                 actor_initialization=_bootstrap_ref(job)
                 if job.initialization.mode == "actor_only"
                 else None,
+                full_initialization=_bootstrap_ref(job)
+                if job.initialization.mode == "full"
+                else None,
+                initial_course=self.env.course.state_dict(),
+                warmup_updates_inherited=self._prior_warmup,
                 motion_actor=refs["motion_actor"],
                 motion_hardware_verified=False,
                 physics=read_json(self.env.output / "construction.json"),
@@ -583,7 +642,7 @@ class RelayAdapter(GenericPPOAdapter):
 
     def after_update(self, context, index, metrics):
         if relay.robust(self.job):
-            warmed = context.updates_used > self.job.ppo.critic_warmup_updates
+            warmed = context.updates_used > self._warmup
             actor_changed = metrics["actor_optimizer_steps"] > 0
             if metrics["critic_optimizer_steps"] <= 0 or actor_changed != warmed:
                 raise RuntimeError("Jump v9 optimizer receipt differs from its declared warmup")
@@ -602,8 +661,13 @@ class RelayAdapter(GenericPPOAdapter):
     def capture(self, context, counters):
         state = super().capture(context, counters)
         refs = self.job.assets["jump_bindings"]
-        if self.job.initialization.mode == "actor_only":
-            refs = {**refs, "relay_bootstrap_actor": _bootstrap_ref(self.job)}
+        if self.job.initialization.mode in ("actor_only", "full"):
+            key = (
+                "relay_bootstrap_actor"
+                if self.job.initialization.mode == "actor_only"
+                else "relay_bootstrap_full"
+            )
+            refs = {**refs, key: _bootstrap_ref(self.job)}
         state.update(
             relay_binding=self.binding,
             action_version=self.job.action.version,

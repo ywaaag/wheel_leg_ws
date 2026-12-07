@@ -47,4 +47,6 @@ J03 的 22–25／40–44 cm 与 J04 的 3°–4° 是待分档冻结的验收�
 2. **同观测 DAgger。** 固定 Teacher 后按完整回合分 train／development／holdout。先用合格 Teacher 轨迹做 BC，再用小 Student 实际访问的 115D 状态重标：一条观测对应一个完整六路、插值前的 Teacher 均值，实际采用目标和力矩另记。保留低速保底及高危回棒样本。复用 `wheel-leg distill` 与 `precomputed_jump_relay_history_labels_v2`，小模型仍是 286 KB 档。
 3. **冻结后验收。** 用配对的零横滚小 Motion，在相同工况跑 Isaac 与 MuJoCo 闭环及压力矩阵，比较体积、接稳、双高度、轮穿、蓄力与冲击。最后以真实轨迹导出 PT／静态 ONNX／C，验证历史缓冲、物理解码和双向交棒。按 J07 完成整固件核算后再做实车首跳。开发集成绩和拟合误差不作独立通过证据。
 
+v9.1 定点补训用新配方从实测已结算的 v9 u500 完整加载同构 Actor、730D Critic、两组 Adam 与 RNG，按 C 档重新采样，不沿用旧课程统计或物理帧。115D Actor 和定时交棒不变；横向速度、触地横滚、回棒余量与冲击只进训练评分和指标。蒸馏前按同一 MuJoCo 矩阵复核 2.0 m/s 变触发和机械组合，训练档位不代表能力通过。
+
 已有证据从机械盘数据根的 `history/jump_v8_flat_stress_20261202.88f0OKwc/matrix.md`、`history/jump_v8_u1100_mcu_distill_20261202.hf9EKjEb/deployment/manifest.json` 和 `history/jump_mcu_first_jump_pressure_20261203.vGaBZfM1/matrix.md` 追溯。历史报告中的模型选型仅代表当时对照，现以本页的零横滚配对决策为准。各能力格仍以绑定的固定权重、正式协议和原始试验结果为通过依据。

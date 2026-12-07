@@ -33,6 +33,8 @@ WHOLE_COURSE = "jump_relay_whole_height_dr_v8"
 ROBUST_CRITIC = "jump_relay_v4_causal_robust730_v9"
 ROBUST_REWARD = "jump_relay_supported_crouch_heading_landing_v9"
 ROBUST_COURSE = "jump_relay_field_dr_v9"
+HARDENING_REWARD = "jump_relay_lateral_soft_landing_v9_1"
+HARDENING_COURSE = "jump_relay_targeted_c_v9_1"
 PROTOCOL = "jump_relay_training_only_v3"
 EXECUTION = "jump_relay_timed_candidate_c_equivalent_v2"
 ACTOR_DIM = 33
@@ -158,6 +160,8 @@ ROBUST_WEIGHTS = (
     80.0,
     40.0,
 )
+# Shape budget, three extra bounded process terms, then settlement terms.
+HARDENING_WEIGHTS = (*ROBUST_WEIGHTS, 2.0, 1.0, 0.55, 0.45, 8.0, 2.0, 7.0, 2.0, 1.0, 0.45)
 LEGACY_FORM_WINDOW = "Jump trigger through last 1ms sample before return or termination"
 WHOLE_FORM_WINDOW = "After 30ms blend through Jump return, including any earlier flight and flight extending past return"
 
@@ -272,11 +276,15 @@ WHOLE_OUTCOME_FIELDS = (
 
 
 def whole_height(job):
-    return job.curriculum.version in (WHOLE_COURSE, ROBUST_COURSE)
+    return job.curriculum.version == WHOLE_COURSE or robust(job)
 
 
 def robust(job):
-    return job.curriculum.version == ROBUST_COURSE
+    return job.curriculum.version in (ROBUST_COURSE, HARDENING_COURSE)
+
+
+def hardening(job):
+    return job.curriculum.version == HARDENING_COURSE
 
 
 def height_course(job):
@@ -290,6 +298,7 @@ def tuck_course(job):
         HEIGHT_COURSE,
         WHOLE_COURSE,
         ROBUST_COURSE,
+        HARDENING_COURSE,
     )
 
 
@@ -304,6 +313,7 @@ def extended_tuck(job):
         HEIGHT_REWARD,
         WHOLE_REWARD,
         ROBUST_REWARD,
+        HARDENING_REWARD,
     )
 
 
@@ -472,6 +482,8 @@ def build_task(job):
     teacher = history_teacher(job)
     whole = whole_height(job)
     field_robust = robust(job)
+    targeted = hardening(job)
+    prepared = job.assets.get("preparation_only") is True
     high = height_course(job) or whole
     interface, actor_dim, action = (
         (history.INTERFACE, history.ACTOR_DIM, history.ACTION)
@@ -498,10 +510,10 @@ def build_task(job):
         if field_robust:
             course, critic, critic_dim = ROBUST_COURSE, ROBUST_CRITIC, ROBUST_CRITIC_DIM
             reward, weights = ROBUST_REWARD, ROBUST_WEIGHTS
+            if targeted:
+                course, reward, weights = HARDENING_COURSE, HARDENING_REWARD, HARDENING_WEIGHTS
         rule_keys |= {"reused_catch_ms", "reused_catch_stable_ms"}
-        initializations = (
-            ("scratch",) if job.assets.get("preparation_only") is True else ("actor_only",)
-        )
+        initializations = ("scratch",) if prepared else ("full",) if targeted else ("actor_only",)
         if (
             not teacher
             or not reuses
@@ -563,7 +575,7 @@ def build_task(job):
         != (0.001, 0.005, 0.01, 40.0, 2.0, 0.2, HEIGHT, MotorLimits().caps)
         or (job.reward.version, job.reward.weights, job.reward.dt) != (reward, weights, 0.01)
         or job.reward.fields
-        or (job.curriculum.version, job.curriculum.stage) != (course, 0)
+        or (job.curriculum.version, job.curriculum.stage) != (course, 2 if targeted else 0)
         or job.curriculum.stages
         or job.evaluation.protocol_version != PROTOCOL
         or job.evaluation.conditions
@@ -584,10 +596,13 @@ def build_task(job):
         or type(approach_min) is not int
         or type(approach_max) is not int
         or not (
-            1700 <= approach_min <= approach_max <= 1800
+            (approach_min, approach_max) == (2000, 2200)
+            if targeted
+            else 1700 <= approach_min <= approach_max <= 1800
             if field_robust
             else 800 <= approach_min <= approach_max <= 1200
         )
+        or (targeted and "high_speed_approach_ms" in job.assets.get("jump_relay_start", {}))
         or approach_min % POLICY_MS
         or approach_max % POLICY_MS
         or job.runtime.steps_per_env * POLICY_MS != jump

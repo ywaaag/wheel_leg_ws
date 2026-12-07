@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from native_stand.artifacts.io import file_sha256, read_json
+from native_stand.artifacts.io import file_sha256, json_digest, read_json
 from native_stand.artifacts.runtime_paths import RuntimePaths
 from native_stand.tasks.jump import relay
 
@@ -37,7 +37,7 @@ def identified(ref):
     return ref["path"]
 
 
-def validate_motion(job, refs, gate, export, geometry):
+def validate_motion(job, refs, gate, export, geometry, *, gate_seed_sha256=None):
     evidence = read_json(refs["motion_gate_evidence"]["path"])
     if (
         evidence.get("version") != "jump_v9_motion_isaac_160_v1"
@@ -69,7 +69,8 @@ def validate_motion(job, refs, gate, export, geometry):
             or result.get("catch_ms") != SCENE["catch_ms"]
             or result.get("physics_ticks_per_env") != 3850
             or result.get("per_env") != rec["per_environment"]
-            or result.get("loaded_jump", {}).get("sha256") != job.initialization.sha256
+            or result.get("loaded_jump", {}).get("sha256")
+            != (gate_seed_sha256 or job.initialization.sha256)
             or result.get("loaded_motion") != rec["tested_motion"]
             or rec["tested_motion"]["sha256"] != sha
         ):
@@ -186,3 +187,90 @@ def validate_seed(job, grant, source, binding_for):
         raise ValueError(
             "Jump v9 seed or paid stopped predecessor differs from the frozen v8 lineage"
         )
+
+
+def validate_hardening_source(job, grant, source, binding_for):
+    """Verify the paid v9 B learner before the explicitly different C recipe."""
+    from native_stand.artifacts.handoff import validate_resume_identity
+    from native_stand.experiments.config import job_from_record
+    from native_stand.tasks.jump.relay_robust import RobustCourse
+
+    prior = grant["prior_allocation"]
+    before, terminal = (read_json(identified(prior[k])) for k in ("run", "state"))
+    budget = read_json(identified(prior["budget"]))
+    run = Path(prior["run"]["path"]).resolve().parent
+    recorded = before["config"]
+    previous = job_from_record(recorded)
+    current = job.as_run_record()
+    p = source.payload
+    latest = terminal.get("latest_model") or {}
+    runtime = p.get("runtime_state", {})
+    course = RobustCourse()
+    course.restore(runtime["course"])
+    stable_keys = ("model", "observation", "action", "control", "ppo")
+    prior_keys = (*stable_keys, "reward", "curriculum")
+    old_assets, new_assets = previous.assets, job.assets
+    preserve_assets = (
+        "jump_bindings",
+        "jump_ground",
+        "jump_mechanical_stops",
+        "jump_relay_fast_tick",
+    )
+    old_contract, new_contract = relay.contract(previous), relay.contract(job)
+    expected = {
+        **old_contract,
+        "schedule": {
+            **old_contract["schedule"],
+            "training_approach_ms": [2000, 2200],
+        },
+    }
+    init = dict(path=str(job.initialization.checkpoint), sha256=job.initialization.sha256)
+    validate_resume_identity(source, run)
+    if (
+        before["run_id"] != terminal["run_id"]
+        or terminal["run_id"] != prior["run_id"]
+        or terminal["status"] != "COMPLETED"
+        or terminal.get("failure") is not None
+        or p.get("stage") != "formal"
+        or p.get("update") != 500
+        or latest.get("update") != 500
+        or terminal["updates_used"] != budget["used"]["formal"]
+        or budget["used"]["formal"] != 500
+        or p["counters"]["updates"] != 500
+        or any(a["status"] == "RUNNING" for a in budget["attempts"].values())
+        or prior["checkpoint"] != init
+        or init != grant["full_initialization"]
+        or source.sha256 != latest["sha256"]
+        or source.sha256 != init["sha256"]
+        or source.path != Path(latest["checkpoint"]).resolve()
+        or source.path != run / "checkpoints/model_update_500.pt"
+        or Path(prior["state"]["path"]).resolve() != run / "state.json"
+        or Path(prior["budget"]["path"]).resolve() != run / "budget.json"
+        or grant["source_allocation"] != old_assets["relay_authorization"]
+        or grant["qualification_seed_sha256"] != previous.initialization.sha256
+        or previous.reward.version != relay.ROBUST_REWARD
+        or previous.curriculum.version != relay.ROBUST_COURSE
+        or course.level != 1
+        or runtime.get("version") != relay.EXECUTION
+        or runtime.get("physical_restore") is not False
+        or not runtime.get("nominal_rng")
+        or p["output_contract"] != old_contract
+        or new_contract != expected
+        or p["action_version"] != previous.action.version
+        or p["critic_privileged_version"] != previous.model.critic_privileged_version
+        or p.get("source_identity") != before["source"]
+        or p["relay_binding"] != binding_for(previous)
+        or p["config_contract_sha256"] != json_digest({k: recorded[k] for k in prior_keys})
+        or any(current[k] != recorded[k] for k in stable_keys)
+        or any(new_assets.get(k) != old_assets.get(k) for k in preserve_assets)
+        or any(
+            current["runtime"][k] != recorded["runtime"][k]
+            for k in ("envs", "steps_per_env", "device", "seed")
+        )
+        or p.get("warmup_updates_done") != job.ppo.critic_warmup_updates
+        or not p.get("actor_update_enabled")
+        or not p.get("training_rng")
+        or len(p["optimizer"]["param_groups"]) != 2
+        or not p["optimizer"]["state"]
+    ):
+        raise ValueError("Jump v9 targeted C continuation differs from the complete paid u500")

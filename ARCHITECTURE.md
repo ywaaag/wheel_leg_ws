@@ -401,6 +401,8 @@ Motion、Recovery、Jump均在任务分流前绑定checkpoint SHA并校验部署
 
 Jump 接力训练在现有 10 ms 非有限值保护触发时，将第一个观测到的异常字段、环境行、物理与控制时钟写入该 attempt 的 `runtime_fault_detail.json`。正常执行只暂留本区间的设备读回引用，不新增主机同步。先出现的异常字段有助于定位来源，不等于已确认根因。
 
+Jump 接力 v9.1 经原 relay adapter 使用完整 learner 初始化：加载前绑定已结算 v9 的保存点和剩余额度，由通用 PPO 层恢复网络、Adam 与 RNG，环境只重置新配方的 C 档统计及物理帧。新 run 的计费从零开始，完成的 warmup 不重做；后续同 run 恢复保留新课程窗口。训练中的接触和横向状态不进入 Actor 或接力路由。
+
 热接力用上一回合的真实 Motion 接稳结果划分保留与复位行。接稳行的 PhysX 和 V4 历史连续推进；仅需复位的行以同批实测 Motion 帧初始化，并按全池设备时钟重定位其传输和传感队列。物理积分和两项硬门每毫秒都执行；批量力矩保留原通道顺序，Motion 段省略只在 Jump 奖励及策略边界使用的几何列。
 
 正式链为 `wheel-leg` → `dispatch.execution_service()`／任务registry → 原owner/worker → `simulation.driver` → `JumpAdapter` → `jump_backend.make_env`。动作合同显式选择MuJoCo CPU或Isaac；Isaac策略factory只包装共享raw37 PPO数学，不新增训练循环。独立常规evaluate不开放，课程和三类候选只消费正常PPO结束回合。播放复用公共player和同一C、动作解码、V4及任务边界；Isaac训练通过不授予MuJoCo或实机能力。

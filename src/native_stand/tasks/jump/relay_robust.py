@@ -35,9 +35,11 @@ PROCESS_DEBIT_LIMIT = 12.0
 ANGLE_IN_DEG = 180 / math.pi
 assert abs(SHAPE + SUPPORT + RECONTACT + HEADING + SLOW) <= PROCESS_DEBIT_LIMIT
 assert FAILURE == relay.FAILURE
+COMBOS = ((0.85, 1.10, 0.50), (1.15, 0.90, 0.80))
+MIN_HIGH_SPEED_ENTRY = 1.8
 
 
-def sample_cohort(rng, n, level):
+def sample_cohort(rng, n, level, *, targeted=False):
     """Balance speed and age first; then draw a coherent whole-episode DR row."""
     groups = rng.permutation(np.arange(n) % len(SPEEDS))
     # Use the same equal-mass speed bins even for fractional commands, but
@@ -49,6 +51,10 @@ def sample_cohort(rng, n, level):
         count = round(0.60 * len(rows))
         speed[rows[:count]] = v
         speed[rows[count:]] = rng.uniform(bounds[i], bounds[i + 1], len(rows) - count)
+    if targeted:
+        if level != 2:
+            raise ValueError("The targeted Jump continuation starts in C")
+        return _targeted_cohort(rng, speed, groups)
     # Draw the categorical age quotas with at most one row of rounding, even
     # when the environment count does not divide by the number of ages.
     weights = ((0.05, 0.15, 0.75, 0.05), (0.15, 0.25, 0.40, 0.20), (0.25,) * 4)[level]
@@ -80,6 +86,34 @@ def sample_cohort(rng, n, level):
     return speed, groups, ages, spring, mass, mu, yaw
 
 
+def _targeted_cohort(rng, speed, groups):
+    n = len(speed)
+    # Exact global age quotas and a balanced age rotation within each speed bin.
+    ages = np.empty(n, dtype=np.int64)
+    spring = rng.uniform(0.80, 1.20, n)
+    mass = rng.uniform(0.90, 1.10, n)
+    mu = rng.uniform(0.40, 1.00, n)
+    yaw = np.zeros(n)
+    age_offset = 0
+    age_order = rng.permutation(AGE_MS)
+    for speed_bin in range(len(SPEEDS)):
+        ids = rng.permutation(np.flatnonzero(groups == speed_bin))
+        ages[ids] = age_order[(np.arange(len(ids)) + age_offset) % len(AGE_MS)]
+        age_offset += len(ids)
+        oldest = ids[ages[ids] == 30]
+        each = min(round(0.10 * len(ids)), len(oldest) // 2)
+        for i, (s, m, f) in enumerate(COMBOS):
+            selected = oldest[i * each : (i + 1) * each]
+            spring[selected], mass[selected], mu[selected] = s, m, f
+        other = rng.permutation(np.r_[ids[ages[ids] != 30], oldest[2 * each :]])
+        neutral = round(0.10 * len(ids))
+        anchors = other[:neutral]
+        spring[anchors], mass[anchors], mu[anchors] = 1, 1, 0.5
+        turning = other[neutral : neutral + round(0.15 * len(ids))]
+        yaw[turning] = rng.uniform(-0.15, 0.15, len(turning))
+    return speed, groups, ages, spring, mass, mu, yaw
+
+
 def wrap(angle):
     return torch.atan2(angle.sin(), angle.cos())
 
@@ -108,6 +142,8 @@ def failure_reward(discounted_prefix, discount):
 
 class RobustProgress(relay_height.WholeHeightProgress):
     """Independent support, heading, landing and settlement state on the device."""
+
+    shape_budget = -SHAPE
 
     def __init__(self, ref, level, gamma):
         super().__init__(ref)
@@ -231,7 +267,7 @@ class RobustProgress(relay_height.WholeHeightProgress):
     def process_reward(self, *args, **kwargs):
         before = self.process_cost.clone()
         base = super().process_reward(*args, **kwargs)
-        limited = torch.maximum(base, -(-SHAPE - before).clamp_min(0))
+        limited = torch.maximum(base, -(self.shape_budget - before).clamp_min(0))
         self.process_cost.copy_(before - limited)
         return limited
 
@@ -300,16 +336,19 @@ class RobustProgress(relay_height.WholeHeightProgress):
         return self.land_peak / (self.total_mass * (9.81 + vref / 0.025))
 
     def terminal_reward(self, success, mass, *, launch=None):
-        h, c = self.rise, self.whole
-        height = RISE * h + CLEARANCE * c + EXTRA_RISE * (h - 0.25).clamp_min(0)
-        height += EXTRA_CLEARANCE * (c - 0.44).clamp_min(0)
         speed_ref = (0.75 * (2 * 9.81 * self.landing_drop).sqrt() + 0.10).clamp_min(1.30)
         landing = (
             -OVERLOAD / 10 * (self.landing_overload() - 2.0).clamp(0, 10)
             - DOWN * ((self.landing_down - speed_ref) / 0.75).clamp(0, 1)
             - BOUNCE * ((self.bounce - 0.25) / 0.65).clamp(0, 1)
         )
-        return torch.where(success, CAUGHT + self.form_quality()[2] * height - landing, 0.0)
+        return torch.where(success, CAUGHT + self.height_credit() - landing, 0.0)
+
+    def height_credit(self):
+        h, c = self.rise, self.whole
+        height = RISE * h + CLEARANCE * c + EXTRA_RISE * (h - 0.25).clamp_min(0)
+        height += EXTRA_CLEARANCE * (c - 0.44).clamp_min(0)
+        return self.form_quality()[2] * height
 
     def settle(self, rewards, active, failed):
         settled = torch.where(
@@ -372,6 +411,118 @@ class RobustProgress(relay_height.WholeHeightProgress):
         )
 
 
+(
+    TARGET_SHAPE,
+    LATERAL,
+    PRE_TOUCH_ROLL,
+    TOUCH_ROLL,
+    RETURN_LATERAL,
+    RETURN_ROLL,
+    IMPACT,
+    TOUCH_DOWN,
+    REBOUND,
+    LATE_HEIGHT_FRACTION,
+) = relay.HARDENING_WEIGHTS[len(relay.ROBUST_WEIGHTS) :]
+assert TARGET_SHAPE + LATERAL + PRE_TOUCH_ROLL + TOUCH_ROLL == -SHAPE
+
+
+class HardeningProgress(RobustProgress):
+    """Target contact and return quality without changing the 730D layout."""
+
+    shape_budget = TARGET_SHAPE
+
+    def __init__(self, ref, level, gamma):
+        super().__init__(ref, level, gamma)
+        for name in (
+            "side_debit",
+            "roll_debit",
+            "pre_touch_roll_debit",
+            "lateral_peak",
+            "late_roll_peak",
+            "touch_lateral",
+            "touch_roll",
+            "return_lateral",
+            "return_roll",
+        ):
+            setattr(self, name, torch.zeros_like(ref))
+
+    def lateral(self, sample, ms):
+        return project_velocity(sample["COMv"], self.target_heading(ms))[1].abs()
+
+    def tick(
+        self, sample, ms, jump_ms, valid, forward, command, *, leg_q, observed, launch, lateral=None
+    ):
+        in_flight = self.taken & ~self.landed
+        reward = super().tick(
+            sample,
+            ms,
+            jump_ms,
+            valid,
+            forward,
+            command,
+            leg_q=leg_q,
+            observed=observed,
+            launch=launch,
+        )
+        lateral = self.lateral(sample, ms) if lateral is None else lateral.abs()
+        side = ((lateral - 0.08) / 0.27).clamp(0, 1)
+        steer = valid & (ms > relay.BLEND_MS)
+        side_cost = torch.where(steer, (LATERAL / jump_ms) * side, 0)
+        # CAD "tilt" is (pitch X, roll Z). Approximate the last 100 ms
+        # causally using descending speed and the actual lowest main wheel.
+        roll = sample["tilt"][:, 1].abs()
+        fall_speed = -sample["COMv"][:, 2]
+        near = valid & in_flight & (fall_speed > 0.15)
+        near &= sample["clearance"].amin(-1) <= 0.10 * fall_speed + 0.015
+        touch = valid & in_flight & self.landed
+        level = ((roll - math.radians(0.5)) / math.radians(3.0)).clamp(0, 1)
+        pre = torch.minimum(
+            (PRE_TOUCH_ROLL - self.pre_touch_roll_debit).clamp_min(0),
+            (PRE_TOUCH_ROLL / 100) * torch.where(near, level, 0),
+        )
+        self.pre_touch_roll_debit.add_(pre)
+        roll_cost = pre + TOUCH_ROLL * torch.where(touch, level, 0)
+        self.side_debit.add_(side_cost)
+        self.roll_debit.add_(roll_cost)
+        self._touch_readback(touch, lateral, roll)
+        torch.maximum(self.lateral_peak, torch.where(valid, lateral, 0), out=self.lateral_peak)
+        torch.maximum(
+            self.late_roll_peak, torch.where(near | touch, roll, 0), out=self.late_roll_peak
+        )
+        return reward - side_cost - roll_cost
+
+    def _touch_readback(self, first, lateral, roll):
+        self.touch_lateral.copy_(torch.where(first, lateral, self.touch_lateral))
+        self.touch_roll.copy_(torch.where(first, roll, self.touch_roll))
+
+    def return_flight(self, sample, ms, valid, forward, leg_q, *, lateral):
+        landed = self.landed.clone()
+        super().return_flight(sample, ms, valid, forward, leg_q)
+        self._touch_readback(self.landed & ~landed, lateral.abs(), sample["tilt"][:, 1].abs())
+
+    def terminal_reward(self, success, mass, *, launch=None, handoff, jump_ms):
+        # The measurements below are either causal first-flight memory already
+        # in the v9 Critic, or the actual 850 ms frame. Nothing reaches the Actor.
+        self.return_lateral.copy_(self.lateral(handoff, jump_ms))
+        self.return_roll.copy_(handoff["tilt"][:, 1].abs())
+        base = super().terminal_reward(success, mass, launch=launch)
+        late = ((self.first_land_ms - (jump_ms - 35)) / 50.0).clamp(0, 1)
+        bw = self.land_peak / (9.81 * self.total_mass)
+        drop_speed = (2 * 9.81 * self.landing_drop).sqrt().clamp(1.2, 2.4)
+        cost = (
+            RETURN_LATERAL * ((self.return_lateral - 0.15) / 0.30).clamp(0, 1)
+            + RETURN_ROLL * ((self.return_roll - math.radians(1)) / math.radians(3)).clamp(0, 1)
+            + IMPACT * ((bw - 40) / 25).clamp(0, 1)
+            + TOUCH_DOWN * ((self.landing_down - (0.8 * drop_speed + 0.10)) / 0.80).clamp(0, 1)
+            + REBOUND * ((self.bounce - 0.15) / 0.45).clamp(0, 1)
+            + LATE_HEIGHT_FRACTION * late * self.height_credit()
+        )
+        return torch.where(success, base - cost, 0)
+
+    def total_debit(self):
+        return super().total_debit() + self.side_debit + self.roll_debit
+
+
 def summarise(air, course, speed, age, entered, caught, form, failed, plant_fault, entry_speed):
     """Fixed-size on-device reductions, returned with exact-anchor curriculum rows."""
     landed = entered & air.landed
@@ -380,7 +531,7 @@ def summarise(air, course, speed, age, entered, caught, form, failed, plant_faul
     quality &= air.whole >= course.clearance_target_m
     attempted = torch.ones_like(entered)
     ready = entered & ((speed - entry_speed).abs() <= 0.30)
-    ready &= (speed != 2) | (entry_speed >= 1.8)
+    ready &= (speed != 2) | (entry_speed >= MIN_HIGH_SPEED_ENTRY)
     events = torch.stack((attempted, caught, quality, plant_fault, ready))
     bands = (2 * speed + 0.5).long().clamp(0, len(SPEEDS) - 1)
     exact = 2 * speed == bands
@@ -412,6 +563,17 @@ def summarise(air, course, speed, age, entered, caught, form, failed, plant_faul
         "caught_COM_rise_m": (air.rise, caught),
         "caught_whole_clearance_m": (air.whole, caught),
     }
+    if isinstance(air, HardeningProgress):
+        statistics.update(
+            entry_speed_m_s=(entry_speed, entered),
+            jump_side_speed_peak_m_s=(air.lateral_peak, entered),
+            landing_side_speed_m_s=(air.touch_lateral, landed),
+            landing_roll_deg=(air.touch_roll * ANGLE_IN_DEG, landed),
+            final_approach_to_ground_roll_peak_deg=(air.late_roll_peak * ANGLE_IN_DEG, landed),
+            handoff_side_speed_m_s=(air.return_lateral, entered),
+            handoff_roll_deg=(air.return_roll * ANGLE_IN_DEG, entered),
+            first_touch_ms=(air.first_land_ms.float(), landed),
+        )
     values = torch.stack([v for v, _ in statistics.values()])
     masks = partitions.unsqueeze(1) & torch.stack([m for _, m in statistics.values()])
     samples = masks.sum(-1)
@@ -475,6 +637,49 @@ def summarise(air, course, speed, age, entered, caught, form, failed, plant_faul
     )
 
 
+def targeted_entry_counts(speed, age, mass, mu, spring, entry, entered, caught, air):
+    """Counts for exact 2 m/s within the replay cohort, with no per-row CPU copy."""
+    exact = speed == 2
+    ready = entered & (entry >= MIN_HIGH_SPEED_ENTRY) & ((2 - entry).abs() <= 0.30)
+    groups = {
+        "all": exact,
+        **{f"age_{i}ms": exact & (age == i) for i in AGE_MS},
+        "mass_gt_1p05": exact & (mass > 1.05),
+        "friction_lt_0p50": exact & (mu < 0.50),
+        "nominal_mechanics": exact & (mass == 1) & (mu == 0.5) & (spring == 1),
+        "heavy_soft_30ms": exact & (age == 30) & (spring == 0.85) & (mass == 1.10) & (mu == 0.50),
+        "light_hard_30ms": exact & (age == 30) & (spring == 1.15) & (mass == 0.90) & (mu == 0.80),
+    }
+    flags = torch.stack(
+        (
+            torch.ones_like(entered),
+            entered,
+            ready,
+            caught,
+            entered & (air.return_lateral <= 0.15),
+            entered & air.landed & (air.first_land_ms > 850),
+        )
+    )
+    counts = (torch.stack(tuple(groups.values()))[:, None] & flags).sum(-1).tolist()
+    return {
+        key: dict(
+            zip(
+                (
+                    "attempted",
+                    "entered",
+                    "entry_ready",
+                    "caught",
+                    "return_lateral_le_0p15",
+                    "touch_after_850ms",
+                ),
+                values,
+                strict=True,
+            )
+        )
+        for key, values in zip(groups, counts, strict=True)
+    }
+
+
 class RobustCourse:
     levels = ("light_support_heading", "medium_support_heading", "full_field_dr")
     height_targets = (0.25, 0.26, 0.26)
@@ -482,8 +687,10 @@ class RobustCourse:
     force_full_catch = True  # never train on a 750 ms proxy
     approach_extra_ms = 0
 
-    def __init__(self):
-        self.level = self.batches = self.consecutive = self.fresh_batches = 0
+    def __init__(self, *, targeted=False):
+        self.version = relay.HARDENING_COURSE if targeted else relay.ROBUST_COURSE
+        self.level = 2 if targeted else 0
+        self.batches = self.consecutive = self.fresh_batches = 0
         self.counts = [[0] * len(COURSE_FIELDS) for _ in SPEEDS]
         self.last_window = None
 
@@ -526,7 +733,7 @@ class RobustCourse:
 
     def state_dict(self):
         return dict(
-            version=relay.ROBUST_COURSE,
+            version=self.version,
             level=self.level,
             batches=self.batches,
             consecutive=self.consecutive,
@@ -539,11 +746,12 @@ class RobustCourse:
 
     def restore(self, state):
         if (
-            state["version"] != relay.ROBUST_COURSE
+            state["version"] != self.version
             or tuple(state["fields"]) != COURSE_FIELDS
             or tuple(state["speed_anchors"]) != SPEEDS
             or type(state["level"]) is not int
             or not 0 <= state["level"] <= 2
+            or (self.version == relay.HARDENING_COURSE and state["level"] != 2)
             or any(
                 type(state[k]) is not int or state[k] < 0
                 for k in ("batches", "consecutive", "fresh_batches")

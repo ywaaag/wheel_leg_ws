@@ -87,9 +87,10 @@ class IsaacRelay:
         self.history_teacher = relay.history_teacher(job)
         self.whole_enabled = relay.whole_height(job)
         self.robust_enabled = relay.robust(job)
+        self.hardening_enabled = relay.hardening(job)
         self.height_enabled = relay.height_course(job) or self.whole_enabled
         if self.robust_enabled:
-            self.course = relay_robust.RobustCourse()
+            self.course = relay_robust.RobustCourse(targeted=self.hardening_enabled)
         elif self.whole_enabled:
             self.course = relay_height.WholeHeightCourseWindow()
         elif self.height_enabled:
@@ -353,7 +354,7 @@ class IsaacRelay:
             spring = np.ones(n)
         else:
             speed, _, ages, spring, mass, friction, yaw = relay_robust.sample_cohort(
-                self.rng, n, self.sample_level
+                self.rng, n, self.sample_level, targeted=getattr(self, "hardening_enabled", False)
             )
             zero_com = np.zeros(3)
             rows = tuple(
@@ -401,9 +402,12 @@ class IsaacRelay:
         self.mode = "approach"
         high = getattr(self, "height_enabled", False)
         if getattr(self, "robust_enabled", False):
-            self.air = relay_robust.RobustProgress(
-                self.command_v, self.sample_level, self.job.ppo.gamma
+            progress = (
+                relay_robust.HardeningProgress
+                if getattr(self, "hardening_enabled", False)
+                else relay_robust.RobustProgress
             )
+            self.air = progress(self.command_v, self.sample_level, self.job.ppo.gamma)
             self.measure_return_flight = False
             self._fresh_course_counts = None
             self.guard_extrema = self.command_v.new_tensor([0.0, 0.0, -torch.inf, 0.0])
@@ -691,8 +695,9 @@ class IsaacRelay:
             valid = self.eligible & ~self.failed & ~self.control_fault & ~numeric
         self.failed |= contact_failure | numeric
         reward = None
+        targeted = getattr(self, "hardening_enabled", False)
         if jumping:
-            forward, _ = self._speed(m, trajectory_ms=elapsed_ms)
+            forward, lateral = self._speed(m, trajectory_ms=elapsed_ms)
             extras = (
                 {"launch": self.launch}
                 if whole
@@ -700,6 +705,8 @@ class IsaacRelay:
                 if getattr(self, "turning", False)
                 else {}
             )
+            if targeted:
+                extras["lateral"] = lateral
             reward = self.air.tick(
                 m,
                 elapsed_ms,
@@ -728,6 +735,7 @@ class IsaacRelay:
                     valid,
                     forward,
                     m["joint"][:, 0].index_select(1, self.form_joint_cols),
+                    **({"lateral": lateral} if targeted else {}),
                 )
             else:
                 self.air.track_landing(
@@ -1123,6 +1131,20 @@ class IsaacRelay:
                 min_spring_length_m=-negative_spring_min,
                 max_spring_length_m=spring_max,
             )
+            if getattr(self, "hardening_enabled", False):
+                self.last["field_robustness"]["exact_2mps_by_entry_conditions"] = (
+                    relay_robust.targeted_entry_counts(
+                        self.command_v,
+                        self.drive.packet_age,
+                        self.dr[:, 0],
+                        self.dr[:, 1],
+                        self.drive.scale[:, 0],
+                        self.trigger_speed,
+                        entered,
+                        success,
+                        air,
+                    )
+                )
         if whole:
             self.last["short_window_guard_next"] = self.course.force_full_catch
 
@@ -1161,8 +1183,13 @@ class IsaacRelay:
             if getattr(self, "rolling_start", False):
                 self._catch_success = success
             mass = self.scene.physics.mass.sum(-1)
+            closure = (
+                {"handoff": handoff, "jump_ms": self.jump_ms}
+                if getattr(self, "hardening_enabled", False)
+                else {}
+            )
             credit = (
-                self.air.terminal_reward(success, mass, launch=self.launch)
+                self.air.terminal_reward(success, mass, launch=self.launch, **closure)
                 if getattr(self, "height_enabled", False)
                 else self.air.terminal_reward(success, mass)
             )
@@ -1334,7 +1361,15 @@ class IsaacRelay:
             self._loaded_cohort = None
 
     def initialize_from_training_state(self, state):
-        # Source repair: a fresh PhysX cohort with the same learning course and RNG.
+        if getattr(self, "hardening_enabled", False):
+            # A different sampling/reward recipe, not a claim that B qualified.
+            # Validate the old learner's course, then start C with no paid rows.
+            previous = relay_robust.RobustCourse()
+            previous.restore(state["course"])
+            if previous.level != 1:
+                raise ValueError("Targeted Jump requires the completed v9 B learner")
+            state = {**state, "course": relay_robust.RobustCourse(targeted=True).state_dict()}
+        # Retain the RNG; PhysX contacts and the approach bank are always fresh.
         self.load_runtime_state(state)
 
     def close(self):
