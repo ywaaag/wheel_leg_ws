@@ -337,6 +337,38 @@ def create_run(
     return directory
 
 
+def _startup_events(reader, deadline, *, wait_first_update):
+    """Read one bounded handshake from the existing worker pipe."""
+    messages, pending = [], b""
+    try:
+        while True:
+            ready, _, _ = select.select([reader], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                return messages, False
+            chunk = os.read(reader, 65536)
+            if not chunk:
+                return messages, True
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    messages.append(json.loads(line))
+                except (ValueError, UnicodeError):
+                    messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
+            if (
+                not wait_first_update
+                or any(m.get("first_update_verified") for m in messages)
+                or any(
+                    m.get("status") in ("FAILED", "COMPLETED", "STOPPED_BOUNDED") for m in messages
+                )
+                or time.monotonic() >= deadline
+            ):
+                return messages, False
+    finally:
+        os.close(reader)
+
+
 def submit(
     job: JobConfig,
     *,
@@ -348,6 +380,7 @@ def submit(
     distill_rounds: int | None = None,
     stop_request: dict[str, Any] | None = None,
     max_updates: int | None = None,
+    wait_first_update: bool = False,
 ) -> dict[str, Any]:
     """创建run并启动owner管理的worker，完成一次有界握手后返回。
 
@@ -478,26 +511,13 @@ def submit(
     os.close(writer)
     log.close()
     identity = process_state(child.pid)
-    handshake_message: dict[str, Any] = {"status": "UNKNOWN", "reason": "handshake not delivered"}
     deadline = time.monotonic() + wait_s
-    messages: list[dict[str, Any]] = []
-    try:
-        ready, _, _ = select.select([reader], [], [], wait_s)
-        if ready:
-            chunk = os.read(reader, 65536)
-            for line in chunk.split(b"\n"):
-                if not line.strip():
-                    continue
-                try:
-                    messages.append(json.loads(line))
-                except (ValueError, UnicodeError):
-                    messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
-            if messages:
-                handshake_message = messages[-1]
-    finally:
-        os.close(reader)
+    messages, eof = _startup_events(reader, deadline, wait_first_update=wait_first_update)
+    handshake_message = (
+        messages[-1] if messages else {"status": "UNKNOWN", "reason": "handshake not delivered"}
+    )
     exit_code = child.poll()
-    if not messages and ready and not chunk and exit_code is None:
+    if not messages and eof and exit_code is None:
         # EOF can precede waitpid visibility by a few instructions. Keep the
         # original bounded handshake deadline; never signal the child.
         from contextlib import suppress
@@ -527,7 +547,8 @@ def submit(
         # 启动成功 = 收到worker自己的消息；formal开始只由真实update事件确认。
         "worker_started": bool(messages) and handshake_message.get("status") != "FAILED",
         "submitted": True,
-        "formal_started": bool(started_events),
+        "first_update_verified": bool(started_events),
+        "formal_started": any(row.get("stage") == "formal" for row in started_events),
         "handshake_unix_s": time.time(),
     }
     write_json_new(directory / "startup_handshake.json", handshake)
@@ -959,35 +980,9 @@ def resume_run(
     os.close(writer)
     log.close()
     identity = process_state(child.pid)
-    messages: list[dict[str, Any]] = []
-    try:
-        deadline = time.monotonic() + wait_s
-        pending = b""
-        while True:
-            ready, _, _ = select.select([reader], [], [], max(0.0, deadline - time.monotonic()))
-            if not ready or not (chunk := os.read(reader, 65536)):
-                break
-            *lines, pending = (pending + chunk).split(b"\n")
-            for line in lines:
-                if not line.strip():
-                    continue
-                try:
-                    messages.append(json.loads(line))
-                except (ValueError, UnicodeError):
-                    messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
-            # The worker already emits both events on the same pipe. Wait for
-            # the actual optimization within this one handshake when requested.
-            if (
-                not wait_first_update
-                or any(m.get("first_update_verified") for m in messages)
-                or any(
-                    m.get("status") in ("FAILED", "COMPLETED", "STOPPED_BOUNDED") for m in messages
-                )
-                or time.monotonic() >= deadline
-            ):
-                break
-    finally:
-        os.close(reader)
+    messages, _ = _startup_events(
+        reader, time.monotonic() + wait_s, wait_first_update=wait_first_update
+    )
     exit_code = child.poll()
     reported = (
         messages[-1] if messages else {"status": "UNKNOWN", "reason": "handshake not delivered"}

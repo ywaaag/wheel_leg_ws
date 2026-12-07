@@ -1089,6 +1089,8 @@ def _inputs(job):
 
 
 def preflight(job):
+    from native_stand.tasks.stair import phase2
+
     validate_job(job)
     if job.assets.get("preparation_only"):
         raise ValueError("Stair preparation has no execution allocation")
@@ -1098,6 +1100,12 @@ def preflight(job):
         from native_stand.simulation.engine import initialization_payload
 
         validate_training_source(job, continuation, initialization_payload(job).payload, references)
+    if phase2.advisory_reviews(job):
+        from native_stand.simulation.engine import initialization_payload
+
+        from .stair_phase2_admission import validate_full_source
+
+        validate_full_source(job, initialization_payload(job), references)
     if job.action.version == NEW_ACTION:
         from native_stand.artifacts.checkpoint import load_actor_source
         from native_stand.learning.ppo.stair_continuous import build_actor

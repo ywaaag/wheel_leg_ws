@@ -100,6 +100,8 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 
 执行命令的dry-run不创建run、预算、worker、引擎或通知，不反序列化模型。真正提交需要显式正额度、来源与资源前检。Motion／Spin原prepared配方额度为0；后续smoke/远端授权、实际消耗和结转以各owner绑定的分配及结算为准，不得沿用历史4889余额。用户未授权前不得去掉dry-run启动真实训练。
 
+`train` 和 `resume` 可加 `--wait-first-update`，在同一次有界启动握手中确认首个实际更新。`--wait-seconds` 只限制握手等待，超时不终止 worker。
+
 ## 实际流程与边界
 
 | 流程 | 正式消费者与限制 |

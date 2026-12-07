@@ -57,6 +57,7 @@ class TrainingEnvironment:
         self.paired = getattr(skill, "paired", False)
         self.course = Course(getattr(skill, "course_version", skill.progress.course_version))
         self.phase2a = skill.action_version == phase2.ACTION
+        self.phase2a_continuation = self.phase2a and phase2.advisory_reviews(job)
         if self.paired:
             self.course.level = skill.scene_level
             self._retention = torch.full(
@@ -260,6 +261,9 @@ class TrainingEnvironment:
         self.reset()
 
     def initialize_from_training_state(self, state):
+        if getattr(self, "phase2a_continuation", False):
+            self.load_runtime_state(state)
+            return
         if self.paired_repair:
             source = Course(relay.COURSE)
             source.restore(state["course"])
@@ -301,6 +305,8 @@ class TrainingEnvironment:
 
 
 class StairAdapter(GenericPPOAdapter):
+    phase2a_source_updates = 0
+
     def checkpoint_publication(self, context, state):
         # Stair reviews ended episodes independently of saving. Reuse the
         # single checkpoint writer without Jump's candidate publication.
@@ -404,18 +410,48 @@ class StairAdapter(GenericPPOAdapter):
         refs = self.env.references
         ancestry = {}
         if teacher_critic:
-            if context.updates_used == phase2.ENGINEERING_UPDATES and resume_from is not None:
+            advisory = phase2.advisory_reviews(context.job)
+            if advisory:
+                self.phase2a_source_updates = phase2.ENGINEERING_UPDATES
+            if (
+                not advisory
+                and context.updates_used == phase2.ENGINEERING_UPDATES
+                and resume_from is not None
+            ):
                 course = self.env.course
                 row = dict(zip(course.fields, course.window[0], strict=True))
                 if not phase2_smoke_review(phase2_summary(row))["passed"]:
                     raise ValueError("Stair 2A engineering return ordering has not passed")
             ancestry = {
-                "initialization": "scratch",
+                "initialization": "full" if advisory else "scratch",
                 "stand_height_command_m": phase2.STAND_HEIGHT,
                 "actor_phase_or_clock_input": False,
                 "contact_reference": phase2.CONTACT_REFERENCE,
                 "engineering_gate": phase2.ENGINEERING_UPDATES,
             }
+            if advisory:
+                if resume_from is None:
+                    source = self._loaded_payload
+                    source_binding = {
+                        **self.binding_fields,
+                        "dependencies": {
+                            name: ref["sha256"]
+                            for name, ref in source["required_dependencies"].items()
+                        },
+                        "output": self.env.output_contract,
+                    }
+                    if source["stair_contract_sha256"] != json_digest(source_binding):
+                        raise ValueError(
+                            "Stair 2A predecessor physical and observation binding differs"
+                        )
+                ancestry.update(
+                    review_policy=phase2.REVIEW_ONLY,
+                    source_checkpoint=refs["phase2a_predecessor_checkpoint"],
+                    source_learner_updates=self.phase2a_source_updates,
+                    earlier_charged_updates=2 * phase2.ENGINEERING_UPDATES,
+                    course_restored=True,
+                    allocated_updates=context.job.limits.formal_updates,
+                )
         elif self.env.skill.action_version == ATOMIC_ACTION:
             ancestry = {
                 "actor_initialization": refs["atomic_stair_seed"],
@@ -726,30 +762,41 @@ class StairAdapter(GenericPPOAdapter):
         env = self.env
         course = env.course
         course.record(rows)
+        update = context.updates_used + self.phase2a_source_updates
+        advisory = self.phase2a_source_updates > 0
         metrics["stair_phase2a"] = {
             "reward_terms_ended_sum": env.skill.progress.drain_components(),
             "updates": context.updates_used,
             "rollout": phase2_summary(dict(zip(course.fields, rows[course.level], strict=True))),
             **{k: v for k, v in self.ppo.mask_summary.items() if "KL" in k},
         }
+        if advisory:
+            metrics["stair_phase2a"].update(
+                learner_updates=update,
+                training_chain_updates=update + phase2.ENGINEERING_UPDATES,
+            )
         if not self.first_optimization_verified:
             context.verify_first_update()
             self.first_optimization_verified = True
-        if context.updates_used == phase2.ENGINEERING_UPDATES:
+        if update == phase2.ENGINEERING_UPDATES:
             row = dict(zip(course.fields, course.window[0], strict=True))
             gate = phase2_smoke_review(phase2_summary(row))
             metrics["stair_phase2a"]["engineering_return_order"] = gate
             if not gate["passed"]:
                 context.limit_reason = "phase2a_engineering_return_order_" + gate["status"].lower()
-        review = course.review(context.updates_used)
+        review = course.review(update)
         if review is not None:
             metrics["stair_training_window"] = review
         if env.skill.level != course.level:
             env.skill.set_level(course.level)
-        if context.updates_used in phase2.CHECKPOINT_REVIEWS:
-            # Fixed-checkpoint review is an explicit gate, not an implicit
-            # permission to spend the rest of the authorized ceiling.
-            context.limit_reason = f"phase2a_checkpoint_review_u{context.updates_used}"
+        if update in phase2.CHECKPOINT_REVIEWS:
+            if advisory:
+                metrics["stair_phase2a"]["checkpoint_review"] = {
+                    "learner_update": update,
+                    "stops_training": False,
+                }
+            else:
+                context.limit_reason = f"phase2a_checkpoint_review_u{update}"
 
     def _read_coverage(self):
         if not self.env.skill.fixed_every:
@@ -844,6 +891,13 @@ class StairAdapter(GenericPPOAdapter):
             restore_rng(rng)
 
     def capture(self, context, counters):
+        if self.phase2a_source_updates:
+            learner_updates = counters["updates"] + self.phase2a_source_updates
+            counters = {
+                **counters,
+                "learner_updates": learner_updates,
+                "training_chain_updates": learner_updates + phase2.ENGINEERING_UPDATES,
+            }
         state = super().capture(context, counters)
         state.update(
             stair_contract_sha256=self.binding,

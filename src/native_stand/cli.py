@@ -132,6 +132,7 @@ def cmd_train(args) -> int:
         wait_s=args.wait_seconds,
         runs_root=resolve_runs_root(args.runs_root),
         max_updates=getattr(args, "max_updates", None),
+        **({"wait_first_update": True} if getattr(args, "wait_first_update", False) else {}),
     )
     reported = handshake.get("worker_reported") or {}
     payload = {
@@ -149,6 +150,7 @@ def cmd_train(args) -> int:
         "worker_exit_code": handshake.get("worker_exit_code"),
         "reported_status": reported.get("status"),
         "formal_started": handshake["formal_started"],
+        "first_update_verified": handshake.get("first_update_verified", False),
         "note": "提交成功不等于正式训练已开始；用 wheel-leg inspect 读取实际进度",
     }
     _emit(
@@ -163,7 +165,9 @@ def cmd_train(args) -> int:
     )
     if reported.get("status") == "FAILED":
         return EXIT_FAILED
-    if handshake.get("worker_started") is False:
+    if handshake.get("worker_started") is False or (
+        getattr(args, "wait_first_update", False) and not handshake.get("first_update_verified")
+    ):
         return EXIT_FAILED
     return EXIT_OK
 
@@ -1047,6 +1051,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--purpose", default=None)
     train.add_argument("--wait-seconds", type=float, default=30.0)
+    train.add_argument(
+        "--wait-first-update", action="store_true", help="同一次有界握手等待首个真实更新"
+    )
     train.add_argument(
         "--max-updates", type=int, default=None, help="本attempt最多更新；不扩大预算，边界保存退出"
     )

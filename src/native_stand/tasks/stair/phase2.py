@@ -15,6 +15,7 @@ PLACEMENT_REWARD = "stair020_phase2a_productive_lift_v2"
 COURSE = "stair020_phase2a_wide_course_v1"
 ASSET = "stair_phase2a_teacher"
 BALANCE = "stair_phase2a_settled_balance_v1"
+REVIEW_ONLY = "stair_phase2a_advisory_reviews_v1"
 ACTOR_DIM, CRITIC_DIM = 47, 84
 STAND_HEIGHT = 0.22
 CENTER = (0.641, 0.641, -0.641, 0.641)
@@ -158,7 +159,7 @@ def curriculum_stages():
     )
 
 
-def asset_contract(version=REWARD):
+def asset_contract(version=REWARD, *, advisory=False):
     fields = {
         "version": ACTION,
         "engineering_updates": ENGINEERING_UPDATES,
@@ -169,7 +170,13 @@ def asset_contract(version=REWARD):
     }
     if version == PLACEMENT_REWARD:
         fields["scratch_output_bias_physical"] = list(PLACEMENT_START_TARGET)
+    if advisory:
+        fields["review_policy"] = REVIEW_ONLY
     return fields
+
+
+def advisory_reviews(job):
+    return job is not None and job.assets.get(ASSET, {}).get("review_policy") == REVIEW_ONLY
 
 
 def output_contract():
@@ -235,6 +242,7 @@ def validate_job(job):
 
     prepared = job.assets.get("preparation_only") is True
     placement = job.reward.version == PLACEMENT_REWARD
+    advisory = advisory_reviews(job)
     reward_version = PLACEMENT_REWARD if placement else REWARD
     balance = job.assets.get(BALANCE)
     limit = job.limits.formal_updates
@@ -286,7 +294,8 @@ def validate_job(job):
         != (COURSE, 0, curriculum_stages())
         or job.evaluation.protocol_version != "stair_training_only_v1"
         or job.evaluation.conditions
-        or job.initialization.mode != "scratch"
+        or job.initialization.mode != ("full" if advisory else "scratch")
+        or (advisory and (prepared or not placement))
         or job.ppo.critic_warmup_updates != 0
         or not 8e-5 <= job.ppo.learning_rate <= 1e-4
         or (
@@ -301,7 +310,7 @@ def validate_job(job):
             job.ppo.boundary_coefficient,
         )
         != (3e-4, 0.02, 0.08, 6.0, 0.995, 0.97, 0.15, 0, 0)
-        or job.assets.get(ASSET) != asset_contract(reward_version)
+        or job.assets.get(ASSET) != asset_contract(reward_version, advisory=advisory)
         or (balance is not None) != (placement and not prepared)
         or (
             not 0 < limit < APPROVED_UPDATES

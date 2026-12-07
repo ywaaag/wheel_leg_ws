@@ -618,6 +618,73 @@ def test_placement_revision_keeps_settled_balance_and_respects_prior_attempt(tmp
         balance_references(job, ())
 
 
+def test_advisory_continuation_requires_bound_full_checkpoint_and_exact_balance(tmp_path):
+    prepared = load_job_config(PREPARED.with_name("stair_phase2a_productive_lift_prepared.json"))
+    old_root = tmp_path / "repaired"
+    checkpoint = old_root / "checkpoints" / "model_update_3.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"bound checkpoint")
+    ref = {
+        "checkpoint": str(checkpoint),
+        "sha256": file_sha256(checkpoint),
+        "stage": "formal",
+        "update": 3,
+    }
+    parent = prepared.as_run_record()
+    parent["limits"]["formal_updates"] = 997
+    parent["assets"][p.BALANCE] = {"target_run": str(old_root)}
+    rows = {
+        "run": dict(
+            run_id=old_root.name, logical_run_id="id", limits=parent["limits"], config=parent
+        ),
+        "state": dict(
+            run_id=old_root.name,
+            attempt_id="test",
+            stage="formal",
+            status="STOPPED_BOUNDED",
+            failure=None,
+            updates_used=3,
+            latest_model=ref,
+            continuation_model=ref,
+        ),
+        "budget": dict(
+            authorized=True,
+            limits=dict(smoke=0, formal=997),
+            used=dict(smoke=0, formal=3),
+            attempts={
+                "test": dict(
+                    status="STOPPED_BOUNDED",
+                    exit_code=0,
+                    reason="phase2a_engineering_return_order_unknown",
+                    updates=3,
+                )
+            },
+        ),
+    }
+    table = {"target_run": str(tmp_path / "advisory")}
+    for key, value in rows.items():
+        path = old_root / (key + ".json")
+        path.write_text(json.dumps(value))
+        table[key] = {"path": str(path), "sha256": file_sha256(path)}
+    job = replace(
+        prepared,
+        name="advisory",
+        initialization=replace(
+            prepared.initialization, mode="full", checkpoint=checkpoint, sha256=ref["sha256"]
+        ),
+        limits=replace(prepared.limits, formal_updates=994),
+        assets={p.ASSET: p.asset_contract(p.PLACEMENT_REWARD, advisory=True), p.BALANCE: table},
+    )
+    p.validate_job(job)
+    assert balance_references(job, ())["phase2a_predecessor_checkpoint"]["path"] == str(checkpoint)
+    with pytest.raises(ValueError, match="settled prior balance"):
+        balance_references(replace(job, limits=replace(job.limits, formal_updates=997)), ())
+    with pytest.raises(ValueError, match="unchanged full learner"):
+        balance_references(
+            replace(job, initialization=replace(job.initialization, sha256="a" * 64)), ()
+        )
+
+
 def promote_fixture(count=96):
     row = {key: 0 for key in PHASE2_FIELDS}
     row.update(ended=count * 3, impact=count * 3)
@@ -679,6 +746,32 @@ def test_course_and_u3_guard_are_consumers_of_finished_rows_only(tmp_path):
     writer = MetricsWriter(path, every_updates=1, tensorboard=False)
     assert writer.write({"update": 3, **metrics})
     assert json.loads(path.read_text())["stair_phase2a"] == metrics["stair_phase2a"]
+
+
+def test_phase2a_continuation_reviews_learner_u100_without_stopping_training():
+    course = Course(p.COURSE)
+    zero = [0] * len(course.fields)
+    adapter = StairAdapter(NS())
+    adapter.phase2a_source_updates = 3
+    adapter.first_optimization_verified = True
+    adapter.ppo = NS(mask_summary={})
+    adapter.env = NS(
+        course=course,
+        skill=NS(progress=new_state(1), level=0, set_level=lambda level: None),
+    )
+    # The original frozen startup point had no qualifying return comparison.
+    course.record([zero] * 3)
+    context = NS(updates_used=97, limit_reason=None)
+    metrics = {}
+    adapter._after_phase2a(context, metrics, [zero] * 3)
+    assert metrics["stair_training_window"]["decision"] == "UNKNOWN"
+    assert metrics["stair_training_window"]["through_update"] == 100
+    assert metrics["stair_phase2a"]["checkpoint_review"] == {
+        "learner_update": 100,
+        "stops_training": False,
+    }
+    assert metrics["stair_phase2a"]["training_chain_updates"] == 103
+    assert context.limit_reason is None
 
 
 def test_isaac_sample_consumer_stamps_ground_force_geometry_and_true_joint_velocity(monkeypatch):
