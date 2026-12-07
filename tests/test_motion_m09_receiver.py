@@ -193,6 +193,8 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
         new_independent_authorization=False,
         preparation_only=False,
     )
+    sharing = {"mode": "identified_shared", "excluded_sessions": ["stair-session", "reserved"]}
+    assets["motion_relay_gpu_sharing"] = sharing
     assets[matrix.SCENE] = matrix.maneuver_scene(compact_grid=True)
     job = replace(
         job,
@@ -300,6 +302,20 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
     )
     new_course = deepcopy(course)
     repaired = matrix.maneuver_scene(compact_grid=True, grade_impact_repair=True)
+    stair_run = tmp_path / "stair"
+    stair = ref(
+        stair_run / "run.json",
+        dict(
+            config=dict(
+                task="stair",
+                backend="isaac",
+                algorithm="ppo",
+                assets={},
+                notifications={"target": "stair-session"},
+            )
+        ),
+    )
+    approved_stair = dict(path=str(stair_run), run_sha256=stair["sha256"], session="stair-session")
     job = replace(
         job,
         name=target.name,
@@ -314,6 +330,7 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
             "original_online_limit": 13170,
             "new_independent_authorization": True,
             "source_online_updates": 3081,
+            "motion_relay_gpu_sharing": {**sharing, "approved_stair_runs": [approved_stair]},
         },
     )
     new_course["confirmation_execution_sha256"] = confirmation_execution_identity(job)
@@ -427,6 +444,27 @@ def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_p
         require_allocated(replace(job, storage=replace(job.storage, checkpoint_every_updates=10)))
     with pytest.raises(ValueError, match="有界分配不一致|full execution contract"):
         require_allocated(replace(job, limits=replace(job.limits, formal_updates=16830)))
+    with pytest.raises(ValueError, match="same GPU sharing policy"):
+        require_allocated(
+            replace(
+                job,
+                assets={**job.assets, "motion_relay_gpu_sharing": {**sharing, "mode": "shared"}},
+            )
+        )
+    with pytest.raises(ValueError, match="not explicitly identified"):
+        bad_stair = {**approved_stair, "run_sha256": "0" * 64}
+        require_allocated(
+            replace(
+                job,
+                assets={
+                    **job.assets,
+                    "motion_relay_gpu_sharing": {
+                        **sharing,
+                        "approved_stair_runs": [bad_stair],
+                    },
+                },
+            )
+        )
 
 
 def test_receiver_stages_keep_low_speed_and_base_rehearsal():

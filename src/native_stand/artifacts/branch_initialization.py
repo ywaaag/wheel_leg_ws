@@ -1061,6 +1061,7 @@ def _require_m09_continuation(job, record, paths, entry, *, grade_repair):
         lineage_assets |= {
             _MATRIX_SCENE,
             "branch_course",
+            "motion_relay_gpu_sharing",
             "new_independent_authorization",
             "original_online_limit",
             "source_online_updates",
@@ -1089,6 +1090,29 @@ def _require_m09_grade_repair(job, record, paths, old, current, entry):
     course = current["assets"]["branch_course"]
     execution = course["confirmation_execution_sha256"]
     expected_course = {**old["assets"]["branch_course"], "confirmation_execution_sha256": execution}
+    sharing = current["assets"].get("motion_relay_gpu_sharing", {})
+    if {k: v for k, v in sharing.items() if k != "approved_stair_runs"} != {
+        k: v
+        for k, v in old["assets"].get("motion_relay_gpu_sharing", {}).items()
+        if k != "approved_stair_runs"
+    }:
+        raise ValueError("Motion grade repair keeps the same GPU sharing policy")
+    for peer in sharing.get("approved_stair_runs", []):
+        root = Path(paths.resolve(peer["path"]))
+        spec = root / "run.json"
+        if (
+            not root.is_absolute()
+            or peer["session"] not in sharing["excluded_sessions"]
+            or file_sha256(spec) != peer["run_sha256"]
+        ):
+            raise ValueError("Motion shared Stair run is not explicitly identified")
+        stair = paths.read(spec)["config"]
+        if (
+            (stair["task"], stair["backend"], stair["algorithm"]) != ("stair", "isaac", "ppo")
+            or stair["assets"].get("stair_firmware_runtime", {}).get("paired")
+            or stair["notifications"]["target"] != peer["session"]
+        ):
+            raise ValueError("Motion shared GPU exception requires independent Stair PPO")
     ref = record["m09_transition"]["probe"]
     if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
         raise ValueError("Motion grade repair native probe SHA differs")
