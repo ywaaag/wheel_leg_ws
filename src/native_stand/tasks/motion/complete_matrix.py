@@ -263,7 +263,9 @@ def configuration(
     return result
 
 
-def maneuver_scene(*, compact_grid=False):
+def maneuver_scene(*, compact_grid=False, grade_impact_repair=False):
+    if grade_impact_repair and not compact_grid:
+        raise ValueError("Motion grade impact repair requires the compact grid")
     result = configuration(grade_contact_repair=True)
     for key in ("curb_rise_m", "threshold_depth_m", "curb_runout_y_m", "single_side_max_cell_m"):
         del result[key]
@@ -277,6 +279,11 @@ def maneuver_scene(*, compact_grid=False):
         result.update(
             version="motion050_regular_grade_compact_grid_v1",
             origin_grid={"spacing_m": 1.50, "max_envs": 4096},
+        )
+    if grade_impact_repair:
+        result.update(
+            version="motion050_regular_grade_compact_grid_v2",
+            grade_impact_iterations=list(GRADE_IMPACT_ITERATIONS),
         )
     return result
 

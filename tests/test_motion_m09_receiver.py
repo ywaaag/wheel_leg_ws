@@ -11,15 +11,20 @@ from test_motion_production_integration import make_job
 from test_motion_window_accounting import environment
 
 from native_stand.artifacts.branch_initialization import (
+    ALLOCATED_COURSE,
     CONTINUED_COURSE,
     M09_CONTINUATION,
+    M09_GRADE_REPAIR,
     require_allocated,
 )
+from native_stand.artifacts.checkpoint import save_full
 from native_stand.artifacts.io import file_sha256, json_digest, read_json, write_json
+from native_stand.simulation.isaac.motion_backend import _resolve_source
 from native_stand.simulation.isaac.motion_unified_runtime import UnifiedRuntime
 from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import drop_receive as rx
 from native_stand.tasks.motion import unified_level as u
+from native_stand.tasks.motion.branch_state import confirmation_execution_identity
 from native_stand.tasks.motion.maneuver_statistics import RESPONSE_VERSION, episode_class
 from native_stand.tasks.motion.split_course import SplitCourse
 from native_stand.tasks.motion.unified_progress import Progress
@@ -165,6 +170,263 @@ def test_same_course_allocation_consumes_only_settled_credit(tmp_path, change):
             require_allocated(job)
     else:
         assert require_allocated(job) == row and row["formal_updates"] == 6922
+
+
+def test_grade_repair_preserves_full_source_and_levels_under_one_new_grant(tmp_path):
+    def ref(path, payload=None):
+        if payload is not None:
+            write_json(path, payload)
+        return dict(path=str(path), sha256=file_sha256(path))
+
+    job, output = make_job(tmp_path)
+    donor, target = tmp_path / "old", tmp_path / "repaired"
+    _, course = configuration()
+    cp = donor / "checkpoints" / "model_update_3.pt"
+    center = ref(tmp_path / "center.json", {})
+    assets = dict(
+        job.assets,
+        motor_limits={},
+        delayed_execution={},
+        branch_course=course,
+        support_center_policy_binding=center,
+        historical_online_updates=3078,
+        new_independent_authorization=False,
+        preparation_only=False,
+    )
+    assets[matrix.SCENE] = matrix.maneuver_scene(compact_grid=True)
+    job = replace(
+        job,
+        name=donor.name,
+        assets=assets,
+        curriculum=replace(job.curriculum, version=rx.COURSE, stages=(course,)),
+        runtime=replace(job.runtime, envs=4096),
+        limits=replace(
+            job.limits, smoke_updates=0, formal_updates=6922, sample_limit=None, chain_wall_s=None
+        ),
+        storage=replace(job.storage, checkpoint_every_updates=100),
+        notifications=replace(
+            job.notifications, enabled=True, transport="hapi", target="fixture", when="terminal"
+        ),
+    )
+    course["confirmation_execution_sha256"] = confirmation_execution_identity(job)
+    state = SplitCourse(rx.COURSE).initial_state(course)
+    state["stage"] = 3
+    state["levels"].update(drop_catch=1, slope_ramp=2)
+    state["streaks"]["slope_ramp"] = 1
+    state["regressions"]["drop_catch"] = 1
+    model = torch.tensor([3.0])
+    save_full(
+        cp,
+        dict(
+            logical_run_id="v11",
+            run_identity=str(donor),
+            counters={"new_run_updates": 3},
+            actor={"w": model},
+            critic={"w": 2 * model},
+            source_anchor_actor={"w": -model},
+            optimizer={"version": "fixture", "actor": {}, "critic": {}},
+            std=model,
+            rng=torch.get_rng_state(),
+            training_rng={"fixture": 1},
+            output_contract=output,
+            warmup_updates_done=job.ppo.critic_warmup_updates,
+            update=3,
+            motion_course_state=state,
+            reward_refinement_state=[],
+            symmetry_mix_state=[],
+            online_updates_including_smoke=3081,
+            model_online_updates=1816,
+            recipe_updates=1816,
+            course_updates=1003,
+            training_window_start_update=4,
+            completed_episode_statistics={"old": True},
+        ),
+    )
+    old = ref(
+        donor / "run.json",
+        dict(run_id=donor.name, logical_run_id="v11", config=job.as_run_record()),
+    )
+    last = ref(cp)
+    reason = "RuntimeError('step safety: runtime fault')"
+    stop = ref(
+        donor / "state.json",
+        dict(
+            run_id=donor.name,
+            status="FAILED",
+            stage="formal",
+            failure=reason,
+            attempt_id="q",
+            updates_used=92,
+            latest_model=dict(checkpoint=last["path"], sha256=last["sha256"], update=3),
+        ),
+    )
+    ledger = ref(
+        donor / "budget.json",
+        dict(
+            authorized=True,
+            limits=dict(smoke=0, formal=6922),
+            used=dict(smoke=0, formal=92),
+            attempts={
+                "q": dict(
+                    status="FAILED", stage="formal", reason=reason, updates=92, finished_unix_s=2
+                )
+            },
+        ),
+    )
+    engine = ref(
+        donor / "engine_failure.json",
+        dict(
+            error=reason,
+            updates_used=92,
+            physical_tick=58960,
+            reported_before_application_shutdown=True,
+        ),
+    )
+    fault = ref(
+        donor / "runtime_fault_detail.json",
+        dict(
+            updates_used=92,
+            physical_tick=58960,
+            severe_penetration_m=0.005,
+            matrix_contact=dict(
+                family=[1],
+                grade_deg=[10],
+                invalid_contact_stream=[False],
+                matrix_fault=[True],
+                minimum_native_gap_m=[-0.0052],
+                minimum_protection_gap_m=[-0.0051],
+            ),
+        ),
+    )
+    new_course = deepcopy(course)
+    repaired = matrix.maneuver_scene(compact_grid=True, grade_impact_repair=True)
+    job = replace(
+        job,
+        name=target.name,
+        limits=replace(job.limits, formal_updates=10000),
+        curriculum=replace(job.curriculum, stages=(new_course,)),
+        initialization=replace(job.initialization, checkpoint=cp, sha256=last["sha256"]),
+        assets={
+            **job.assets,
+            matrix.SCENE: repaired,
+            "branch_course": new_course,
+            "historical_online_updates": 3170,
+            "original_online_limit": 13170,
+            "new_independent_authorization": True,
+            "source_online_updates": 3081,
+        },
+    )
+    new_course["confirmation_execution_sha256"] = confirmation_execution_identity(job)
+    probe = ref(
+        tmp_path / "probe.json",
+        dict(
+            version="motion_m09_grade_impact_ab_v1",
+            condition="candidate128",
+            source_sha256=last["sha256"],
+            scene_sha256=json_digest(repaired),
+            ppo_updates=0,
+            native_tick_s=0.001,
+            native_ticks=15020,
+            solver_iterations=[128, 8],
+            hard_penetration_m=0.005,
+            main_wheel_rest_offset_m=0.0,
+            fault_rows=[],
+            any_invalid_contact_stream=False,
+            lower_gap_m=-0.003,
+            parking_rows=76,
+            double_wheel_support_rows=76,
+            grade_rows=76,
+        ),
+    )
+    transition = dict(
+        version=M09_GRADE_REPAIR,
+        engine_failure=engine,
+        fault=fault,
+        probe=probe,
+        charged_without_checkpoint=89,
+    )
+    grant = ref(
+        tmp_path / "grant.json",
+        dict(
+            status="APPROVED",
+            run_id=target.name,
+            branch="motion",
+            updates=10000,
+            preserved_consumption=3170,
+            retired_remaining_updates=6830,
+        ),
+    )
+    settlement = ref(
+        tmp_path / "settlement.json",
+        dict(
+            state=stop,
+            budget=ledger,
+            consumed_total=3170,
+            retired_remaining_updates=6830,
+            m09_transition=transition,
+        ),
+    )
+    row = dict(
+        branch="motion",
+        run_id=target.name,
+        run_path=str(target),
+        smoke_updates=0,
+        formal_updates=10000,
+        source_sha256=last["sha256"],
+        output_contract_sha256=job.assets["output_contract_sha256"],
+        execution_sha256=new_course["confirmation_execution_sha256"],
+    )
+    allocation = ref(
+        tmp_path / "allocation.json",
+        dict(
+            version="selected_branch_shared_allocations_v1",
+            settlement_sha256=settlement["sha256"],
+            already_consumed_updates=3170,
+            remaining_before_allocation=10000,
+            allocations=[row],
+        ),
+    )
+    job.assets["branch_initialization"] = ref(
+        tmp_path / "branch.json",
+        dict(
+            version=ALLOCATED_COURSE,
+            branch="motion",
+            branch_updates=0,
+            budget_status="MOTION_TRAINING",
+            source=dict(last, model_local_update=3, full_checkpoint=True),
+            source_run=old,
+            observed_state=stop,
+            observed_budget=ledger,
+            output_contract=ref(job.assets["output_contract"]),
+            center_binding=center,
+            source_model_online_updates=3081,
+            source_model_progress_updates=1816,
+            authorization_spent_updates=3170,
+            shared_remaining_updates=6830,
+            retired_remaining_updates=6830,
+            rolled_back_updates_not_refunded=True,
+            preserve_course=True,
+            target_course_sha256=json_digest(new_course),
+            settlement=settlement,
+            allocation=allocation,
+            new_authorization=grant,
+            m09_transition=transition,
+        ),
+    )
+    assert require_allocated(job) == row
+    restored = _resolve_source(job, None).payload
+    assert restored["course_updates"] == 1003
+    after = restored["motion_course_state"]
+    assert state["levels"] == after["levels"] and after["stage"] == 3
+    assert not any(after["streaks"].values()) and not any(after["regressions"].values())
+    assert after["configuration"] == new_course and "completed_episode_statistics" not in restored
+    assert torch.equal(restored["actor"]["w"], model) and restored["model_online_updates"] == 1816
+    with pytest.raises(ValueError, match="scoped TGS"):
+        require_allocated(replace(job, assets={**job.assets, matrix.SCENE: assets[matrix.SCENE]}))
+    with pytest.raises(ValueError, match="scoped TGS"):
+        require_allocated(replace(job, storage=replace(job.storage, checkpoint_every_updates=10)))
+    with pytest.raises(ValueError, match="有界分配不一致|full execution contract"):
+        require_allocated(replace(job, limits=replace(job.limits, formal_updates=16830)))
 
 
 def test_receiver_stages_keep_low_speed_and_base_rehearsal():

@@ -23,7 +23,9 @@ FULL_MATRIX_TRANSITION = "motion_v6_to_full_matrix_v8_v1"
 RUNOUT_TRANSITION = "motion_v6_to_runout_v7_v1"
 M09_TRANSITION = "motion_v10_to_m09_v11"
 M09_CONTINUATION = "motion_m09_v11_same_course_v1"
+M09_GRADE_REPAIR = "motion_m09_v11_grade_impact_v1"
 _M09_COURSE = "motion050_core_maneuver_m09_branch_v11"
+_MATRIX_SCENE = "motion_full_matrix_scene"
 
 
 def _matches_checkpoint(reference, update, path, sha):
@@ -145,8 +147,78 @@ def _verify_material_failure(record, paths, run, state, budget, selected):
         raise ValueError("Motion material restart requires its settled latest v10 checkpoint")
 
 
-def _verify_m09_settlement(record, paths, state, budget, selected, used):
+def _verify_m09_grade_fault(record, paths, run, state, budget, selected, used):
+    transition = record["m09_transition"]
+    run_path = Path(paths.resolve(record["source_run"]["path"])).resolve()
+    root = run_path.parent
+    if (
+        run_path.name != "run.json"
+        or root.name != run["run_id"]
+        or not run.get("logical_run_id")
+        or any(
+            Path(paths.resolve(record["observed_" + name]["path"])).resolve()
+            != root / (name + ".json")
+            for name in ("state", "budget")
+        )
+    ):
+        raise ValueError("Motion grade repair requires the original settled run files")
+    evidence = {}
+    for key, filename in (
+        ("engine_failure", "engine_failure.json"),
+        ("fault", "runtime_fault_detail.json"),
+    ):
+        proof = transition[key]
+        resolved = Path(paths.resolve(proof["path"])).resolve()
+        if resolved != root / filename or file_sha256(resolved) != proof["sha256"]:
+            raise ValueError("Motion grade fault evidence identity differs: " + key)
+        evidence[key] = paths.read(proof["path"])
+    engine, fault = evidence["engine_failure"], evidence["fault"]
+    matrix = fault["matrix_contact"]
+    old = run["config"]
+    attempt = budget["attempts"].get(state.get("attempt_id"), {})
+    error = "RuntimeError('step safety: runtime fault')"
+    gap = used - selected["model_local_update"]
+    if (
+        record["version"] != ALLOCATED_COURSE
+        or record.get("preserve_course") is not True
+        or record.get("selected_checkpoint_inventory") is not None
+        or old["curriculum"]["version"] != _M09_COURSE
+        or old["task"] != "motion"
+        or (state["status"], state["stage"], state["failure"]) != ("FAILED", "formal", error)
+        or (attempt.get("status"), attempt.get("stage"), attempt.get("reason"))
+        != ("FAILED", "formal", error)
+        or attempt.get("finished_unix_s") is None
+        or engine["error"] != error
+        or engine["reported_before_application_shutdown"] is not True
+        or not budget["authorized"]
+        or budget["limits"] != {k: old["limits"][k + "_updates"] for k in ("smoke", "formal")}
+        or budget["used"] != {"smoke": 0, "formal": used}
+        or any(a["status"] in ("SUBMITTED", "RUNNING") for a in budget["attempts"].values())
+        or sum(a["updates"] for a in budget["attempts"].values()) != used
+        or engine["updates_used"] != used
+        or fault["updates_used"] != used
+        or fault["physical_tick"] != engine["physical_tick"]
+        or transition["charged_without_checkpoint"] != gap
+        or not 0 <= gap < old["storage"]["checkpoint_every_updates"]
+        or Path(selected["path"]).resolve().parent != root / "checkpoints"
+        or matrix["family"] != [1]
+        or matrix["grade_deg"] != [10]
+        or matrix["invalid_contact_stream"] != [False]
+        or matrix["matrix_fault"] != [True]
+        or fault["severe_penetration_m"] != 0.005
+        or not all(
+            len(matrix[key]) == 1 and matrix[key][0] < -fault["severe_penetration_m"]
+            for key in ("minimum_native_gap_m", "minimum_protection_gap_m")
+        )
+    ):
+        raise ValueError("Motion grade repair needs the verified slope fault and settled PPO gap")
+
+
+def _verify_m09_settlement(record, paths, run, state, budget, selected, used):
     mode = record["m09_transition"].get("version")
+    if mode == M09_GRADE_REPAIR:
+        _verify_m09_grade_fault(record, paths, run, state, budget, selected, used)
+        return
     same_course = mode == M09_CONTINUATION
     directory = Path(paths.resolve(record["source_run"]["path"])).resolve().parent
     normally_stopped = state["status"] == "STOPPED_BOUNDED" and state["failure"] is None
@@ -227,7 +299,7 @@ def _read_preparation(record, paths):
         raise ValueError("课程准备的模型进度与实际消耗不一致")
     _check_selected_stair_checkpoint(record, paths, state, selected)
     if "m09_transition" in record:
-        _verify_m09_settlement(record, paths, state, budget, selected, used)
+        _verify_m09_settlement(record, paths, run, state, budget, selected, used)
     if "material_failure" in record:
         _verify_material_failure(record, paths, run, state, budget, selected)
     if record["version"] == TRANSFERRED_MOTION_COURSE:
@@ -317,6 +389,10 @@ def _read_preparation(record, paths):
                 != record.get("terminal_checkpoint_gap")
             )
             or settlement.get("material_failure") != record.get("material_failure")
+            or (
+                record.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR
+                and settlement.get("m09_transition") != record["m09_transition"]
+            )
         ):
             raise ValueError("旧结算未绑定实际消耗和退役余额")
     return {
@@ -528,17 +604,20 @@ def validate_source(job, loaded):
                     "Motion downhill must explicitly bind its source, geometry and course transition"
                 )
         preserve_course = record.get("preserve_course") is True
-        m09 = record.get("m09_transition", {}).get("version") == M09_TRANSITION
+        m09_mode = record.get("m09_transition", {}).get("version")
+        m09 = m09_mode == M09_TRANSITION
+        m09_grade = m09_mode == M09_GRADE_REPAIR
         if m09:
             _check_m09_source(
                 record["m09_transition"], original, current, source["motion_course_state"]
             )
         if preserve_course and (
-            record["version"] not in (PREPARATION, CONTINUED_COURSE)
+            record["version"]
+            not in (PREPARATION, CONTINUED_COURSE, *((ALLOCATED_COURSE,) if m09_grade else ()))
             or stair_continuation
-            or original["curriculum"] != current["curriculum"]
+            or (not m09_grade and original["curriculum"] != current["curriculum"])
             or source.get("motion_course_state", {}).get("configuration")
-            != job.assets["branch_course"]
+            != (original["assets"]["branch_course"] if m09_grade else job.assets["branch_course"])
             or any(
                 original["runtime"][k] != current["runtime"][k] for k in ("envs", "steps_per_env")
             )
@@ -830,6 +909,7 @@ def require_allocated(job):
         raise ValueError("前置smoke消耗不能退款或漏计")
     available = record["shared_remaining_updates"] - charged
     grant_ref = record.get("new_authorization")
+    m09_grade = record.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR
     if grant_ref:
         if not training or file_sha256(paths.resolve(grant_ref["path"])) != grant_ref["sha256"]:
             raise ValueError("独立新授权身份不同")
@@ -842,7 +922,7 @@ def require_allocated(job):
             or grant["updates"] <= 0
             or grant.get("preserved_consumption") != record["authorization_spent_updates"] + charged
             or (
-                full_matrix
+                (full_matrix or m09_grade)
                 and grant.get("retired_remaining_updates") != record["retired_remaining_updates"]
             )
             or job.assets.get("new_independent_authorization") is not True
@@ -947,8 +1027,8 @@ def require_allocated(job):
         or Path(entry["run_path"]).name != job.name
     ):
         raise ValueError("M09 is bound to one unrefreshed formal budget")
-    if record.get("m09_transition", {}).get("version") == M09_CONTINUATION:
-        _require_same_m09_course(job, record, paths, entry)
+    if m09_grade or record.get("m09_transition", {}).get("version") == M09_CONTINUATION:
+        _require_m09_continuation(job, record, paths, entry, grade_repair=m09_grade)
     if (
         job.limits.smoke_updates != entry["smoke_updates"]
         or job.limits.formal_updates != entry["formal_updates"]
@@ -961,7 +1041,7 @@ def require_allocated(job):
     return entry
 
 
-def _require_same_m09_course(job, record, paths, entry):
+def _require_m09_continuation(job, record, paths, entry, *, grade_repair):
     source_run = Path(paths.resolve(record["source_run"]["path"])).resolve().parent
     old = paths.read(record["source_run"]["path"])["config"]
     current = job.as_run_record()
@@ -976,6 +1056,16 @@ def _require_same_m09_course(job, record, paths, entry):
         "assets",
     }
     lineage_assets = {"branch_initialization", "source_release", "historical_online_updates"}
+    if grade_repair:
+        new_run_fields.add("curriculum")
+        lineage_assets |= {
+            _MATRIX_SCENE,
+            "branch_course",
+            "new_independent_authorization",
+            "original_online_limit",
+            "source_online_updates",
+        }
+        _require_m09_grade_repair(job, record, paths, old, current, entry)
     if (
         old["curriculum"]["version"] != _M09_COURSE
         or run == source_run
@@ -991,6 +1081,56 @@ def _require_same_m09_course(job, record, paths, entry):
         or job.assets["historical_online_updates"] != record["authorization_spent_updates"]
     ):
         raise ValueError("M09 same-course continuation must preserve the full execution contract")
+
+
+def _require_m09_grade_repair(job, record, paths, old, current, entry):
+    old_scene = old["assets"][_MATRIX_SCENE]
+    new_scene = current["assets"][_MATRIX_SCENE]
+    course = current["assets"]["branch_course"]
+    execution = course["confirmation_execution_sha256"]
+    expected_course = {**old["assets"]["branch_course"], "confirmation_execution_sha256": execution}
+    ref = record["m09_transition"]["probe"]
+    if file_sha256(paths.resolve(ref["path"])) != ref["sha256"]:
+        raise ValueError("Motion grade repair native probe SHA differs")
+    probe = paths.read(ref["path"])
+    if (
+        old_scene["version"] != "motion050_regular_grade_compact_grid_v1"
+        or new_scene
+        != {
+            **old_scene,
+            "version": "motion050_regular_grade_compact_grid_v2",
+            "grade_impact_iterations": [128, 8],
+        }
+        or course != expected_course
+        or current["curriculum"] != {**old["curriculum"], "stages": [expected_course]}
+        or json_digest(expected_course) != record["target_course_sha256"]
+        or not record.get("new_authorization")
+        or job.assets.get("new_independent_authorization") is not True
+        or job.assets["source_online_updates"] != record["source_model_online_updates"]
+        or job.assets["original_online_limit"]
+        != record["authorization_spent_updates"] + entry["formal_updates"]
+        or job.storage.checkpoint_every_updates != 100
+        or not job.notifications.enabled
+        or job.notifications.when != "terminal"
+        or probe["version"] != "motion_m09_grade_impact_ab_v1"
+        or probe["condition"] != "candidate128"
+        or probe["source_sha256"] != record["selected"]["sha256"]
+        or probe["scene_sha256"] != json_digest(new_scene)
+        or probe["ppo_updates"] != 0
+        or probe["native_tick_s"] != 0.001
+        or probe["native_ticks"] < 15000
+        or probe["solver_iterations"] != [128, 8]
+        or probe["hard_penetration_m"] != 0.005
+        or probe["main_wheel_rest_offset_m"] != 0.0
+        or probe["fault_rows"] != []
+        or probe["any_invalid_contact_stream"] is not False
+        or not -0.005 <= probe["lower_gap_m"] <= 0
+        or probe["parking_rows"] <= 0
+        or probe["double_wheel_support_rows"] != probe["grade_rows"]
+    ):
+        raise ValueError(
+            "Motion grade repair requires the scoped TGS change and loaded zero-PPO evidence"
+        )
 
 
 def _require_material_restart(job, record, paths, entries, entry, available):

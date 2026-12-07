@@ -277,6 +277,7 @@ def setup(env, config):
         *m.scene_configurations(),
         m.maneuver_scene(),
         m.maneuver_scene(compact_grid=True),
+        m.maneuver_scene(compact_grid=True, grade_impact_repair=True),
     ):
         raise ValueError("Motion matrix collision declaration differs")
     grade_contact = config.get("grade_contact")

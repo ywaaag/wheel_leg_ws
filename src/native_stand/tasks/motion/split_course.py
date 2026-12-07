@@ -326,6 +326,11 @@ class SplitCourse:
                     state["regressions"][axis] = 0
         state["confirmation_conditions"] = identities
 
+    def rebind_execution(self, state, configuration, *, envs):
+        """Keep learned levels; pending confirmations cannot cross execution identities."""
+        state["configuration"] = copy.deepcopy(configuration)
+        self._rebind_confirmations(state, envs=envs)
+
     def task_rows(self, state, envs):
         cfg = validate_configuration(state["configuration"])
         if state["version"] != self.VERSION or envs < 1:

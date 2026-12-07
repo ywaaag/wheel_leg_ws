@@ -1,0 +1,15 @@
+{
+  "assets": {
+    "motion_full_matrix_scene": {
+      "version": "motion050_regular_grade_compact_grid_v2",
+      "grade_impact_iterations": [128, 8]
+    }
+  },
+  "storage": {
+    "checkpoint_every_updates": 100
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "chain_wall_s": null
+  }
+}
