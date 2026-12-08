@@ -337,7 +337,7 @@ def create_run(
     return directory
 
 
-def _startup_events(reader, deadline, *, wait_first_update):
+def _startup_events(reader, deadline, *, wait_first_update, wait_for_saved_update=False):
     """Read one bounded handshake from the existing worker pipe."""
     messages, pending = [], b""
     try:
@@ -357,8 +357,15 @@ def _startup_events(reader, deadline, *, wait_first_update):
                 except (ValueError, UnicodeError):
                     messages.append({"status": "UNKNOWN", "reason": "malformed handshake"})
             if (
-                not wait_first_update
-                or any(m.get("first_update_verified") for m in messages)
+                (not wait_first_update and not wait_for_saved_update)
+                or any(
+                    m.get(
+                        "first_saved_update_verified"
+                        if wait_for_saved_update
+                        else "first_update_verified"
+                    )
+                    for m in messages
+                )
                 or any(
                     m.get("status") in ("FAILED", "COMPLETED", "STOPPED_BOUNDED") for m in messages
                 )
@@ -512,7 +519,12 @@ def submit(
     log.close()
     identity = process_state(child.pid)
     deadline = time.monotonic() + wait_s
-    messages, eof = _startup_events(reader, deadline, wait_first_update=wait_first_update)
+    messages, eof = _startup_events(
+        reader,
+        deadline,
+        wait_first_update=wait_first_update,
+        wait_for_saved_update=job.diagnostics.get("startup_wait_for_saved_update") is True,
+    )
     handshake_message = (
         messages[-1] if messages else {"status": "UNKNOWN", "reason": "handshake not delivered"}
     )

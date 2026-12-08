@@ -1,4 +1,4 @@
-"""Attribute solver contacts to one downhill lane's actual horizontal treads."""
+"""Reduce isolated downhill tread or custom matrix terrain contacts."""
 
 from __future__ import annotations
 
@@ -72,7 +72,8 @@ def _reduce(
                     result[i, gap_index] = wp.min(result[i, gap_index], gap)
                 tread = wp.int32(wp.floor(-p[2] / rise + 0.5))
                 if (
-                    tread >= 0
+                    n_steps > 0
+                    and tread >= 0
                     and tread <= n_steps
                     and wp.abs(gap) <= margin
                     and wp.abs(p[0]) <= width * 0.5 + margin
@@ -105,6 +106,11 @@ class ContactPairs:
 
         from native_stand.tasks.motion import downhill as d
 
+        risers = (
+            None if custom_collider is not None else getattr(env, "motion_downhill_risers", None)
+        )
+        if track_runout and risers is None:
+            raise ValueError("Runout tracking requires downhill tread geometry")
         names = tuple(env.sensor.body_names)
         scene_path = collider_path if custom_collider is None else custom_collider
         row_by_env = {env_id: i for i, env_id in enumerate(ids.cpu().tolist())}
@@ -161,7 +167,12 @@ class ContactPairs:
             [paths[path][0] for path in actual], device=env.device, dtype=torch.int32
         )
         self._origins = env.scene.env_origins[ids].contiguous()
-        self._risers = env.motion_downhill_risers[ids].int().contiguous()
+        # Custom surfaces use raw filtered load and separation only.
+        self._risers = (
+            torch.zeros_like(ids, dtype=torch.int32).contiguous()
+            if risers is None
+            else risers[ids].int().contiguous()
+        )
         self.rows = wp.from_torch(self._rows)
         self.origins = wp.from_torch(self._origins, dtype=wp.vec3)
         self.risers = wp.from_torch(self._risers)
@@ -214,7 +225,7 @@ class ContactPairs:
             self.main_raw = raw[self.wheel]
         if self.track_runout:
             self.runout_load = self.result[self.wheel, -2]
-        wheels = self.result[self.wheel, : -2 if self.track_runout else -1]
+        wheels = self.result[self.wheel, : -2 if self.track_runout or self.track_gaps else -1]
         body = raw[self.body]
         guide = raw[self.guide]
         invalid = (raw[self.wheel] < 0).any(-1) | (body < 0).any(-1) | (guide < 0).any(-1)

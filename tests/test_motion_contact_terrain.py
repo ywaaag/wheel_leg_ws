@@ -150,6 +150,63 @@ def test_readback_mismatch_is_rejected_and_nonwheel_material_is_untouched():
         contact.reset(torch.tensor([1]))
 
 
+def test_verified_reset_recovers_left_wheel_after_final_cross_view_mismatch():
+    contact, dr, io, _ = contact_fixture()
+    dr.mu = torch.zeros(4, 2)
+    left, right = contact.wheels
+    before = io.mat.clone()
+    desired = torch.tensor([[0.0, 0.0, 0.0, 0.0], [100_000.0, 200_000.0, 600.0, 1200.0]])
+    rows = torch.tensor([0, 1])
+    friction = torch.tensor([[0.7, 0.8], [0.9, 1.0]])
+    bounce = torch.tensor([[0.2, 0.4], [0.0, 0.0]])
+    right_set = right.set_material_properties
+
+    def alias_after_right_write(data, ids):
+        right_set(data, ids)
+        # The left wheel passed its individual readback before this write.
+        io.mat[0, left.column, 2] = -388178.1875
+        io.sd[0, left.column] = torch.tensor([388178.1875, 1302.529296875])
+        io.mat[1, left.column, :2] = 0.5
+        io.sd[1, left.column] = 0
+
+    right.set_material_properties = alias_after_right_write
+    contact.reset_verified(rows, rows, desired, friction, bounce, torch.full((2,), 0.5))
+    assert contact.cross_view_repairs == 1
+    torch.testing.assert_close(io.mat[0, [1, 4], 2], bounce[0])
+    torch.testing.assert_close(io.mat[rows[:, None], [1, 4], 0], friction)
+    torch.testing.assert_close(contact.actual[rows], desired)
+    torch.testing.assert_close(io.mat[2:], before[2:])
+    torch.testing.assert_close(io.mat[:, [0, 2, 3]], before[:, [0, 2, 3]])
+
+
+def test_verified_reset_fails_closed_for_persistent_articulation_disagreement():
+    contact, dr, io, _ = contact_fixture()
+    dr.mu = torch.full((4, 2), 0.5)
+    native_read = io.get_material_properties
+    reads = 0
+
+    def always_wrong():
+        nonlocal reads
+        reads += 1
+        result = native_read().clone()
+        result[2, 4, 2] = 0.4
+        return result
+
+    io.get_material_properties = always_wrong
+    rows = torch.tensor([2])
+    with pytest.raises(RuntimeError, match=r"rows=\[2\].*bad_wheels=\[\[False, True\]\]"):
+        contact.reset_verified(
+            rows,
+            rows,
+            torch.zeros(1, 4),
+            torch.full((1, 2), 0.5),
+            torch.zeros(1, 2),
+            torch.zeros(1),
+        )
+    assert reads == 4 and contact.cross_view_repairs == 0
+    assert dr.restitution[2].tolist() == pytest.approx([0.2, 0.2])
+
+
 def test_native_warp_frontend_uses_explicit_float_uint8_and_indices(monkeypatch):
     import warp as wp
 

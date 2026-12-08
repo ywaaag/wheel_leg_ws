@@ -204,7 +204,8 @@ def test_wide_actor_fresh_critic_std_and_bank_optimizer_resume(tmp_path):
     )
 
 
-def test_wide_production_dependency_preparation_uses_actor_admission(tmp_path):
+@pytest.mark.parametrize("existing_credit", [False, True])
+def test_wide_production_dependency_preparation_uses_actor_admission(tmp_path, existing_credit):
     from types import SimpleNamespace as NS
     from native_stand.artifacts.model_refs import ModelIndex
     from native_stand.artifacts.io import read_json
@@ -214,6 +215,21 @@ def test_wide_production_dependency_preparation_uses_actor_admission(tmp_path):
     source = training_source(
         payload, job, contract, dict(actor_hidden_dims=[8], critic_hidden_dims=[8])
     )
+    if existing_credit:
+        from native_stand.artifacts.motion_actor_admission import WARM_START
+
+        branch = source["branch_initialization_record"]
+        ref = branch["allocation"]
+        branch.update(
+            version=WARM_START,
+            r2_state=ref,
+            r2_budget=ref,
+            independent_holdout=ref,
+            baseline=ref,
+            warm_start={"authorization": ref},
+            baseline_start_authorization=ref,
+            prior_failed_zero=ref,
+        )
     adapter = MotionProductionAdapter()
     adapter.job = job
     adapter.source = source

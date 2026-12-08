@@ -1,0 +1,1454 @@
+{
+  "preset": "motion48_supported_v1",
+  "name": "motion050_core_maneuver_m09_v11_u513_remaining7922",
+  "task": "motion",
+  "backend": "isaac",
+  "algorithm": "ppo",
+  "model": {
+    "actor_hidden_dims": [
+      2048,
+      1024,
+      512
+    ],
+    "critic_hidden_dims": [
+      512,
+      512,
+      256
+    ],
+    "actor_input": 31,
+    "critic_input": 881,
+    "critic_privileged_version": "motion48_height_bank_contact_causal881_v1",
+    "action_version": "motion_multiheight020_support_center_050_80_v1",
+    "kind": "mlp"
+  },
+  "observation": {
+    "critic_dim": 881
+  },
+  "action": {
+    "leg_scale_rad": 0.5,
+    "wheel_scale_rad_s": 80.0,
+    "version": "motion_multiheight020_support_center_050_80_v1"
+  },
+  "initialization": {
+    "mode": "full",
+    "checkpoint": "/home/kellen/wheel_leg_training_data/motion050_core_maneuver_v10_f102afc1_formal_8435_r2/checkpoints/model_update_513.pt",
+    "sha256": "885cf8583f897cafb50795628496344aaf9cce95ed02e66334d82cf6b37053f9"
+  },
+  "reward": {
+    "version": "motion050_core_maneuver_reward_v10",
+    "dt": 0.01,
+    "weights": [
+      0.5,
+      4.0,
+      2.0,
+      1.0,
+      2.0,
+      2.0,
+      -1.0,
+      -0.5,
+      -0.5,
+      -0.2,
+      -0.3,
+      -0.15,
+      -0.02,
+      -0.002
+    ],
+    "fields": {
+      "scale_corrections": {
+        "version": "motion_supported_physical_scale_corrections_v1",
+        "linear_wide_mps": 0.8,
+        "linear_narrow_mps": 0.1,
+        "linear_weight": 4.0,
+        "linear_tail_scale_mps": 0.3,
+        "linear_tail_weight": -1.0,
+        "yaw_wide_rad_s": 0.5,
+        "yaw_narrow_rad_s": 0.15,
+        "yaw_weight": 2.0,
+        "yaw_tail_scale_rad_s": 0.5,
+        "yaw_tail_weight": -0.5,
+        "narrow_mix": 0.25,
+        "effort_normalization": "per_env_effective_motor_caps",
+        "motor_effort_excludes": [
+          "NET",
+          "passive_friction",
+          "external_pulse"
+        ],
+        "input_scales_unchanged": [
+          1.5,
+          100.0
+        ],
+        "output_scales": [
+          0.5,
+          80.0
+        ],
+        "policy_dt_s": 0.01
+      },
+      "maneuver": {
+        "version": "motion48_bank_anchored_coarse_drift_reward_v2",
+        "dt": 0.01,
+        "height_weight": 4.0,
+        "height_wide_m": 0.06,
+        "height_narrow_m": 0.015,
+        "height_narrow_mix": 0.25,
+        "height_tail_weight": -0.75,
+        "height_tail_scale_m": 0.04,
+        "bank_reference": "FLU -atan(vx*yaw/g), soft reference only",
+        "bank_max_rad": 0.3,
+        "symmetry": "standing/straight only; reward, quality termination and assessment agree",
+        "physical_HF": "original integrated1ms term retained exactly; no extra policy dt",
+        "stand_drift_deadband_mps": 0.15,
+        "zero_position_hold": false,
+        "motor_effort": "actual motor/caps, NET excluded",
+        "actor_and_PD_dq": true,
+        "stand_drift_tail_weight": 1.5,
+        "stand_drift_tail_scale_mps": 0.3,
+        "nominal_source_retention": "balanced qualified training-only source states",
+        "precision_parking": false
+      },
+      "unified_level": {
+        "version": "motion_flat_relay_brake_drop_level_v4",
+        "policy_dt_s": 0.01,
+        "roll_reference_rad": 0.0,
+        "pitch_reference_rad": 0.0,
+        "fullchain_roll_scale_rad": 0.05,
+        "stand_drift_deadband_mps": 0.03,
+        "zero_position_hold": false,
+        "drop_absorption_ms": 350,
+        "standing_soft_penalty_weight": 0.375
+      },
+      "outcome_scoring": {
+        "version": "motion050_segmented_outcomes_m09_v6",
+        "short_focus_steps": 1500,
+        "dynamic_transition_grace_s": 0.75,
+        "dynamic_minimum_stable_response_steps": 5,
+        "dynamic_stop_speed_mps": 0.3,
+        "dynamic_speed_tolerance": {
+          "relative": 0.15,
+          "floor_mps": 0.2
+        },
+        "dynamic_transition_roll_pitch_peak_deg": [
+          5,
+          10
+        ],
+        "dynamic_steady_rms_peak_deg": [
+          3,
+          5
+        ],
+        "dynamic_steady_mirror_rms_rad": 0.06,
+        "turn_transition_peak_deg": 8,
+        "turn_phase_edges_s": [
+          4.5,
+          7.5,
+          23.0,
+          26.0
+        ],
+        "rough_directions": [
+          -1,
+          1
+        ],
+        "rough_roll_pitch_rms_deg": 5,
+        "rough_roll_pitch_peak_deg": 10,
+        "rough_flat_support_and_height_scoring": false,
+        "brake_tail_s": 0.5,
+        "brake_tail_ready_fraction": 0.9,
+        "brake_tail_vx_mae_mps": 0.3,
+        "brake_final_100ms_vx_mae_mps": 0.3,
+        "standing_vx_mae_mps": 0.3,
+        "standing_scored_planar_speed_peak_mps": 0.3,
+        "dynamic_brake_scored_vx_peak_mps": 0.3,
+        "brake_tail_vx_peak_mps": 0.3,
+        "drop_zero_vx_mps": 0.3,
+        "standing_DR050_retention_only": {
+          "planar_speed_mps_strictly_above": 0.45,
+          "consecutive_steps_to_fail": 10,
+          "policy_dt_s": 0.01,
+          "reported_exceedance_mps": [
+            0.3,
+            0.45
+          ]
+        },
+        "turn_symmetry_clock": "height_delayed_yaw_entry_and_original_exit",
+        "slope_parking": {
+          "policy_steps": [
+            1300,
+            1500
+          ],
+          "required_samples": 200,
+          "planar_speed_peak_mps": 0.3
+        },
+        "rough_nonwheel_contact": {
+          "scope": "own_H1_lane_only_excludes_main_and_guide_wheels",
+          "force_n_strictly_above": 2.0,
+          "sample_dt_s": 0.001
+        },
+        "drop_receive": {
+          "horizon_ms": 1700,
+          "tail_samples": 800,
+          "nominal_sample_dt_s": 0.001,
+          "good_samples": 760,
+          "dual_support_samples_strictly_above": 480,
+          "main_wheel_n_strictly_above": 2.0,
+          "non_main_wheel_n_strictly_above": 1.0,
+          "forward_error_mps": 0.35,
+          "lateral_speed_mps": 0.25,
+          "tilt_deg": 5.0,
+          "angular_speed_rad_s": 0.55,
+          "vertical_speed_mps": 0.18,
+          "height_error_m": 0.05,
+          "targets": [
+            [
+              2.5,
+              0.0,
+              0.34
+            ],
+            [
+              3.0,
+              0.0,
+              0.34
+            ],
+            [
+              3.0,
+              0.0,
+              0.34
+            ],
+            [
+              3.6,
+              0.0,
+              0.34
+            ],
+            [
+              3.6,
+              0.0,
+              0.34
+            ]
+          ],
+          "drop_cm": [
+            20,
+            25,
+            30
+          ],
+          "pitch_roll_deg": [
+            [
+              0,
+              0
+            ],
+            [
+              -5,
+              0
+            ],
+            [
+              5,
+              0
+            ],
+            [
+              0,
+              -2
+            ],
+            [
+              0,
+              2
+            ],
+            [
+              -5,
+              -2
+            ],
+            [
+              5,
+              2
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "assets": {
+    "runtime_template": "/home/kellen/wheel_leg_training_data/motion_preservation/20261116_wide050_pause/backup/wide050_ppo_ready_20261115_final/payload/runtime_template_local.json",
+    "runtime_template_sha256": "0de96949eb31de2823430d744b4e051035a68b4be5385866169bb83687392125",
+    "frozen_source_root": "/home/kellen/wheel_leg_training_data/dependencies/home/kellen/wheel_leg_native_train/isolated/2026_11_05__motion_supported2048_dqgain_ppo/runtime_view_r4/src",
+    "frozen_bundle": "/home/kellen/wheel_leg_training_data/dependencies/home/kellen/wheel_leg_native_train/isolated/2026_11_05__motion_supported2048_dqgain_ppo",
+    "physical_gpu_uuid": "GPU-e704e7d4-2965-4712-9759-ba6b9910bd72",
+    "wheel_identification_record": "/home/kellen/wheel_leg_training_data/dependencies/home/kellen/wheel_leg_native_train/artifacts/2026_11_2-09_16__v4_coupled_actuator_network/wheel_identification_receipt.json",
+    "wheel_identification_sha256": "74d096bbe5a451394471f5631aad2dbbab5dfaa6b2015bb68ac8f5c4f24d608f",
+    "center": {
+      "hip_above_root_m": 2.4e-05,
+      "wheel_radius_m": 0.06,
+      "equivalent_upper_m": 0.21,
+      "equivalent_lower_m": 0.25,
+      "hip_zero_deg": 47.1033888,
+      "active_zero_deg": 47.1080837,
+      "height_range_m": [
+        0.2,
+        0.4
+      ],
+      "height_command_m": 0.34,
+      "support_offset_table": {
+        "height_m": [
+          0.2,
+          0.22,
+          0.24,
+          0.26,
+          0.28,
+          0.3,
+          0.32,
+          0.34,
+          0.36,
+          0.38,
+          0.4
+        ],
+        "offset_rad": [
+          [
+            -0.020571343873936665,
+            -0.05702757119884094
+          ],
+          [
+            -0.11081284820703796,
+            -0.1555440107178515
+          ],
+          [
+            -0.3491564187176722,
+            -0.37790762516905463
+          ],
+          [
+            -0.348948829817821,
+            -0.37771180030381957
+          ],
+          [
+            -0.34882198437598766,
+            -0.37759639082806856
+          ],
+          [
+            -0.3487552522000352,
+            -0.37754057053821566
+          ],
+          [
+            -0.3435389986364944,
+            -0.3728135666205402
+          ],
+          [
+            -0.3310294178646732,
+            -0.36850653305619374
+          ],
+          [
+            -0.37905064299573055,
+            -0.392152213326292
+          ],
+          [
+            -0.3467577911753633,
+            -0.34899861273727373
+          ],
+          [
+            -0.4210038034297835,
+            -0.4434557257496142
+          ]
+        ]
+      }
+    },
+    "prefix_onnx": "/home/kellen/wheel_leg_training_data/dependencies/home/kellen/wheel_leg_native_train/deployment_protocol/2026_11_07__motion_C0_standing_trial/actor.onnx",
+    "prefix_sha256": "d62620da617263c51555de89118645dab4cb19edca2df477e145d9c3e322c082",
+    "prefix_identity": "frozen C0, same multiheight center015/80",
+    "prefix_output_contract": "/home/kellen/wheel_leg_native_train/deployment_protocol/2026_11_07__motion_C0_standing_trial/output_contract.json",
+    "prefix_output_contract_sha256": "1db5cb51a7d102e738a6ddeb65406f8108463f6eac3dca1be430f9587e4734e5",
+    "center_definition_canonical_json_sha256": "6dfa69ab4c7b904d08dcf4f52d4a74392bfb3ffc84ae6879781a8a206e8e5c97",
+    "delayed_execution": {
+      "version": "motion48_v4_wheel_reported_delay_actor20_dr_v2",
+      "actor_packet_nominal_ms": 20,
+      "actor_leg_packet_nominal_ms": 20,
+      "actor_packet_DR_support_ms": [
+        0,
+        10,
+        20
+      ],
+      "target_nominal_ms": 5,
+      "wheel_channels": [
+        2,
+        5
+      ],
+      "wheel_transport_nominal_ms": [
+        7,
+        11
+      ],
+      "wheel_tau_ms": [
+        0.0,
+        0.0
+      ],
+      "wheel_transport_DR_halfwidth_ms": 4.0,
+      "wheel_delay_semantics": "reported combined onset, represented once as post-PD transport; not an independently measured pure delay",
+      "leg_response": "complete V4 tuple and existing DR; no additional20ms motor delay",
+      "DR": "existing reset-only per-env curriculum, nominal anchors retained",
+      "previous": "actual locally adopted physical target; not sensor-delayed",
+      "input_scales": [
+        1.5,
+        100.0
+      ],
+      "motor_limits_unchanged": false
+    },
+    "motor_limits": {
+      "version": "motion_motor48_leg40_v1",
+      "leg_nm": 40.0,
+      "wheel_nm": 4.8,
+      "motor_caps_nm": [
+        40.0,
+        40.0,
+        4.8,
+        40.0,
+        40.0,
+        4.8
+      ],
+      "wheel_current_raw": 16069.65174129353,
+      "NET_and_passive_force_inside_motor_cap": false,
+      "input_scales": [
+        1.5,
+        100.0
+      ],
+      "action_scales": [
+        0.15,
+        80.0
+      ]
+    },
+    "resource_mode": "shared by explicit user authorization; preserve reserved-session exclusions",
+    "terrain_scene": {
+      "version": "motion_H1_periodic_grid_scene_v2",
+      "families": [
+        "steep_waves_H1",
+        "cobblestones_H1",
+        "broken_rubble_H1",
+        "pitted_road_H1"
+      ],
+      "length_m": 6.0,
+      "width_m": 3.0,
+      "cell_m": 0.02,
+      "repetitions": 25,
+      "spawn_x_m": 12.1,
+      "critic_context": "881; vertical root height over actual local collision triangle; actual wheel K/C",
+      "assets": [
+        {
+          "family": "steep_waves_H1",
+          "usd": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/steep_waves_H1/terrain.usdc",
+            "sha256": "1979226deccc6a90f07c07cbc0a6938d89c14e580a2d916e8919252a405b5a42"
+          },
+          "heights": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/steep_waves_H1/heightfield.npz",
+            "sha256": "460d310abcba8a6123912f801538933ee978a5ace4fb04968530d23697613a7e"
+          }
+        },
+        {
+          "family": "cobblestones_H1",
+          "usd": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/cobblestones_H1/terrain.usdc",
+            "sha256": "99587daf1ff3ffee6dc0818e9d908f8f47f9309c379505aba9508dce928a9261"
+          },
+          "heights": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/cobblestones_H1/heightfield.npz",
+            "sha256": "fcb9e4a1bf92a6040964d86e6c34b70e9fcc02822f638ccd543364b4171e7631"
+          }
+        },
+        {
+          "family": "broken_rubble_H1",
+          "usd": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/broken_rubble_H1/terrain.usdc",
+            "sha256": "2b21ea316e01b15b3f48f8edb1255291c9689e3216e49dfa06c6b4aeb832d631"
+          },
+          "heights": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/broken_rubble_H1/heightfield.npz",
+            "sha256": "5369f79d844f05dd95f7cadd14f7ccb9932a4b264129d8707c204fc11d030c64"
+          }
+        },
+        {
+          "family": "pitted_road_H1",
+          "usd": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/pitted_road_H1/terrain.usdc",
+            "sha256": "1d29e9177db14c9ccc9216ff03c0b0d1022dc244bce66db6522a1ac211775234"
+          },
+          "heights": {
+            "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/candidate/assets/terrains/motion_H1_periodic_v2/pitted_road_H1/heightfield.npz",
+            "sha256": "d5e88988ade36461526486ae8c7f1c1b7e5f841a7d33561a690721c76fc114f3"
+          }
+        }
+      ],
+      "boundary_policy": "terminated_then_legal_reset; invalid terminal height excluded; no fictitious plane or timeout bootstrap",
+      "boundary_margin_m": 0.12,
+      "lateral_repetitions": 3,
+      "seam_contract": "periodic_C0_edges_v1",
+      "horizon_guard": {
+        "episode_s": 30.0,
+        "forward_speed_mps": 3.6,
+        "distance_factor": 1.2
+      }
+    },
+    "application_lifecycle": {
+      "fast_shutdown": false,
+      "worker_finalizes_after_close": true,
+      "owner": "worker_atexit"
+    },
+    "wheel_contact_dr": {
+      "version": "motion_wheel_contact_reset_DR_v1",
+      "sampling": "reset_only",
+      "profiles": [
+        0
+      ],
+      "compliant_probability": 0.5,
+      "stiffness_n_m": [
+        100000.0,
+        1000000.0
+      ],
+      "damping_ns_m": [
+        500.0,
+        3000.0
+      ],
+      "units": "native force spring N/m and Ns/m per contact; not acceleration spring",
+      "basis": "engineering hypothesis, not real wheel-ground identification",
+      "nominal": "rigid; no compliant-contact sampling or policy RNG consumption",
+      "enable_scope": "half of combined DR rows, other cohorts retain rigid contact",
+      "ground": "rigid; sole compliant wheel material determines normal spring-damper"
+    },
+    "framework_dependency": {
+      "root": "/home/kellen/\u684c\u9762/IsaacLab-3.0",
+      "manifest": {
+        "path": "/home/kellen/wheel_leg_training_data/motion_preservation/20261113_r15_u1500/wheel_leg_motion/sdk/full_manifest.json",
+        "sha256": "31f6d31060dab74f044ff2633c7da0deadb93cb0c24e6c6163ebcf03c54d5974"
+      },
+      "reason": "remote image current API lacks clone_environments; fixed exact local smoke SDK, PhysX unchanged"
+    },
+    "motion_execution_optimization": {
+      "version": "motion_v4_tensor_execution_v2",
+      "compile_tensor_tick": true
+    },
+    "path_mapping": {
+      "path": "/home/kellen/wheel_leg_training_data/history/motion_stair_longtrain_preparation_20261117/local_launch/runtime_paths.json",
+      "sha256": "dfc7bcf950a0d2ebaac9d27f18cc627e2538f8ddbd161f34749159cddaedac90"
+    },
+    "support_center_policy_binding": {
+      "path": "/home/kellen/wheel_leg_training_data/history/motion_stair050_development_20261117/foundation/center_binding.json",
+      "sha256": "14667ac209547cd3588b04d8b5e836acbf6163c2ebd7fdb35e570fd60fa1bc40"
+    },
+    "modal_basis": {
+      "path": "/home/kellen/wheel_leg_training_data/dependencies/home/kellen/wheel_leg_native_train/isolated/2026_11_05__motion_supported2048_dqgain_ppo/modal_basis.json",
+      "sha256": "e03d46c911370dca047d971aa78a704e2a7edd48599d834a250b0faa548f59ff"
+    },
+    "motion_model_property_reset": "motion_physx_property_reset_v1",
+    "motion_unified_level": {
+      "receive": {
+        "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion050_unified_v3_20261127/closed_chain_receive_bank_v2.json",
+        "sha256": "50c1a9a3e3876d4d89c09a3ae52fe8a3a49f782c08245250fd881860b64c1658"
+      },
+      "drop": {
+        "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion050_unified_v3_20261127/closed_chain_drop_bank_v1.json",
+        "sha256": "69f606a0900dba8fe26697801b861f3cd32dd2521f67d1388c18160c8a36db2c"
+      },
+      "solver": "source_motion_tgs",
+      "physical_evidence": {
+        "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion050_unified_v3_20261127/drop_physical_gate_source_motion_tgs.json",
+        "sha256": "e19c987c66f9dfc54c17947d01a4fb18fe0480b9fde0b24d95fe20e3d73b34c5"
+      }
+    },
+    "motion_full_matrix_scene": {
+      "version": "motion050_regular_grade_compact_grid_v1",
+      "grades_deg": [
+        5,
+        8,
+        10
+      ],
+      "wheel_radius_m": 0.06,
+      "spin_caps_radps": [
+        -15.0,
+        15.0
+      ],
+      "preflight_closure_m": 0.002,
+      "preflight_rigid_penetration_m": 0.001,
+      "solver_position_iterations": 64,
+      "solver_velocity_iterations": 8,
+      "solver_scope": "regular_grade_articulations_only",
+      "push_recovery_deadline_s": 5.0,
+      "wheel_material_write": "native_verified_wheel_material_grid_v1",
+      "grade_contact": {
+        "main_wheel_contact_offset_m": 0.03,
+        "rest_offset_m": 0.0,
+        "penetration_geometry": "exact_cylinder_against_regular_grade_top_v1"
+      },
+      "families": [
+        "grade"
+      ],
+      "origin_grid": {
+        "spacing_m": 1.5,
+        "max_envs": 4096
+      }
+    },
+    "output_contract": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion050_matrix_signed_spin_20261202.C0mkJUkq/wide_f102afc1_actor_only_delivery_20261203/output_contract.json",
+    "output_contract_sha256": "787199ffdaeb273bf8a98fb69370aac4b7902706964e7cd12eae5e75dc648536",
+    "preparation_only": false,
+    "new_independent_authorization": false,
+    "historical_online_updates": 2078,
+    "original_online_limit": 10000,
+    "source_policy_retention": {
+      "coefficient": 0.02,
+      "source_sha256": "9cef50361aa28e32875b69e1b01dbbed8d2941e3b2d6de2d00c7b931f9e626cb",
+      "commands": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          3.6,
+          0.0
+        ],
+        [
+          -3.6,
+          0.0
+        ]
+      ],
+      "maximum_states_per_cohort": 64,
+      "record_first_gradient": true,
+      "physical_output_scales": [
+        0.5,
+        0.5,
+        80.0,
+        0.5,
+        0.5,
+        80.0
+      ],
+      "output_contract_sha256": "787199ffdaeb273bf8a98fb69370aac4b7902706964e7cd12eae5e75dc648536",
+      "version": "supported_C0_qualified_nominal_source_KL_v2",
+      "mask": "on-policy student/nominal/no-event/level/supported at .34 m; no replay bank"
+    },
+    "branch_course": {
+      "version": "motion050_core_maneuver_m09_branch_v11",
+      "branch": "motion",
+      "initial_DR_level": 1,
+      "DR_amplitudes": [
+        0.25,
+        0.5
+      ],
+      "DR_enabled": true,
+      "confirmations": 2,
+      "regression_confirmations": 3,
+      "regression_pass_fraction": 0.35,
+      "minimum_ended": 16,
+      "minimum_complete_fraction": 0.9,
+      "task_pass_fraction": 0.7,
+      "review_every_updates": 100,
+      "command_program_version": "motion050_core_maneuver_schedule_v10",
+      "teacher_prefix_fraction": 0.0,
+      "old_confirmations_are_history": true,
+      "rough_terrain": "FOUR_STATIC_H1",
+      "symmetry": "flat standing and straight (including straight_micro_yaw) only; zero roll reference",
+      "height_range_m": [
+        0.2,
+        0.4
+      ],
+      "height_020_decoder": "EXPLICIT_BC_LOADED_CENTER",
+      "evidence": "normal ended on-policy episodes only; no independent certificate",
+      "source_retention_scope": "qualified on-policy .34 nominal [zero,+3.6,-3.6]; no mismatched old Actor labels or stair/rough/DR pullback",
+      "fractions": {
+        "clean": 0.08,
+        "combined": 0.07,
+        "anchors": 0.2,
+        "focus": 0.65
+      },
+      "anchors": {
+        "forward": [
+          3.6,
+          0,
+          0.34
+        ],
+        "backward": [
+          -3.6,
+          0,
+          0.34
+        ],
+        "yaw_positive": [
+          0,
+          2,
+          0.34
+        ],
+        "yaw_negative": [
+          0,
+          -2,
+          0.34
+        ],
+        "approach040": [
+          2,
+          0,
+          0.4
+        ],
+        "low_stand025": [
+          0,
+          0,
+          0.25
+        ],
+        "high_stand040": [
+          0,
+          0,
+          0.4
+        ]
+      },
+      "targets": {
+        "relay_brake025": [
+          [
+            0,
+            0,
+            0.25
+          ],
+          [
+            0,
+            0,
+            0.25
+          ],
+          [
+            0,
+            0,
+            0.25
+          ]
+        ],
+        "relay_brake_rise_launch": [
+          [
+            1.4,
+            0,
+            0.4
+          ],
+          [
+            1.7,
+            0,
+            0.4
+          ],
+          [
+            2.0,
+            0,
+            0.4
+          ]
+        ],
+        "drop_catch": [
+          [
+            2.5,
+            0.0,
+            0.34
+          ],
+          [
+            3.0,
+            0.0,
+            0.34
+          ],
+          [
+            3.0,
+            0.0,
+            0.34
+          ],
+          [
+            3.6,
+            0.0,
+            0.34
+          ],
+          [
+            3.6,
+            0.0,
+            0.34
+          ]
+        ],
+        "level_turn": [
+          [
+            1.5,
+            0.4,
+            0.34
+          ],
+          [
+            2.2,
+            0.6,
+            0.34
+          ],
+          [
+            3.0,
+            0.8,
+            0.34
+          ],
+          [
+            3.0,
+            1.0,
+            0.34
+          ],
+          [
+            3.6,
+            0.8,
+            0.34
+          ]
+        ],
+        "straight_micro_yaw": [
+          [
+            1.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            3.0,
+            0.0,
+            0.34
+          ]
+        ],
+        "dynamic_speed": [
+          [
+            1.5,
+            0.0,
+            0.34
+          ],
+          [
+            2.2,
+            0.0,
+            0.34
+          ],
+          [
+            3.0,
+            0.0,
+            0.34
+          ],
+          [
+            3.6,
+            0.0,
+            0.34
+          ]
+        ],
+        "rough_h1": [
+          [
+            0.8,
+            0.0,
+            0.34
+          ],
+          [
+            1.4,
+            0.0,
+            0.34
+          ],
+          [
+            2.0,
+            0.0,
+            0.34
+          ],
+          [
+            2.6,
+            0.0,
+            0.34
+          ]
+        ],
+        "multi_height": [
+          [
+            0.8,
+            0.5,
+            0.25
+          ],
+          [
+            1.35,
+            0.5,
+            0.25
+          ],
+          [
+            2.0,
+            0.5,
+            0.25
+          ],
+          [
+            3.0,
+            0.5,
+            0.25
+          ]
+        ],
+        "slope_ramp": [
+          [
+            1.0,
+            0,
+            0.34
+          ],
+          [
+            1.5,
+            0,
+            0.34
+          ],
+          [
+            2.0,
+            0,
+            0.34
+          ]
+        ],
+        "high_spin_negative": [
+          [
+            0,
+            -2.0,
+            0.34
+          ],
+          [
+            0,
+            -4.0,
+            0.34
+          ],
+          [
+            0,
+            -6.0,
+            0.34
+          ],
+          [
+            0,
+            -9.0,
+            0.34
+          ],
+          [
+            0,
+            -12.0,
+            0.34
+          ],
+          [
+            0,
+            -15.0,
+            0.34
+          ]
+        ],
+        "high_spin_positive": [
+          [
+            0,
+            2.0,
+            0.34
+          ],
+          [
+            0,
+            4.0,
+            0.34
+          ],
+          [
+            0,
+            6.0,
+            0.34
+          ],
+          [
+            0,
+            9.0,
+            0.34
+          ],
+          [
+            0,
+            12.0,
+            0.34
+          ],
+          [
+            0,
+            15.0,
+            0.34
+          ]
+        ],
+        "stand_disturbance": [
+          [
+            0,
+            0,
+            0.34
+          ]
+        ]
+      },
+      "initial_levels": {
+        "relay_brake025": 0,
+        "relay_brake_rise_launch": 1,
+        "drop_catch": 0,
+        "level_turn": 0,
+        "straight_micro_yaw": 0,
+        "dynamic_speed": 0,
+        "rough_h1": 0,
+        "multi_height": 0,
+        "slope_ramp": 0,
+        "high_spin_negative": 0,
+        "high_spin_positive": 0,
+        "stand_disturbance": 0
+      },
+      "focus_weights": {
+        "relay_brake025": 0.06,
+        "relay_brake_rise_launch": 0.06,
+        "drop_catch": 0.07,
+        "level_turn": 0.19,
+        "straight_micro_yaw": 0.04,
+        "dynamic_speed": 0.18,
+        "rough_h1": 0.04,
+        "multi_height": 0.19,
+        "slope_ramp": 0.055,
+        "high_spin_negative": 0.0175,
+        "high_spin_positive": 0.0175,
+        "stand_disturbance": 0.08
+      },
+      "straight_limit_mps": 3.6,
+      "pure_spin_limit_rad_s": 2.0,
+      "minimum_signed_yaw_gain": 0.75,
+      "retention_gate": {
+        "nominal_pass": 0.95,
+        "nominal_complete": 0.95,
+        "DR_pass": 0.5,
+        "DR_complete": 0.85
+      },
+      "DR_progression": "shared_strength_independent_of_task_axes",
+      "confirmation_execution_sha256": "a1d02016e00903e25fc543b82cfdfa853ee9ca76d583821cedfc3e91427cc3fa",
+      "terrain_by_axis": {},
+      "basis": "Motion v11 J07 receiver: restore 2.0/2.5 before extending speed"
+    },
+    "branch_initialization": {
+      "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion_m09_v11_20261205.ZyAo39Gw/continuation.json",
+      "sha256": "e662b7156343b25f22b0a3221fabb66961544c7d44d3f2f56040a412eb5af253"
+    },
+    "motion_relay_gpu_sharing": {
+      "mode": "identified_shared",
+      "excluded_sessions": [
+        "92a2290d-297d-4fab-ab6f-dfd02ae7c477",
+        "e9e0c9c8-051c-424f-8742-0027ef6f3dd2"
+      ],
+      "approved_viewers": [
+        {
+          "executable": "/opt/mid360_mujoco/.venv/bin/python",
+          "entrypoint": "rmul_rmuc_single_box_sim.py"
+        }
+      ]
+    },
+    "motion_m09_poses": {
+      "path": "/mnt/training-hdd/kellen-training/wheel_leg_training_data/history/motion_m09_v11_20261205.ZyAo39Gw/receiver_bank.json",
+      "sha256": "46f272553af34bfa1f61732fd26737f22570749df1203b3dcbea00184df08756"
+    }
+  },
+  "ppo": {
+    "learning_rate": 3e-05,
+    "critic_warmup_updates": 50,
+    "kl_limit": 0.015,
+    "max_actor_backtracks": 4,
+    "boundary_coefficient": 0.01,
+    "boundary_clip_probability": 0.1,
+    "dq_gain_coefficient": 0.0,
+    "dq_gain_threshold": 2.5,
+    "auxiliary_states": 128,
+    "exploration_leg_rad": 0.02,
+    "exploration_wheel_rad_s": 2.0
+  },
+  "curriculum": {
+    "version": "motion050_core_maneuver_m09_branch_v11",
+    "stage": 0,
+    "stages": [
+      {
+        "version": "motion050_core_maneuver_m09_branch_v11",
+        "branch": "motion",
+        "initial_DR_level": 1,
+        "DR_amplitudes": [
+          0.25,
+          0.5
+        ],
+        "DR_enabled": true,
+        "confirmations": 2,
+        "regression_confirmations": 3,
+        "regression_pass_fraction": 0.35,
+        "minimum_ended": 16,
+        "minimum_complete_fraction": 0.9,
+        "task_pass_fraction": 0.7,
+        "review_every_updates": 100,
+        "command_program_version": "motion050_core_maneuver_schedule_v10",
+        "teacher_prefix_fraction": 0.0,
+        "old_confirmations_are_history": true,
+        "rough_terrain": "FOUR_STATIC_H1",
+        "symmetry": "flat standing and straight (including straight_micro_yaw) only; zero roll reference",
+        "height_range_m": [
+          0.2,
+          0.4
+        ],
+        "height_020_decoder": "EXPLICIT_BC_LOADED_CENTER",
+        "evidence": "normal ended on-policy episodes only; no independent certificate",
+        "source_retention_scope": "qualified on-policy .34 nominal [zero,+3.6,-3.6]; no mismatched old Actor labels or stair/rough/DR pullback",
+        "fractions": {
+          "clean": 0.08,
+          "combined": 0.07,
+          "anchors": 0.2,
+          "focus": 0.65
+        },
+        "anchors": {
+          "forward": [
+            3.6,
+            0,
+            0.34
+          ],
+          "backward": [
+            -3.6,
+            0,
+            0.34
+          ],
+          "yaw_positive": [
+            0,
+            2,
+            0.34
+          ],
+          "yaw_negative": [
+            0,
+            -2,
+            0.34
+          ],
+          "approach040": [
+            2,
+            0,
+            0.4
+          ],
+          "low_stand025": [
+            0,
+            0,
+            0.25
+          ],
+          "high_stand040": [
+            0,
+            0,
+            0.4
+          ]
+        },
+        "targets": {
+          "relay_brake025": [
+            [
+              0,
+              0,
+              0.25
+            ],
+            [
+              0,
+              0,
+              0.25
+            ],
+            [
+              0,
+              0,
+              0.25
+            ]
+          ],
+          "relay_brake_rise_launch": [
+            [
+              1.4,
+              0,
+              0.4
+            ],
+            [
+              1.7,
+              0,
+              0.4
+            ],
+            [
+              2.0,
+              0,
+              0.4
+            ]
+          ],
+          "drop_catch": [
+            [
+              2.5,
+              0.0,
+              0.34
+            ],
+            [
+              3.0,
+              0.0,
+              0.34
+            ],
+            [
+              3.0,
+              0.0,
+              0.34
+            ],
+            [
+              3.6,
+              0.0,
+              0.34
+            ],
+            [
+              3.6,
+              0.0,
+              0.34
+            ]
+          ],
+          "level_turn": [
+            [
+              1.5,
+              0.4,
+              0.34
+            ],
+            [
+              2.2,
+              0.6,
+              0.34
+            ],
+            [
+              3.0,
+              0.8,
+              0.34
+            ],
+            [
+              3.0,
+              1.0,
+              0.34
+            ],
+            [
+              3.6,
+              0.8,
+              0.34
+            ]
+          ],
+          "straight_micro_yaw": [
+            [
+              1.0,
+              0.0,
+              0.34
+            ],
+            [
+              2.0,
+              0.0,
+              0.34
+            ],
+            [
+              3.0,
+              0.0,
+              0.34
+            ]
+          ],
+          "dynamic_speed": [
+            [
+              1.5,
+              0.0,
+              0.34
+            ],
+            [
+              2.2,
+              0.0,
+              0.34
+            ],
+            [
+              3.0,
+              0.0,
+              0.34
+            ],
+            [
+              3.6,
+              0.0,
+              0.34
+            ]
+          ],
+          "rough_h1": [
+            [
+              0.8,
+              0.0,
+              0.34
+            ],
+            [
+              1.4,
+              0.0,
+              0.34
+            ],
+            [
+              2.0,
+              0.0,
+              0.34
+            ],
+            [
+              2.6,
+              0.0,
+              0.34
+            ]
+          ],
+          "multi_height": [
+            [
+              0.8,
+              0.5,
+              0.25
+            ],
+            [
+              1.35,
+              0.5,
+              0.25
+            ],
+            [
+              2.0,
+              0.5,
+              0.25
+            ],
+            [
+              3.0,
+              0.5,
+              0.25
+            ]
+          ],
+          "slope_ramp": [
+            [
+              1.0,
+              0,
+              0.34
+            ],
+            [
+              1.5,
+              0,
+              0.34
+            ],
+            [
+              2.0,
+              0,
+              0.34
+            ]
+          ],
+          "high_spin_negative": [
+            [
+              0,
+              -2.0,
+              0.34
+            ],
+            [
+              0,
+              -4.0,
+              0.34
+            ],
+            [
+              0,
+              -6.0,
+              0.34
+            ],
+            [
+              0,
+              -9.0,
+              0.34
+            ],
+            [
+              0,
+              -12.0,
+              0.34
+            ],
+            [
+              0,
+              -15.0,
+              0.34
+            ]
+          ],
+          "high_spin_positive": [
+            [
+              0,
+              2.0,
+              0.34
+            ],
+            [
+              0,
+              4.0,
+              0.34
+            ],
+            [
+              0,
+              6.0,
+              0.34
+            ],
+            [
+              0,
+              9.0,
+              0.34
+            ],
+            [
+              0,
+              12.0,
+              0.34
+            ],
+            [
+              0,
+              15.0,
+              0.34
+            ]
+          ],
+          "stand_disturbance": [
+            [
+              0,
+              0,
+              0.34
+            ]
+          ]
+        },
+        "initial_levels": {
+          "relay_brake025": 0,
+          "relay_brake_rise_launch": 1,
+          "drop_catch": 0,
+          "level_turn": 0,
+          "straight_micro_yaw": 0,
+          "dynamic_speed": 0,
+          "rough_h1": 0,
+          "multi_height": 0,
+          "slope_ramp": 0,
+          "high_spin_negative": 0,
+          "high_spin_positive": 0,
+          "stand_disturbance": 0
+        },
+        "focus_weights": {
+          "relay_brake025": 0.06,
+          "relay_brake_rise_launch": 0.06,
+          "drop_catch": 0.07,
+          "level_turn": 0.19,
+          "straight_micro_yaw": 0.04,
+          "dynamic_speed": 0.18,
+          "rough_h1": 0.04,
+          "multi_height": 0.19,
+          "slope_ramp": 0.055,
+          "high_spin_negative": 0.0175,
+          "high_spin_positive": 0.0175,
+          "stand_disturbance": 0.08
+        },
+        "straight_limit_mps": 3.6,
+        "pure_spin_limit_rad_s": 2.0,
+        "minimum_signed_yaw_gain": 0.75,
+        "retention_gate": {
+          "nominal_pass": 0.95,
+          "nominal_complete": 0.95,
+          "DR_pass": 0.5,
+          "DR_complete": 0.85
+        },
+        "DR_progression": "shared_strength_independent_of_task_axes",
+        "confirmation_execution_sha256": "a1d02016e00903e25fc543b82cfdfa853ee9ca76d583821cedfc3e91427cc3fa",
+        "terrain_by_axis": {},
+        "basis": "Motion v11 J07 receiver: restore 2.0/2.5 before extending speed"
+      }
+    ]
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 7922,
+    "chain_wall_s": null,
+    "sample_limit": null,
+    "evaluation_wall_s": 0
+  },
+  "runtime": {
+    "envs": 4096,
+    "steps_per_env": 64,
+    "seed": 2026111502,
+    "device": "cuda:0",
+    "headless": true,
+    "source_release_root": "/mnt/training-hdd/kellen-training/source_releases",
+    "source_release_mount": "/mnt/training-hdd",
+    "source_release_mount_uuid": "ad7f4261-7b27-4ccc-9df0-509b5c7fc8e4"
+  },
+  "storage": {
+    "tensorboard": false,
+    "milestones": [
+      1,
+      2,
+      3,
+      500,
+      1000,
+      2000,
+      4000,
+      7000,
+      10000
+    ],
+    "max_output_bytes": 2147483648,
+    "terminal_reserve_bytes": 268435456,
+    "background_checkpoints": true
+  },
+  "diagnostics": {
+    "independent_evaluation": false,
+    "training_statistics_every_updates": 100,
+    "movement_components_version": "motion48_response_checked_physical_statistics_v2",
+    "transient_events_version": "motion_C0_force_off_recovery_statistics_v2",
+    "value_diagnostics_version": "motion_cohort_centered_value_diagnostics_v2",
+    "performance_measurement": true,
+    "runtime_fault_snapshot": true,
+    "startup_wait_for_saved_update": true
+  },
+  "source_root": "/home/kellen/wheel_leg_worktrees/motion/src",
+  "notifications": {
+    "enabled": true,
+    "transport": "hapi",
+    "target": "efdb6e8c-3b9f-4924-af78-0182cfda2298",
+    "when": "terminal"
+  }
+}

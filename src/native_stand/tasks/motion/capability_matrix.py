@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import numpy as np
 
+from .unified_level import ZERO_SPEED_MPS
+
 VERSION = "motion_capability_acceptance_v3"
+ZERO_SPEED_VERSION = "motion_capability_acceptance_v4"
 LEGACY_VERSION = "motion_capability_acceptance_v2"
 MODES = ("stand", "straight", "spin", "turn", "terrain", "height")
 LIMITS = {
@@ -40,6 +43,7 @@ def validate(config):
     if set(config) != {"version", "ability", "mode", "limits"} or config["version"] not in (
         VERSION,
         LEGACY_VERSION,
+        ZERO_SPEED_VERSION,
     ):
         raise ValueError("Explicit Motion capability acceptance required")
     if config["mode"] not in MODES or config["ability"] not in {f"M0{i}" for i in range(1, 9)}:
@@ -53,6 +57,12 @@ def validate(config):
         )
     ):
         raise ValueError("Finite explicit capability limits required")
+    if (
+        config["version"] == ZERO_SPEED_VERSION
+        and config["mode"] == "stand"
+        and any(limits.get(key) != ZERO_SPEED_MPS for key in ("vx_mae_mps", "speed_peak_mps"))
+    ):
+        raise ValueError("Motion v4 standing requires explicit 0.30 m/s MAE and planar peak")
     if config["mode"] in ("spin", "turn", "terrain") and set(limits) & {
         "mirror_rms_rad",
         "mirror_peak_rad",
@@ -65,7 +75,7 @@ def validate(config):
 def metrics(trace, case, summary):
     config = case["capability"]
     limits = config["limits"]
-    current = config["version"] == VERSION
+    current = config["version"] in (VERSION, ZERO_SPEED_VERSION)
     time = np.asarray(trace["time"])
     selected = (time >= case["score_window_s"][0]) & (time < case["score_window_s"][1])
     if selected.sum() < 1000:
@@ -84,10 +94,15 @@ def metrics(trace, case, summary):
     mirror = q[:, :2] - q[:, 2:] * [-1, 1]
     velocity = np.hypot(vx, take("vy"))
     world_evidence = True
-    if current and config["mode"] == "spin":
+    zero_stand = config["version"] == ZERO_SPEED_VERSION and config["mode"] == "stand"
+    if (current and config["mode"] == "spin") or zero_stand:
         world_evidence = all(k in trace for k in ("vx_world", "vy_world"))
         if world_evidence:
-            velocity = np.hypot(np.asarray(trace["vx_world"]), np.asarray(trace["vy_world"]))
+            velocity = (
+                np.hypot(take("vx_world"), take("vy_world"))
+                if zero_stand
+                else np.hypot(np.asarray(trace["vx_world"]), np.asarray(trace["vy_world"]))
+            )
     mirror_rms = np.sqrt(np.mean(mirror**2, axis=0))
     wheel = take("dq")[:, [2, 5]]
     target_yaw = command[:, 1]
@@ -119,6 +134,9 @@ def metrics(trace, case, summary):
     }
     if current and config["mode"] == "spin":
         checks["world_velocity_evidence"] = world_evidence
+    if zero_stand:
+        checks["world_velocity_evidence"] = world_evidence
+        checks["zero_velocity_command"] = bool((command[:, :2] == 0).all())
     for k, threshold in limits.items():
         if k in {
             "vx_fraction",

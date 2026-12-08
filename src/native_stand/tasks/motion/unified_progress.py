@@ -63,13 +63,25 @@ TURN_COLUMNS = ("seen_episodes", "pitch_peak_rad", "roll_peak_rad")
 
 
 class Progress:
-    def __init__(self, count, *, device, progressive=False, outcome=False, complete_matrix=False):
+    def __init__(
+        self,
+        count,
+        *,
+        device,
+        progressive=False,
+        outcome=False,
+        complete_matrix=False,
+        zero_speed=False,
+        maneuver=False,
+    ):
         def f(*cols):
             return torch.zeros((count, *cols), device=device)
 
         self.progressive = progressive
         self.outcome = outcome
         self.complete_matrix = complete_matrix
+        self.zero_speed = zero_speed
+        self.maneuver = maneuver
         self.brake_tick = torch.full((count,), -1, device=device, dtype=torch.long)
         self.rise_tick = self.brake_tick.clone()
         self.launch_tick = self.brake_tick.clone()
@@ -100,6 +112,14 @@ class Progress:
         self.drift_peak = f()
         self.tail_vx_sum = f()
         self.tail_last_vx_sum = f() if outcome else None
+        if zero_speed:
+            self.scored_drift_peak = f()
+            self.brake_tail_peak = f()
+        if maneuver:
+            self.drift_limit = f(2).new_tensor([u.ZERO_SPEED_MPS, u.matrix.DR_STAND_PEAK_MPS])
+            self.drift_over = f(2)
+            self.drift_run = f(2)
+            self.drift_longest = f(2)
         if outcome:
             self.turn_counts = f(2)
             self.turn_peaks = f(2, 2)
@@ -143,6 +163,13 @@ class Progress:
         self.leg_min[ids] = float("inf")
         self.start_tick[ids] = tick
         self.last_x[ids] = position
+        if self.zero_speed:
+            self.scored_drift_peak[ids] = 0
+            self.brake_tail_peak[ids] = 0
+        if self.maneuver:
+            self.drift_over[ids] = 0
+            self.drift_run[ids] = 0
+            self.drift_longest[ids] = 0
         if self.outcome:
             self.tail_last_vx_sum[ids] = 0
             self.turn_counts[ids] = 0
@@ -158,7 +185,7 @@ class Progress:
             self.impact_max[ids], torch.where(fresh, load.sum(-1), 0)
         )
 
-    def asymmetric(self, axis, tick):
+    def asymmetric(self, axis, tick, *, goals=None):
         air, buffer = u.cushion_window(self.touch_ms, tick)
         brakes = ((axis == u.BRAKE) | (axis == u.LAUNCH)) & (self.brake_tick < 0)
         asymmetric = brakes | ((axis == u.DROP) & (air | buffer))
@@ -166,10 +193,11 @@ class Progress:
             asymmetric |= (axis == u.DROP) & (self.settle_ms < 0)
         if self.outcome:
             age_ms = tick - self.start_tick
+            entry_ms = round(1000 * u.TURN_ENTER_S)
+            if goals is not None:
+                entry_ms = entry_ms + 10 * u.turn_entry_delay_steps(goals)
             asymmetric |= (
-                (axis == u.TURN)
-                & (age_ms < 1000 * u.TURN_RECOVERED_S)
-                & (age_ms >= 1000 * u.TURN_ENTER_S)
+                (axis == u.TURN) & (age_ms < 1000 * u.TURN_RECOVERED_S) & (age_ms >= entry_ms)
             )
         return asymmetric
 
@@ -212,6 +240,19 @@ class Progress:
             & (vy.abs() <= 0.15)
             & (posture[:, 9] <= torch.where(brake, 0.35, 0.40))
         )
+        if self.zero_speed:
+            # Relay brake acceptance and the launch controller's interlock are distinct.
+            brake_ready = torch.where(
+                brake,
+                good
+                & support
+                & pose
+                & ((height - 0.25).abs() <= 0.025)
+                & (vx.abs() <= u.ZERO_SPEED_MPS)
+                & (vy.abs() <= 0.15)
+                & (posture[:, 9] <= 0.35),
+                brake_ready,
+            )
         self.brake_streak.copy_(torch.where(brake_ready, self.brake_streak + 1, 0))
         stopped = (self.brake_tick < 0) & (self.brake_streak >= torch.where(brake, 15, 10))
         self.brake_x.copy_(torch.where(stopped, self.travel, self.brake_x))
@@ -254,6 +295,10 @@ class Progress:
         self.tail_count.add_(tail)
         tail_ready = brake_ready if self.outcome else brake_ready & (vx.abs() <= 0.05)
         self.tail_good.add_(tail & tail_ready)
+        if self.zero_speed:
+            self.brake_tail_peak.copy_(
+                torch.maximum(self.brake_tail_peak, torch.where(tail, vx.abs(), 0))
+            )
         self.tail_vx_sum.add_(torch.where(tail, vx.abs(), 0))
         if self.outcome:
             self.tail_last_vx_sum.add_(torch.where(tail & (step > u.SHORT_STEPS - 10), vx.abs(), 0))
@@ -273,7 +318,12 @@ class Progress:
             & pose
             & ~self.body_hit
             & ((height - goals).abs() <= 0.02)
-            & ((vx - command[:, 0]).abs() <= torch.where(command[:, 0] == 0, u.DEADBAND, 0.30))
+            & (
+                (vx - command[:, 0]).abs()
+                <= torch.where(
+                    command[:, 0] == 0, u.ZERO_SPEED_MPS if self.zero_speed else u.DEADBAND, 0.30
+                )
+            )
             & (posture[:, 9] <= 0.55)
             & (vy.abs() <= 0.15)
         )
@@ -295,14 +345,39 @@ class Progress:
         self.drift_peak.copy_(
             torch.maximum(self.drift_peak, torch.where(valid, linear.norm(dim=-1), 0))
         )
+        if self.zero_speed:
+            self.scored_drift_peak.copy_(
+                torch.maximum(self.scored_drift_peak, torch.where(scoring, linear.norm(dim=-1), 0))
+            )
+        if self.maneuver:
+            zero_stand = (
+                scoring & (target == 0).all(-1) & (axis != u.DYNAMIC) & (axis != u.SLOPE) & ~short
+            )
+            over = zero_stand[:, None] & (linear.norm(dim=-1)[:, None] > self.drift_limit)
+            self.drift_over.add_(over)
+            self.drift_run.copy_(torch.where(over, self.drift_run + 1, 0))
+            self.drift_longest.copy_(torch.maximum(self.drift_longest, self.drift_run))
         if self.outcome:
             age = step - 1  # The command in this physical sample was sent before increment.
-            enter = (age >= round(100 * u.TURN_ENTER_S)) & (age < round(100 * u.TURN_STEADY_S))
+            entry_age = age
+            if self.maneuver:
+                entry_age = age - u.turn_entry_delay_steps(goals)
+            enter = (entry_age >= round(100 * u.TURN_ENTER_S)) & (
+                entry_age < round(100 * u.TURN_STEADY_S)
+            )
             leave = (age >= round(100 * u.TURN_EXIT_S)) & (age < round(100 * u.TURN_RECOVERED_S))
             observed = torch.stack((enter, leave), -1) & (valid & (axis == u.TURN))[:, None]
             self.turn_counts.add_(observed)
             angles = torch.where(observed[..., None], posture[:, None, :2].abs(), 0.0)
             self.turn_peaks.copy_(torch.maximum(self.turn_peaks, angles))
+
+    def standing_peak_ok(self, ids, standing, relaxed):
+        peak_ok = self.scored_drift_peak[ids] <= u.ZERO_SPEED_MPS
+        if self.maneuver:
+            peak_ok = torch.where(
+                relaxed, self.drift_longest[ids, 1] < u.matrix.DR_STAND_PEAK_STEPS, peak_ok
+            )
+        return ~standing | peak_ok
 
     def turn_outcomes(self, ids):
         counts = self.turn_counts[ids]
@@ -343,11 +418,19 @@ class Progress:
             tail_ok = (
                 tail_complete
                 & (self.tail_good[ids] >= 50 * u.BRAKE_TAIL_GOOD_FRACTION)
-                & (self.tail_vx_sum[ids] <= 50 * u.BRAKE_TAIL_MAE_MPS)
-                & (self.tail_last_vx_sum[ids] <= 10 * u.BRAKE_LAST_100MS_MAE_MPS)
+                & (
+                    self.tail_vx_sum[ids]
+                    <= 50 * (u.ZERO_SPEED_MPS if self.zero_speed else u.BRAKE_TAIL_MAE_MPS)
+                )
+                & (
+                    self.tail_last_vx_sum[ids]
+                    <= 10 * (u.ZERO_SPEED_MPS if self.zero_speed else u.BRAKE_LAST_100MS_MAE_MPS)
+                )
             )
         else:
             tail_ok = tail_complete & (self.tail_good[ids] == 50)
+        if self.zero_speed:
+            tail_ok &= self.brake_tail_peak[ids] <= u.ZERO_SPEED_MPS
         passed = ~terminated & torch.where(
             brake,
             low_qualified & tail_ok & (self.travel[ids] <= 0.15),

@@ -145,7 +145,7 @@ def run_stage(
             context.checkpoint_error(update, exc)
             raise SaveFailed(f"后台checkpoint失败: update={update} stage={stage}") from exc
 
-    def save_now(update: int, actor_steps: int, *, defer=False, after_save=True) -> None:
+    def save_now(update: int, actor_steps: int, *, defer=False, after_save=True) -> dict | None:
         nonlocal last_saved_update, save_failed, writer, pending
         counters = {
             "stage_updates": completed,
@@ -300,6 +300,8 @@ def run_stage(
 
             # 首个更新落一份可恢复状态；其余按周期与阶段末尾保存。
             enqueued = due and background and index > 1 and not at_stage_end
+            if enqueued and (can_defer := getattr(adapter, "can_defer_checkpoint", None)):
+                enqueued = can_defer()
             saved = save_now(update, actor_steps, defer=enqueued) if due else None
             if timer.enabled:
                 record["performance_seconds"] = {

@@ -7,8 +7,8 @@ from .maneuver_reward import height_density
 from .scale_corrections import huber, replace_density, tracking_terms
 
 
-def configuration():
-    return {
+def configuration(*, zero_speed=False):
+    config = {
         "version": u.REWARD,
         "policy_dt_s": 0.01,
         "roll_reference_rad": 0.0,
@@ -18,16 +18,23 @@ def configuration():
         "zero_position_hold": False,
         "drop_absorption_ms": u.BUFFER_MS,
     }
+    if zero_speed:
+        config.update(
+            version="motion_flat_relay_brake_drop_level_v4",
+            standing_soft_penalty_weight=0.375,
+        )
+    return config
 
 
-def linear_density(velocity, command, config, *, full_zero_tracking):
+def linear_density(velocity, command, config, *, full_zero_tracking, soft_standing=False):
     error = velocity - command
     zero = command == 0
     excess = torch.relu(error.abs() - u.DEADBAND)
     full = torch.as_tensor(full_zero_tracking, dtype=torch.bool, device=zero.device)
     shaped = torch.where(zero & ~full, excess, error)
     track, tail = tracking_terms(shaped, config=config)
-    return track, tail - torch.where(zero, 1.5 * huber(excess / 0.10), 0)
+    coefficient = torch.where(torch.as_tensor(soft_standing, device=zero.device), 0.375, 1.5)
+    return track, tail - torch.where(zero, coefficient * huber(excess / 0.10), 0)
 
 
 def drop_masks(axis, touch_ms, now_ms):
@@ -109,7 +116,20 @@ def apply(env, scale_config):
             old = result["density"][:, result["fields"].index(name)].clone()
             replace_density(result, name, old * mode["symmetry_required"])
     braking = (axis == u.BRAKE) | (axis == u.LAUNCH)
-    track, tail = linear_density(vx, c[:, 0], scale_config, full_zero_tracking=braking)
+    track, tail = linear_density(
+        vx,
+        c[:, 0],
+        scale_config,
+        full_zero_tracking=braking,
+        soft_standing=(
+            mode["symmetry_required"]
+            & ((axis == 0) | (axis == u.MULTI_HEIGHT))
+            & (env.target_xy == 0).all(-1)
+            & (c[:, :2] == 0).all(-1)
+        )
+        if getattr(runtime, "zero_speed", False)
+        else False,
+    )
     brake_cost = 1.4 * huber(torch.relu(t.travel - 0.08) / 0.08)
     tail -= torch.where(
         (axis == u.BRAKE) | ((axis == u.LAUNCH) & (t.launch_tick < 0)), brake_cost, 0

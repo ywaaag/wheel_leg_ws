@@ -118,6 +118,14 @@ class Runtime:
         self.wheels = unified.weight.new_tensor(e.wheel_body_ids, dtype=torch.long)
         self.fresh_tick = torch.zeros(e.num_envs, device=e.device, dtype=torch.long)
         self.native_hit = self.fresh_tick.bool()
+        self.road_contact = None
+        self.road_body_hit = self.road_contact_invalid = None
+        if e.stage_spec.get("outcome_scoring_version") in u.AUDITED_OUTCOME_VERSIONS:
+            self.road_body_hit = self.native_hit.clone()
+            self.road_contact_invalid = self.native_hit.clone()
+            rough = (unified.axis == u.ROUGH).nonzero().flatten().tolist()
+            if set(rough) - getattr(e, "motion_road_contact_filters", {}).keys():
+                raise RuntimeError("Audited H1 rows are missing their owning collision lane")
         self.invalid = self.native_hit.clone()
         self.penetration = unified.weight.new_zeros(e.num_envs)
         self.load = unified.weight.new_zeros(e.num_envs, 2)
@@ -129,12 +137,16 @@ class Runtime:
         slots = self.fresh_tick.new_tensor(e.stage_spec["sampling_slots"])
         self.push_ids = (
             torch.as_tensor(
-                [p == "recovery_initial_push" for p in e.stage_spec["cohort_purposes"]],
+                [m.is_push_purpose(p) for p in e.stage_spec["cohort_purposes"]],
                 device=e.device,
             )[slots]
             .nonzero()
             .flatten()
         )
+        self.push_start = m.MANEUVER_PUSH_STEP if unified.maneuver else 300
+        self.push_end = self.push_start + 10
+        self.push_mask = torch.zeros_like(self.native_hit)
+        self.push_mask[self.push_ids] = True
         self.wrench = unified.weight.new_zeros(len(self.push_ids), 1, 3)
         self.push_direction = self.wrench.clone()
         contact_settings = getattr(e, "motion_matrix_grade_contact", None)
@@ -174,13 +186,31 @@ class Runtime:
         if self.contact is None and len(self.ids):
             from .motion_downhill_contacts import ContactPairs
 
-            self.contact = ContactPairs(self.env, self.ids, custom_collider=collider)
+            paths = getattr(self.env, "motion_matrix_contact_paths", None)
+            self.contact = ContactPairs(
+                self.env, self.ids, custom_collider=collider if paths is None else paths.__getitem__
+            )
         return self.contact
+
+    def open_road_contacts(self):
+        if self.road_contact is None and getattr(self.env, "motion_road_contact_filters", None):
+            from .terrain_scene import RoadBodyContacts
+
+            self.road_contact = RoadBodyContacts(self.env, self.parent.nonwheels)
+            self.env.motion_matrix_readback["H1_body_contacts"] = dict(
+                rows=len(self.road_contact.ids),
+                filters_per_body=self.road_contact.view.filter_count,
+                tick_s=self.road_contact.dt,
+                own_collision_lane_only=True,
+                exclusions=["main_wheels", "guide_wheels", "self_contact"],
+            )
+        return self.road_contact
 
     def close(self):
         if self.contact is not None:
             self.contact.close()
             self.contact = None
+        self.road_contact = None
 
     def seed(self, ids, draw):
         e = self.env
@@ -196,6 +226,9 @@ class Runtime:
             self.push_dwell,
         ):
             t[ids] = 0
+        if self.road_body_hit is not None:
+            self.road_body_hit[ids] = False
+            self.road_contact_invalid[ids] = False
         self.push_time[ids] = -1
         self.curb_max_progress[ids] = m.CURB_ENTRY
         if self.curb_witness is not None:
@@ -265,12 +298,20 @@ class Runtime:
         self.wrench.copy_(
             self.push_direction
             * (self.parent.weight[ids] * 0.35 / (0.10 * 9.81))[:, None, None]
-            * ((t >= 300) & (t < 310))[:, None, None]
+            * ((t >= self.push_start) & (t < self.push_end))[:, None, None]
         )
         self._write_wrench()
 
     def sample(self, tick):
-        if not len(self.ids) or not tick:
+        if not tick:
+            return
+        if (road := self.open_road_contacts()) is not None:
+            load, invalid = road.read()
+            rows = road.ids
+            fresh = tick > self.fresh_tick[rows]
+            self.road_body_hit[rows] |= fresh & ~invalid & (load > u.ROUGH_BODY_CONTACT_N)
+            self.road_contact_invalid[rows] |= fresh & invalid
+        if not len(self.ids):
             return
         pairs = self.open()
         _, body, _, invalid = pairs.read()
@@ -332,8 +373,9 @@ class Runtime:
             self.curb_dwell[ids] = torch.where(ok, self.curb_dwell[ids] + 1, 0)
             self.curb_pass[ids] |= self.curb_dwell[ids] >= 25
         ids = self.push_ids
-        step = e.rise_hold.episode.steps[ids] - 310
+        step = e.rise_hold.episode.steps[ids] - self.push_end
         loads = s[ids, 10:12]
+        goal = e.maneuver_goal_height[ids] if self.parent.maneuver else 0.34
         stable = (
             valid[ids]
             & ~terminated[ids]
@@ -345,7 +387,7 @@ class Runtime:
             & (p[ids, :2].abs() <= u.ANGLE_PEAK).all(-1)
             & (p[ids, 4:6].abs() <= u.MIRROR_RMS).all(-1)
             & (p[ids, 9] < 0.35)
-            & ((s[ids, 6] - 0.34).abs() <= 0.02)
+            & ((s[ids, 6] - goal).abs() <= 0.02)
         )
         self.push_dwell[ids] = torch.where(stable, self.push_dwell[ids] + 1, 0)
         self.push_time[ids] = torch.where(

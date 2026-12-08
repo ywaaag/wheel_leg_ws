@@ -58,7 +58,7 @@ def validate_job(job):
             or type(optimization["compile_tensor_tick"]) is not bool
         ):
             raise ValueError("未知V4执行加速合同")
-    from native_stand.tasks.motion import complete_matrix, downhill
+    from native_stand.tasks.motion import complete_matrix, downhill, drop_receive
     from native_stand.tasks.motion.spec import build_task
 
     # The worker consumes this exact Task, not just the decoder JSON.
@@ -68,11 +68,35 @@ def validate_job(job):
 
     descending = job.curriculum.version in unified.DOWNHILL_COURSES
     outcome = job.curriculum.version in unified.OUTCOME_COURSES
-    full_matrix = job.curriculum.version == complete_matrix.COURSE
+    full_matrix = job.curriculum.version in complete_matrix.COURSES
+    zero_speed = job.curriculum.version in complete_matrix.ZERO_SPEED_COURSES
+    maneuver = job.curriculum.version in complete_matrix.MANEUVER_COURSES
+    m09 = job.curriculum.version == drop_receive.COURSE
     matrix_scene = job.assets.get(complete_matrix.SCENE)
-    valid_scenes = complete_matrix.scene_configurations() if full_matrix else (None,)
+    compact_scene = complete_matrix.maneuver_scene(compact_grid=True)
+    repaired_scene = complete_matrix.maneuver_scene(compact_grid=True, grade_impact_repair=True)
+    shared_grade_scene = complete_matrix.maneuver_scene(compact_grid=True, shared_grade_plane=True)
+    valid_scenes = (
+        (
+            complete_matrix.maneuver_scene(),
+            compact_scene,
+            *((repaired_scene, shared_grade_scene) if m09 else ()),
+        )
+        if maneuver
+        else complete_matrix.scene_configurations()
+        if full_matrix
+        else (None,)
+    )
+    if maneuver and (not job.assets.get("terrain_scene") or complete_matrix.EVIDENCE in job.assets):
+        raise ValueError("Motion v10 requires H1 and cannot inherit v8 matrix evidence")
     if matrix_scene not in valid_scenes:
         raise ValueError("Motion full matrix needs its exact slope/curb collision contract")
+    if m09 and matrix_scene not in (compact_scene, repaired_scene, shared_grade_scene):
+        raise ValueError("Motion M09 requires the verified compact grid")
+    if (grid := (matrix_scene or {}).get("origin_grid")) is not None and (
+        max(job.runtime.envs, job.evaluation.envs) > grid["max_envs"]
+    ):
+        raise ValueError("Motion compact grid is limited to 4096 environments")
     grade_contact_repair = bool(matrix_scene and matrix_scene.get("grade_contact"))
     if descending:
         progressive = job.curriculum.version in unified.PROGRESSIVE_COURSES
@@ -101,9 +125,16 @@ def validate_job(job):
         or "downhill" in job.reward.fields
     ):
         raise ValueError("Downhill is only supported by the explicit Motion v4 course")
-    if job.reward.fields.get("outcome_scoring") != (
-        unified.outcome_scoring_configuration() if outcome else None
-    ):
+    outcomes = job.reward.fields.get("outcome_scoring")
+    audited = maneuver and (outcomes or {}).get("version") in unified.AUDITED_OUTCOME_VERSIONS
+    expected = (
+        unified.outcome_scoring_configuration(
+            zero_speed=zero_speed, maneuver=maneuver, audited=audited, m09=m09
+        )
+        if outcome
+        else None
+    )
+    if outcomes != expected:
         raise ValueError("Motion outcome course requires its explicit scoring contract")
 
     if job.curriculum.version != LEGACY_VERSION:
@@ -120,12 +151,27 @@ def validate_job(job):
                 job
             ):
                 raise ValueError("分支连续确认执行合同与实际作业不一致")
-            from native_stand.artifacts.branch_initialization import read_branch
+            from native_stand.artifacts.branch_initialization import (
+                M09_GRADE_REPAIR,
+                M09_SHARED_GRADE,
+                read_branch,
+            )
 
             branch = read_branch(job.assets)
             if branch is None or branch["branch"] != configuration["branch"]:
                 raise ValueError("新目标分支必须显式绑定选择与停止结算")
+            if m09 != ("m09_transition" in branch):
+                raise ValueError("The M09 course needs its explicit full-checkpoint binding")
+            if (matrix_scene == repaired_scene) != (
+                branch.get("m09_transition", {}).get("version") == M09_GRADE_REPAIR
+            ) or (matrix_scene == shared_grade_scene) != (
+                branch.get("m09_transition", {}).get("version") == M09_SHARED_GRADE
+            ):
+                raise ValueError(
+                    "Motion M09 grade repair requires its explicit source and evidence"
+                )
             from native_stand.artifacts.branch_initialization import (
+                CONTINUED_COURSE,
                 COURSE_RECORDS,
                 PREPARATION,
             )
@@ -168,12 +214,20 @@ def validate_job(job):
             if (
                 job.reward.version != unified.COURSE_REWARDS[job.curriculum.version]
                 or "stair" in job.reward.fields
-                or job.reward.fields.get("unified_level") != unified_reward()
+                or job.reward.fields.get("unified_level") != unified_reward(zero_speed=zero_speed)
             ):
                 raise ValueError("Motion v3 requires its explicit horizontal/drop reward contract")
             template = execution_json(job.assets["runtime_template"], job.assets)
             read_banks(job, expected_asset_sha256=template["asset_sha256"])
-            if descending:
+            from native_stand.artifacts.motion_actor_admission import PREPARED, WARM_START
+
+            material_restart = (
+                maneuver
+                and not m09
+                and branch["version"] == CONTINUED_COURSE
+                and "material_failure" in branch
+            )
+            if descending and branch["version"] != PREPARED:
                 from native_stand.experiments.config import job_from_record
 
                 paths = RuntimePaths.from_assets(job.assets)
@@ -189,8 +243,6 @@ def validate_job(job):
                     )
                 )
                 if fast_tgs_continuation:
-                    from native_stand.artifacts.branch_initialization import CONTINUED_COURSE
-
                     if (
                         branch["version"] != CONTINUED_COURSE
                         or branch.get("preserve_course")
@@ -219,6 +271,14 @@ def validate_job(job):
                     require_downhill_evidence(descent_donor)
                 elif not outcome:
                     require_physical_evidence(parent)
+            if (
+                zero_speed
+                and branch["version"] not in ((PREPARED, WARM_START) if maneuver else (PREPARED,))
+                and not (material_restart or m09)
+            ):
+                raise ValueError(
+                    "Motion zero-speed preparation does not have an authorized Actor allocation yet"
+                )
             if job.limits.smoke_updates or job.limits.formal_updates:
                 if descending:
                     # The grade patch leaves the separately isolated descent
@@ -229,7 +289,7 @@ def validate_job(job):
                         from .motion_unified_assets import require_matrix_evidence
 
                         require_matrix_evidence(job, donor=parent if grade_contact_repair else None)
-                else:
+                elif branch["version"] != WARM_START and not (material_restart or m09):
                     require_physical_evidence(job)
     if job.assets.get("motor_limits"):
         from native_stand.tasks.motion.execution_limits import validate
@@ -460,7 +520,14 @@ def check_receive_compute_admission(job):
                 name in argv
                 for name in (b"calibrate_stair_firmware.py", b"replay_stair_calibration.py")
             )
-            if reserved and _approved_stair_training(argv, session, pid, sharing):
+            if sharing["mode"] == "identified_shared":
+                args = argv.decode(errors="replace").split("\0")
+                viewer = len(args) >= 2 and any(
+                    args[0] == v["executable"] and Path(args[1]).name == v["entrypoint"]
+                    for v in sharing.get("approved_viewers", [])
+                )
+                reserved = not (viewer or _approved_stair_training(argv, session, pid, sharing))
+            elif reserved and _approved_stair_training(argv, session, pid, sharing):
                 reserved = False
             if not reserved:
                 allowed.append({"pid": int(pid), "process": process})
@@ -848,6 +915,8 @@ class MotionProductionAdapter:
         branch = self.source.get("branch_initialization_record")
         if self.job.assets.get("motion_relay_receive_bank"):
             references["motion_relay_receive_bank"] = self.job.assets["motion_relay_receive_bank"]
+        if self.job.assets.get("motion_m09_poses"):
+            references["motion_m09_poses"] = self.job.assets["motion_m09_poses"]
         unified_assets = self.job.assets.get("motion_unified_level")
         if unified_assets:
             for key in ("receive", "drop", "physical_evidence"):
@@ -867,11 +936,32 @@ class MotionProductionAdapter:
             )
             from native_stand.artifacts.branch_initialization import (
                 COURSE_RECORDS,
+                M09_GRADE_REPAIRS,
                 TRAINING_COURSE_RECORDS,
             )
             from native_stand.artifacts.motion_actor_admission import VERSION as ACTOR_GRANT
+            from native_stand.artifacts.motion_actor_admission import WARM_START
 
-            if branch["version"] == ACTOR_GRANT:
+            if branch["version"] == WARM_START:
+                for key in (
+                    "source",
+                    "output_contract",
+                    "r2_state",
+                    "r2_budget",
+                    "independent_holdout",
+                    "baseline",
+                ):
+                    references["branch_" + key] = paths.view(branch[key])
+                references["branch_warm_start_authorization"] = paths.view(
+                    branch["warm_start"]["authorization"]
+                )
+                if "prior_failed_zero" in branch:
+                    references["branch_prior_failed_zero"] = paths.view(branch["prior_failed_zero"])
+                if "baseline_start_authorization" in branch:
+                    references["branch_baseline_start_authorization"] = paths.view(
+                        branch["baseline_start_authorization"]
+                    )
+            elif branch["version"] == ACTOR_GRANT:
                 for key in (
                     "source",
                     "output_contract",
@@ -892,13 +982,25 @@ class MotionProductionAdapter:
                         references["branch_" + key] = paths.view(branch[key])
                 for key, ref in branch.get("paired_credit", {}).items():
                     references["paired_credit_" + key] = paths.view(ref)
+                if "material_failure" in branch:
+                    references["branch_material_failure"] = paths.view(branch["material_failure"])
+                    original = paths.read(branch["source_run"]["path"])["config"]
+                    references["branch_original_actor_admission"] = paths.view(
+                        original["assets"]["wide_actor_admission"]
+                    )
+                grade = branch.get("m09_transition", {})
+                if grade.get("version") in M09_GRADE_REPAIRS:
+                    for key in ("engine_failure", "fault", "probe"):
+                        references["branch_m09_grade_" + key] = paths.view(grade[key])
+                    for key, ref in grade.get("zero_update_startup", {}).items():
+                        references["branch_m09_startup_" + key] = paths.view(ref)
             else:
                 for key in ("selection", "settlement"):
                     references["branch_" + key] = paths.view(branch[key])
                 settlement = paths.read(branch["settlement"]["path"])
                 for key in ("selected_checkpoint", "final_checkpoint"):
                     references[key] = {k: settlement[key][k] for k in ("path", "sha256")}
-            if branch["version"] != ACTOR_GRANT:
+            if branch["version"] not in (ACTOR_GRANT, WARM_START):
                 references["source_center_binding"] = paths.view(
                     branch["selection_record"]["source_center_binding"]
                 )
@@ -929,13 +1031,32 @@ class MotionProductionAdapter:
         self._write_restoration()
         self.fixed_std = self.algorithm.actor.log_std.detach().clone()
         if self.job.assets.get("terrain_scene"):
-            import torch
+            self._bind_smoke_samples(self.source if self.same_run else None)
 
-            self.smoke_sums = torch.zeros(
-                len(self.env.stage_spec["commands"]), 9, device=self.env.device
-            )
-            if self.same_run and self.source.get("smoke_actual_sums") is not None:
-                self.smoke_sums.copy_(self.source["smoke_actual_sums"].to(self.env.device))
+    def _bind_smoke_samples(self, source=None):
+        """Per-layout diagnostics; only a matching same-run snapshot may carry over."""
+        import torch
+
+        stage = self.env.stage_spec
+        self.smoke_sums = torch.zeros(len(stage["commands"]), 9, device=self.env.device)
+        self.smoke_sample_scope = dict(
+            stage_revision=stage["id"],
+            keys=copy.deepcopy(stage["cohort_keys"]),
+            start_update=self.context.updates_used + 1,
+        )
+        if source is None or source.get("motion_sample_accounting_revision_boundary"):
+            return
+        saved = source.get("smoke_actual_sums")
+        scope = source.get("smoke_actual_scope")
+        if (
+            scope is not None
+            and scope["stage_revision"] == self.smoke_sample_scope["stage_revision"]
+            and scope["keys"] == self.smoke_sample_scope["keys"]
+            and saved is not None
+            and saved.shape == self.smoke_sums.shape
+        ):
+            self.smoke_sums.copy_(saved)
+            self.smoke_sample_scope["start_update"] = scope["start_update"]
 
     def _open_environment(self):
         import signal
@@ -1055,6 +1176,8 @@ class MotionProductionAdapter:
             self.env, self.obs = self._make_env()
             if sample_state is not None:
                 self.env.onpolicy_episodes.inherit_sample_totals(sample_state)
+            if hasattr(self, "smoke_sums"):
+                self._bind_smoke_samples()
             self._bind_sample_window()
         finally:
             self._construction_reason = "initial_build"
@@ -1131,7 +1254,12 @@ class MotionProductionAdapter:
                 "RNG_restored_after_environment_construction": not self.fresh_actor,
                 "warmup_repeated": False,
                 "course_state_restored": not self.fresh_actor
-                and (self.same_run or not job.assets.get("branch_initialization")),
+                and (
+                    self.same_run
+                    or not job.assets.get("branch_initialization")
+                    or self.source.get("branch_initialization_record", {}).get("preserve_course")
+                    is True
+                ),
                 "new_target_branch": bool(job.assets.get("branch_initialization")),
                 "source_model_online_updates": self.source.get("model_online_updates"),
                 "physical_state_restored": False,
@@ -1377,6 +1505,7 @@ class MotionProductionAdapter:
             write_json(
                 context.run_dir / "source/smoke_actual_samples.json",
                 dict(
+                    **self.smoke_sample_scope,
                     through_updates=completed,
                     samples=self.smoke_sums.cpu().tolist(),
                     fields=[
@@ -1390,7 +1519,6 @@ class MotionProductionAdapter:
                         "dual_support_steps",
                         "vx_sum",
                     ],
-                    keys=self.env.stage_spec["cohort_keys"],
                     terrain_families=self.env.stage_spec["terrain_families"],
                     independent_certificate=False,
                     extra_physics_steps=0,
@@ -1504,6 +1632,13 @@ class MotionProductionAdapter:
             self._rebuild_environment()
             self._needs_rebuild = False
 
+    def can_defer_checkpoint(self):
+        # Keep stage changes and window publication ordered after a durable save.
+        return not self._needs_rebuild and self._candidate_pending is None
+
+    def checkpoint_publication(self, context, state):
+        return None, ()
+
     def _publish_candidate(self, context, reference):
         """候选引用在公共driver轮换之前登记。"""
         if self._candidate_pending is None:
@@ -1576,6 +1711,7 @@ class MotionProductionAdapter:
             data["training_candidates"] = copy.deepcopy(self.candidates)
         if hasattr(self, "smoke_sums"):
             data["smoke_actual_sums"] = self.smoke_sums.detach().cpu().clone()
+            data["smoke_actual_scope"] = copy.deepcopy(self.smoke_sample_scope)
             data["output_contract_extension_receipt"] = self.source.get(
                 "output_contract_extension_receipt"
             )

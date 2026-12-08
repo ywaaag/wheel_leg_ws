@@ -14,7 +14,7 @@ def validate_gpu_sharing(job):
     if sharing is not None and (
         set(sharing) - {"mode", "excluded_sessions", "approved_viewers", "approved_stair_runs"}
         or not {"mode", "excluded_sessions", "approved_viewers"} <= set(sharing)
-        or sharing["mode"] != "shared"
+        or sharing["mode"] not in ("shared", "identified_shared")
         or not isinstance(sharing["excluded_sessions"], list)
         or not all(isinstance(x, str) and len(x) == 36 for x in sharing["excluded_sessions"])
         or not isinstance(sharing["approved_viewers"], list)

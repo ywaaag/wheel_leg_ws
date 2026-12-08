@@ -150,9 +150,10 @@ class RunContext:
             raise ValueError(f"状态{state['status']}不能按已结算完整状态恢复")
         self.resume_verified = True
 
-    def verify_first_update(self) -> None:
-        """只由真实完成的一次optimizer update调用。"""
-        if self.first_update_sent:
+    def verify_first_update(self, *, saved_checkpoint=None) -> None:
+        """Send the first optimization or accepted checkpoint proof as requested."""
+        wait_for_save = self.job.diagnostics.get("startup_wait_for_saved_update") is True
+        if self.first_update_sent or (wait_for_save and saved_checkpoint is None):
             return
         _send(
             self.startup_fd,
@@ -164,6 +165,11 @@ class RunContext:
                 "attempt_id": self.attempt_id,
                 "first_update_verified": True,
                 "actual_updates": self.updates_used,
+                **(
+                    {"first_saved_update_verified": True, "checkpoint": saved_checkpoint}
+                    if wait_for_save
+                    else {}
+                ),
             },
         )
         self.first_update_sent = True
@@ -192,7 +198,8 @@ class RunContext:
             updates_used=self.updates_used,
             samples_used=self.samples_used,
         )
-        self.verify_first_update()
+        if not self.job.diagnostics.get("startup_wait_for_saved_update"):
+            self.verify_first_update()
         return total
 
     def stage_remaining(self, stage: str) -> int:
@@ -374,6 +381,8 @@ class RunContext:
         )
         write_inventory(self.run_dir, self.checkpoints)
         _register_checkpoint(self.refs, self.run_dir, reference)
+        if self.job.diagnostics.get("startup_wait_for_saved_update") and update > 0:
+            self.verify_first_update(saved_checkpoint=reference)
         return reference
 
     def checkpoint_io(self, state, *, update, stage, actor_changed, publication, published_paths):

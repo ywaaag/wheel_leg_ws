@@ -148,14 +148,14 @@ def mesh(family, grade=0, rise=m.CURB_RISE):
 
 
 class Surface:
-    def __init__(self, base, origins, family, grades):
+    def __init__(self, base, origins, family, grades, *, available_grades=m.GRADES):
         self.base, self.origins = base, origins
         self.rows = family > 0
         self.family_ids = torch.where(self.rows, 6 + family, base.family_ids)
         self.groups = []
         for index, name in enumerate(m.FAMILIES, 1):
             if index < 3:
-                for grade in m.GRADES:
+                for grade in available_grades:
                     ids = ((family == index) & (grades == grade)).nonzero().flatten()
                     if len(ids):
                         samples = tuple(
@@ -215,6 +215,9 @@ class Surface:
             h[ids] = torch.where(
                 first, a + u * (b - a) + v * (c - a), d + (1 - u) * (c - d) + (1 - v) * (b - d)
             )
+            if name == "grade":
+                origin_z = self.origins[ids, 2]
+                h[ids] += origin_z.reshape((len(ids),) + (1,) * (xy.ndim - 2))
             slope[ids] = torch.stack(
                 (torch.where(first, b - a, d - c) / dx, torch.where(first, c - a, d - b) / dy), -1
             )
@@ -270,10 +273,40 @@ def articulation_solver(env, row, *, override=None):
     return values
 
 
+def grade_box(grade):
+    """Explicit finite slab: exact sloped top and the original XY top extent."""
+    angle = math.radians(grade)
+    half_depth = 0.10
+    return {
+        "shape": "native_box_v1",
+        "local_center_m": (0.0, half_depth * math.sin(angle), -half_depth * math.cos(angle)),
+        "half_dimensions_m": (m.ROAD_HALF, m.ROAD_HALF / math.cos(angle), half_depth),
+        "rotation_x_deg": grade,
+    }
+
+
+def shared_grade_frames(origins, keys):
+    """Place each regular grade row on z = y tan(grade), without moving other rows."""
+    if any(f not in (0, 1) for f, _ in keys):
+        raise ValueError("Motion shared grade planes only support regular slopes")
+    rows = {i: g for i, (f, g) in enumerate(keys) if f == 1}
+    if rows:
+        ids = torch.tensor(tuple(rows), device=origins.device)
+        angles = origins.new_tensor(tuple(rows.values())).deg2rad()
+        origins[ids, 2] = origins[ids, 1] * angles.tan()
+    return {i: f"/World/MotionMatrix/shared_grade_{g}/terrain" for i, g in rows.items()}
+
+
 def setup(env, config):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-    if config not in m.scene_configurations():
+    if config not in (
+        *m.scene_configurations(),
+        m.maneuver_scene(),
+        m.maneuver_scene(compact_grid=True),
+        m.maneuver_scene(compact_grid=True, grade_impact_repair=True),
+        m.maneuver_scene(compact_grid=True, shared_grade_plane=True),
+    ):
         raise ValueError("Motion matrix collision declaration differs")
     grade_contact = config.get("grade_contact")
     stage = env.sim.stage
@@ -282,9 +315,13 @@ def setup(env, config):
     family = slots.new_tensor(
         [m.FAMILIES.index(f) + 1 if f in m.FAMILIES else 0 for f in values["terrain_families"]]
     )[slots]
+    families = config.get("families", m.FAMILIES)
+    if any(f in m.FAMILIES and f not in families for f in values["terrain_families"]):
+        raise ValueError("Terrain cohort is outside the declared Motion scene")
+    table = config["grades_deg"]
     grades = slots.new_tensor(
         [
-            m.GRADES[i]
+            table[i]
             if f in m.FAMILIES[:2]
             else round(m.curb_rise_for_level(i) * 1000)
             if f in m.FAMILIES[2:]
@@ -305,8 +342,15 @@ def setup(env, config):
     ]
     binding = UsdShade.Material.Get(stage, env.cfg.ground_material_path)
     keys = list(zip(family.tolist(), grades.tolist(), strict=True))
+    grade_collider = config.get("regular_grade_collider", "triangle_mesh")
+    using_planes = grade_collider == "shared_plane_v1"
+    row_colliders = shared_grade_frames(origins, keys) if using_planes else {}
     geometry = {
-        (f, g): mesh(
+        (f, g): {"shape": grade_collider, "axis": "Z", "rotation_x_deg": g}
+        if using_planes
+        else grade_box(g)
+        if f == 1 and grade_collider == "native_box_v1"
+        else mesh(
             m.FAMILIES[f - 1],
             grade=g if f < 3 else 0,
             rise=g / 1000.0 if f >= 3 and g > 0 else m.CURB_RISE,
@@ -318,6 +362,7 @@ def setup(env, config):
     baseline = articulation_solver(env, reference)
     matrix_iterations = (config["solver_position_iterations"], config["solver_velocity_iterations"])
     grade_iterations = tuple(config.get("grade_impact_iterations", matrix_iterations))
+    grade_planes = {}
     for row, ((f, g), o) in enumerate(zip(keys, origins.tolist(), strict=True)):
         if not f:
             continue
@@ -328,17 +373,68 @@ def setup(env, config):
         for plane in planes:
             plane.GetFilteredGroupsRel().RemoveTarget(group_path)
             group.GetFilteredGroupsRel().RemoveTarget(plane.GetPath())
-        points, indices = geometry[f, g]
-        usdm = UsdGeom.Mesh.Define(stage, path)
-        vertices = [Gf.Vec3f(*p) for p in points]
-        usdm.CreatePointsAttr(vertices)
-        usdm.CreateFaceVertexCountsAttr([3] * (len(indices) // 3))
-        usdm.CreateFaceVertexIndicesAttr(indices)
-        usdm.CreateSubdivisionSchemeAttr("none")
-        usdm.AddTranslateOp().Set(Gf.Vec3d(*o))
-        prim = usdm.GetPrim()
+        if using_planes:
+            path = row_colliders[row]
+            if g not in grade_planes:
+                shape = geometry[f, g]
+                surface = UsdGeom.Plane.Define(stage, path)
+                surface.CreateAxisAttr(shape["axis"])
+                surface.CreateWidthAttr(500.0)
+                surface.CreateLengthAttr(500.0)
+                angle = shape["rotation_x_deg"]
+                rotation = surface.AddRotateXOp()
+                rotation.Set(angle)
+                if rotation.Get() != angle or surface.GetAxisAttr().Get() != shape["axis"]:
+                    raise RuntimeError("Motion shared grade plane angle readback differs")
+                prim = surface.GetPrim()
+                UsdPhysics.CollisionAPI.Apply(prim)
+                UsdShade.MaterialBindingAPI.Apply(prim).Bind(binding, materialPurpose="physics")
+                pair = UsdPhysics.CollisionGroup.Define(stage, path + "_group")
+                Usd.CollectionAPI.Apply(pair.GetPrim(), "colliders").CreateIncludesRel().AddTarget(
+                    Sdf.Path(path)
+                )
+                grade_planes[g] = pair
+            pair = grade_planes[g]
+            pair.CreateFilteredGroupsRel().AddTarget(group_path)
+            group.CreateFilteredGroupsRel().AddTarget(pair.GetPath())
+            if set(group.GetFilteredGroupsRel().GetTargets()) != {
+                group_path,
+                pair.GetPath(),
+            } or any(group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes):
+                raise RuntimeError("Motion shared plane collision readback differs")
+            continue
+        shape = geometry[f, g]
+        if f == 1 and grade_collider == "native_box_v1":
+            solid = UsdGeom.Cube.Define(stage, path)
+            center = Gf.Vec3d(*(a + b for a, b in zip(o, shape["local_center_m"], strict=True)))
+            dimensions = Gf.Vec3d(*shape["half_dimensions_m"])
+            solid.CreateSizeAttr(2.0)
+            translate = solid.AddTranslateOp()
+            rotation = solid.AddRotateXOp()
+            scale = solid.AddScaleOp(UsdGeom.XformOp.PrecisionDouble)
+            translate.Set(center)
+            rotation.Set(g)
+            scale.Set(dimensions)
+            if translate.Get() != center or rotation.Get() != g or scale.Get() != dimensions:
+                raise RuntimeError("Motion native grade slab readback differs")
+            prim = solid.GetPrim()
+        else:
+            points, indices = shape
+            usdm = UsdGeom.Mesh.Define(stage, path)
+            vertices = [Gf.Vec3f(*p) for p in points]
+            usdm.CreatePointsAttr(vertices)
+            usdm.CreateFaceVertexCountsAttr([3] * (len(indices) // 3))
+            usdm.CreateFaceVertexIndicesAttr(indices)
+            usdm.CreateSubdivisionSchemeAttr("none")
+            usdm.AddTranslateOp().Set(Gf.Vec3d(*o))
+            prim = usdm.GetPrim()
+            UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("none")
+            if (
+                list(usdm.GetPointsAttr().Get()) != vertices
+                or list(usdm.GetFaceVertexIndicesAttr().Get()) != indices
+            ):
+                raise RuntimeError("Motion matrix mesh readback differs")
         UsdPhysics.CollisionAPI.Apply(prim)
-        UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("none")
         UsdShade.MaterialBindingAPI.Apply(prim).Bind(binding, materialPurpose="physics")
         pair = UsdPhysics.CollisionGroup.Define(stage, path + "_group")
         Usd.CollectionAPI.Apply(pair.GetPrim(), "colliders").CreateIncludesRel().AddTarget(
@@ -346,37 +442,53 @@ def setup(env, config):
         )
         pair.CreateFilteredGroupsRel().AddTarget(group_path)
         group.CreateFilteredGroupsRel().AddTarget(pair.GetPath())
-        if (
-            list(usdm.GetPointsAttr().Get()) != vertices
-            or list(usdm.GetFaceVertexIndicesAttr().Get()) != indices
-            or set(group.GetFilteredGroupsRel().GetTargets()) != {group_path, pair.GetPath()}
-            or any(group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes)
+        if set(group.GetFilteredGroupsRel().GetTargets()) != {group_path, pair.GetPath()} or any(
+            group_path in p.GetFilteredGroupsRel().GetTargets() for p in planes
         ):
             raise RuntimeError("Motion matrix collision readback differs")
-    env.motion_surface = Surface(env.motion_surface, origins, family, grades)
+    env.motion_surface = Surface(
+        env.motion_surface, origins, family, grades, available_grades=table
+    )
     env.motion_flat_terrain = env.motion_surface.family_ids == 0
     env.motion_terrain_ids = env.motion_surface.family_ids
     env.motion_matrix_families = family
     env.motion_matrix_grades = grades
+    if using_planes:
+        env.motion_matrix_contact_paths = row_colliders
     env.motion_matrix_grade_contact = grade_contact
     env.motion_matrix_wheel_material_write = config.get("wheel_material_write")
     env.motion_matrix_single_side_witness = config.get("single_side_witness")
     env.motion_matrix_curb_witness = config.get("curb_witness")
-    env.motion_downhill_rigid_rows |= live
+    env.motion_downhill_rigid_rows = (
+        getattr(env, "motion_downhill_rigid_rows", torch.zeros_like(live)) | live
+    )
     env.motion_matrix_readback = dict(
         geometry_sha256={
             f"{m.FAMILIES[f - 1]}/{g}": json_digest(v) for (f, g), v in geometry.items()
         },
-        isolated_meshes=True,
-        triangle_height_same_source=True,
+        isolated_meshes=grade_collider == "triangle_mesh",
+        triangle_height_same_source=grade_collider == "triangle_mesh",
         solver_scope=dict(
             inherited=baseline,
             terrain=list(matrix_iterations),
             terrain_count=sum(bool(f) for f, _ in keys),
         ),
     )
+    if (grid := config.get("origin_grid")) is not None:
+        env.motion_matrix_readback["origin_grid"] = {
+            **grid,
+            "max_abs_initial_xy_m": origins[:, :2].abs().amax(dim=0).tolist(),
+        }
     if grade_iterations != matrix_iterations:
         env.motion_matrix_readback["solver_scope"].update(
             regular_grade=list(grade_iterations),
             regular_grade_count=sum(f == 1 for f, _ in keys),
         )
+    if grade_collider != "triangle_mesh":
+        env.motion_matrix_readback.update(
+            regular_grade_collider=grade_collider,
+            isolated_colliders=True,
+            grade_top_matches_height_query=True,
+        )
+    if using_planes:
+        env.motion_matrix_readback["shared_grade_planes"] = len(grade_planes)

@@ -171,7 +171,14 @@ def test_save_failure_fails_run_and_blocks_next_stage(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("task", "failure_at"),
-    [("jump", None), ("jump", "write"), ("jump", "retention"), ("stair", None), ("relay", None)],
+    [
+        ("jump", None),
+        ("jump", "write"),
+        ("jump", "retention"),
+        ("stair", None),
+        ("relay", None),
+        ("motion", None),
+    ],
 )
 def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     tmp_path, monkeypatch, task, failure_at
@@ -184,6 +191,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     from native_stand.artifacts.io import json_digest
     from native_stand.artifacts.model_refs import ModelIndex
     from native_stand.artifacts.retention import read_inventory
+    from native_stand.simulation.isaac.motion_backend import MotionProductionAdapter
     from native_stand.simulation.isaac.stair_training import StairAdapter
     from native_stand.simulation.jump_adapter import JumpAdapter
     from native_stand.simulation.jump_relay_backend import RelayAdapter
@@ -200,7 +208,7 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
             "background_checkpoints": True,
             "keep_recent_checkpoints": 1 if jump else 2,
             "tensorboard": False,
-            "milestones": [],
+            "milestones": [3] if task == "motion" else [],
         },
     )
     job = load_job_config(config)
@@ -232,7 +240,12 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                 raise OSError("simulated retention failure")
         return report
 
-    base = {"jump": JumpAdapter, "stair": StairAdapter, "relay": RelayAdapter}[task]
+    base = {
+        "jump": JumpAdapter,
+        "stair": StairAdapter,
+        "relay": RelayAdapter,
+        "motion": MotionProductionAdapter,
+    }[task]
 
     class Adapter(base):
         def build(self, context, *args):
@@ -283,6 +296,8 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
             return {"actor_steps": 1, "reward_mean": 1.0}
 
         def after_update(self, context, index, metrics):
+            if task == "motion" and index == 3:
+                self._needs_rebuild = True
             if jump and index == 2:
                 episode = dict(
                     request=dict(
@@ -296,6 +311,12 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
                 self.pending = dict(
                     end_update=2, selection=asdict(CourseConfig()), rows=[episode] * 32
                 )
+
+        def _rebuild_environment(self):
+            assert get_ident() == learner
+            assert store.read()["latest_model"]["update"] == 3
+            assert (run / "checkpoints/model_update_3.pt").is_file()
+            self.rebuilt = True
 
         def capture(self, context, counters):
             return dict(
@@ -315,8 +336,9 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
         def close(self):
             self.closed = True
 
-    adapter = Adapter(SimpleNamespace())
-    monkeypatch.setattr(worker, "build_task", lambda _: None)
+    adapter = Adapter() if task == "motion" else Adapter(SimpleNamespace())
+    if task != "motion":
+        monkeypatch.setattr(worker, "build_task", lambda _: None)
     monkeypatch.setattr(worker.dispatch, "execution_service", lambda _: {"service": "generic"})
     monkeypatch.setattr(
         worker,
@@ -327,6 +349,8 @@ def test_background_checkpoint_keeps_training_state_and_disk_updates_separate(
     monkeypatch.setattr(worker, "prune", prune)
     rc = worker.main(["--run-dir", str(run), "--max-updates", "3"])
     state = store.read()
+    if task == "motion":
+        assert adapter.rebuilt and not adapter._needs_rebuild
     assert (
         adapter.closed
         and state["updates_used"] == Budget(run / "budget.json").used()["formal"] == 3
@@ -831,3 +855,26 @@ def _run_fictional_skill(tmp_path, registry):
         if not torch.equal(parameter.detach(), params_before[name])
     ]
     assert any("log_std" not in name for name in changed), "权重参数必须实际变化"
+
+
+def test_submit_can_wait_for_the_first_saved_update(tmp_path):
+    job = load_job_config(
+        _config(
+            tmp_path,
+            diagnostics={"startup_wait_for_saved_update": True},
+            limits={"smoke_updates": 0, "formal_updates": 2},
+        )
+    )
+    handshake = submit(
+        job,
+        runs_root=tmp_path / "runs",
+        run_id="saved_handshake",
+        wait_s=60,
+        wait_first_update=True,
+    )
+    first = handshake["worker_reported"]
+    assert [m["status"] for m in handshake["worker_messages"]] == ["RUNNING", "FIRST_UPDATE"]
+    assert handshake["formal_started"] and first["first_saved_update_verified"]
+    assert first["checkpoint"]["update"] == first["actual_updates"] == 1
+    assert io.file_sha256(first["checkpoint"]["checkpoint"]) == first["checkpoint"]["sha256"]
+    assert _wait_terminal(Path(handshake["run"]))["status"] == "COMPLETED"

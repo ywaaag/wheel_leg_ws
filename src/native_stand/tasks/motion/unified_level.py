@@ -7,6 +7,7 @@ import math
 import torch
 
 from . import complete_matrix as matrix
+from . import drop_receive
 from .downhill import AXIS as DOWNHILL_AXIS
 from .downhill import HEIGHT_M, OUTCOME_STAGES, PROGRESSIVE_STAGES, RISERS, SPEED_MPS
 from .maneuver_program import extended_phase_flags, extended_scored_start, extended_tensor_program
@@ -27,22 +28,48 @@ PROGRESSIVE_REWARD = "motion050_progressive_downhill_matrix_reward_v6"
 OUTCOME_COURSE = "motion050_runout_downhill_matrix_branch_v7"
 OUTCOME_PROGRAM = "motion050_runout_downhill_matrix_schedule_v7"
 OUTCOME_REWARD = "motion050_runout_downhill_matrix_reward_v7"
-OUTCOME_COURSES = (OUTCOME_COURSE, matrix.COURSE)
-OUTCOME_PROGRAMS = (OUTCOME_PROGRAM, matrix.PROGRAM)
-DOWNHILL_COURSES = (DOWNHILL_COURSE, MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
-DOWNHILL_PROGRAMS = (DOWNHILL_PROGRAM, MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
+OUTCOME_COURSES = (OUTCOME_COURSE, *matrix.COURSES)
+OUTCOME_PROGRAMS = (OUTCOME_PROGRAM, *matrix.PROGRAMS)
+DOWNHILL_COURSES = (
+    DOWNHILL_COURSE,
+    MIXED_COURSE,
+    PROGRESSIVE_COURSE,
+    OUTCOME_COURSE,
+    *matrix.DESCENT_COURSES,
+)
+DOWNHILL_PROGRAMS = (
+    DOWNHILL_PROGRAM,
+    MIXED_PROGRAM,
+    PROGRESSIVE_PROGRAM,
+    OUTCOME_PROGRAM,
+    *matrix.DESCENT_PROGRAMS,
+)
 MIXED_COURSES = (MIXED_COURSE, PROGRESSIVE_COURSE, *OUTCOME_COURSES)
 MIXED_PROGRAMS = (MIXED_PROGRAM, PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
 PROGRESSIVE_COURSES = (PROGRESSIVE_COURSE, *OUTCOME_COURSES)
 PROGRESSIVE_PROGRAMS = (PROGRESSIVE_PROGRAM, *OUTCOME_PROGRAMS)
 COURSE_REWARDS = dict(
     zip(
-        (COURSE, *DOWNHILL_COURSES),
-        (REWARD, DOWNHILL_REWARD, MIXED_REWARD, PROGRESSIVE_REWARD, OUTCOME_REWARD, matrix.REWARD),
+        (COURSE, *DOWNHILL_COURSES, matrix.MANEUVER_COURSE),
+        (
+            REWARD,
+            DOWNHILL_REWARD,
+            MIXED_REWARD,
+            PROGRESSIVE_REWARD,
+            OUTCOME_REWARD,
+            matrix.REWARD,
+            matrix.ZERO_REWARD,
+            matrix.MANEUVER_REWARD,
+        ),
         strict=True,
     )
 )
-PROGRAM_REWARDS = dict(zip((PROGRAM, *DOWNHILL_PROGRAMS), COURSE_REWARDS.values(), strict=True))
+PROGRAM_REWARDS = dict(
+    zip(
+        (PROGRAM, *DOWNHILL_PROGRAMS, matrix.MANEUVER_PROGRAM), COURSE_REWARDS.values(), strict=True
+    )
+)
+COURSE_REWARDS[drop_receive.COURSE] = matrix.MANEUVER_REWARD
 PROGRAMS = tuple(PROGRAM_REWARDS)
 
 AXES = (
@@ -55,7 +82,7 @@ AXES = (
 BRAKE, LAUNCH, DROP, TURN, MICRO = range(1, 6)
 DOWNHILL = 6
 DYNAMIC, ROUGH, MULTI_HEIGHT = range(7, 10)
-SLOPE, CURB, HIGH_SPIN = range(10, 13)
+SLOPE, CURB, HIGH_SPIN, DISTURBANCE = range(10, 14)
 ROUGH_FAMILIES = {
     "waves": "steep_waves_H1",
     "cobbles": "cobblestones_H1",
@@ -84,6 +111,11 @@ ANGLE_PEAK = math.radians(5)
 ANGLE_RMS = math.radians(3)
 MIRROR_RMS = 0.06
 DEADBAND = 0.03
+ZERO_SPEED_MPS = 0.30
+AUDITED_OUTCOME_VERSION = "motion050_segmented_outcomes_v5"
+AUDITED_OUTCOME_VERSIONS = (AUDITED_OUTCOME_VERSION, drop_receive.SCORING)
+SLOPE_PARK_START_STEP, SLOPE_PARK_END_STEP = 1300, SHORT_FOCUS_STEPS
+ROUGH_BODY_CONTACT_N = 2.0
 RECEIVE_HEIGHTS = (0.20, 0.22, 0.24, 0.25, 0.26, 0.28)
 DROP_LENGTHS = (0.24, 0.275, 0.30, 0.325, 0.35)
 # roll, pitch, forward wheel offset, angular speed, vertical speed, speed interval
@@ -141,6 +173,8 @@ OUTCOME_TARGETS = {
     DOWNHILL_AXIS: [[speed, 0.0, HEIGHT_M] for _, speed in OUTCOME_STAGES],
 }
 MODERATE_DR = (0.25, 0.50)
+MANEUVER_ANCHORS = {**ANCHORS, "high_stand040": [0, 0, 0.40]}
+MANEUVER_TARGETS = matrix.maneuver_targets(MIXED_TARGETS)
 
 
 def descent_stage(course, level):
@@ -158,11 +192,12 @@ def short_focus(axis):
         | (axis == ROUGH)
         | (axis == SLOPE)
         | (axis == HIGH_SPIN)
+        | (axis == DISTURBANCE)
     )
 
 
-def outcome_scoring_configuration():
-    return {
+def outcome_scoring_configuration(*, zero_speed=False, maneuver=False, audited=False, m09=False):
+    config = {
         "version": "motion050_segmented_outcomes_v2",
         "short_focus_steps": SHORT_FOCUS_STEPS,
         "dynamic_transition_grace_s": DYNAMIC_RESPONSE_GRACE_S,
@@ -183,6 +218,50 @@ def outcome_scoring_configuration():
         "brake_tail_vx_mae_mps": BRAKE_TAIL_MAE_MPS,
         "brake_final_100ms_vx_mae_mps": BRAKE_LAST_100MS_MAE_MPS,
     }
+    if zero_speed:
+        config.update(
+            version="motion050_segmented_outcomes_v3",
+            standing_vx_mae_mps=ZERO_SPEED_MPS,
+            standing_scored_planar_speed_peak_mps=ZERO_SPEED_MPS,
+            dynamic_stop_speed_mps=ZERO_SPEED_MPS,
+            dynamic_brake_scored_vx_peak_mps=ZERO_SPEED_MPS,
+            brake_tail_vx_mae_mps=ZERO_SPEED_MPS,
+            brake_final_100ms_vx_mae_mps=ZERO_SPEED_MPS,
+            brake_tail_vx_peak_mps=ZERO_SPEED_MPS,
+            drop_zero_vx_mps=ZERO_SPEED_MPS,
+        )
+    if maneuver:
+        config.update(
+            version="motion050_segmented_outcomes_v4",
+            standing_DR050_retention_only={
+                "planar_speed_mps_strictly_above": matrix.DR_STAND_PEAK_MPS,
+                "consecutive_steps_to_fail": matrix.DR_STAND_PEAK_STEPS,
+                "policy_dt_s": 0.01,
+                "reported_exceedance_mps": [ZERO_SPEED_MPS, matrix.DR_STAND_PEAK_MPS],
+            },
+        )
+    if audited:
+        if not (maneuver and zero_speed):
+            raise ValueError("Audited outcomes require the core maneuver course")
+        config.update(
+            version=AUDITED_OUTCOME_VERSION,
+            turn_symmetry_clock="height_delayed_yaw_entry_and_original_exit",
+            slope_parking=dict(
+                policy_steps=[SLOPE_PARK_START_STEP, SLOPE_PARK_END_STEP],
+                required_samples=SLOPE_PARK_END_STEP - SLOPE_PARK_START_STEP,
+                planar_speed_peak_mps=ZERO_SPEED_MPS,
+            ),
+            rough_nonwheel_contact=dict(
+                scope="own_H1_lane_only_excludes_main_and_guide_wheels",
+                force_n_strictly_above=ROUGH_BODY_CONTACT_N,
+                sample_dt_s=0.001,
+            ),
+        )
+    if m09:
+        if not audited:
+            raise ValueError("Motion M09 requires audited core maneuver outcomes")
+        config.update(version=drop_receive.SCORING, drop_receive=drop_receive.configuration())
+    return config
 
 
 def validate_course(config):
@@ -190,25 +269,38 @@ def validate_course(config):
     targets = DOWNHILL_TARGETS if downhill else TARGETS
     weights = {**WEIGHTS, "drop_catch": 0.12, DOWNHILL_AXIS: 0.14} if downhill else WEIGHTS
     program = DOWNHILL_PROGRAM if downhill else PROGRAM
-    if config["version"] == MIXED_COURSE:
+    maneuver = config["version"] in matrix.MANEUVER_COURSES
+    if maneuver:
+        targets, weights, program = (
+            MANEUVER_TARGETS,
+            matrix.MANEUVER_WEIGHTS,
+            matrix.MANEUVER_PROGRAM,
+        )
+        if config["version"] == drop_receive.COURSE:
+            targets = {**targets, "drop_catch": drop_receive.TARGETS}
+    elif config["version"] == MIXED_COURSE:
         targets, weights, program = MIXED_TARGETS, MIXED_WEIGHTS, MIXED_PROGRAM
     elif config["version"] in PROGRESSIVE_COURSES:
         v7 = config["version"] in OUTCOME_COURSES
         targets = OUTCOME_TARGETS if v7 else PROGRESSIVE_TARGETS
         weights, program = MIXED_WEIGHTS, OUTCOME_PROGRAM if v7 else PROGRESSIVE_PROGRAM
-        if config["version"] == matrix.COURSE:
+        if config["version"] in matrix.COURSES:
             include_curb = matrix.CURB in config.get("targets", {})
             targets = matrix.targets(targets, include_curb=include_curb)
             weights = matrix.WEIGHTS if include_curb else matrix.WEIGHTS_NO_CURB
-            program = matrix.PROGRAM
-        if tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1:
-            raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
+            program = (
+                matrix.ZERO_PROGRAM if config["version"] == matrix.ZERO_COURSE else matrix.PROGRAM
+            )
+    if config["version"] in PROGRESSIVE_COURSES and (
+        tuple(config["DR_amplitudes"]) != MODERATE_DR or config["initial_DR_level"] != 1
+    ):
+        raise ValueError("Progressive Motion requires the shared DR axis capped at 0.50")
     if (
         config["command_program_version"] != program
         or config["targets"] != targets
         or config["fractions"] != FRACTIONS
         or config["focus_weights"] != weights
-        or config["anchors"] != ANCHORS
+        or config["anchors"] != (MANEUVER_ANCHORS if maneuver else ANCHORS)
         or config["minimum_signed_yaw_gain"] != 0.75
         or config["terrain_by_axis"] != ({DOWNHILL_AXIS: DOWNHILL_AXIS} if downhill else {})
     ):
@@ -223,6 +315,7 @@ def axis_id(name):
         "multi_height": MULTI_HEIGHT,
         matrix.SLOPE: SLOPE,
         matrix.CURB: CURB,
+        matrix.DISTURBANCE: DISTURBANCE,
         **dict.fromkeys(matrix.SPIN, HIGH_SPIN),
     }
     if name in extra:
@@ -230,11 +323,11 @@ def axis_id(name):
     return AXES.index(name) + 1 if name in AXES else 0
 
 
-def variants(axis, target, *, outcome=False, complete=False):
+def variants(axis, target, *, outcome=False, complete=False, maneuver=False):
     """Fixed cohort keys for both DR profiles; coverage never inferred from commands alone."""
     vx, yaw, height = target
     if complete:
-        expanded = matrix.variants(axis, target)
+        expanded = (matrix.maneuver_variants if maneuver else matrix.variants)(axis, target)
         if expanded is not None:
             return expanded
     if axis == "level_turn":
@@ -286,6 +379,17 @@ def descent_variants(target, *, transition):
         for sign in (-1, 1)
         for tread, weight in enumerate(poses)
     ]
+
+
+def maneuver_height_delay(goals):
+    duration = (goals - 0.34).abs() / 0.02
+    return torch.where(duration > 1e-5, (200 + duration * 100).round().long(), 0)
+
+
+def turn_entry_delay_steps(goals):
+    delay = maneuver_height_delay(goals)
+    # The reference .34 m row already spends its first .5 s waiting.
+    return torch.where(delay > 0, delay - 50, 0)
 
 
 def dynamic_speed(age, target, kind):

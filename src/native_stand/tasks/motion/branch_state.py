@@ -8,6 +8,7 @@ from native_stand.artifacts.io import json_digest
 
 from .complete_matrix import SCENE
 from .course_strategy import resolve
+from .drop_receive import POSE_ASSET
 
 
 def confirmation_execution_identity(job):
@@ -81,6 +82,11 @@ def confirmation_execution_identity(job):
             ),
             **({SCENE: record["assets"][SCENE]} if SCENE in record["assets"] else {}),
             **(
+                {POSE_ASSET: semantic(record["assets"][POSE_ASSET])}
+                if POSE_ASSET in record["assets"]
+                else {}
+            ),
+            **(
                 {
                     "stair_scene": semantic(record["assets"]["stair_scene"]),
                     "stair_reward": record["reward"].get("fields", {}).get("stair"),
@@ -93,7 +99,7 @@ def confirmation_execution_identity(job):
 
 
 def prepare_branch_source(source, job, record):
-    from native_stand.artifacts.branch_initialization import COURSE_RECORDS
+    from native_stand.artifacts.branch_initialization import COURSE_RECORDS, M09_GRADE_REPAIRS
 
     if record["version"] not in COURSE_RECORDS:
         from .height_extension import extend_source
@@ -111,7 +117,16 @@ def prepare_branch_source(source, job, record):
     strategy = resolve(job.curriculum.version)
     if record.get("preserve_course") is True:
         state = copy.deepcopy(source["motion_course_state"])
-        if state["configuration"] != configuration:
+        if record.get("m09_transition", {}).get("version") in M09_GRADE_REPAIRS:
+            if state["configuration"] != {
+                **configuration,
+                "confirmation_execution_sha256": state["configuration"][
+                    "confirmation_execution_sha256"
+                ],
+            }:
+                raise ValueError("A slope solver repair cannot alter the preserved course")
+            strategy.implementation.rebind_execution(state, configuration, envs=job.runtime.envs)
+        elif state["configuration"] != configuration:
             raise ValueError("保留课程进度要求相同课程配置")
         # Carried course time addresses already consumed curriculum reviews.
         # Fresh physical episodes and the new run's reporting window start below.

@@ -6,6 +6,7 @@ import torch
 
 from native_stand.tasks.motion import complete_matrix as matrix
 from native_stand.tasks.motion import downhill as d
+from native_stand.tasks.motion import drop_receive
 from native_stand.tasks.motion import unified_level as u
 from native_stand.tasks.motion.unified_progress import Progress
 from native_stand.tasks.motion.unified_reward import drop_masks
@@ -18,18 +19,38 @@ class UnifiedRuntime:
         program = stage["command_program_version"]
         self.progressive = program in u.PROGRESSIVE_PROGRAMS
         self.outcome = program in u.OUTCOME_PROGRAMS
+        self.zero_speed = program in matrix.ZERO_SPEED_PROGRAMS
+        self.maneuver = program == matrix.MANEUVER_PROGRAM
         self.progress = Progress(
             env.num_envs,
             device=env.device,
             progressive=self.progressive,
             outcome=self.outcome,
-            complete_matrix=program == matrix.PROGRAM,
+            complete_matrix=program in matrix.PROGRAMS,
+            zero_speed=self.zero_speed,
+            maneuver=self.maneuver,
         )
         make = self.progress.brake_tick.new_tensor
         self.axis_table = make([u.axis_id(a) for a in stage["maneuver_tasks"]])
         self.level_table = make(stage["unified_levels"])
         slots = make(stage["sampling_slots"])
         self.axis = self.axis_table[slots].clone()
+        if self.maneuver:
+            self.relaxed_retention = make(
+                [
+                    int(
+                        p >= 0 and a == 0.50 and not purpose.startswith("focus_") and vx == yaw == 0
+                    )
+                    for p, a, purpose, (vx, yaw) in zip(
+                        stage["identified_profiles"],
+                        stage["identified_amplitudes"],
+                        stage["cohort_purposes"],
+                        stage["commands"],
+                        strict=True,
+                    )
+                ]
+            ).bool()
+
         self.drop_ids = (self.axis == u.DROP).nonzero(as_tuple=True)[0]
         self.weight = torch.ones(env.num_envs, device=env.device)
         self.wave = self.weight.new_zeros(env.num_envs, 4)
@@ -46,6 +67,17 @@ class UnifiedRuntime:
                 if i not in wheel_ids and not name.startswith("guide_wheel_")
             ]
         )
+        self.receiver_window = self.receiver_contacts = None
+        if "receiver_drop_cases" in stage:
+            self.receiver_cases = self.weight.new_tensor(
+                [case if case is not None else (0, -1) for case in stage["receiver_drop_cases"]]
+            )
+            self.receiver_rows = self.receiver_cases[slots, 0] > 0
+            self.receiver_ids = self.receiver_rows.nonzero().flatten()
+            self.receiver_in_drop = self.receiver_rows[self.drop_ids]
+            self.receiver_window = drop_receive.Window(env.num_envs, env.device)
+            if env.physics_dt != 0.001:
+                raise ValueError("M09 receiver requires the 1 ms physical clock")
         # Optional one-shot zero-PPO cases. The ordinary config never supplies a probe.
         self.probe_cases = None
         self.probe_capture = None
@@ -71,7 +103,7 @@ class UnifiedRuntime:
             from .motion_downhill_runtime import DownhillRuntime
 
             self.downhill = DownhillRuntime(env)
-        if program == matrix.PROGRAM:
+        if program in matrix.PROGRAMS:
             from .motion_matrix_runtime import Runtime
 
             self.matrix = Runtime(self)
@@ -118,6 +150,11 @@ class UnifiedRuntime:
             as_tuple=True
         )[0]
         drops = (self.axis[ids] == u.DROP).nonzero(as_tuple=True)[0]
+        receiver = drops[:0]
+        if self.receiver_window is not None:
+            special = self.receiver_rows[ids[drops]]
+            receiver, drops = drops[special], drops[~special]
+            self.receiver_window.reset(ids, e.motion_timing.tick)
         if len(receive):
             receive_ids = ids[receive]
             lv = level[receive]
@@ -179,7 +216,32 @@ class UnifiedRuntime:
                 yaw=yaw,
                 slip=slip,
             )
-        seeded = [ids[receive], ids[drops]]
+        if len(receiver):
+            rx = ids[receiver]
+            depth, pose = self.receiver_cases[e.command_index[rx]].unbind(-1)
+            # A fixed case holds exactly one isolated attitude; the mixed cells
+            # rotate all seven attitudes and both release modes across resets.
+            cycle = counter[receiver] + rx
+            pose = torch.where(pose < 0, cycle.remainder(len(drop_receive.ATTITUDES)), pose).long()
+            injected = cycle.remainder(2) == 0
+            equivalent = depth * 0.01
+            gap = 0.02 + (draw[receiver, 8] + 1) * 0.02
+            clearance, vz = u.drop_release(equivalent, gap, injected)
+            r.release_height[rx], r.injected[rx] = equivalent, injected
+            forward = e.target_xy[rx, 0]
+            self._seed(
+                rx,
+                self.banks[2],
+                torch.zeros_like(pose),
+                pose,
+                forward=forward,
+                lateral=forward * 0,
+                vertical=vz,
+                extra_height=clearance,
+                yaw=forward * 0,
+                slip=forward * 0,
+            )
+        seeded = [ids[receive], ids[drops], ids[receiver]]
         if self.downhill is not None:
             down = (self.axis[ids] == u.DOWNHILL).nonzero(as_tuple=True)[0]
             stair_ids = ids[down]
@@ -332,7 +394,36 @@ class UnifiedRuntime:
             force = e.sensor.data.net_forces_w.torch
             loads = force[ids[:, None], e.wheel_sensor_ids, 2].clamp_min(0)
             body = force[ids[:, None], self.nonwheels].norm(dim=-1).amax(dim=-1) > 2.0
+            if self.receiver_window is not None and len(self.receiver_ids):
+                receiver_load, guide, nonwheel, invalid = self._receiver_ground()
+                loads[self.receiver_in_drop] = receiver_load
+                body[self.receiver_in_drop] = guide | nonwheel | invalid
             self.progress.native(ids, tick, loads, body)
+            if self.receiver_window is not None and len(self.receiver_ids):
+                selected = self.receiver_ids
+                data = e.robot.data
+                gravity = data.projected_gravity_b.torch[selected]
+                tilt = torch.stack(
+                    (
+                        torch.atan2(gravity[:, 2], -gravity[:, 1]),
+                        torch.atan2(gravity[:, 0], -gravity[:, 1]),
+                    ),
+                    -1,
+                )
+                self.receiver_window.record(
+                    selected,
+                    tick,
+                    self.progress.touch_ms[selected],
+                    receiver_load,
+                    tilt,
+                    data.root_ang_vel_w.torch[selected],
+                    data.root_lin_vel_w.torch[selected],
+                    data.root_pos_w.torch[selected, 2] - e.scene.env_origins[selected, 2],
+                    e.target_xy[selected, 0],
+                    guide,
+                    nonwheel,
+                    invalid,
+                )
         if self.downhill is not None:
             self.downhill.sample(tick, self.weight)
         if self.matrix is not None:
@@ -340,11 +431,48 @@ class UnifiedRuntime:
         if self.probe_capture is not None and len(ids):
             self.probe_capture(e, tick, loads, body)
 
+    def _receiver_ground(self):
+        if self.receiver_contacts is None:
+            from .terrain_scene import RoadBodyContacts, flat_plane_filters
+
+            env = self.env
+            names = env.sensor.body_names
+            wheels = [int(i) for i in env.wheel_sensor_ids]
+            guides = [i for i, name in enumerate(names) if name.startswith("guide_wheel_")]
+            if not guides:
+                raise RuntimeError("M09 contact readback requires guide wheels")
+            body = [i for i in range(len(names)) if i not in (*wheels, *guides)]
+            self.guide_end = 2 + len(guides)
+            filters = flat_plane_filters(env, self.receiver_ids.tolist())
+            columns = self.receiver_ids.new_tensor([*wheels, *guides, *body])
+            self.receiver_contacts = RoadBodyContacts(env, columns, filters=filters)
+            env.motion_matrix_readback["M09_ground_contacts"] = dict(
+                rows=len(filters), guide_links=len(guides), body_links=len(body), tick_s=0.001
+            )
+        forces, invalid = self.receiver_contacts.forces()
+        forces = forces[:, :, 0]
+        loads = forces[:, :2, 2].clamp_min(0)
+        hits = forces[:, 2:].norm(dim=-1) > drop_receive.BODY_N
+        return (
+            loads,
+            hits[:, : self.guide_end - 2].any(-1),
+            hits[:, self.guide_end - 2 :].any(-1),
+            invalid,
+        )
+
     def modes(self, command):
+        audited = (
+            getattr(self.env, "stage_spec", {}).get("outcome_scoring_version")
+            in u.AUDITED_OUTCOME_VERSIONS
+        )
         return u.modes(
             command,
             self.axis,
-            asymmetric=self.progress.asymmetric(self.axis, self.env.motion_timing.tick),
+            asymmetric=self.progress.asymmetric(
+                self.axis,
+                self.env.motion_timing.tick,
+                goals=self.env.maneuver_goal_height if audited else None,
+            ),
             is_flat=getattr(self.env, "motion_flat_terrain", None),
             progressive=self.progressive,
             turning_height=(
@@ -373,6 +501,23 @@ class UnifiedRuntime:
             loads[self.downhill.ids] = self.downhill.progress.load
         return loads
 
+    def dynamic_clock(self, step, goals):
+        return step - u.maneuver_height_delay(goals) if self.maneuver else step
+
+    def dynamic_rows(self):
+        return (self.axis == u.DYNAMIC) | (self.maneuver & (self.axis == u.SLOPE))
+
+    def scoring_bounds(self):
+        e = self.env
+        start = u.scoring_start(e.target_xy, e.maneuver_goal_height, self.axis)
+        end = u.scoring_end(self.axis, outcome=self.outcome)
+        delay = u.maneuver_height_delay(e.maneuver_goal_height) * 0.01
+        dynamic = self.dynamic_rows()
+        start = torch.where(dynamic, 1.0 + delay, start)
+        end = torch.where(dynamic, 13.0 + delay, end)
+        start[self.matrix.push_ids] = (self.matrix.push_end + 500) * 0.01
+        return start, end
+
     def command(self, age, target, goals):
         r = self.progress
         cmd, rate = u.schedule(
@@ -387,8 +532,11 @@ class UnifiedRuntime:
         )
         if self.dynamic_kind is not None:
             kind = self.dynamic_kind[self.env.command_index]
+            relative = age
+            if self.maneuver:
+                relative = self.dynamic_clock((age * 100).round().long(), goals) * 0.01
             cmd[:, 0] = torch.where(
-                self.axis == u.DYNAMIC, u.dynamic_speed(age, target, kind), cmd[:, 0]
+                self.dynamic_rows(), u.dynamic_speed(relative, target, kind), cmd[:, 0]
             )
         return cmd, rate
 
@@ -398,7 +546,7 @@ class UnifiedRuntime:
         if self.downhill is not None:
             settled[self.downhill.ids] = self.downhill.progress.final_tick >= 0
         quiet, ramp = u.phase_flags(age, goals, self.axis, r.launch_tick * 0.01, settled)
-        dynamic = self.axis == u.DYNAMIC
+        dynamic = self.dynamic_rows()
         return quiet & ~dynamic, ramp & ~dynamic
 
     def finish(self, result):
@@ -406,8 +554,9 @@ class UnifiedRuntime:
         short = (self.axis >= u.BRAKE) & (self.axis <= u.DROP)
         terminal, truncated = result
         step = e.rise_hold.episode.steps
+        relative = self.dynamic_clock(step, e.maneuver_goal_height)
         due = (short & (step >= u.SHORT_STEPS)) | (
-            (self.axis == u.DYNAMIC) & (step >= u.DYNAMIC_STEPS)
+            (self.axis == u.DYNAMIC) & (relative >= u.DYNAMIC_STEPS)
         )
         if self.outcome:
             due |= u.short_focus(self.axis) & (step >= u.SHORT_FOCUS_STEPS)
@@ -504,5 +653,6 @@ class UnifiedRuntime:
             result["downhill"] = e.motion_downhill_readback
         if self.matrix is not None:
             self.matrix.open()
+            self.matrix.open_road_contacts()
             result["full_matrix"] = e.motion_matrix_readback
         return result

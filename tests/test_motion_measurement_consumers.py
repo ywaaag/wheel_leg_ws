@@ -275,7 +275,10 @@ def test_formal_environment_factory_injects_exact_shared_measurement_before_rese
     assert env._measurement_reset_parent == "rollout_seconds"
 
 
-def test_candidate_and_rebuild_sections_use_public_after_save_parent_and_keep_counts(tmp_path):
+@pytest.mark.parametrize("new_cohorts", [2, 3])
+def test_candidate_and_rebuild_sections_use_public_after_save_parent_and_keep_counts(
+    tmp_path, new_cohorts
+):
     from test_motion_spin_branches import fixture
     from test_motion_window_accounting import environment, step, window
 
@@ -297,11 +300,18 @@ def test_candidate_and_rebuild_sections_use_public_after_save_parent_and_keep_co
     adapter.modules = {"rng_state": rng_state, "restore_rng": restore_rng}
     adapter._needs_rebuild = True
     adapter.measurement = timer = Measurement(True)
+    adapter._bind_smoke_samples()
+    adapter.smoke_sums.fill_(17)
 
     def construct():
         order.append("construct")
         new = environment()
-        new.stage_spec["id"] = 1
+        new.stage_spec.update(
+            id=1,
+            commands=[[0, 0]] * new_cohorts,
+            cohort_keys=[[f"new-{i}"] for i in range(new_cohorts)],
+        )
+        new.onpolicy_episodes = type(old.onpolicy_episodes)(new)
         # Deliberate construction randomness must not consume training RNG.
         torch.rand(2)
         return new, {}
@@ -320,6 +330,11 @@ def test_candidate_and_rebuild_sections_use_public_after_save_parent_and_keep_co
     assert current["student_policy_samples"] == current["all_transitions"] == 0
     assert current["cumulative_student_policy_samples"] == 1
     assert current["cumulative_all_transitions"] == 2
+    assert adapter.smoke_sums.shape == (new_cohorts, 9)
+    assert not adapter.smoke_sums.any()
+    assert adapter.smoke_sample_scope == dict(
+        stage_revision=1, keys=adapter.env.stage_spec["cohort_keys"], start_update=101
+    )
 
 
 def test_rebuild_construction_failure_keeps_original_exception_and_rng(tmp_path):

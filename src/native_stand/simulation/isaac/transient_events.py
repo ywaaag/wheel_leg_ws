@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import torch
 
+from native_stand.tasks.motion.complete_matrix import (
+    DISTURBANCE,
+    MANEUVER_PROGRAM,
+    MANEUVER_PUSH_STEP,
+)
 from native_stand.tasks.motion.transient_statistics import Statistics, handover_purpose
 
 
@@ -26,7 +31,7 @@ def event_class(base, noise):
             self.enabled[ids] = (mode >= 0) | (hand & (u[:, 0] > 0))
             self.mode[ids] = torch.where(mode >= 0, mode, ((u[:, 1] + 1) * 2).long().clamp_max(3))
             self.sign[ids] = torch.where(
-                mode >= 0, sign.float(), torch.where(u[:, 2] >= 0, 1.0, -1.0)
+                (mode >= 0) & (sign != 0), sign.float(), torch.where(u[:, 2] >= 0, 1.0, -1.0)
             )
             self.direction[ids] = self.basis[self.mode[ids]]
             self.next[ids] = (
@@ -34,6 +39,16 @@ def event_class(base, noise):
                 .round()
                 .long()
             )
+            if e.stage_spec.get("command_program_version") == MANEUVER_PROGRAM:
+                disturbance = torch.tensor(
+                    [a == DISTURBANCE for a in e.stage_spec["maneuver_tasks"]], device=e.device
+                )[index] & (mode >= 0)
+                # Modal torque begins once every height has completed its ramp.
+                self.next[ids] = torch.where(
+                    disturbance,
+                    (MANEUVER_PUSH_STEP * 10 + (u[:, 3] + 1) * 1000).round().long(),
+                    self.next[ids],
+                )
             self.interval[ids] = (6000 + (u[:, 4] + 1) * 2000).round().long()
             self.aborted[ids] += self.pending[ids].long()
             self.pending[ids] = False
