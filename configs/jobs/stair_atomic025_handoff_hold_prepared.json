@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "name": "stair_atomic025_handoff_hold_prepared",
+  "preset": "motion48_supported_v1",
+  "task": "stair",
+  "model": {
+    "interface": "stair_mcu31_goal025_v1",
+    "actor_input": 31,
+    "critic_input": 562,
+    "actor_hidden_dims": [
+      256,
+      256,
+      128
+    ],
+    "critic_hidden_dims": [
+      512,
+      512,
+      256
+    ],
+    "critic_privileged_version": "stair_v4_causal562_v1",
+    "action_version": "stair_atomic_physical025_v1"
+  },
+  "observation": {
+    "actor_dim": 31,
+    "critic_dim": 562
+  },
+  "action": {
+    "version": "stair_atomic_physical025_v1",
+    "leg_scale_rad": 0.15,
+    "wheel_scale_rad_s": 100.0
+  },
+  "control": {
+    "height_command_m": 0.25
+  },
+  "reward": {
+    "version": "stair020_handoff_hold025_v13",
+    "weights": [
+      0.5,
+      2.25,
+      1.5,
+      1.75,
+      0.5,
+      0.75,
+      -0.85,
+      -1.0,
+      0.5,
+      8.0,
+      -5.0,
+      0.0
+    ],
+    "fields": {
+      "receiver": "motion_hold_025_wait_for_c_v13",
+      "dwell_ms": 50,
+      "min_each_wheel_N": 2.0,
+      "min_main_weight_fraction": 0.6,
+      "min_main_support_share": 0.7,
+      "wheel_rear_margin_m": 0.05,
+      "pitch_barrier_rad": 0.6,
+      "raw_load_window": true,
+      "load_progress_ms": [
+        10,
+        25,
+        50
+      ],
+      "load_milestone_bonus": [
+        0.45,
+        0.65,
+        1.0
+      ],
+      "ready_time_target_s": 0.7,
+      "front_excess_threshold_m": 0.6,
+      "front_cost_per_m": 12.0,
+      "forward_cost_per_s": 3.4,
+      "positive_forward_increment_cost": 1.45,
+      "weak_wheel_load_reward_per_s": 2.4,
+      "geometric_air_gap_m": 0.008,
+      "geometric_air_cost_per_s": 6.0,
+      "height_overshoot_threshold_m": 0.265,
+      "height_overshoot_cost_per_s": 4.0,
+      "landing_pitch_growth_cost_per_s": 2.5,
+      "rear_reserve_cost_per_s": 1.8,
+      "chassis_guard_weight_fraction": 0.3,
+      "body_drop_height_m": 0.11,
+      "engineering_critic_only_updates": 3,
+      "post_smoke_critic_warmup_updates": 40,
+      "end_training_on_support_even_if_not_motion_ready": false,
+      "tread_transfer_quick_tuck": true,
+      "post_first_eligible_hold_ms": [
+        350,
+        450
+      ],
+      "raised_for_motion_min_mean_wheel_to_root_m": 0.2,
+      "raised_for_motion_max_abs_swing_rad": 0.7853981633974483,
+      "edge_drop_protection_ms": 10
+    }
+  },
+  "curriculum": {
+    "version": "stair020_handoff_hold025_v12",
+    "stage": 0,
+    "stages": [
+      {
+        "spawn_edge_distance_m": [
+          0.7,
+          2.55
+        ],
+        "max_dr_strength": 0.0,
+        "promotion_counter": "stood",
+        "minimum_promotion_fraction": 0.75
+      },
+      {
+        "spawn_edge_distance_m": [
+          0.7,
+          2.55
+        ],
+        "max_dr_strength": 0.1,
+        "promotion_counter": "stood",
+        "minimum_promotion_fraction": 0.7
+      },
+      {
+        "spawn_edge_distance_m": [
+          0.7,
+          2.65
+        ],
+        "max_dr_strength": 0.25,
+        "promotion_counter": "stood",
+        "minimum_promotion_fraction": 0.7
+      }
+    ]
+  },
+  "evaluation": {
+    "protocol_version": "stair_training_only_v1",
+    "seconds": 5.0,
+    "conditions": []
+  },
+  "runtime": {
+    "envs": 2048,
+    "steps_per_env": 64,
+    "seed": 2026112501
+  },
+  "ppo": {
+    "learning_rate": 1e-05,
+    "critic_learning_rate": 9e-05,
+    "gamma": 0.995,
+    "lam": 0.97,
+    "clip": 0.12,
+    "critic_warmup_updates": 43,
+    "dq_gain_coefficient": 0,
+    "boundary_coefficient": 0,
+    "exploration_leg_rad": 0.015,
+    "exploration_wheel_rad_s": 2.0
+  },
+  "limits": {
+    "smoke_updates": 0,
+    "formal_updates": 0,
+    "chain_wall_s": null,
+    "evaluation_wall_s": null
+  },
+  "storage": {
+    "checkpoint_every_updates": 100,
+    "keep_recent_checkpoints": 2,
+    "tensorboard": false,
+    "save_traces": false,
+    "metrics_every_updates": 1,
+    "background_checkpoints": true
+  },
+  "assets": {
+    "preparation_only": true,
+    "stair_impact_solver": {
+      "version": "stair_impact_tgs64_v1",
+      "position_iterations": 64,
+      "velocity_iterations": 6
+    },
+    "stair_execution_optimization": "stair_pipelined_geometry_v2",
+    "motion_model_property_reset": "motion_physx_property_reset_v1"
+  }
+}

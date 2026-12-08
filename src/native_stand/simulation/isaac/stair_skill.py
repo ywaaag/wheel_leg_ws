@@ -68,6 +68,8 @@ class StairStepFault(RuntimeError):
 
 
 class StairSkill(StairGeometry):
+    compile_progress = True
+
     def __init__(
         self,
         motion_actor,
@@ -103,12 +105,28 @@ class StairSkill(StairGeometry):
 
             configure_solver(cfg, self.solver)
 
+    def make_progress(self, env):
+        return Progress(env.num_envs, env.device, reward_version=self.reward_version)
+
     def initialize(self, env, _info):
         self.env = env
-        self.progress = Progress(env.num_envs, env.device, reward_version=self.reward_version)
+        self.progress = self.make_progress(env)
         self.compiled_progress = None
         cuda = torch.device(env.device).type == "cuda"
-        if self.compact_execution and cuda:
+        if self.progress.receive_hold:
+            from .stair_receive_pose import receive_pose
+
+            self.receive_pose = (
+                torch.compile(
+                    receive_pose,
+                    fullgraph=True,
+                    dynamic=False,
+                    options={"triton.cudagraphs": False, "emulate_precision_casts": True},
+                )
+                if self.compact_execution and cuda
+                else receive_pose
+            )
+        if self.compile_progress and self.compact_execution and cuda:
             self.compiled_progress = torch.compile(
                 self.progress.observe,
                 fullgraph=True,
@@ -217,21 +235,25 @@ class StairSkill(StairGeometry):
                 },
             }
         if self.progress.motion_receive:
-            mode = {
-                "dense": self.progress.receive_dense,
-                "symmetric": self.progress.receive_symmetric,
-                "early": self.progress.receive_early,
-                "quick_tuck": self.progress.receive_quick_tuck,
-            }
-            env.motion_stair_readback["motion_receive"] = {
-                **reward_fields(**mode),
-                "stages": stages(**mode),
-                "approach_speed_cmd_mps": list(APPROACH_SPEED_RANGE_MPS),
-                "approach_yaw_cmd_rad_s": list(APPROACH_YAW_RANGE_RAD_S),
-                "impact_to_native_first_adoption_ms": list(HANDOFF_DELAY_MS_BOUNDS),
-                "firmware_c_in_training_loop": False,
-            }
+            self.receiver_readback(env)
         self.set_level(self.level)
+
+    def receiver_readback(self, env):
+        mode = {
+            "dense": self.progress.receive_dense,
+            "symmetric": self.progress.receive_symmetric,
+            "early": self.progress.receive_early,
+            "quick_tuck": self.progress.receive_quick_tuck,
+            "settle": self.progress.receive_settle,
+        }
+        env.motion_stair_readback["motion_receive"] = {
+            **reward_fields(**mode, hold=self.progress.receive_hold),
+            "stages": stages(**mode),
+            "approach_speed_cmd_mps": list(APPROACH_SPEED_RANGE_MPS),
+            "approach_yaw_cmd_rad_s": list(APPROACH_YAW_RANGE_RAD_S),
+            "impact_to_native_first_adoption_ms": list(HANDOFF_DELAY_MS_BOUNDS),
+            "firmware_c_in_training_loop": False,
+        }
 
     def set_level(self, level):
         self.level = level
@@ -284,6 +306,15 @@ class StairSkill(StairGeometry):
                 self.progress.handoff_delay_ticks[ids] = (
                     d_lo + (u_delay * (d_hi - d_lo + 1)).long()
                 ).clamp(d_lo, d_hi)
+        if self.progress.receive_hold:
+            # A separate seeded stream leaves all approach and delay draws intact.
+            try:
+                from runtime_support import noise
+
+                draw = 0.5 * (noise(env.identified_dr.episodes[ids], ids, 1, 16843)[:, 0] + 1)
+            except (ImportError, AttributeError):
+                draw = torch.rand(len(ids), device=env.device)
+            self.progress.continuous.motion_receive.handoff_hold.select_duration(ids, draw)
         self.geometry_cache = None
 
     def ordinary(self, env):
@@ -323,6 +354,12 @@ class StairSkill(StairGeometry):
     def reset_dispatch_measurement(self):
         self.motion_forward_rows = self.motion_dense_rows = self.joined_observation_checks = 0
 
+    def physical_targets(self, raw, checks):
+        if self.action_version not in PHYSICAL_ACTIONS:
+            return None
+        checks.require(torch.isfinite(raw), "new Stair physical sample")
+        return raw.clamp(-self.bridge_scale, self.bridge_scale)
+
     def actions(self, env, raw):
         from native_stand.students.step_checks import StepChecks
 
@@ -330,6 +367,8 @@ class StairSkill(StairGeometry):
         ordinary = self.ordinary(env)
         stair = ordinary & self.progress.stair_ready
         motion = ordinary & ~stair
+        if self.progress.receive_hold:
+            self.progress.continuous.motion_receive.handoff_hold.policy_step(stair)
         age = self.stair_age
         adopted = env.motion_timing.base.adopted
         first = stair & (self.progress.stair_ticks == 0)
@@ -344,12 +383,10 @@ class StairSkill(StairGeometry):
             checks = StepChecks()
         else:
             self.joined_observation_checks += 1
-        if self.action_version in PHYSICAL_ACTIONS:
-            # PPO stores the original physical sample/log-prob. Only the
-            # transport path applies the declared target envelope.
-            checks.require(torch.isfinite(raw), "new Stair physical sample")
-            stair_targets = raw.clamp(-self.bridge_scale, self.bridge_scale)
-        else:
+        # PPO stores the original physical sample/log-prob. Only the
+        # transport path applies the declared target envelope.
+        stair_targets = self.physical_targets(raw, checks)
+        if stair_targets is None:
             stair_targets = self.student_decoder.decode(
                 raw, observations.center_height(age), checks=checks
             )["requested_target"]
@@ -485,6 +522,14 @@ class StairSkill(StairGeometry):
         if self.progress.receive_quick_tuck:
             fwd = quat_apply(orient, self.local_forward.expand(len(orient), 3))
             result["heading_rad"] = torch.atan2(-fwd[:, 0], fwd[:, 1])
+        if self.progress.receive_settle:
+            result["chassis_up_N"] = forces[:, self.chassis_sensor_id, 2].clamp_min(0)
+            result["vertical_speed_mps"] = speed[:, 2]
+        if self.progress.receive_hold:
+            leg_q, _ = timing.measurement()
+            heights, swings = self.receive_pose(leg_q[:, LEGS], orient)
+            result["receive_wheel_to_root_m"] = heights
+            result["receive_swing_rad"] = swings
         self.geometry_cache = (tick, epoch, result)
         return result
 
@@ -667,6 +712,10 @@ class StairSkill(StairGeometry):
             detail,
         )
 
+    @staticmethod
+    def terminal_flags(decision):
+        return decision
+
     def _terminal_and_next_motion(self, safety_end, guards):
         names, masks = zip(*guards, strict=True)
         if not self.compact_execution:
@@ -678,7 +727,8 @@ class StairSkill(StairGeometry):
         decision = self.progress.terminal_decision(safety_end, controlled=self.stair_owned)
         # Direct reset may give a finished Stair row back to Motion before the
         # next action. Include those rows now; the fresh owner still gates execution.
-        selected = (self.ordinary(self.env) & ~self.progress.stair_ready) | decision[0]
+        done, _ = self.terminal_flags(decision)
+        selected = (self.ordinary(self.env) & ~self.progress.stair_ready) | done
         rows = torch.nonzero_static(selected, size=selected.numel(), fill_value=0).flatten()
         # Reuse the pre-reset guard readback for the dynamic batch count. Row
         # indices and their observations stay on device, without CUDA nonzero.

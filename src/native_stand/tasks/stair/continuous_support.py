@@ -429,6 +429,8 @@ class ContinuousSupport:
         receive_symmetric=False,
         receive_early=False,
         receive_quick_tuck=False,
+        receive_settle=False,
+        receive_hold=False,
     ):
         if rolling_finish and not (atomic and impact_timing):
             raise ValueError("Stair rolling finish requires atomic body support and impact timing")
@@ -456,6 +458,8 @@ class ContinuousSupport:
                 symmetric=receive_symmetric,
                 early=receive_early,
                 quick_tuck=receive_quick_tuck,
+                settle=receive_settle,
+                hold=receive_hold,
             )
             if receive_levels
             else None
@@ -667,7 +671,13 @@ class ContinuousSupport:
         if not self.atomic:
             reward += first_load * (0.75 + 0.85 * torch.exp(-elapsed / 0.60))
         reward += first_under * (0.45 + 0.85 * torch.exp(-elapsed / 0.75))
-        reward += 0.9 * torch.exp(-(p.stair_ticks * PHYSICS_DT) / 0.9) * new_edge
+        # v12 pays the larger clearance bonus only as genuine load accumulates.
+        edge_bonus = (
+            0.20
+            if self.motion_receive is not None and self.motion_receive.landing is not None
+            else 0.90
+        )
+        reward += edge_bonus * torch.exp(-(p.stair_ticks * PHYSICS_DT) / 0.9) * new_edge
         # Standing has a continuous dwell requirement; there is no payoff for
         # remaining prone, circling the edge, or repeating progress transitions.
         stalled = (1 - lifted * level * support * central).clamp(0, 1)

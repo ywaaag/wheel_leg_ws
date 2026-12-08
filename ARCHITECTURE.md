@@ -147,6 +147,8 @@ PPO 后台保存沿用同一 `simulation/driver` 和 `experiments/worker`。周�
 
 `calibrate_stair_firmware.py` 是固定配对权重的有界 Isaac 测量工具，调用已有 Stair 环境和 C 执行链，仅为诊断注入配对场景、固定策略和原始记录；不调用训练入口或更新账本。`score_stair_calibration.py` 从 PhysX 接触对和 C/包序号重建事件，`replay_stair_calibration.py` 复用同一 Git blob 构建的 host/CUDA C 检查反馈、包与采用；控制权分叉后的反馈不用于预测闭环成绩。
 
+`wheel-leg sim2sim` 的 `stair_mujoco_capability_probe_v2` 复用 MotionPlayer/V4，在冻结 vM1 上装入版本化 0.80 m 两级实体场景或 20 cm 宽单阶。明确绑定两份权重和 C host 库；同种子可分别运行实际 C 与真值 50 ms 承重回切。场景与接触读回在 `simulation`，ST01–ST07 的物理判据在 `tasks.stair.capability_v2`。1 ms 数据保存已解算接触、位姿与实际采用包，同时保留 C 的 5 ms 估算载荷。短闪断修正只用于离线评分；柔顺接触仅为显式诊断副本，不改变 vM1 基线或默认 0.50 m 手动播放。 此入口另可用 `flat_negative: stair_c_flat_negative_v1`（`owners: ["c"]`、`overlay: null`）在同一冻结平面测实际 C 误触发，记录高姿具备准入的样本和完整外扰暴露。A/B 的速度准入阈值绑定已验证的 host 回执；检测和换主仍由 C 执行。
+
 ## 已提交源码发布边界
 
 正式新run路径：CLI解析与只读plan → owner原任务preflight → `artifacts.source_release.prepare` → 内容寻址发布 → create_run与唯一ModelIndex登记 → worker。PPO与BC复用同一次准备，不增加launcher。`RuntimeConfig`的发布根、挂载点和可选UUID属于执行配置；缺失或设备不符拒绝实际写入，plan只报告状态。
@@ -336,6 +338,14 @@ Stair与Recovery的合并补教复用`wheel-leg distill`、原owner/worker、`su
 Stair 31D 电控蒸馏复用现有监督阶段和完整 BC 保存。固定权重 Isaac 重放通过 `diagnose` 和 owner 的有界诊断子进程引用原不可变物理源码，采集只读观测和首个终态。Stair 适配器向公共标签和 BC 提供分区与物理证据，闭环选优及冻结后留出使用同一重放协议。仅此来源允许从公共 `export` 生成 Stair 物理目标包；其他 Stair 的训练与导出限制保留。MuJoCo 交接工程验证用原播放器注入外部所有权选择，复用 V4、共享 C 和真实碰撞采样。
 
 `stair_atomic_physical025_v1`复用同一 `StairSkill` 与受控PPO。任务层沿用MCU 31D布局，单个 `StairAtomicActor` 根据本体和固定台面指令输出物理目标，不使用历史帧或阶段状态。台面真实支撑只用于课程、统计与奖励，Motion撞阶交接是唯一外部控制权变化。Actor-only初始化可复用公共监督流程的SHA绑定预计算物理标签，形成一份独立权重；完整PPO恢复仍由原owner链校验。`tasks.stair.motion_receive` 在原物理采样内分别计算训练承重和严格接回；v9 用已有机身系读数评估接重后的对称和末态 EMA。`StairSkill` 用现有 V4 包来源核对首次采用。窗口直方图和启动学习检查随课程保存，适配器用 driver 的更新边界结算提前结束。固定权重的有界对照可以注入同一个环境，不创建训练生命周期、不消费额度。
+
+2A 因果 Teacher 使用独立的 `stair_phase2a_physical022_v1`，从零初始化。任务层 `phase2*` 定义 47D／84D、双曲柄目标包络、奖励和上阶保稳窗；`StairPhase2Skill` 复用 V4 实际采用与 1 ms 接触采样，按传感源时间授权本次已撞棱边。首次原始实载 50 ms 加后缘门只锁存，继续数完 350–450 ms；结算是训练成功，不是 Motion 交回。策略复用公共受控 PPO 的可选 KL 回退，仍由 `StairAdapter`、owner 和 ModelIndex 保存与恢复。准备配方 `configs/jobs/stair_phase2a_teacher_prepared.json` 只能走零更新 dry-run；独立物理和低姿接回尚需验收。见 [Stair 二阶段矩阵](docs/STAIR_PHASE2_CAPABILITY_MATRIX.md)。
+
+`stair020_phase2a_productive_lift_v2` 按已实测收腿和前翻幅度给提轮分，增加接近棱边时的向前落轮分。非主轮负担按支撑占比和线性冲击项计费，伸腿代价要求目标和实腿共同伸长；前冲代价在首次 50 ms 实载进展中逐步达到全额。随机初始化只按实测候选设置输出偏置，不加载旧权重、也不增加运行时控制器。动作、观测、保护和回报顺序门保持原合同；准备配方为 `configs/jobs/stair_phase2a_productive_lift_prepared.json`，写入新 run 前由 `stair_phase2_admission` 绑定原正常结算的账本和精确余额。
+
+2A 同配方完整接续可显式使用 `stair_phase2a_advisory_reviews_v1`，承接已停存的修订版 u3 与原账本余额。Actor、Critic、Adam、RNG、课程和重置计数完整载入；新 run 计费与模型累计步分列。工程回报和阶段复核仅记录，课程晋级标准与物理保护不变。正式 `train --wait-first-update` 与 `resume --wait-first-update` 使用同一有界的 owner 握手等待实际更新。
+
+`stair020_phase2a_support_priority_v3` 固定越棱后三项前冲代价的比例，将高额奖励留给双主轮实载和段尾站稳，并连续惩罚非主轮托重与断载。它沿用 2A 的观测、动作、课程和 350–450 ms 保稳窗。准备配方 `configs/jobs/stair_phase2a_support_priority_prepared.json` 为零额度；新授权由 `stair_phase2_admission` 绑定单个 run 与冻结的物理轨迹回报重算收据。从零初始化，工程试跑后在同一账本完整恢复，窗口复核只记录。
 
 短踏面合同由 `tasks.stair.firmware_relay` 声明几何档位、计分和外部抬升放行，复用 `tasks.stair.course.Course` 的结束回合窗口。`simulation.stair_firmware` 按固定提交取固件 C 及适配源生成主机和设备构建；每环境隔离 C 控制、IMU/轮速估算及因果包状态，接口不接受接触力、世界速度或台阶距离。正式 `FirmwareStairSkill` 将 CUDA C 实际采用的动作接到原 V4 动力学。`learning.ppo.paired.PairedRollout` 将同一次物理步送入两套既有受控 PPO，按动作包采用记录保留各自样本。原 `driver` 按真实完成的 learner 记录预算；两套完整状态写进同一 checkpoint。地形晋级只在同步保存后重建原应用的场景。见[单世界 Motion 与 Stair 双策略训练](docs/MOTION_EXECUTION_ALIGNMENT.md#单世界-motion-与-stair-双策略训练)。
 

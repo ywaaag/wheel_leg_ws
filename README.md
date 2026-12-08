@@ -44,7 +44,9 @@ Motion后续配方、评分、选模和交互测试先读[Motion能力矩阵](do
 
 高速双向纯自转另见[Spin能力矩阵](docs/SPIN_CAPABILITY_MATRIX.md)：0.34m平地优先，正反方向独立探索有限端点，不预设最终yaw上限。现有Spin准备起点是015合同的共同u3000，区别于Motion050 Student；矩阵区分目标、拟议门槛及当前配方，不分配新额度或启动训练。
 
-独立 Stair 的蒸馏、补教与验收使用 [Stair 能力矩阵](docs/STAIR_CAPABILITY_MATRIX.md)：先保留宽速过阶、双主轮真实接重和低速交回，再验证 Motion050 低姿刹停、真实 C 交接及 0.50 m 实体短踏面多级通过。各格分别记录 Teacher 资格、数据覆盖和独立验收。
+独立 Stair 的蒸馏、补教与验收使用 [Stair 能力矩阵](docs/STAIR_CAPABILITY_MATRIX.md)。宽单阶验宽速、快提轮和少后摆；Stair 双主轮连续承重 50 ms 后尽快交回。系统必达目标是两级各高 20 cm、中间踏面 0.80 m，末阶由 Motion 低姿停稳。0.50 m 保留为挑战项；各格分别记录 Teacher 资格、数据覆盖和独立验收。
+
+Stair 的长期越障与防顶翻方案见 [二阶段能力矩阵](docs/STAIR_PHASE2_CAPABILITY_MATRIX.md)；当前为独立规划，一阶段仍按 v2 验收。
 
 Jump 的平地跳高、柔顺接回和高速扩展见 [Jump 能力矩阵](docs/JUMP_CAPABILITY_MATRIX.md)。目前 v9 在 0.34 m、0–2.0 m/s 上训练首跳保底能力；后续才扩到 3.6 m/s 和多站高。目标、在跑训练和固定权重验收分开记录。
 
@@ -97,6 +99,8 @@ wheel-leg cloud-plan --config CONFIG.json --manifest MANIFEST.json --dry-run
 ```
 
 执行命令的dry-run不创建run、预算、worker、引擎或通知，不反序列化模型。真正提交需要显式正额度、来源与资源前检。Motion／Spin原prepared配方额度为0；后续smoke/远端授权、实际消耗和结转以各owner绑定的分配及结算为准，不得沿用历史4889余额。用户未授权前不得去掉dry-run启动真实训练。
+
+`train` 和 `resume` 可加 `--wait-first-update`，在同一次有界启动握手中确认首个实际更新。`--wait-seconds` 只限制握手等待，超时不终止 worker。
 
 ## 实际流程与边界
 

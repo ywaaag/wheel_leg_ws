@@ -46,7 +46,18 @@ MOTION_RECEIVE_EARLY_TRANSFER = "stair_early_handoff_balance_v1"
 MOTION_RECEIVE_QUICK_TUCK_REWARD = "stair020_quick_tuck_stick025_v11"
 MOTION_RECEIVE_QUICK_TUCK_COURSE = "stair020_quick_tuck_stick025_v10"
 MOTION_RECEIVE_QUICK_TUCK_TRANSFER = "stair_quick_tuck_stick_balance_v1"
-MOTION_RECEIVE_EARLY_REWARDS = (MOTION_RECEIVE_EARLY_REWARD, MOTION_RECEIVE_QUICK_TUCK_REWARD)
+MOTION_RECEIVE_SETTLE_REWARD = "stair020_settle_early_support025_v12"
+MOTION_RECEIVE_SETTLE_COURSE = "stair020_settle_early_support025_v11"
+MOTION_RECEIVE_SETTLE_GRANT = "stair_settle_v12_actor_new_grant_v1"
+MOTION_RECEIVE_HOLD_REWARD = "stair020_handoff_hold025_v13"
+MOTION_RECEIVE_HOLD_COURSE = "stair020_handoff_hold025_v12"
+MOTION_RECEIVE_HOLD_GRANT = "stair_handoff_hold_v13_actor_new_grant_v1"
+MOTION_RECEIVE_PURE_SUPPORT_REWARDS = (MOTION_RECEIVE_SETTLE_REWARD, MOTION_RECEIVE_HOLD_REWARD)
+MOTION_RECEIVE_QUICK_TUCK_REWARDS = (
+    MOTION_RECEIVE_QUICK_TUCK_REWARD,
+    *MOTION_RECEIVE_PURE_SUPPORT_REWARDS,
+)
+MOTION_RECEIVE_EARLY_REWARDS = (MOTION_RECEIVE_EARLY_REWARD, *MOTION_RECEIVE_QUICK_TUCK_REWARDS)
 MOTION_RECEIVE_SYMMETRIC_REWARDS = (MOTION_RECEIVE_SYM_REWARD, *MOTION_RECEIVE_EARLY_REWARDS)
 MOTION_RECEIVE_TRAINING_REWARDS = (MOTION_RECEIVE_DENSE_REWARD, *MOTION_RECEIVE_SYMMETRIC_REWARDS)
 MOTION_RECEIVE_REWARDS = (MOTION_RECEIVE_REWARD, *MOTION_RECEIVE_TRAINING_REWARDS)
@@ -126,6 +137,7 @@ WEIGHTS = (0.35, 1.20, 0.75, 2.10, 2.50, 1.0, -0.6, -0.6, 2.0, 5.0, -3.0)
 TREAD_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 0.50, 3.0, -0.6, -1.0, 2.0, 5.0, -3.0, 3.0)
 NEW_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 1.25, 3.0, -0.6, -1.0, 0.40, 8.0, -5.0, 2.0)
 ATOMIC_WEIGHTS = (0.50, 2.25, 1.50, 1.75, 1.25, 0.75, -0.85, -1.0, 0.50, 8.0, -5.0, 0.0)
+SETTLE_WEIGHTS = (*ATOMIC_WEIGHTS[:4], 0.50, *ATOMIC_WEIGHTS[5:])
 REWARD_CONTRACTS = {
     REWARD: (COURSE, WEIGHTS),
     TREAD_REWARD: (TREAD_COURSE, TREAD_WEIGHTS),
@@ -142,6 +154,8 @@ REWARD_CONTRACTS = {
     MOTION_RECEIVE_SYM_REWARD: (MOTION_RECEIVE_SYM_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_EARLY_REWARD: (MOTION_RECEIVE_EARLY_COURSE, ATOMIC_WEIGHTS),
     MOTION_RECEIVE_QUICK_TUCK_REWARD: (MOTION_RECEIVE_QUICK_TUCK_COURSE, ATOMIC_WEIGHTS),
+    MOTION_RECEIVE_SETTLE_REWARD: (MOTION_RECEIVE_SETTLE_COURSE, SETTLE_WEIGHTS),
+    MOTION_RECEIVE_HOLD_REWARD: (MOTION_RECEIVE_HOLD_COURSE, SETTLE_WEIGHTS),
 }
 CHANNELS = (
     "left_hip_pitch",
@@ -187,7 +201,15 @@ def build_task(job):
         )
         contract.validate_job(job)
         return StairTask(job)
-    from . import firmware_relay, motion_receive, short_tread
+    from . import firmware_relay, motion_receive, phase2, short_tread
+
+    if job.action.version == phase2.ACTION or job.reward.version in (
+        phase2.REWARD,
+        phase2.PLACEMENT_REWARD,
+        phase2.SUPPORT_REWARD,
+    ):
+        phase2.validate_job(job)
+        return StairTask(job)
 
     course, weights = REWARD_CONTRACTS.get(job.reward.version, (None, None))
     prepared = job.assets.get("preparation_only") is True
@@ -229,16 +251,30 @@ def build_task(job):
         fields, stages = firmware_relay.reward_fields(), firmware_relay.stages()
     receive = job.reward.version in MOTION_RECEIVE_REWARDS
     symmetric = job.reward.version in MOTION_RECEIVE_SYMMETRIC_REWARDS
-    quick_tuck = job.reward.version == MOTION_RECEIVE_QUICK_TUCK_REWARD
+    quick_tuck = job.reward.version in MOTION_RECEIVE_QUICK_TUCK_REWARDS
+    settle = job.reward.version in MOTION_RECEIVE_PURE_SUPPORT_REWARDS
+    hold = job.reward.version == MOTION_RECEIVE_HOLD_REWARD
+    warmup = (
+        40
+        if receive
+        else 2
+        if job.reward.version in CONTINUOUS_REWARDS or relay or independent
+        else 0
+    )
+    if settle:
+        from .landing_settle import CRITIC_ONLY_UPDATES
+
+        warmup = CRITIC_ONLY_UPDATES
     if receive:
         options = {
             "dense": job.reward.version in MOTION_RECEIVE_TRAINING_REWARDS,
             "symmetric": symmetric,
             "early": job.reward.version in MOTION_RECEIVE_EARLY_REWARDS,
             "quick_tuck": quick_tuck,
+            "settle": settle,
         }
         fields, stages = (
-            motion_receive.reward_fields(**options),
+            motion_receive.reward_fields(**options, hold=hold),
             motion_receive.stages(**options),
         )
     new = job.reward.version in CONTINUOUS_REWARDS
@@ -323,7 +359,7 @@ def build_task(job):
         or (job.curriculum.version, job.curriculum.stage) != (course, 0)
         or tuple(job.curriculum.stages) != stages
         or job.initialization.mode != init_mode
-        or job.ppo.critic_warmup_updates != (40 if receive else 2 if new else 0)
+        or job.ppo.critic_warmup_updates != warmup
         or (
             receive
             and (
@@ -332,7 +368,9 @@ def build_task(job):
                 job.ppo.exploration_wheel_rad_s,
             )
             != (
-                (1.2e-5, 0.018, 2.0)
+                (1.0e-5, 0.015, 2.0)
+                if hold
+                else (1.2e-5, 0.018, 2.0)
                 if quick_tuck
                 else (1e-5, 0.015, 2.0)
                 if symmetric

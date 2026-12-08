@@ -104,6 +104,17 @@ def test_reserve_rejects_duplicate_running_attempt(tmp_path):
         budget.reserve("b", "formal", tmp_path / "out2")
 
 
+def test_submit_handshake_can_wait_for_first_formal_optimization(tmp_path):
+    job = load_job_config(_config(tmp_path, limits={"smoke_updates": 0, "formal_updates": 1}))
+    handshake = submit(
+        job, runs_root=tmp_path / "runs", run_id="first_formal", wait_s=60, wait_first_update=True
+    )
+    assert handshake["first_update_verified"] and handshake["formal_started"]
+    assert handshake["worker_messages"][0]["status"] == "RUNNING"
+    assert handshake["worker_reported"]["actual_updates"] == 1
+    assert _wait_terminal(Path(handshake["run"]))["updates_used"] == 1
+
+
 def test_budget_rejects_overspend(tmp_path):
     budget = Budget.create(tmp_path / "budget.json", smoke_updates=1, formal_updates=0)
     budget.reserve("a", "smoke", tmp_path / "out")

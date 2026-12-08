@@ -73,6 +73,7 @@ PERFORMANCE_KEYS = (
     "stair_startup_gate",
     "stair_frozen_approach_episodes",
     "stair_paired_rollout",
+    "stair_phase2a",
 )
 
 RELAY_FORM_SCALARS = (

@@ -17,7 +17,9 @@ from .spec import (
     DELAYED_HANDOFF_REWARDS,
     EDGE_CATCH_REWARDS,
     MOTION_RECEIVE_EARLY_REWARDS,
-    MOTION_RECEIVE_QUICK_TUCK_REWARD,
+    MOTION_RECEIVE_HOLD_REWARD,
+    MOTION_RECEIVE_PURE_SUPPORT_REWARDS,
+    MOTION_RECEIVE_QUICK_TUCK_REWARDS,
     MOTION_RECEIVE_REWARDS,
     MOTION_RECEIVE_SYMMETRIC_REWARDS,
     MOTION_RECEIVE_TRAINING_REWARDS,
@@ -236,7 +238,9 @@ class Progress:
         self.receive_dense = reward_version in MOTION_RECEIVE_TRAINING_REWARDS
         self.receive_symmetric = reward_version in MOTION_RECEIVE_SYMMETRIC_REWARDS
         self.receive_early = reward_version in MOTION_RECEIVE_EARLY_REWARDS
-        self.receive_quick_tuck = reward_version == MOTION_RECEIVE_QUICK_TUCK_REWARD
+        self.receive_quick_tuck = reward_version in MOTION_RECEIVE_QUICK_TUCK_REWARDS
+        self.receive_settle = reward_version in MOTION_RECEIVE_PURE_SUPPORT_REWARDS
+        self.receive_hold = reward_version == MOTION_RECEIVE_HOLD_REWARD
         self.delayed_handoff = reward_version in DELAYED_HANDOFF_REWARDS
         self.stand_height = ATOMIC_STAND_HEIGHT if self.atomic else STAND_HEIGHT
         self.course_version, self.reward_weights = REWARD_CONTRACTS[reward_version]
@@ -286,6 +290,8 @@ class Progress:
                 receive_symmetric=self.receive_symmetric,
                 receive_early=self.receive_early,
                 receive_quick_tuck=self.receive_quick_tuck,
+                receive_settle=self.receive_settle,
+                receive_hold=self.receive_hold,
             )
             if reward_version in CONTINUOUS_REWARDS
             else None
@@ -516,8 +522,13 @@ class Progress:
     def terminal_decision(self, safety_end, *, controlled):
         if self.motion_receive:
             receive = self.continuous.motion_receive
-            safety_end = safety_end | receive.guard_hit
-            stood = controlled & (self.hold >= receive.dwell_ms) & self.crossed & ~safety_end
+            safety_end = safety_end | receive.any_guard()
+            eligible = (
+                receive.landing.eligible if self.receive_settle else self.hold >= receive.dwell_ms
+            )
+            if self.receive_hold:
+                eligible = eligible & receive.handoff_hold.end_eligible
+            stood = controlled & eligible & self.crossed & ~safety_end
         else:
             rms_ok = (self.hold_angles2 <= self.hold[:, None] * math.radians(3) ** 2).all(-1)
             stood = controlled & (self.hold >= STAND_TICKS) & rms_ok & self.crossed & ~safety_end
@@ -534,13 +545,17 @@ class Progress:
             self.approach_ticks >= round(APPROACH_SECONDS / PHYSICS_DT),
         )
         done = safety_end | timed | stood
-        if self.receive_dense:
+        if self.receive_hold:
+            # A failed deadline does not get to wait for another good sample.
+            stood &= ~timed
+            done |= controlled & receive.handoff_hold.expired
+        elif self.receive_dense:
             done |= controlled & self.continuous.motion_receive.training_accepted
         return done, stood
 
     def finish(self, safety_end, *, controlled, decision=None):
         if self.motion_receive:
-            safety_end = safety_end | self.continuous.motion_receive.guard_hit
+            safety_end = safety_end | self.continuous.motion_receive.any_guard()
         done, stood = (
             self.terminal_decision(safety_end, controlled=controlled)
             if decision is None
@@ -551,7 +566,7 @@ class Progress:
             & controlled
             & ~safety_end
             & (self.continuous.motion_receive.training_accepted | stood)
-            if self.receive_dense
+            if self.receive_dense and not self.receive_hold
             else stood
         )
         self.reward.add_(torch.where(stood, self.reward_weights[9], 0))

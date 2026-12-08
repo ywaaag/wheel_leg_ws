@@ -42,6 +42,7 @@ def _stair_pair_loads(
     raw_total = wp.float32(0.0)
     raw_wall = wp.float32(0.0)
     raw_up = wp.float32(0.0)
+    vector = wp.vec3(0.0, 0.0, 0.0)
     if count > 0 and (start < 0 or count > forces.shape[0] - start):
         total = -1.0  # Invalid buffer range; never give positive contact credit for it.
     else:
@@ -52,6 +53,8 @@ def _stair_pair_loads(
             if audit and force > 0.0:
                 raw_total += force
                 n = normals[k]
+                if result.shape[1] == 10:
+                    vector += force * n
                 if n[1] <= -normal_min:
                     raw_wall -= force * n[1]
                 if n[2] >= normal_min:
@@ -84,12 +87,26 @@ def _stair_pair_loads(
         result[dst, 4] = raw_wall
         result[dst, 5] = raw_up
         result[dst, 6] = wp.float32(count)
+    if result.shape[1] == 10:
+        result[dst, 7] = vector[0]
+        result[dst, 8] = vector[1]
+        result[dst, 9] = vector[2]
 
 
 class StairContactPairs:
     """Filter each sensor against exactly its own step, never the approach slab."""
 
-    def __init__(self, env, config, *, wheels_only=False, second=False, audit=False):
+    def __init__(
+        self,
+        env,
+        config,
+        *,
+        wheels_only=False,
+        second=False,
+        audit=False,
+        vectors=False,
+        approach=False,
+    ):
         from isaaclab_physx.physics import PhysxManager
 
         self.env = env
@@ -108,7 +125,7 @@ class StairContactPairs:
         if set(paths.values()) != {(r, b) for r in stair_ids for b in bodies}:
             raise RuntimeError("Stair contact sensors are missing stage body identities")
 
-        part = "step_2" if second else "step"
+        part = "approach" if approach else "step_2" if second else "step"
 
         def step(row):
             return f"/World/MotionStairs/row_{row}/{part}"
@@ -152,18 +169,25 @@ class StairContactPairs:
         self.origin = wp.from_torch(origin.contiguous(), dtype=wp.vec3)
         self.edge = wp.from_torch(edge.contiguous())
         self.rise = wp.from_torch(env.motion_stair_rise.contiguous())
-        columns = 7 if audit else 3
+        columns = 10 if vectors else 7 if audit else 3
         self.result = torch.zeros((env.num_envs * self.num_bodies, columns), device=env.device)
         self.pairs = self.result.view(env.num_envs, self.num_bodies, columns)
         self.output = wp.from_torch(self.result)
         self.stream = wp.stream_from_torch(torch.cuda.current_stream(env.device))
-        env.motion_stair_readback["second_contact_pairs" if second else "contact_pairs"] = dict(
+        readback_key = (
+            "approach_contact_pairs"
+            if approach
+            else "second_contact_pairs"
+            if second
+            else "contact_pairs"
+        )
+        env.motion_stair_readback[readback_key] = dict(
             sensor_count=len(paths),
             filter_count=1,
             capacity=self.view.max_contact_data_count,
             version="physx_step_patch_load_v1",
             geometry=config,
-            includes_approach_slab=False,
+            includes_approach_slab=approach,
             wheels_only=wheels_only,
         )
 

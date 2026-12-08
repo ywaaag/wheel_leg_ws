@@ -58,10 +58,10 @@ class MotionPlayer:
             from .stair_scene import load_scene
 
             stair = plan.assets["stair_scene"]
-            self.terrain = (
-                load_scene(stair, two_step=True)
-                if "stair_manual" in plan.assets
-                else load_scene(stair)
+            self.terrain = load_scene(
+                stair,
+                two_step="stair_manual" in plan.assets,
+                overlay=plan.assets.get("stair_overlay"),
             )
             self.ground_height = self.terrain.height
         if plan.assets.get("arena_scene"):

@@ -1,6 +1,6 @@
 """Every level uses a real 20 cm riser; progress comes from ended training episodes."""
 
-from . import firmware_relay, motion_receive
+from . import firmware_relay, handoff_hold, motion_receive, phase2
 from .continuous_support import (
     BODY_LOAD_FIELDS,
     EDGE_CATCH_FIELDS,
@@ -18,7 +18,9 @@ from .spec import (
     MOTION_RECEIVE_COURSE,
     MOTION_RECEIVE_DENSE_COURSE,
     MOTION_RECEIVE_EARLY_COURSE,
+    MOTION_RECEIVE_HOLD_COURSE,
     MOTION_RECEIVE_QUICK_TUCK_COURSE,
+    MOTION_RECEIVE_SETTLE_COURSE,
     MOTION_RECEIVE_SYM_COURSE,
     NEW_COURSE,
     RECENTER_COURSE,
@@ -75,7 +77,9 @@ SHORT_TREAD_STOP_LEVELS = (
     ("stood_in_050m", (0.70, 2.65), 0.25, 0.70),
 )
 ROLLING_COURSES = (ATOMIC_ROLLING_COURSE, EDGE_CATCH_COURSE)
-RECEIVE_EARLY_COURSES = (MOTION_RECEIVE_EARLY_COURSE, MOTION_RECEIVE_QUICK_TUCK_COURSE)
+PURE_SUPPORT_COURSES = (MOTION_RECEIVE_SETTLE_COURSE, MOTION_RECEIVE_HOLD_COURSE)
+QUICK_TUCK_COURSES = (MOTION_RECEIVE_QUICK_TUCK_COURSE, *PURE_SUPPORT_COURSES)
+RECEIVE_EARLY_COURSES = (MOTION_RECEIVE_EARLY_COURSE, *QUICK_TUCK_COURSES)
 RECEIVE_SYMMETRIC_COURSES = (MOTION_RECEIVE_SYM_COURSE, *RECEIVE_EARLY_COURSES)
 RECEIVE_TRAINING_COURSES = (MOTION_RECEIVE_DENSE_COURSE, *RECEIVE_SYMMETRIC_COURSES)
 MOTION_RECEIVE_COURSES = (MOTION_RECEIVE_COURSE, *RECEIVE_TRAINING_COURSES)
@@ -87,7 +91,20 @@ ROLLING_FIELDS = (*ATOMIC_TIMED_FIELDS, *ROLLING_FINISH_FIELDS)
 SHORT_TREAD_STOP_ALL_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *SHORT_TREAD_STOP_FIELDS)
 RECEIVE_FIELDS = (*ATOMIC_TIMED_FIELDS, *EDGE_CATCH_FIELDS, *motion_receive.FIELDS)
 DENSE_RECEIVE_FIELDS = (*RECEIVE_FIELDS, *motion_receive.DENSE_FIELDS)
+PURE_SUPPORT_FIELDS = (
+    *DENSE_RECEIVE_FIELDS,
+    *motion_receive.EARLY_FIELDS,
+    *motion_receive.landing_settle.FIELDS,
+)
+PHASE2_FIELDS = (
+    *FIELDS,
+    *(f"{bucket}_{name}" for bucket in phase2.SPEED_KEYS for name in phase2.BUCKET_FIELDS),
+    *(f"{group}_{suffix}" for group in phase2.RETURN_GROUPS for suffix in ("count", "return_sum")),
+    *phase2.HIST_FIELDS,
+)
+
 COURSES = {
+    phase2.COURSE: (phase2.LEVELS, PHASE2_FIELDS),
     COURSE: (LEVELS, FIELDS),
     TREAD_COURSE: (TREAD_LEVELS, TREAD_FIELDS),
     RECENTER_COURSE: (RECENTER_LEVELS, RECENTER_FIELDS),
@@ -117,6 +134,14 @@ COURSES = {
         motion_receive.LEVELS,
         (*DENSE_RECEIVE_FIELDS, *motion_receive.EARLY_FIELDS),
     ),
+    MOTION_RECEIVE_SETTLE_COURSE: (
+        motion_receive.LEVELS,
+        PURE_SUPPORT_FIELDS,
+    ),
+    MOTION_RECEIVE_HOLD_COURSE: (
+        motion_receive.LEVELS,
+        (*PURE_SUPPORT_FIELDS, *handoff_hold.FIELDS),
+    ),
     firmware_relay.COURSE: (
         tuple(
             (s.gate, s.spawn_edge_distance_m, s.max_dr_strength, s.minimum_fraction)
@@ -142,7 +167,9 @@ class Course:
         self.receive_options = {
             "symmetric": version in RECEIVE_SYMMETRIC_COURSES,
             "early": version in RECEIVE_EARLY_COURSES,
-            "quick_tuck": version == MOTION_RECEIVE_QUICK_TUCK_COURSE,
+            "quick_tuck": version in QUICK_TUCK_COURSES,
+            "settle": version in PURE_SUPPORT_COURSES,
+            "hold": version == MOTION_RECEIVE_HOLD_COURSE,
         }
         self.receive_histograms = self._new_receive_histograms()
         self.startup_rows = [] if self.version in RECEIVE_TRAINING_COURSES else None
@@ -152,13 +179,23 @@ class Course:
             return [motion_receive.empty_histograms(**self.receive_options) for _ in self.levels]
         return None
 
+    def startup_review(self):
+        return motion_receive.startup_review(
+            self.startup_rows,
+            warmup_updates=(
+                motion_receive.landing_settle.CRITIC_ONLY_UPDATES
+                if self.receive_options["settle"]
+                else motion_receive.WARMUP_UPDATES
+            ),
+        )
+
     def review_startup(self, update, metrics, row):
         if self.startup_rows is None or update > motion_receive.ACTOR_GATE_UPDATE:
             return None
         if update != len(self.startup_rows) + 1:
             raise ValueError("Dense Stair startup update is not consecutive")
         self.startup_rows.append(motion_receive.startup_row(metrics, row))
-        return motion_receive.startup_review(self.startup_rows)
+        return self.startup_review()
 
     def record(self, rows, *, histograms=None):
         if self.version == firmware_relay.COURSE:
@@ -203,13 +240,24 @@ class Course:
             safe = all(
                 b["impacts"]
                 and b["crossed_rate"] >= motion_receive.MIN_CLEARED
-                and b["attitude_guard_rate"] <= motion_receive.MAX_PROTECTED
+                and b.get("physical_guard_rate", b.get("attitude_guard_rate"))
+                <= motion_receive.MAX_PROTECTED
                 and b[rate_key] >= threshold
                 for b in buckets
             )
             decision = (
                 "PASSED"
                 if enough and safe and fraction >= threshold
+                else "FAILED"
+                if enough
+                else "UNKNOWN"
+            )
+        elif self.version == phase2.COURSE:
+            report = phase2_summary(row)
+            enough &= report["covered"]
+            decision = (
+                "PASSED"
+                if enough and phase2_passes(level, report)
                 else "FAILED"
                 if enough
                 else "UNKNOWN"
@@ -250,6 +298,8 @@ class Course:
             "target_confirmed_in_training": self.confirmed,
             "rows": results,
         }
+        if self.version == phase2.COURSE:
+            review["phase2a_summary"] = report
         if self.version == SHORT_TREAD_STOP_COURSE:
             review["short_tread_summary"] = self._short_tread_summary(row)
         if receive_summary is not None:
@@ -376,6 +426,9 @@ class Course:
         if self.version == firmware_relay.COURSE:
             for row in rows:
                 self._validate_firmware_row(dict(zip(self.fields, row, strict=True)))
+        if self.version == phase2.COURSE:
+            for row in rows:
+                validate_phase2_counts(dict(zip(self.fields, row, strict=True)))
         for row in (
             rows
             if self.version in (TREAD_COURSE, RECENTER_COURSE, NEW_COURSE, *ATOMIC_COURSES)
@@ -534,6 +587,21 @@ class Course:
                         and parsed["post_clear_support_cost_sum"] >= 0
                     ):
                         raise ValueError("Stair early support counts differ")
+                if self.receive_options["settle"] and not (
+                    0
+                    <= parsed["stood"]
+                    <= parsed[support_key]
+                    <= parsed["v2_load25_count"]
+                    <= parsed["v2_load10_count"]
+                    <= parsed["v2_first_support_count"]
+                    <= parsed["crossed"]
+                    and 0 <= parsed["v2_chassis_guard_count"] <= parsed["safety_ended"]
+                    and 0 <= parsed["v2_ready_within_700ms"] <= parsed["stood"]
+                    and all(parsed[key] >= 0 for key in motion_receive.landing_settle.FIELDS)
+                ):
+                    raise ValueError("Stair v2 landing support counts differ")
+                if self.receive_options["hold"]:
+                    handoff_hold.validate_counts(parsed)
                 for _, _, key in motion_receive.SPEED_BUCKETS:
                     hit, clear, guard, ready = (
                         parsed[f"speed_{key}_{name}"] for name in motion_receive.BUCKET_FIELDS
@@ -541,7 +609,14 @@ class Course:
                     if not (
                         all(n == int(n) for n in (hit, clear, guard, ready))
                         and 0 <= ready <= clear <= hit <= parsed["impact"]
-                        and 0 <= guard <= min(hit, parsed["attitude_guard_triggered"])
+                        and 0
+                        <= guard
+                        <= min(
+                            hit,
+                            parsed["attitude_guard_triggered"]
+                            + parsed.get("v2_chassis_guard_count", 0)
+                            + parsed.get("hold_edge_drop_count", 0),
+                        )
                         and ready + guard <= hit
                     ):
                         raise ValueError("Stair receive speed-bucket counts differ")
@@ -563,3 +638,115 @@ class Course:
         self.confirmed = state["confirmed"]
         self.window_start = state["window_start"]
         self.window = [row.copy() for row in rows]
+
+
+def phase2_summary(row):
+    buckets = {}
+    for swarm in phase2.SPEED_KEYS:
+        values = {k: row[f"{swarm}_{k}"] for k in phase2.BUCKET_FIELDS}
+        n = values["impact"]
+        buckets[swarm] = dict(
+            counts=values,
+            **{
+                f"{key}_rate": values[key] / n if n else None
+                for key in ("crossed", "guard", "stood", "joint_pass", "load10", "load25", "load50")
+            },
+        )
+    hist = {}
+    for name, (resolution, bins) in phase2.METRICS.items():
+        counts = [row[f"{name}_hist_{i}"] for i in range(bins)]
+        n = int(sum(counts))
+        percentiles = {}
+        for label, frac in (("p50", 0.50), ("p90", 0.90)):
+            c = 0
+            for i, value in enumerate(counts):
+                c += value
+                if c >= n * frac and n:
+                    percentiles[label] = round(i * resolution, 6)
+                    break
+            else:
+                percentiles[label] = None
+        hist[name] = dict(count=n, bin_size=resolution, overflow_count=counts[-1], **percentiles)
+    returns = {}
+    for group in phase2.RETURN_GROUPS:
+        n = int(row[f"{group}_count"])
+        returns[group] = dict(count=n, mean_return=row[f"{group}_return_sum"] / n if n else None)
+    return dict(
+        covered=all(
+            b["counts"]["impact"] >= phase2.MIN_BUCKET_HITS
+            and all(
+                b["counts"][side] >= phase2.MIN_SIDE_HITS for side in ("left", "right", "together")
+            )
+            for b in buckets.values()
+        ),
+        buckets=buckets,
+        observations=hist,
+        returns=returns,
+        no_impact=int(row["ended"] - row["impact"]),
+        outside_speed_bins=int(
+            row["impact"] - sum(b["counts"]["impact"] for b in buckets.values())
+        ),
+    )
+
+
+def phase2_passes(level, report):
+    crossed, guard, stood, joint = phase2.REVIEW_THRESHOLDS[level]
+    return report["covered"] and all(
+        b["crossed_rate"] >= crossed
+        and b["guard_rate"] <= guard
+        and b["stood_rate"] >= stood
+        and b["joint_pass_rate"] >= joint
+        for b in report["buckets"].values()
+    )
+
+
+def validate_phase2_counts(row):
+    import math
+
+    if any(
+        not math.isfinite(n) or (not k.endswith("_return_sum") and (n < 0 or int(n) != n))
+        for k, n in row.items()
+        if k not in FIELDS
+    ):
+        raise ValueError("Stair 2A course contains invalid counts")
+    if (
+        sum(row[f"{k}_count"] for k in phase2.RETURN_GROUPS) != row["impact"]
+        or sum(row[f"{k}_impact"] for k in phase2.SPEED_KEYS) > row["impact"]
+    ):
+        raise ValueError("Stair 2A course lost episode accounting")
+    for k in phase2.SPEED_KEYS:
+        b = {name: row[f"{k}_{name}"] for name in phase2.BUCKET_FIELDS}
+        if not (
+            0
+            <= b["joint_pass"]
+            <= b["stood"]
+            <= b["load50"]
+            <= b["load25"]
+            <= b["load10"]
+            <= b["crossed"]
+            <= b["impact"]
+            and b["guard"] <= b["impact"]
+            and b["left"] + b["right"] + b["together"] <= b["impact"]
+        ):
+            raise ValueError("Stair 2A course event ordering differs")
+
+
+def phase2_smoke_review(report):
+    """A lack of comparable finished attempts cannot pass the engineering gate."""
+    groups = report["returns"]
+    stalled = [groups["blocked"], groups["tucked_only"]]
+    crossing = groups["clear_without_hold"]
+    comparisons = [
+        crossing["mean_return"] - group["mean_return"]
+        for group in stalled
+        if crossing["count"] and group["count"]
+    ]
+    enough = crossing["count"] >= 8 and all(group["count"] >= 8 for group in stalled)
+    margin = min(comparisons) if comparisons else None
+    return dict(
+        status=("PASSED" if margin >= phase2.REWARD_MARGIN else "FAILED") if enough else "UNKNOWN",
+        passed=enough and margin >= phase2.REWARD_MARGIN,
+        worst_group_return_margin=margin,
+        minimum_required_margin=phase2.REWARD_MARGIN,
+        groups=groups,
+    )

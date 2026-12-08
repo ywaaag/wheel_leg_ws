@@ -40,6 +40,10 @@ def plan(config):
         from .stair_mujoco_handoff import plan as stair_plan
 
         return stair_plan(config)
+    if config.get("version") == "stair_mujoco_capability_probe_v2":
+        from .stair_matrix_probe import plan as matrix_plan
+
+        return matrix_plan(config)
     if config.get("version") == "recovery_motion_handoff_v1":
         from .recovery_motion_handoff import plan as handoff_plan
 
@@ -221,6 +225,10 @@ def from_file(path, output=None, *, dry_run=False):
         from .stair_mujoco_handoff import run as stair_run
 
         return stair_run(config, output)
+    if config.get("version") == "stair_mujoco_capability_probe_v2":
+        from .stair_matrix_probe import run as matrix_run
+
+        return matrix_run(config, output)
     if config.get("version") == "recovery_motion_handoff_v1":
         from .recovery_motion_handoff import run
 

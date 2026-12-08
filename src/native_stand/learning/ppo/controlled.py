@@ -58,6 +58,7 @@ class ControlledPPO(PPO):
         self.record_gradient_norms = False
         self.critic_control_only = False
         self.temporal_regularizer = None
+        self.actor_kl_guard = None
 
     def act(self, obs):
         if (
@@ -116,14 +117,17 @@ class ControlledPPO(PPO):
         critic_grad = []
         temporal_pairs = 0
         temporal_grads = []
+        kl_rejected, kl_peak, kl_blocked = 0, 0.0, False
         for b in timer.batches(
             st.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         ):
             m = b.observations[KEY].squeeze(-1)
             valid_count = int(m.sum())
             has_valid = valid_count > 0
-            update_actor = self.actor_update_enabled and self.actor_batch_allowed(
-                b, m, valid_count=valid_count
+            update_actor = (
+                self.actor_update_enabled
+                and not kl_blocked
+                and self.actor_batch_allowed(b, m, valid_count=valid_count)
             )
             # Preserve the random draw and final distribution cache even when
             # no Actor update is allowed, but do not construct its unused graph.
@@ -241,7 +245,35 @@ class ControlledPPO(PPO):
             torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
             torch.nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
             with timer.section("adam"):
-                self.optimizer.step()
+                if self.actor_kl_guard is None or not (has_valid and update_actor):
+                    self.optimizer.step()
+                else:
+                    from .guarded_step import bounded_actor_step
+
+                    limit, backtracks = self.actor_kl_guard
+                    old = tuple(p[m] for p in b.old_distribution_params)
+                    inputs = b.observations["student_actor"][m]
+
+                    def measure_kl(inputs=inputs, old=old):
+                        # Input rows align with the on-policy distribution before
+                        # request projection; sampling/log-probability stays physical.
+                        mean = self.actor.mean(inputs)
+                        std = self.actor.log_std.exp().expand_as(mean)
+                        return self.actor.get_kl_divergence(old, (mean, std)).mean()
+
+                    verdict = bounded_actor_step(
+                        self.optimizer,
+                        self.actor,
+                        measure_kl,
+                        limit=limit,
+                        max_backtracks=backtracks,
+                    )
+                    if verdict["accepted"]:
+                        kl_peak = max(kl_peak, verdict["post_kl"])
+                    else:
+                        actor_steps -= 1
+                        kl_rejected += 1
+                        kl_blocked = True
             critic_steps += 1
             telemetry[:3] += torch.stack((vloss.detach(), sur.detach(), ent.detach())).double()
             count += 1
@@ -257,6 +289,14 @@ class ControlledPPO(PPO):
             "actor_optimizer_steps": actor_steps,
             "actor_skipped_minibatches": empty,
             "kl_valid_mean": kl_sum / max(actor_steps, 1),
+            **(
+                {
+                    "Actor_post_Adam_accepted_KL_peak": kl_peak,
+                    "Actor_KL_rejected_steps": kl_rejected,
+                }
+                if self.actor_kl_guard is not None
+                else {}
+            ),
             "clip_fraction_valid_mean": clip_sum / max(actor_steps, 1),
             "version": declaration()["version"],
         }
