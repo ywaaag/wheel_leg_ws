@@ -985,7 +985,14 @@ def _validate_cross_section(job: JobConfig) -> None:
             job.action.version == "motion_multiheight_support_center_015_80_v1"
             or (
                 job.action.version == "motion_multiheight020_support_center_050_80_v1"
-                and job.assets.get("wide_actor_admission")
+                and (
+                    job.assets.get("wide_actor_admission")
+                    or (
+                        job.assets.get("motion_actor_init_preview") is True
+                        and job.assets.get("preparation_only") is True
+                        and total == 0
+                    )
+                )
             )
         )
     )

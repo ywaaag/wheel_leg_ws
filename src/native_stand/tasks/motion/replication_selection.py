@@ -51,9 +51,12 @@ def compare(student, teacher, groups, relative):
                     "duration_s",
                     "score_window_s",
                     "commands",
+                    "command_interpolation",
                     "events",
                     "turn_fidelity",
+                    "transition_checks",
                     "capability",
+                    "pure_spin_endpoint_rad_s",
                     "terrain",
                     "execution_stress",
                 )

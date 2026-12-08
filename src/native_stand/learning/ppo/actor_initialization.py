@@ -11,7 +11,7 @@ from .networks import StudentNetwork
 ACTION = "motion_multiheight_support_center_015_80_v1"
 
 
-def validate_actor(payload, job, contract):
+def validate_actor(payload, job, contract, *, preview=False):
     wide = job.action.version == "motion_multiheight020_support_center_050_80_v1"
     if (not wide and payload.get("actor_only") is not True) or any(
         k in payload for k in ("critic", "optimizer", "training_rng")
@@ -32,9 +32,15 @@ def validate_actor(payload, job, contract):
     if contract.get("action_version") != action or job.action.version != action:
         raise ValueError("Actor action contract differs")
     if wide:
-        from native_stand.artifacts.motion_actor_admission import validate_payload
+        from native_stand.artifacts.motion_actor_admission import (
+            validate_inference_payload,
+            validate_payload,
+        )
 
-        validate_payload(payload, job, contract)
+        if preview:
+            validate_inference_payload(payload, job, contract)
+        else:
+            validate_payload(payload, job, contract)
     original = payload.get("output_contract", {})
     if original.get("actor_dimensions") != contract["actor_dimensions"]:
         raise ValueError("大Actor内嵌合同必须声明实际大网络维数；小合同仅作来源记录")
@@ -82,15 +88,55 @@ def models(job):
     return actor, critic
 
 
-def training_source(payload, job, contract, architecture):
-    """调用方先设置本次新运行seed；本函数只构造新Critic与明确的环境metadata。"""
-    validate_actor(payload, job, contract)
+def _initialized_models(payload, job, contract, *, preview=False):
+    validate_actor(payload, job, contract, preview=preview)
     actor, critic = models(job)
     weights = copy.deepcopy(payload["actor"])
     weights["log_std"] = physical_std(job).log()
     actor.load_state_dict(weights, strict=True)
     if not all(torch.isfinite(v).all() for v in actor.state_dict().values()):
         raise ValueError("大Actor包含非有限权重")
+    return actor, critic
+
+
+def verify_preview(job):
+    """Validate the real initializer without an online grant or an engine."""
+    from native_stand.artifacts.checkpoint import load_actor_source
+    from native_stand.artifacts.io import file_sha256, read_json
+
+    if (
+        job.initialization.mode != "actor_only"
+        or job.action.version != "motion_multiheight020_support_center_050_80_v1"
+        or job.assets.get("preparation_only") is not True
+        or job.limits.smoke_updates
+        or job.limits.formal_updates
+        or job.notifications.enabled
+    ):
+        raise ValueError("Motion Actor preview requires a zero-update preparation")
+    path = job.assets["output_contract"]
+    if file_sha256(path) != job.assets["output_contract_sha256"]:
+        raise ValueError("Actor preview output contract SHA differs")
+    source = load_actor_source(job.initialization.checkpoint)
+    if source.sha256 != job.initialization.sha256:
+        raise ValueError("Actor preview checkpoint SHA differs")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(job.runtime.seed)
+        actor, critic = _initialized_models(source.payload, job, read_json(path), preview=True)
+    return dict(
+        mode="actor_only",
+        loaded_sha256=source.sha256,
+        actor_parameters=sum(p.numel() for p in actor.parameters()),
+        critic_parameters=sum(p.numel() for p in critic.parameters()),
+        fresh_critic=True,
+        fresh_ppo_optimizers_required=True,
+        critic_warmup_updates=job.ppo.critic_warmup_updates,
+        online_grant_verified=False,
+    )
+
+
+def training_source(payload, job, contract, architecture):
+    """调用方先设置本次新运行seed；本函数只构造新Critic与明确的环境metadata。"""
+    actor, critic = _initialized_models(payload, job, contract)
     from native_stand.tasks.motion.course_strategy import resolve
 
     strategy = resolve(job.curriculum.version)

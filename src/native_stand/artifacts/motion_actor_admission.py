@@ -98,8 +98,7 @@ def require_allocation(job):
     return entry
 
 
-def validate_payload(payload, job, contract):
-    record = read_admission(job)
+def validate_inference_payload(payload, job, contract):
     if (
         payload.get("inference_spec", {}).get("kind") != "tanh"
         or payload.get("interface_version") != job.model.interface
@@ -108,6 +107,11 @@ def validate_payload(payload, job, contract):
         or payload.get("execution_timing") != job.assets["delayed_execution"]
     ):
         raise ValueError("BC Actor inference, physical output or timing differs")
+
+
+def validate_payload(payload, job, contract):
+    record = read_admission(job)
+    validate_inference_payload(payload, job, contract)
     retention = job.assets["source_policy_retention"]
     if (
         retention.get("version") != "motion48_per_command_nominal_source_KL_v4"

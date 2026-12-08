@@ -105,6 +105,14 @@ FLU正roll表示机体上部向几何右倾，准稳态内倾方向是 `-sign(vx
 
 专项模型选择、累计消耗及逐轮结果保存在数据根`motion050_turn_reteach_20261117/`的`automation_v10_handoff.json`、`automation_v11_handoff.json`和各run的`iteration/state.json`／`iteration/comparisons/`。已导出开发候选的合同、权重及golden见`motion050_firmware_v5b1r8_17aedf9f_20261117/`；开发通过、完整BC保存、部署包生成和独立能力验收各有独立身份，不能互相授予通过。
 
+宽 Motion Actor（31→2048→1024→512→6）可显式配置 `supervision.iteration.export: {"kind": "actor_initialization"}`。与小模型共用闭环选优和冻结留出，交付已选 Actor 与独立 BC 恢复状态；不调用 256 宽度的 C 部署导出。加载检查可用 `train --dry-run` 配合 `assets.motion_actor_init_preview=true`、`preparation_only=true` 和零 PPO 更新预算。
+
+要求即使开发基线已通过也完成自采样补教时，预先声明 `supervision.iteration.min_blocks`。它不能超过配方上限，保持原选优门与冻结留出顺序；未设置时保留通过后立即冻结的行为。
+
+每块通过 Student 自己闭环采集训练回合，再在当拍实际 31D 观测上重算 Teacher 标签；未命中可见域的状态不参与监督。新的 Student 回合和 Teacher 锚点用逻辑 run、块号与原始轨迹 SHA 区分。同一工况在不同 run 的采样权重各自结算；已冻结视图与恢复点保持原身份。
+
+独立高转速资格探针仍走 `motion_replication_probe_v2`。工况显式声明带符号的 `pure_spin_endpoint_rad_s` 时，限平地 0.34 m、零纵向速度、单方向起转和回零，评分窗须保持该端点。资格探针和通过资格后所用的固定 Actor 采样共用这一工况合同；没有这个字段的普通工况仍限制 ±2 rad/s。不从训练窗口或仅接触过该转速推定标签资格。
+
 CLI `export`保留checkpoint绑定的`inference_spec`数值表示。与run重建的推理合同逐值相同（例如100与100.0）时使用原声明；网络结构、输入归一化、输出包络或中心不同仍拒绝，底层模型SHA及部署包身份检查不放宽。该数值身份处理不修改权重、原合同或完整恢复状态。
 
 ## 全能力专项补教
@@ -150,8 +158,14 @@ Teacher职责由同物理参考下的实际来源检查确定：本配方在0.34
 
 `max_blocks=null`和`continuation.max_adaptations=null`允许持续补教，直到开发合格项全部保真通过、用户停止、资源边界或工程故障。连续未晋级不再直接结项，也不保证有限时间内达到能力目标。通过开发门槛后仍先冻结、再做独立最终检查；最终失败保留NOT_ACCEPTED，不把最终反馈送回这一候选训练。可用盘低于配方的8GiB下限时正常保存停止，不自动删数据或重新提交。
 
+`iteration.continuation.version=motion_closed_loop_reteaching_v1` 使用相同的双候选流程，直接重跑当前可见路由和两个 Actor 的开发基准。配置只需同合同的 `actor`、`profiles` 和 `max_adaptations`，不导入旧开发结果。每块固定 learner 权重和 train seed，用本轮 learner 的观测重算标签；相对受保护 incumbent 退化的核心格获得额外回合采样权重。learner 的开发进步可以推进下一块，但不能绕过 incumbent 核心保留、冻结及最终留出。人工准入锚的原权重继续保留。
+
 后继任务可以SHA绑定`motion_replication_development_reuse_v1`证据。原run、已结算budget、Teacher资格回执、完整开发比较和物理/评分消费者源码清单必须一致。只复用相同seed/角色/场景/动作/物理/门槛的开发参考；最终seed与0/30ms应力重新独立执行。旧回执保持原identity，新run保存显式来源链；原消耗记录为prior_consumption，复用的物理结果不重新计费。源合同、源码或trace SHA变化立即拒绝复用。这个导入不是完整BC恢复，也不是将旧最终结果改名为开发数据。
 
+
+对 v5 矩阵的专项 Teacher 可用 `motion_command_regions_v1` 声明当前指令区间，并可限定本拍 IMU 或真实 dq 的范围。多个命中时按已声明的优先次序选择整组六路；全部未命中则拒标。地形、后续命令和 DR 不参与选择。先用同一路由确定性闭环复核，再将其用于 BC／DAgger；部署包中不运行路由。MuJoCo 探针的可选 `transition_checks` 将起停、平台段或进出弯的 1 kHz 姿态和跟踪分开评分，未声明该项的历史协议保留原判定。
+
+`wheel_dq_mean` 是 31D 中第 12、15 列（从 0 开始）还原到 rad/s 后的有符号平均。急刹 Teacher 可同时限定零前速指令、小 yaw 与轮速方向；模型轮速符号以实际编码为准。轮速不用于推定高速度指令。未声明该字段的路由保持原判定。
 
 ## Stair 电控 Actor
 

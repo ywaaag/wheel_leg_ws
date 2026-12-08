@@ -13,6 +13,7 @@ from native_stand.artifacts.io import file_sha256, json_digest, read_json, write
 from .diagnostic_batch import immutable_json, plan_attempt, reference, unfinished_process
 
 VERSION = "motion_iterative_distillation_v1"
+RETEACH_FRESH = "motion_closed_loop_reteaching_v1"
 TERMINAL = {
     "ACCEPTED_LIMITED_MUJOCO",
     "NOT_ACCEPTED",
@@ -69,7 +70,10 @@ def validate_recipe(recipe):
         "observation_envelopes",
         "export",
     }
-    if set(cfg) - {"teacher_selection", "continuation"} != required or cfg["version"] != VERSION:
+    if (
+        set(cfg) - {"teacher_selection", "continuation", "min_blocks"} != required
+        or cfg["version"] != VERSION
+    ):
         raise ValueError("Expected explicit motion_iterative_distillation_v1 recipe")
     if (
         recipe.repetitions != 1
@@ -92,6 +96,13 @@ def validate_recipe(recipe):
         raise ValueError("max_blocks must be positive or null")
     if type(cfg["patience"]) is not int or cfg["patience"] < 1:
         raise ValueError("Positive no-improvement patience required")
+    minimum = cfg.get("min_blocks", 0)
+    if (
+        type(minimum) is not int
+        or minimum < 0
+        or (cfg["max_blocks"] is not None and minimum > cfg["max_blocks"])
+    ):
+        raise ValueError("min_blocks must fit the declared DAgger block budget")
     if not cfg["relative_gates"].keys() >= RELATIVE_KEYS or any(
         not isinstance(cfg["relative_gates"][k], int | float)
         or not math.isfinite(cfg["relative_gates"][k])
@@ -216,14 +227,22 @@ def validate_recipe(recipe):
                 )
     continuation = cfg.get("continuation")
     if continuation is not None:
+        common = {"version", "actor", "profiles", "max_adaptations"}
+        version = continuation.get("version")
+        fresh = version == RETEACH_FRESH and set(continuation) == common
+        replay = (
+            version == "motion_adaptive_reteaching_v1"
+            and set(continuation) == common | {"evidence"}
+            and selection is not None
+        )
         if (
-            set(continuation) != {"version", "actor", "evidence", "profiles", "max_adaptations"}
-            or continuation["version"] != "motion_adaptive_reteaching_v1"
+            not (fresh or replay)
             or scope != "teacher_qualified_only_v1"
-            or selection is None
             or recipe.objective is not None
         ):
-            raise ValueError("Adaptive reteaching requires explicit qualified Teacher evidence")
+            raise ValueError(
+                "Adaptive reteaching requires fresh or explicitly bound Teacher evidence"
+            )
         maximum = continuation["max_adaptations"]
         if maximum is not None and (type(maximum) is not int or maximum < 1):
             raise ValueError("max_adaptations must be positive or null")
@@ -255,7 +274,7 @@ def continuation_evidence(recipe):
     """Read-only import: whole-episode development evidence, never final feedback."""
     cfg = recipe.iteration
     option = cfg.get("continuation")
-    if not option:
+    if not option or option["version"] == RETEACH_FRESH:
         return None
     from .config import job_from_record
     from .supervision import semantic_identity
@@ -325,6 +344,8 @@ def _manifest(recipe):
     names = [c["scenario"] for c in cases]
     if not names or len(set(names)) != len(names) or set(names) != set(owners):
         raise ValueError("Unique scenario/Teacher mapping required")
+    if not set(names) <= recipe.iteration["sampling"].keys():
+        raise ValueError("Every declared scenario requires explicit DAgger sampling windows")
     if not set(owners.values()) <= {t.name for t in recipe.teachers}:
         raise ValueError("Unknown scenario reference Teacher")
     if not set(recipe.iteration["seeds"]["stress"]["scenarios"]) <= set(names):
@@ -357,6 +378,7 @@ def plan(recipe):
         rounds_per_block=sum(p.rounds for p in recipe.phases),
         physics_steps_per_student_collection=sum(round(c["duration_s"] * 1000) for c in cases),
         max_blocks=cfg["max_blocks"],
+        **({"min_blocks": cfg["min_blocks"]} if "min_blocks" in cfg else {}),
         patience=cfg["patience"],
         candidates=["offline_best", "latest_full"],
         selection="no new core task loss; rank core task/core fidelity/new task/new fidelity; ties retain incumbent",
@@ -436,6 +458,10 @@ def preflight(job):
             )
         )
     export = cfg["export"]
+    if export == {"kind": "actor_initialization"}:
+        if tuple(recipe.student["hidden_dims"]) != (2048, 1024, 512):
+            raise ValueError("Actor initialization delivery requires the wide Motion Actor")
+        return
     if (
         set(export) != {"onnx", "golden_per_scenario", "converter", "C_template"}
         or export["onnx"] is not True
@@ -557,6 +583,7 @@ class Iteration:
                 "learner", {**self.continuation["actor"], "inference": self.recipe.student}
             )
             self.state.setdefault("learner_comparison", None)
+        if self.reused_evidence:
             prior_budget = _bound(self.reused_evidence["manifest"]["budget"])
             self.state.setdefault(
                 "prior_consumption",
@@ -583,13 +610,13 @@ class Iteration:
                     self.recipe.dataset,
                     self.recipe.initial_student,
                     self.cfg["cases"],
-                    self.cfg["export"]["converter"],
-                    self.cfg["export"]["C_template"],
                     *(
-                        [self.continuation["actor"], self.continuation["evidence"]]
-                        if self.continuation
+                        [self.cfg["export"]["converter"], self.cfg["export"]["C_template"]]
+                        if self.cfg["export"].get("kind") != "actor_initialization"
                         else []
                     ),
+                    *([self.continuation["actor"]] if self.continuation else []),
+                    *([self.continuation["evidence"]] if self.reused_evidence else []),
                 )
             ]
         )
@@ -931,8 +958,9 @@ class Iteration:
         comparison = _bound(self.state["best_comparison"])
         qualified = {r["scenario"] for r in comparison["rows"] if r["checks"]["teacher_qualified"]}
         if self.continuation and self.state["completed_blocks"] > 0:
-            failed = self.failed_scenarios()
-            qualified &= failed
+            focused = qualified & self.failed_scenarios()
+            if focused or self.continuation["version"] != RETEACH_FRESH:
+                qualified = focused
         return [c for c in self.cases if c["scenario"] in qualified]
 
     def failed_scenarios(self):
@@ -961,6 +989,29 @@ class Iteration:
         comparison = _bound(self.state["best_comparison"])
         qualified = {r["scenario"] for r in comparison["rows"] if r.get("required", True)}
         scenarios = qualified if self.state["completed_blocks"] == 0 else qualified & failures
+        fresh = self.continuation["version"] == RETEACH_FRESH
+        learner = _bound(self.state["learner_comparison"]) if fresh else None
+        learner_fields = {}
+        if fresh:
+            if not scenarios:
+                # A passing learner still owes any predeclared DAgger blocks.
+                scenarios = qualified
+            retention = {r["scenario"]: r for r in comparison["rows"]}
+            learner_fields = dict(
+                learner_score=learner["score"],
+                regressed_core=sorted(
+                    r["scenario"]
+                    for r in learner["rows"]
+                    if r["group"] == "core"
+                    and r.get("required", True)
+                    and (
+                        retention[r["scenario"]]["pass_retention"]
+                        and not r["pass_retention"]
+                        or retention[r["scenario"]]["checks"]["task"]
+                        and not r["checks"]["task"]
+                    )
+                ),
+            )
         result = dict(
             version=self.continuation["version"],
             adaptation=adaptation,
@@ -971,6 +1022,7 @@ class Iteration:
             scenarios=sorted(scenarios),
             learner=self.state["learner"],
             selected=self.state["best"],
+            **learner_fields,
             development_only=True,
             final_feedback_used=False,
         )
@@ -985,17 +1037,20 @@ class Iteration:
             return {**reference(path), "kind": "episode_dataset_view_v1"}
         previous = _bound(self.state["aggregate"])
         sources = list(previous["sources"])
+        run_identity = read_json(self.context.run_dir / "run.json")["logical_run_id"]
         receipt = []
         for scenario, row in rows.items():
             trace = Path(row["trace"])
             if not trace.exists():
                 raise ValueError("Student episode has no observed states: " + scenario)
+            digest = file_sha256(trace)
             ref = dict(
                 path=str(trace),
-                sha256=file_sha256(trace),
-                collection_id=(self.context.run_dir.name + ":" if self.continuation else "")
-                + f"iteration{block}:{scenario}",
-                **(dict(scenario=scenario) if self.continuation else {}),
+                sha256=digest,
+                # A new rollout can share the same scenario/block as a replayed
+                # historical rollout, but it must keep its own sampling mass.
+                collection_id=f"{run_identity}:iteration{block}:{digest}:{scenario}",
+                scenario=scenario,
                 states_key="observation",
                 episode_id=0,
                 role="train",
@@ -1015,6 +1070,8 @@ class Iteration:
                     known=known,
                     UNKNOWN=len(data["states"]) - known,
                     termination=row.get("termination"),
+                    physical_episode_key=f"{ref['collection_id']}:0",
+                    trace_sha256=digest,
                     student_success_not_inherited=True,
                 )
             )
@@ -1067,13 +1124,13 @@ class Iteration:
                 if not row.get("teacher_eligible"):
                     continue
                 trace = Path(row["trace"])
+                digest = file_sha256(trace)
                 sources.append(
                     dict(
                         path=str(trace),
-                        sha256=file_sha256(trace),
-                        collection_id=(self.context.run_dir.name + ":" if self.continuation else "")
-                        + f"teacher_anchor{block}:{scenario}",
-                        **(dict(scenario=scenario) if self.continuation else {}),
+                        sha256=digest,
+                        collection_id=f"{run_identity}:teacher_anchor{block}:{digest}:{scenario}",
+                        scenario=scenario,
                         states_key="observation",
                         episode_id=0,
                         role="train",
@@ -1092,17 +1149,27 @@ class Iteration:
             failures = set(teaching["failures"])
             focused = set(teaching["focused_failures"])
             mass = teaching["profile"]["failed_episode_mass"]
-            sources = [
-                {
-                    **r,
-                    "training_weight": mass
-                    if r.get("scenario", r.get("collection_id", "").split(":")[-1]) in focused
+            regressed = set(teaching.get("regressed_core", ()))
+
+            def episode_mass(row):
+                scenario = row.get("scenario", row.get("collection_id", "").split(":")[-1])
+                weight = (
+                    mass * 2
+                    if scenario in regressed
+                    else mass
+                    if scenario in focused
                     else math.sqrt(mass)
-                    if r.get("scenario", r.get("collection_id", "").split(":")[-1]) in failures
-                    else 1.0,
-                }
-                for r in sources
-            ]
+                    if scenario in failures
+                    else 1.0
+                )
+                if self.continuation["version"] != RETEACH_FRESH:
+                    return dict(training_weight=weight)
+                # Preserve deliberate anchor weights without accumulating the
+                # temporary boost when a regression heals in a later block.
+                base = row.get("base_training_weight", row.get("training_weight", 1.0))
+                return dict(base_training_weight=base, training_weight=max(weight, base))
+
+            sources = [{**r, **episode_mass(r)} for r in sources]
         create_view(path, sources, previous=previous, seed=self.seed("fit_start", block))
         immutable_json(
             block_dir / "admission.json", dict(episodes=receipt, holdout_reused_for_training=False)
@@ -1235,12 +1302,19 @@ class Iteration:
                     )
             self.save(tag)
         better = _bound(self.state["best_comparison"])["score"] > old_comparison["score"]
+        fresh = teaching is not None and teaching["version"] == RETEACH_FRESH
+        learner_better = (
+            fresh and _bound(self.state["learner_comparison"])["score"] > teaching["learner_score"]
+        )
         self.state.update(
             completed_blocks=number,
-            no_improvement=0 if better else self.state["no_improvement"] + 1,
+            no_improvement=0 if better or learner_better else self.state["no_improvement"] + 1,
             aggregate=dataset,
         )
-        self.state["decisions"].append(dict(block=number, improved=better, best=self.state["best"]))
+        decision = dict(block=number, improved=better, best=self.state["best"])
+        if fresh:
+            decision.update(learner_improved=learner_better, learner=self.state["learner"])
+        self.state["decisions"].append(decision)
         self.save("block_complete")
 
     def finish(self, status, **fields):
@@ -1266,7 +1340,11 @@ class Iteration:
                     dict(
                         learner=self.state["learner"],
                         adaptations=self.state["adaptations"],
-                        prior_consumption=self.state["prior_consumption"],
+                        **(
+                            dict(prior_consumption=self.state["prior_consumption"])
+                            if self.reused_evidence
+                            else {}
+                        ),
                     )
                     if self.continuation
                     else {}
@@ -1426,7 +1504,14 @@ class Iteration:
         evaluation.register(
             self.context.run_dir / "evaluations", kind="final", path=evaluation_path, result=result
         )
-        if accepted:
+        if accepted and self.cfg["export"].get("kind") == "actor_initialization":
+            self.finish(
+                "ACCEPTED_LIMITED_MUJOCO",
+                freeze=freeze,
+                final=final_ref,
+                actor_initialization=self.state["best"],
+            )
+        elif accepted:
             self.guard()
             self.save("export")
             from native_stand.artifacts.checkpoint import load_actor_source
@@ -1460,7 +1545,7 @@ class Iteration:
                             for k in ("run", "budget", "qualification", "comparison")
                         ],
                     ]
-                    if self.continuation
+                    if self.reused_evidence
                     else []
                 )
                 + (
@@ -1582,7 +1667,8 @@ class Iteration:
                 if qualified_only and not comparison["coverage_passed"]:
                     self.finish("SOURCE_GAP", source_failures=source_gaps)
                     return True
-            if comparison["all_passed"]:
+            minimum_met = self.state["completed_blocks"] >= self.cfg.get("min_blocks", 0)
+            if comparison["all_passed"] and minimum_met:
                 if self.stages and self.state["matrix_stage"] + 1 < len(self.stages):
                     self.state["matrix_stage"] += 1
                     self.state["no_improvement"] = 0
@@ -1595,7 +1681,7 @@ class Iteration:
                     self.save("capability_stage_unlocked")
                     continue
                 break
-            if self.state["no_improvement"] >= self.cfg["patience"]:
+            if minimum_met and self.state["no_improvement"] >= self.cfg["patience"]:
                 if self.adapt(comparison):
                     continue
                 if self.stages:

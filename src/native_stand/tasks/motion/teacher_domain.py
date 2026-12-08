@@ -8,9 +8,34 @@ TURN_VERSION = "motion_turn_retention_domain_v1"
 MATRIX_VERSION = "motion_capability_teacher_domain_v2"
 MATRIX_ROLES = ("retained_vm1", "extended_u2200")
 REPLICATION_VERSION = "motion_replication_teacher_domain_v3"
+COMMAND_REGIONS = "motion_command_regions_v1"
+COMMAND_FIELDS = ("vx", "yaw", "height")
+REGION_FIELDS = (*COMMAND_FIELDS, "gyro", "leg_dq", "wheel_dq", "wheel_dq_mean", "upright")
 
 
 def validate(config):
+    if config.get("version") == COMMAND_REGIONS:
+        regions = config.get("regions")
+        if (
+            set(config) != {"version", "regions"}
+            or not isinstance(regions, list)
+            or not regions
+            or any(
+                not isinstance(region, dict)
+                or not region
+                or not region.keys() <= set(REGION_FIELDS)
+                or any(
+                    not isinstance(bounds, list | tuple)
+                    or len(bounds) != 2
+                    or any(type(n) not in (int, float) or not math.isfinite(n) for n in bounds)
+                    or bounds[0] > bounds[1]
+                    for bounds in region.values()
+                )
+                for region in regions
+            )
+        ):
+            raise ValueError("Motion Teacher command regions require finite closed intervals")
+        return
     if config.get("version") == REPLICATION_VERSION:
         keys = {
             "version",
@@ -91,8 +116,26 @@ def validate(config):
 def mask(observation, config):
     import torch
 
-    tolerance = config["command_tolerance"]
     command = observation[:, 22:25] * observation.new_tensor([4.0, 4.0, 0.5])
+    if config["version"] == COMMAND_REGIONS:
+        accepted = torch.zeros(len(observation), dtype=torch.bool, device=observation.device)
+        values = dict(zip(COMMAND_FIELDS, command.T, strict=True))
+        wheels = observation[:, [12, 15]] * 20
+        values.update(
+            gyro=torch.linalg.vector_norm(observation[:, :3] * 4, dim=1),
+            leg_dq=(observation[:, [10, 11, 13, 14]] * 20).abs().amax(1),
+            wheel_dq=wheels.abs().amax(1),
+            wheel_dq_mean=wheels.mean(1),
+            upright=-observation[:, 4],
+        )
+        for region in config["regions"]:
+            selected = torch.ones_like(accepted)
+            for key, (low, high) in region.items():
+                value = values[key]
+                selected &= (value >= low) & (value <= high)
+            accepted |= selected
+        return accepted
+    tolerance = config["command_tolerance"]
     if config["version"] == TURN_VERSION:
         extended_turn = (command[:, 1].abs() > tolerance) & (
             (command[:, 0].abs() > config["retained_max_turn_vx_mps"] + tolerance)

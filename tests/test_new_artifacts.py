@@ -93,9 +93,9 @@ def test_dependency_batch_writes_once_and_retains_legacy_and_multiple_roles(tmp_
     writes = []
     original = model_refs.write_json
 
-    def counted(*args):
+    def counted(*args, **kwargs):
         writes.append(args[0])
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(model_refs, "write_json", counted)
     model_refs.register_dependencies(

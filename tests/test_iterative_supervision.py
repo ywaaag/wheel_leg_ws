@@ -360,6 +360,10 @@ def test_recipe_preserves_old_identity_and_rejects_split_or_gate_changes(tmp_pat
         dataclasses.replace(job.supervision, iteration=cfg)
     assert job.supervision.rounds is None
     assert job.supervision.plan()["iteration"]["scenarios"] == 2
+    cfg = copy.deepcopy(job.supervision.iteration)
+    cfg["sampling"].pop("two")
+    with pytest.raises(ValueError, match="sampling windows"):
+        dataclasses.replace(job.supervision, iteration=cfg).plan()
 
 
 def test_unused_teacher_adapters_preserve_legacy_identity_and_active_adapter_is_bound(tmp_path):
@@ -482,6 +486,66 @@ def test_own_state_reteaching_plateau_and_no_final_leakage(tmp_path, response_ve
             assert np.isfinite(data["teacher_response"][data["valid"]]).all()
 
 
+def test_dagger_replay_preserves_separate_mass_for_same_scenario_across_runs(tmp_path):
+    job = fixture_job(tmp_path, max_blocks=2, rounds=1)
+    previous = read_json(job.supervision.dataset["path"])
+    historic = tmp_path / "old_student_trace.npz"
+    with np.load(previous["sources"][0]["path"], allow_pickle=False) as anchors:
+        write_npz(historic, dict(states=anchors["states"][:5]))
+    weighted = tmp_path / "weighted_replay.json"
+    create_view(
+        weighted,
+        [
+            *previous["sources"],
+            ref(
+                historic,
+                collection_id="iteration1:one",
+                episode_id=0,
+                role="train",
+                training_weight=4,
+            ),
+        ],
+        previous=previous,
+    )
+    job = dataclasses.replace(
+        job,
+        supervision=dataclasses.replace(
+            job.supervision,
+            dataset=ref(weighted, kind="episode_dataset_view_v1"),
+            iteration={**job.supervision.iteration, "min_blocks": 2},
+        ),
+    )
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics()
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    root = ctx.run_dir / "iteration"
+    assert ctx.budget.used()["distill"] == 2
+    with np.load(root / "block_002/supervision/phase_000_label/labels.npz") as labels:
+        weights = labels["sampling_weight"]
+        keys = labels["physical_episode_keys"]
+        historical = "iteration1:one:0"
+        fresh = [
+            next(
+                r["physical_episode_key"]
+                for r in read_json(root / f"block_{b:03d}/admission.json")["episodes"]
+                if r["scenario"] == "one"
+            )
+            for b in (1, 2)
+        ]
+        assert len({historical, *fresh}) == 3
+        for key, mass in zip([historical, *fresh], (4.0, 1.0, 1.0), strict=True):
+            valid = (keys == key) & labels["valid"]
+            assert valid.any() and (labels["roles"][valid] == "train").all()
+            assert np.isclose(weights[valid].sum(), mass)
+
+
 def test_stop_resume_preserves_Adam_split_and_does_not_repeat_collected_physics(tmp_path):
     job = fixture_job(tmp_path)
     ctx, completed, saved = context(job, tmp_path)
@@ -550,6 +614,35 @@ def test_frozen_final_and_real_export_choose_latest_not_offline_loss(tmp_path):
         runner=runner,
     )
     assert len(runner.paths) == before and ctx.budget.used()["distill"] == 1
+
+
+def test_predeclared_dagger_block_precedes_freeze_when_incumbent_already_passes(tmp_path):
+    pytest.importorskip("onnx")
+    job = fixture_job(tmp_path, max_blocks=1, rounds=1, width=256)
+    cfg = {**job.supervision.iteration, "min_blocks": 1}
+    teacher = job.supervision.teachers[0]
+    incumbent = dict(path=teacher.path, sha256=teacher.sha256)
+    job = dataclasses.replace(
+        job,
+        supervision=dataclasses.replace(job.supervision, iteration=cfg, initial_student=incumbent),
+    )
+    ctx, completed, saved = context(job, tmp_path)
+    runner = ScriptedDiagnostics(latest_passes=True)
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    root = ctx.run_dir / "iteration"
+    assert read_json(root / "comparisons/baseline.json")["all_passed"]
+    assert read_json(root / "block_001/admission.json")["episodes"]
+    assert read_json(root / "candidate_freeze.json")["actor"]["sha256"] == teacher.sha256
+    assert ctx.budget.used()["distill"] == 1
+    roles = [read_json(path)["cases"][0]["role"] for path in runner.paths]
+    assert roles.index("train") < roles.index("holdout")
 
 
 def test_partial_diagnostic_is_preserved_then_retried_with_new_identity(tmp_path):
@@ -847,6 +940,91 @@ class AdaptiveDiagnostics(ScriptedDiagnostics):
             kwargs["on_result"](path, value)
 
         return super().run(paths, **{**kwargs, "on_result": result})
+
+
+def test_fresh_reteaching_replays_evolved_learner_while_protecting_incumbent(tmp_path):
+    class FreshDiagnostics(AdaptiveDiagnostics):
+        def run(self, paths, **kwargs):
+            def result(path, value):
+                cfg = read_json(path)
+                if Path(cfg["actor"]["path"]).name == "fresh_unfit.pt":
+                    for row in value["results"]:
+                        row.update(
+                            teacher_eligible=False,
+                            vx_MAE_mps=0.5,
+                            capability=dict(passed=False, checks=dict(quality=False)),
+                        )
+                    write_json(Path(cfg["output"]) / "result.json", value)
+                kwargs["on_result"](path, value)
+
+            return super().run(paths, **{**kwargs, "on_result": result})
+
+    job = fixture_job(tmp_path, max_blocks=2, rounds=1)
+    old = job.supervision.initial_student
+    learner = tmp_path / "fresh_unfit.pt"
+    learner.write_bytes(Path(old["path"]).read_bytes())
+    cfg = copy.deepcopy(job.supervision.iteration)
+    manifest = read_json(cfg["cases"]["path"])
+    for c, name in zip(manifest["cases"], ("M01", "M07"), strict=True):
+        c["capability"] = dict(
+            version="motion_capability_acceptance_v3",
+            ability=name,
+            mode="stand",
+            limits=dict(roll_peak_rad=0.1),
+        )
+    manifest.update(
+        stages=[dict(name="matrix", scenarios=["one", "two"])],
+        reference_policy="observable_teacher_router_v1",
+    )
+    case_file = tmp_path / "fresh_cases.json"
+    write_json(case_file, manifest)
+    cfg.update(
+        cases=ref(case_file),
+        min_blocks=2,
+        continuation=dict(
+            version="motion_closed_loop_reteaching_v1",
+            actor=ref(learner),
+            profiles=[
+                dict(rounds=1, failed_episode_mass=4, learning_rate=1e-4),
+                dict(rounds=1, failed_episode_mass=6, learning_rate=5e-5),
+            ],
+            max_adaptations=1,
+        ),
+    )
+    cfg["relative_gates"].update(
+        acceptance_scope="teacher_qualified_only_v1", minimum_teacher_coverage_fraction=0.75
+    )
+    job = dataclasses.replace(job, supervision=dataclasses.replace(job.supervision, iteration=cfg))
+    ctx, completed, saved = context(job, tmp_path)
+    runner = FreshDiagnostics()
+    assert execute(
+        job,
+        ctx,
+        stop_requested=lambda: False,
+        on_round_complete=completed,
+        on_round_saved=saved,
+        runner=runner,
+    )
+    r = ctx.run_dir / "iteration"
+    state = read_json(r / "state.json")
+    assert (state["completed_blocks"], ctx.budget.used()["distill"]) == (2, 2)
+    assert state["best"]["sha256"] == old["sha256"]
+    first = read_json(r / "block_001/reteaching.json")
+    second = read_json(r / "block_002/reteaching.json")
+    assert first["learner"]["path"] == str(learner)
+    assert second["learner"]["sha256"] != first["learner"]["sha256"]
+    assert second["regressed_core"] == ["one"]
+    assert state["decisions"][0]["learner_improved"]
+    assert not state["decisions"][0]["improved"] and not (r / "candidate_freeze.json").exists()
+    for i, block in enumerate((first, second), 1):
+        paths = [p for p in runner.paths if f"/train_{i:03d}/" in p]
+        assert paths
+        for path in paths:
+            protocol = read_json(path)
+            assert protocol["actor"]["sha256"] == block["learner"]["sha256"]
+            assert all(c["role"] == "train" and c["seed"] == 100 + i for c in protocol["cases"])
+    sources = read_json(r / "block_002/dataset.json")["sources"]
+    assert any(row.get("scenario") == "one" and row["training_weight"] == 8 for row in sources)
 
 
 def continuation_job(tmp_path, *, max_blocks=3):

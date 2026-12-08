@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
+from bisect import bisect_right
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
@@ -97,6 +99,34 @@ def validate(cfg):
             from native_stand.tasks.motion.capability_matrix import validate as validate_capability
 
             validate_capability(c["capability"])
+        spin_limit = c.get("pure_spin_endpoint_rad_s")
+        if spin_limit is not None and (
+            cfg["version"] != "motion_replication_probe_v2"
+            or type(spin_limit) not in (int, float)
+            or not 2 < abs(spin_limit) <= 15
+            or c.get("terrain")
+            or c.get("events")
+            or c.get("capability", {}).get("ability") != "M03"
+            or c["capability"].get("mode") != "spin"
+        ):
+            raise ValueError("Explicit fixed-weight pure-spin assessment required above 2 rad/s")
+        if "transition_checks" in c:
+            rows = c["transition_checks"]
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("Explicit physical transition windows required")
+            for spec in rows:
+                if (
+                    set(spec) != {"windows_s", "roll_peak_rad", "pitch_peak_rad", "steady"}
+                    or type(spec["steady"]) is not bool
+                    or not 0 < spec["roll_peak_rad"] <= math.radians(8)
+                    or not 0 < spec["pitch_peak_rad"] <= math.radians(10)
+                    or not spec["windows_s"]
+                    or any(
+                        not 0 <= start < stop <= c["duration_s"] or stop - start < 0.01
+                        for start, stop in spec["windows_s"]
+                    )
+                ):
+                    raise ValueError("Invalid physical transition window")
         if "terrain" in c:
             from .playback_terrain import FAMILIES
 
@@ -126,10 +156,14 @@ def validate(cfg):
             if (
                 not 0 <= row[0] < c["duration_s"]
                 or abs(row[1]) > 3.6
-                or abs(row[2]) > 2
+                or abs(row[2]) > (2 if spin_limit is None else abs(spin_limit))
                 or not 0.2 <= row[3] <= 0.4
             ):
                 raise ValueError("Command outside declared Motion scope")
+            if spin_limit is not None and (
+                row[1] != 0 or row[3] != 0.34 or row[2] * spin_limit < 0
+            ):
+                raise ValueError("High-yaw probe is signed pure spin at 0.34 m")
             times.append(row[0])
             limit = 2.0 if cfg["version"] == STAIR_SPEED2_VERSION else 0.8
             if stairs and (
@@ -142,6 +176,17 @@ def validate(cfg):
             or any(b <= a for a, b in zip(times, times[1:], strict=False))
         ):
             raise ValueError("Ordered command knots must start at zero")
+        if spin_limit is not None and (c["commands"][0][2] != 0 or c["commands"][-1][2] != 0):
+            raise ValueError("High-yaw probe must start and return to zero")
+        if spin_limit is not None:
+            start, stop = c["score_window_s"]
+            yaw_in_window = [
+                float(command_at(c, start)[1]),
+                float(command_at(c, stop)[1]),
+                *(row[2] for row in c["commands"] if start < row[0] < stop),
+            ]
+            if any(abs(value - spin_limit) > 1e-6 for value in yaw_in_window):
+                raise ValueError("High-yaw scoring window must hold the declared spin endpoint")
         if stairs:
             if c["commands"][0][1:] != [0, 0, 0.34] or not any(
                 row[3] == 0.4 for row in c["commands"]
@@ -179,16 +224,17 @@ def validate(cfg):
 
 def command_at(case, seconds):
     knots = case["commands"]
-    if case.get("command_interpolation") == "linear":
-        left = next((i for i in reversed(range(len(knots))) if seconds >= knots[i][0]), 0)
+    linear = case.get("command_interpolation") == "linear"
+    lookup = seconds if linear else seconds + 1e-9
+    left = max(0, bisect_right(knots, lookup, key=itemgetter(0)) - 1)
+    if linear:
         a = np.asarray(knots[left][1:], dtype=np.float64)
         if left == len(knots) - 1:
             return a.astype(np.float32)
         b = np.asarray(knots[left + 1][1:], dtype=np.float64)
         fraction = np.clip((seconds - knots[left][0]) / (knots[left + 1][0] - knots[left][0]), 0, 1)
         return (a + (b - a) * fraction).astype(np.float32)
-    chosen = next((row for row in reversed(knots) if seconds + 1e-9 >= row[0]), knots[0])
-    return np.asarray(chosen[1:], np.float32)
+    return np.asarray(knots[left][1:], np.float32)
 
 
 def event_torque(case, tick):
